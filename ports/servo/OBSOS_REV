@@ -1,10 +1,9 @@
-f29cb49b4796aad2e120795321043dc75df852b3
-# OBSOS v0.1.1 (git anomal3/OBSOS, main, 26.11.2026), on Roman's PC
-# F:\ObsosBrowser - a clean tree at this commit: multi-window, chrome.rs,
-# obsos:// pages, devtools, automation, logs/perf, GPU path for Windows,
-# WebGL on the Windows desktop (surfman edits), WebRTC calls (TURN from
-# iceServers, track enabled/stop, data channels, getUserMedia permission bar -
-# GStreamer only, off on FossAi), CSS mask-image icons (servo-layout; off on
-# FossAi), vendored servo-script fixes (IndexedDB, shadow-root <style>).
-# Snapshot: powershell -File ports\servo\snapshot-obsos.ps1 (build/obsos-src,
-# .obsos-source shows "head: f29cb49..." and "dirty: 0 files").
+410ea1caccad6e868c975e130aaca9076cb8e7bf
+# OBSOS main 410ea1c (anomal3/OBSOS, 28.11.2026; v0.1.1 f29cb49 + the calls branch
+# feat/freeos-webrtc fast-forwarded): obsos-media - own servo-media backend
+# without GStreamer (str0m WebRTC, Opus, OpenH264 with nasm, TURN client),
+# getDisplayMedia/addTrack in Servo, Platform::media_devices - on FossAi
+# speakers SYS_SOUND, microphone SOUND_MIC_*, screen SYS_SCREENCAP.
+# The stick image 0.9 (28.11) carries the FossAi build of this tree
+# (build\obsos-webrtc-out via FOSSAI_OBSOS_DIR). Snapshot: powershell -File
+# ports\servo\snapshot-obsos.ps1 (build/obsos-src, .obsos-source head 410ea1c).
