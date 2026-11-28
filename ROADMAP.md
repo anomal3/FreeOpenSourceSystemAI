@@ -19582,6 +19582,18 @@ files)`, `... registry (N files) and M new C: folder(s) of P kept in K`.
 строк - `Await`, а не `Expect` (строка приходила частями), `Absent("File
 exists")`. **TODO:** `getdents` не перечисляет ссылки таблицы (`ls`, `find`,
 glob их не видят).
+Там же (общий прогон 9109a20) - два сценария, зависевшие от порядка на общем
+установленном диске: `proton-gl` ждал только `installed proton 11` (Proton
+уже стоял после `proton-mouse`) - теперь и `is already installed`; `pkg`
+считал `2 package(s)` и `offers packages: winforms` ровно (на диске debian,
+proton, ...) - теперь строки hello/extra и winforms в списке, а «Параметры →
+Пакеты» он проходит не с пустым списком: «Установить пакет из файла» -
+вниз до упора, а пакет, поставленный из окна, получает фокус в «Установлено»
+(`SettingsView::fresh_package`, раньше фокус вставал на первый по алфавиту -
+`debian` под «Удалить»); перед подтверждением стенд ждёт `settings : asks to
+remove 'hello'`. QEMU 28.11 (FOSSAI_WITH_PROTON=1): цепочка
+`install,proton-mouse,proton-gl,pkg,proton-keep` на одном диске - 5 из 5,
+`proton-keep` 9 мин 26 с (реестр и `C:\Games\Kept` вернулись, флешка - `D:`).
 
 **4. Выход OBS: падение в `free()` - причина не в ядре.** Дамп
 невыданного отказа (`linux/signal.rs` `dump_pointed_pages`: страницы, на

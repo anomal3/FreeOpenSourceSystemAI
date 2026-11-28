@@ -3084,7 +3084,11 @@ fn unlink(dir: usize, ptr: usize) -> i64 {
     let cred = crate::user::credentials();
     let path = crate::linux_path::resolve(&linux, cred);
     match crate::fs::remove_as(cred, &path) {
-        Some(Ok(())) => 0,
+        Some(Ok(())) => {
+            // `unlinkat(AT_REMOVEDIR)` of `rm -rf`: the links inside go too.
+            links::forget_under(&linux);
+            0
+        }
         _ if socket => 0,
         Some(Err(err)) => vfs_errno(err),
         None => -e::ENOENT,

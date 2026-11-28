@@ -156,9 +156,21 @@ pub fn mkdir(dir: usize, ptr: usize, mode: usize) -> i64 {
         Ok(path) => path,
         Err(err) => return err,
     };
+    // A link of the layer is there: EEXIST, as Linux (`mkdir -p` then goes
+    // through it). Before, a real directory appeared under the link's name on
+    // disk, hidden by the link.
+    if super::links::target(&linux).is_some() {
+        return -e::EEXIST;
+    }
     let path = place(&linux);
     match crate::fs::mkdir_as(crate::user::credentials(), &path, (mode as u16) & 0o777) {
-        Some(Ok(())) => 0,
+        Some(Ok(())) => {
+            // A new directory is empty: links the table still has below this
+            // path are left from a removed one (a kernel before 28.11 kept
+            // them, see `links::forget_under`).
+            super::links::forget_under(&linux);
+            0
+        }
         Some(Err(err)) => vfs_errno(err),
         None => -e::ENOENT,
     }
@@ -177,6 +189,7 @@ pub fn rename(old_dir: usize, old: usize, new_dir: usize, new: usize, flags: usi
         return 0;
     }
     let cred = crate::user::credentials();
+    let (linux_from, linux_to) = (from.clone(), to.clone());
     let from = crate::linux_path::resolve(&from, cred);
     let existing = crate::linux_path::resolve(&to, cred);
     // Цель уже есть — Linux заменяет её; наше переименование отказывает,
@@ -186,7 +199,11 @@ pub fn rename(old_dir: usize, old: usize, new_dir: usize, new: usize, flags: usi
     }
     let to = place(&to);
     match crate::fs::rename_as(cred, &from, &to) {
-        Some(Ok(())) => 0,
+        Some(Ok(())) => {
+            // A directory takes the layer's links inside it along.
+            super::links::rename_under(&linux_from, &linux_to);
+            0
+        }
         Some(Err(err)) => vfs_errno(err),
         None => -e::ENOENT,
     }
@@ -201,7 +218,10 @@ pub fn rmdir(ptr: usize) -> i64 {
     let cred = crate::user::credentials();
     let path = crate::linux_path::resolve(&linux, cred);
     match crate::fs::remove_as(cred, &path) {
-        Some(Ok(())) => 0,
+        Some(Ok(())) => {
+            super::links::forget_under(&linux);
+            0
+        }
         Some(Err(err)) => vfs_errno(err),
         None => -e::ENOENT,
     }

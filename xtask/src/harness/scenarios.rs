@@ -11508,7 +11508,8 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
-            Step::Await("pkg: installed proton 11, ", 2_400_000),
+            // Already there after proton-mouse & co. on the shared disk (28.11).
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --run=es2gears_wayland"),
@@ -11594,12 +11595,21 @@ pub const ALL: &[Scenario] = &[
             Step::Line("pkg install proton"),
             Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
+            // A prefix left by an earlier run on the shared installed disk
+            // would skip "registry restored (0 files)" (the exFAT disk is new
+            // every run). With the kernel of 28.11 this also drops the layer's
+            // links inside it (Program Files -> the stick, dosdevices).
+            Step::Line("run /opt/debian/bin/rm -rf /tmp/keep"),
+            Step::Wait(5_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
             // First run: a fresh prefix from the template, nothing kept yet.
             Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=WINEPREFIX=/tmp/keep reg add HKCU\\Software\\FossAiKeep /v Kept /d yes /f"),
             Step::Await("fossai-proton: live system - game saves and shader caches kept in /usb/FossAi/proton", 120_000),
             Step::Await("fossai-proton: live system - prefix /tmp/keep kept in /usb/FossAi/proton/prefixes/keep: registry restored (0 files)", 300_000),
             Step::Await("fossai-proton: live system - registry (", 900_000),
-            Step::Expect("new C: folder(s) of /tmp/keep kept in /usb/FossAi/proton/prefixes/keep"),
+            // The rest of that line may still be on its way (28.11: `Expect` missed it).
+            Step::Await("new C: folder(s) of /tmp/keep kept in /usb/FossAi/proton/prefixes/keep", 30_000),
             // Something installed into the root of C:.
             // The prompt first: typed earlier, the line was mangled by the redraw.
             Step::Await(PROMPT, 120_000),
@@ -11620,7 +11630,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("fossai-proton: prefix from template", 300_000),
             Step::Await("kept in /usb/FossAi/proton/prefixes/keep: registry restored (", 120_000),
             Step::Await("REG_SZ", 600_000),
-            Step::Expect("yes"),
+            Step::Await("yes", 30_000),
             Step::Await("of /tmp/keep kept in", 900_000),
             // The prompt first: typed earlier, the line was mangled by the redraw.
             Step::Await(PROMPT, 120_000),
@@ -11628,6 +11638,10 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=WINEPREFIX=/tmp/keep cmd /c if exist C:\\Games\\Kept echo games-kept-ok"),
             Step::Await("games-kept-ok", 600_000),
             Step::Await("of /tmp/keep kept in", 900_000),
+            // The template copied into the prefix made again at the same path
+            // (28.11: stale links of the removed prefix sent `mkdir` to the
+            // stick - "cannot create directory ...: File exists").
+            Step::Absent("File exists"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -17221,7 +17235,12 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg install /media/extra-1.0.fpk"),
             Step::Await("pkg: installed extra 1.0", 60_000),
             Step::Line("run /bin/pkg list"),
-            Step::Await("pkg: 2 package(s) installed", 30_000),
+            // Both are listed; the total is not counted - on the shared
+            // installed disk of a whole run Proton, Debian, OBS... are there
+            // too (28.11: "8 package(s)").
+            Step::Await("  hello  1.0", 30_000),
+            Step::Await("  extra  1.0", 15_000),
+            Step::Await(" package(s) installed", 15_000),
 
             // Порча файла обязана быть замечена. Меняется именно программа:
             // подменённый исполняемый файл — то, ради чего проверка и нужна.
@@ -17281,7 +17300,11 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_000),
             Step::Key("f1"),
             Step::Await("desktop     : menu opened", 15_000),
-            Step::Await("desktop     : start menu offers packages: winforms", 15_000),
+            // Other packages of a shared installed disk may stand before it
+            // ("proton, winforms", 28.11); winforms is the last one (installed
+            // last, last by name), so three steps up still reach it.
+            Step::Await("desktop     : start menu offers packages: ", 15_000),
+            Step::Await("winforms", 5_000),
             Step::Repeat("up", 3),
             Step::Wait(1_500),
             Step::Shot("winforms-menu"),
@@ -17336,9 +17359,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("settings    : opened 'Пакеты'", 15_000),
             Step::Wait(1_500),
             Step::Shot("01-programs"),
-            // Единственный пункт пустого списка — «поставить пакет». За ним
-            // список файлов: контейнеры обновления системы в него не попадают,
-            // хотя лежат в том же `/media` и с тем же расширением.
+            // «Установить пакет из файла» - последний пункт страницы (28.11: на
+            // общем диске прогона выше него строки других пакетов, и первый
+            // пункт - «Удалить» у debian): вниз до упора. За ним список
+            // файлов: контейнеры обновления системы в него не попадают, хотя
+            // лежат в том же `/media` и с тем же расширением.
+            Step::Repeat("down", 30),
             Step::Key("ret"),
             Step::Wait(1_500),
             Step::Shot("02-choose"),
@@ -17364,8 +17390,11 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_500),
             Step::Shot("03-installed"),
             // Теперь удаление — оно спрашивает подтверждения, и это отдельное
-            // нажатие: снести пакет промахом мимо строки нельзя.
+            // нажатие: снести пакет промахом мимо строки нельзя. Фокус - на
+            // только что поставленном hello (28.11), сколько бы пакетов ни
+            // стояло выше по алфавиту; не он - стенд дальше не жмёт.
             Step::Key("ret"),
+            Step::Await("settings    : asks to remove 'hello'", 15_000),
             Step::Wait(1_500),
             Step::Shot("04-remove-confirm"),
             Step::Key("ret"),

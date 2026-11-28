@@ -192,6 +192,58 @@ pub fn rename(old: &str, new: &str) -> bool {
     moved
 }
 
+/// Keys of the links strictly below the directory `dir` (`dir/...`).
+fn under(links: &BTreeMap<String, String>, dir: &str) -> alloc::vec::Vec<String> {
+    let mut prefix = String::from(dir.trim_end_matches('/'));
+    prefix.push('/');
+    links.range(prefix.clone()..).take_while(|(path, _)| path.starts_with(&prefix)).map(|(path, _)| path.clone()).collect()
+}
+
+/// The directory `dir` is gone: drop the links that were inside it
+/// (28.11, proton-keep). `getdents` does not list the links of the table, so
+/// `rm -rf` never unlinks them: the directory, empty on disk, went away and
+/// its links stayed in the table (and in `/etc/linux-links`). A new directory
+/// with the same path then inherited them - the Wine prefix made again from
+/// the template at `/tmp/keep` had `drive_c/Program Files` still pointing to
+/// the copy on the stick, `mkdir` of its subfolders went there and answered
+/// `EEXIST`, and half the template landed on the stick.
+pub fn forget_under(dir: &str) {
+    load();
+    let removed = {
+        let mut links = LINKS.lock();
+        let gone = under(&links, dir);
+        for path in &gone {
+            links.remove(path);
+        }
+        !gone.is_empty()
+    };
+    if removed {
+        save();
+    }
+}
+
+/// The directory `old` was renamed to `new`: its links move with it.
+pub fn rename_under(old: &str, new: &str) {
+    load();
+    let moved = {
+        let mut links = LINKS.lock();
+        let inside = under(&links, old);
+        let old = old.trim_end_matches('/');
+        let new = new.trim_end_matches('/');
+        for path in &inside {
+            if let Some(text) = links.remove(path) {
+                let mut to = String::from(new);
+                to.push_str(&path[old.len()..]);
+                links.insert(to, text);
+            }
+        }
+        !inside.is_empty()
+    };
+    if moved {
+        save();
+    }
+}
+
 /// `readlink` по ссылке из таблицы; `None` — не ссылка.
 pub fn read(linux: &str, buf: usize, size: usize) -> Option<i64> {
     let text = target(linux)?;
