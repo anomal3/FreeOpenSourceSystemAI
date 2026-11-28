@@ -10511,10 +10511,15 @@ pub const ALL: &[Scenario] = &[
             Step::Await("/bin/pkg: exited with code", 180_000),
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             Step::Await("pkg: installed debian 12, ", 300_000),
+            // The desktop rereads the packages right after the install and
+            // prints over the line being typed: let it settle first.
+            Step::AwaitAny("desktop     : packages changed", 30_000),
+            Step::Wait(3_000),
             Step::Line("snip prtscr"),
             Step::Await("snip        : prtscr 1280x720 at 0,0 -> clipboard", 30_000),
             Step::Line("clip"),
             Step::Await("clip image: 1280x720, ", 15_000),
+            Step::Wait(1_000),
             Step::Line("run -b /opt/debian/usr/libexec/fossai/waylandcheck clipimg 1280 720"),
             Step::Await("waylandcheck: ok connect to the compositor", 60_000),
             Step::Await("waylandcheck: ok a snip is offered as image/png", 30_000),
