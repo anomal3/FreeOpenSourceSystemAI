@@ -1190,6 +1190,8 @@ fn run_builtin(line: &str) -> bool {
         // System clipboard (24.11): `clip` - show it, `clip set TEXT`,
         // `clip files PATH...` (copied files), `clip cut PATH...`.
         "clip" => clip_command(argument),
+        // 28.11, «Ножницы»: the overlay and PrtScr from the console (the stand).
+        "snip" => sprintln!("  {}", crate::ui::snip::shell(argument)),
         // Settings store (24.11): `reg get|set|rm|list|path`.
         "reg" => {
             for line in crate::config::registry::shell_command(argument) {
@@ -3324,7 +3326,13 @@ fn clip_command(argument: &str) {
                 Some((files, cut)) => sprintln!("  clip files: {} ({}){}", files.join(" "), files.len(), if cut { " cut" } else { "" }),
                 None => sprintln!("  clip files: none"),
             }
+            // 28.11, «Ножницы»: a picture (PNG).
+            match (crate::ui::clipboard::image_size(), crate::ui::clipboard::image_png()) {
+                (Some((w, h)), Some(png)) => sprintln!("  clip image: {w}x{h}, {} bytes PNG", png.len()),
+                _ => sprintln!("  clip image: none"),
+            }
         }
+        "check" => sprintln!("  {}", crate::ui::snip::shell("check")),
         "set" => {
             crate::ui::set_clipboard(String::from(rest));
             sprintln!("  clip: text set ({} chars)", rest.chars().count());
@@ -3334,7 +3342,7 @@ fn clip_command(argument: &str) {
             sprintln!("  clip: {} file(s) {}", paths.len(), if verb == "cut" { "cut" } else { "copied" });
             crate::ui::clipboard::set_files(paths, verb == "cut");
         }
-        _ => sprintln!("  usage: clip | clip set TEXT | clip files PATH... | clip cut PATH..."),
+        _ => sprintln!("  usage: clip | clip set TEXT | clip files PATH... | clip cut PATH... | clip check"),
     }
 }
 

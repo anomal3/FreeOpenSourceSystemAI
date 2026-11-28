@@ -12,13 +12,20 @@
 //!   Setting files also sets the text to the paths, one per line (pasting a
 //!   copied file into Notepad gives its path, as before).
 //!
+//! 28.11 («Ножницы»): a third format, an **image** - a PNG. A snip
+//! (Win+Shift+S, PrtScr) puts one here; it is offered to Wayland clients as
+//! `image/png` (Chromium, GTK, Qt) and `image/bmp` (made from the PNG when
+//! asked: Wine maps it to CF_DIB), and a Wayland client's image selection
+//! (`image/png`) is read back in. Setting text or files drops the image and
+//! the other way round.
+//!
 //! Native programs reach it through `SYS_CLIPBOARD`; the kernel desktop and
 //! terminal call it directly. The Wayland server ([`crate::linux::wayland`])
 //! bridges both ways: a native change is offered to Wayland clients as
 //! `text/plain;charset=utf-8` / `UTF8_STRING` / `TEXT` / `STRING` and, with
 //! files, `text/uri-list`; a Wayland client's selection is read right when it
 //! is set (the server asks the client to write it into a kernel pipe) and
-//! lands here through [`set_from_wayland`], which does not re-announce it.
+//! lands here through [`set_from_wayland_with`], which does not re-announce it.
 
 // The Wayland half exists only where the Linux layer does (x86-64).
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -34,9 +41,15 @@ struct Clip {
     text: String,
     files: Vec<String>,
     cut: bool,
+    /// A PNG (28.11), empty - no image.
+    image: Vec<u8>,
 }
 
-static CLIP: SpinLock<Clip> = SpinLock::new(Clip { text: String::new(), files: Vec::new(), cut: false });
+static CLIP: SpinLock<Clip> = SpinLock::new(Clip { text: String::new(), files: Vec::new(), cut: false, image: Vec::new() });
+
+/// Where the last snip came from on the desktop (`x, y, w, h`), for the
+/// stand's `clip check`; cleared with the image.
+static IMAGE_ORIGIN: SpinLock<Option<(i32, i32, u32, u32)>> = SpinLock::new(None);
 
 /// Grows on every change (native or from Wayland).
 static SEQ: AtomicU32 = AtomicU32::new(1);
@@ -68,7 +81,9 @@ pub fn set_text(text: String) {
         clip.text = text;
         clip.files.clear();
         clip.cut = false;
+        clip.image = Vec::new();
     }
+    *IMAGE_ORIGIN.lock() = None;
     SEQ.fetch_add(1, Ordering::AcqRel);
     announce();
 }
@@ -81,9 +96,45 @@ pub fn set_files(paths: Vec<String>, cut: bool) {
         clip.text = paths.join("\n");
         clip.files = paths;
         clip.cut = cut;
+        clip.image = Vec::new();
     }
+    *IMAGE_ORIGIN.lock() = None;
     SEQ.fetch_add(1, Ordering::AcqRel);
     announce();
+}
+
+/// Put an image (a PNG) on the clipboard (28.11, a snip): text and files go
+/// away. `origin` - the desktop rectangle it was taken from, if any.
+pub fn set_image(png: Vec<u8>, origin: Option<(i32, i32, u32, u32)>) {
+    {
+        let mut clip = CLIP.lock();
+        clip.text = String::new();
+        clip.files.clear();
+        clip.cut = false;
+        clip.image = png;
+    }
+    *IMAGE_ORIGIN.lock() = origin;
+    SEQ.fetch_add(1, Ordering::AcqRel);
+    announce();
+}
+
+/// The image on the clipboard (a PNG copy); `None` - no image.
+#[must_use]
+pub fn image_png() -> Option<Vec<u8>> {
+    let clip = CLIP.lock();
+    (!clip.image.is_empty()).then(|| clip.image.clone())
+}
+
+/// Size of the image on the clipboard.
+#[must_use]
+pub fn image_size() -> Option<(u32, u32)> {
+    super::png::size(&CLIP.lock().image)
+}
+
+/// Where the image came from on the desktop (a snip), see [`set_image`].
+#[must_use]
+pub fn image_origin() -> Option<(i32, i32, u32, u32)> {
+    *IMAGE_ORIGIN.lock()
 }
 
 /// Tell the Wayland server (x86-64 only: the Linux layer lives there).
@@ -95,8 +146,15 @@ fn announce() {
 /// A Wayland client's selection, read by the server: text and/or files
 /// (`text/uri-list`). Not announced back to Wayland - the client still owns
 /// its selection there.
-pub fn set_from_wayland(text: Option<String>, files: Option<Vec<String>>) {
+///
+/// 28.11: with an image (`image/png` of the client) too.
+pub fn set_from_wayland_with(text: Option<String>, files: Option<Vec<String>>, image: Option<Vec<u8>>) {
+    *IMAGE_ORIGIN.lock() = None;
     let mut clip = CLIP.lock();
+    clip.image = image.filter(|png| super::png::size(png).is_some()).unwrap_or_default();
+    if text.is_none() && !clip.image.is_empty() {
+        clip.text = String::new();
+    }
     if let Some(files) = files.filter(|files| !files.is_empty()) {
         if text.is_none() {
             clip.text = files.join("\n");
@@ -119,6 +177,13 @@ pub fn set_from_wayland(text: Option<String>, files: Option<Vec<String>>) {
 pub fn bytes_for(mime: &str) -> Option<Vec<u8>> {
     let clip = CLIP.lock();
     match mime {
+        "image/png" if !clip.image.is_empty() => Some(clip.image.clone()),
+        "image/bmp" | "image/x-bmp" if !clip.image.is_empty() => {
+            // Decoded outside the lock: a big picture takes a while.
+            let png = clip.image.clone();
+            drop(clip);
+            super::png::decode(&png).ok().and_then(|picture| super::png::bmp(&picture))
+        }
         "text/uri-list" if !clip.files.is_empty() => Some(uri_list(&clip.files).into_bytes()),
         "x-special/gnome-copied-files" if !clip.files.is_empty() => {
             let mut out = String::from(if clip.cut { "cut" } else { "copy" });
@@ -138,6 +203,10 @@ pub fn bytes_for(mime: &str) -> Option<Vec<u8>> {
 pub fn offered_mimes() -> Vec<String> {
     let clip = CLIP.lock();
     let mut out = Vec::new();
+    if !clip.image.is_empty() {
+        out.push(String::from("image/png"));
+        out.push(String::from("image/bmp"));
+    }
     if !clip.files.is_empty() {
         out.push(String::from("text/uri-list"));
         out.push(String::from("x-special/gnome-copied-files"));

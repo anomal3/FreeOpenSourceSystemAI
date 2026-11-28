@@ -1668,6 +1668,10 @@ pub const CLIP_DROP: usize = 7;
 /// each. Taken once and only fresh: the window under the pointer asks when
 /// it hears the pointer after the release.
 pub const CLIP_TAKE: usize = 8;
+/// [`SYS_CLIPBOARD`] (28.11, «Ножницы»): the image on the clipboard as a PNG
+/// into the buffer; the answer is the length of the **whole** PNG (a short
+/// buffer - ask again with a bigger one), zero - no image.
+pub const CLIP_GET_IMAGE: usize = 9;
 /// Самый длинный текст буфера обмена.
 pub const CLIP_MAX: usize = 4 * 1024 * 1024;
 

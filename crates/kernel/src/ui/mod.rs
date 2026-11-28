@@ -58,10 +58,12 @@ pub mod look;
 pub mod panel;
 pub mod powersheet;
 pub mod pointer;
+pub mod png;
 pub mod prefs;
 pub mod saver;
 pub mod settings;
 pub mod sharepick;
+pub mod snip;
 pub mod flight;
 pub mod framegap;
 pub mod gesture;
@@ -2472,6 +2474,8 @@ pub fn tick() {
         framegap::step(&"capture", || capture::tick(desktop));
         // «Демонстрация экрана» (28.11): the picker the ScreenCast portal asked for.
         framegap::step(&"share picker", || sharepick::tick(desktop));
+        // «Ножницы» (28.11): a snip encoded in the background - its notification.
+        framegap::step(&"snip", || snip::tick(desktop));
         // A btrfs commit failed (24.11): the batch of changes is lost - say so.
         if let Some(text) = crate::fs::btrfsfs::take_commit_failure() {
             let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
@@ -2720,6 +2724,15 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         }
         return None;
     }
+    // «Ножницы» (28.11): while the overlay is up every key is its own (Esc
+    // cancels), the logo key's release opens no menu.
+    if desktop.snipping() {
+        if event.pressed {
+            snip::key(desktop, event.code);
+        }
+        META_ARMED.store(false, Ordering::Relaxed);
+        return None;
+    }
 
     // Alt+Shift — раскладка, и раньше всего остального: сочетание из двух
     // модификаторов не значит ничего ни для меню, ни для окна, а трей обязан
@@ -2748,6 +2761,19 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         return route(desktop, event, status);
     }
     META_ARMED.store(false, Ordering::Relaxed);
+
+    // «Ножницы» (28.11), as in Windows: Win+Shift+S - the overlay (rectangle,
+    // window, screen, free form); PrtScr - the whole desktop, Alt+PrtScr -
+    // the active window, Win+PrtScr - the whole desktop to a file. Before
+    // menus and windows: a snip of an open menu is a snip of the menu.
+    if event.code == KeyCode::S && event.mods.contains(Modifiers::META) && event.mods.contains(Modifiers::SHIFT) {
+        snip::begin(desktop);
+        return None;
+    }
+    if event.code == KeyCode::PrintScreen {
+        snip::print_screen(desktop, event.mods.contains(Modifiers::ALT), event.mods.contains(Modifiers::META));
+        return None;
+    }
 
     // Имя значка правят на месте: пока поле открыто, клавиатура — его.
     if desktop.icon_editing().is_some() {
@@ -3379,6 +3405,12 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
         }
         None => (0, 0),
     };
+    // «Ножницы» (28.11): the overlay takes the pointer.
+    if desktop.snipping() {
+        let (x, y) = desktop.pointer_position();
+        snip::pointer(desktop, x, y, event.buttons.contains(Buttons::LEFT));
+        return;
+    }
     if relative != (0, 0) {
         send_relative(desktop, relative);
     }

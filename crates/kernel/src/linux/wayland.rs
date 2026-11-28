@@ -126,7 +126,12 @@ static NATIVE_DIRTY: AtomicBool = AtomicBool::new(false);
 enum FetchKind {
     Text,
     Files,
+    /// `image/png` (28.11, a copied picture).
+    Image,
 }
+
+/// The biggest picture read from a client's selection.
+const CLIP_IMAGE_MAX: usize = 64 * 1024 * 1024;
 
 /// A client's selection being read through a pipe.
 struct Fetch {
@@ -201,7 +206,8 @@ fn pump_clipboard(now: u64) -> bool {
                             break;
                         }
                         Ok(n) => {
-                            if fetch.data.len() + n > user_abi::CLIP_MAX {
+                            let max = if fetch.kind == FetchKind::Image { CLIP_IMAGE_MAX } else { user_abi::CLIP_MAX };
+                            if fetch.data.len() + n > max {
                                 fetch.done = true;
                                 break;
                             }
@@ -217,20 +223,26 @@ fn pump_clipboard(now: u64) -> bool {
                 drop(fetches);
                 let mut text = None;
                 let mut files = None;
+                let mut image = None;
                 for fetch in list.into_iter().filter(|fetch| fetch.done) {
                     match fetch.kind {
                         FetchKind::Text => text = Some(String::from_utf8_lossy(&fetch.data).replace('\0', "")),
                         FetchKind::Files => files = Some(crate::ui::clipboard::parse_uri_list(&String::from_utf8_lossy(&fetch.data))),
+                        FetchKind::Image => image = Some(fetch.data),
                     }
                 }
                 let files = files.filter(|files| !files.is_empty());
-                if text.is_some() || files.is_some() {
+                let image = image.filter(|png| crate::ui::png::size(png).is_some());
+                if text.is_some() || files.is_some() || image.is_some() {
+                    let size = image.as_deref().and_then(crate::ui::png::size).unwrap_or((0, 0));
                     kprintln!(
-                        "  wayland     : clipboard from a client: {} chars, {} file(s)",
+                        "  wayland     : clipboard from a client: {} chars, {} file(s), image {}x{}",
                         text.as_ref().map_or(0, |text| text.chars().count()),
-                        files.as_ref().map_or(0, Vec::len)
+                        files.as_ref().map_or(0, Vec::len),
+                        size.0,
+                        size.1
                     );
-                    crate::ui::clipboard::set_from_wayland(text, files);
+                    crate::ui::clipboard::set_from_wayland_with(text, files, image);
                 } else if !all {
                     kprintln!("  wayland     : clipboard from a client: nothing came in {CLIP_WAIT_MS} ms");
                 }
@@ -4502,12 +4514,13 @@ impl Client {
     fn fetch_selection(&mut self, source: u32, mimes: &[String]) {
         let text = crate::ui::clipboard::TEXT_MIMES.iter().find_map(|want| mimes.iter().find(|mime| mime.eq_ignore_ascii_case(want)));
         let uris = mimes.iter().find(|mime| mime.as_str() == "text/uri-list");
+        let image = mimes.iter().find(|mime| mime.as_str() == "image/png");
         // `send` is event 1 of wl_data_source, 0 of a data-control source.
         let send = if matches!(self.objects.get(&source), Some(Obj::DcSource(_))) { 0 } else { 1 };
         let mut fetches = FETCHES.lock();
         fetches.0.clear();
         fetches.1 = crate::time::uptime_ms() + CLIP_WAIT_MS;
-        for (mime, kind) in [(text, FetchKind::Text), (uris, FetchKind::Files)] {
+        for (mime, kind) in [(text, FetchKind::Text), (uris, FetchKind::Files), (image, FetchKind::Image)] {
             let Some(mime) = mime.cloned() else {
                 continue;
             };

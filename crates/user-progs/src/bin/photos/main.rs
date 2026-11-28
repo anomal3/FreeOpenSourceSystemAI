@@ -330,6 +330,28 @@ impl Photos {
         self.go(index);
     }
 
+    /// Ctrl+V (28.11, «Ножницы»): the picture on the clipboard (a snip, a
+    /// picture copied in Chromium) - written to `/tmp` and shown.
+    fn paste(&mut self) {
+        let Some(png) = user_progs::clipboard_get_image() else {
+            println("photos: paste: no picture on the clipboard");
+            self.say("В буфере обмена нет картинки");
+            return;
+        };
+        make_dirs("/tmp/photos-clipboard");
+        let path = format!("/tmp/photos-clipboard/Из буфера обмена {}.png", user_progs::clipboard_seq());
+        match write_file(&path, &png) {
+            Ok(()) => {
+                println(&format!("photos: pasted {} bytes from the clipboard", png.len()));
+                self.open_path(&path);
+            }
+            Err(code) => {
+                println(&format!("photos: paste: cannot write {path}: {code}"));
+                self.say("Не удалось вставить картинку");
+            }
+        }
+    }
+
     /// Show file number `index` of the folder (from the slot of the previous
     /// picture if it is that one).
     fn go(&mut self, index: usize) {
@@ -1095,6 +1117,8 @@ impl App for Photos {
                 Some('b') => self.set_background(),
                 // Ctrl+R as in Windows «Фотографии».
                 Some('r') => self.rotate(!shift),
+                // 28.11: the picture of a snip (Win+Shift+S, PrtScr).
+                Some('v') => self.paste(),
                 Some('0') => self.set_fit(),
                 Some('1') => self.set_actual(view, None),
                 Some('=') | Some('+') => self.zoom_step(view, 1, None),

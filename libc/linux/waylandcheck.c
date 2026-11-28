@@ -105,6 +105,8 @@ static int synced8, synced9, synced10, synced11, warp_seen;
 static uint32_t global_cshape, global_warp;
 static uint32_t global_dcm, dc_offer;
 static int dc_text, dc_gnome, dc_sel, dc_files;
+/* 28.11 (snips): the native clipboard offers a picture. */
+static int dc_png, dc_bmp, dc_img;
 /* Clipboard: the current offer and what it offers, the selection offer,
  * keyboard enter serial, sends our source was asked for, cancelled. */
 static uint32_t global_ddm, cur_offer, sel_offer;
@@ -235,13 +237,16 @@ static void handle(uint32_t id, uint32_t opcode, uint32_t *args, int words) {
         on_left_only = outs[l].entered && !outs[r].entered;
     } else if (id == ID_DCDEV && opcode == 0) {
         dc_offer = args[0];
-        dc_text = dc_gnome = 0;
+        dc_text = dc_gnome = dc_png = dc_bmp = 0;
     } else if (dc_offer && id == dc_offer && opcode == 0) {
         if (!strcmp((const char *)&args[1], "text/plain;charset=utf-8")) dc_text = 1;
         if (!strcmp((const char *)&args[1], "x-special/gnome-copied-files")) dc_gnome = 1;
+        if (!strcmp((const char *)&args[1], "image/png")) dc_png = 1;
+        if (!strcmp((const char *)&args[1], "image/bmp")) dc_bmp = 1;
     } else if (id == ID_DCDEV && opcode == 1) {
         dc_sel = args[0] && args[0] == dc_offer && dc_text;
         dc_files = args[0] && args[0] == dc_offer && dc_gnome;
+        dc_img = args[0] && args[0] == dc_offer && dc_png;
     } else if (id == ID_DDEV && opcode == 0) {
         /* data_offer(id) - its mime types follow */
         cur_offer = args[0];
@@ -1152,6 +1157,88 @@ static int clip(const char *expect) {
     return failed;
 }
 
+/* Receive `mime` of a data-control offer, any size (a picture): malloc'ed
+ * bytes in *out, their count, or -1. */
+static long clip_receive_bin(uint32_t offer, const char *mime, unsigned char **out) {
+    int p[2];
+    *out = NULL;
+    if (!offer || pipe2(p, O_CLOEXEC) != 0) return -1;
+    begin(offer, 0); /* receive(mime, fd) */
+    put_str(mime);
+    end_fd(p[1]);
+    close(p[1]);
+    long got = 0, room = 1 << 20;
+    unsigned char *buf = malloc((size_t)room);
+    long until = now_ms() + 15000;
+    while (buf) {
+        if (got == room) {
+            room *= 2;
+            unsigned char *bigger = realloc(buf, (size_t)room);
+            if (!bigger) break;
+            buf = bigger;
+        }
+        struct pollfd pfd = {p[0], POLLIN, 0};
+        long left = until - now_ms();
+        if (left <= 0 || poll(&pfd, 1, (int)left) <= 0) break;
+        ssize_t n = read(p[0], buf + got, (size_t)(room - got));
+        if (n <= 0) break;
+        got += n;
+    }
+    close(p[0]);
+    *out = buf;
+    return buf ? got : -1;
+}
+
+static uint32_t be32(const unsigned char *b) { return (uint32_t)b[0] << 24 | (uint32_t)b[1] << 16 | (uint32_t)b[2] << 8 | b[3]; }
+static uint32_t le32(const unsigned char *b) { return (uint32_t)b[3] << 24 | (uint32_t)b[2] << 16 | (uint32_t)b[1] << 8 | b[0]; }
+
+/* `waylandcheck clipimg W H` (28.11, «Ножницы»): a snip on the system
+ * clipboard reaches Linux programs - offered through data control (no
+ * window, no focus) as image/png and image/bmp; the PNG has the signature
+ * and a W x H header, the BMP (what Wine turns into CF_DIB) the same size. */
+static int clipimg(int w, int h) {
+    begin(ID_DISPLAY, 1);
+    put(ID_REGISTRY);
+    end();
+    begin(ID_DISPLAY, 0);
+    put(ID_SYNC);
+    end();
+    wait_for(&synced, 5000);
+    check(synced && global_seat && global_dcm, "clipimg registry lists wl_seat and ext_data_control_manager_v1");
+    bind_global(global_seat, "wl_seat", 5, ID_SEAT);
+    bind_global(global_dcm, "ext_data_control_manager_v1", 1, ID_DCM);
+    begin(ID_DCM, 1); /* get_data_device(id, seat) */
+    put(ID_DCDEV);
+    put(ID_SEAT);
+    end();
+    wait_for(&dc_img, 5000);
+    check(dc_img, "a snip is offered as image/png");
+    check(dc_bmp, "a snip is offered as image/bmp");
+    unsigned char *png = NULL;
+    long n = clip_receive_bin(dc_offer, "image/png", &png);
+    printf("waylandcheck: clipimg png %ld bytes\n", n);
+    int png_ok = n > 33 && png && !memcmp(png, "\x89PNG\r\n\x1a\n", 8) && !memcmp(png + 12, "IHDR", 4);
+    check(png_ok, "image/png carries a PNG");
+    if (png_ok) {
+        printf("waylandcheck: clipimg png %ux%u\n", be32(png + 16), be32(png + 20));
+        check((int)be32(png + 16) == w && (int)be32(png + 20) == h, "the PNG has the snip's size");
+    }
+    free(png);
+    unsigned char *bmp = NULL;
+    n = clip_receive_bin(dc_offer, "image/bmp", &bmp);
+    int bmp_ok = n > 54 && bmp && bmp[0] == 'B' && bmp[1] == 'M';
+    check(bmp_ok, "image/bmp carries a BMP");
+    if (bmp_ok) {
+        printf("waylandcheck: clipimg bmp %ux%u, %ld bytes\n", le32(bmp + 18), le32(bmp + 22), n);
+        check((int)le32(bmp + 18) == w && (int)le32(bmp + 22) == h && n >= 54 + (long)w * h * 4, "the BMP has the snip's size and all its pixels");
+    }
+    free(bmp);
+    check(!protocol_error, "no protocol errors");
+    close(sock);
+    printf("waylandcheck: %d failed\n", failed);
+    return failed;
+}
+
 int main(int argc, char **argv) {
     const char *dir = getenv("XDG_RUNTIME_DIR");
     const char *display = getenv("WAYLAND_DISPLAY");
@@ -1165,6 +1252,10 @@ int main(int argc, char **argv) {
     if (argc > 1 && !strcmp(argv[1], "clip")) {
         check(connected, "connect to the compositor");
         return connected ? clip(argc > 2 ? argv[2] : "") : 1;
+    }
+    if (argc > 3 && !strcmp(argv[1], "clipimg")) {
+        check(connected, "connect to the compositor");
+        return connected ? clipimg(atoi(argv[2]), atoi(argv[3])) : 1;
     }
     if (argc > 1 && !strcmp(argv[1], "g5")) {
         check(connected, "connect to the compositor");

@@ -1462,6 +1462,21 @@ fn clipboard(action: usize, ptr: usize, len: usize) -> i64 {
             0
         }
         user_abi::CLIP_SEQ => i64::from(crate::ui::clipboard::seq()),
+        // 28.11: the picture of a snip (a PNG).
+        user_abi::CLIP_GET_IMAGE => {
+            let Some(png) = crate::ui::clipboard::image_png() else {
+                return 0;
+            };
+            let count = png.len().min(len);
+            if count > 0 {
+                if !space::user_can(ptr, count, PageFlags::WRITE) {
+                    return ERR_BAD_ADDRESS;
+                }
+                // SAFETY: диапазон проверен по таблицам программы на запись.
+                unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, count) }.copy_from_slice(&png[..count]);
+            }
+            png.len() as i64
+        }
         // 27.11: drag and drop with the desktop (`ui::dragdrop`).
         // 27.11: desktop icons dropped on a program window (`ui::dragdrop`).
         user_abi::CLIP_TAKE => {

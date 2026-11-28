@@ -104,6 +104,68 @@ impl Toast {
         Self::build(Some(art), head, title, text, open, art, start, rights, area, panel_top, scale)
     }
 
+    /// A notification with a picture (28.11, «Ножницы»: <Снимок скопирован
+    /// в буфер обмена>): a small header with a camera, then a miniature of
+    /// the snip on the left (`thumb`, already small) with `title` and `text`
+    /// beside it; the button `open` and a click on the card run `start`.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn picture(head: &str, title: &str, text: &str, open_label: &str, thumb: &Surface, start: String, area: Rect, panel_top: i32, scale: mini_ui::Scale) -> Option<Self> {
+        remember(title, &alloc::format!("{head} · {text}"));
+        let ctx = Ctx::scaled(scale);
+        let p = ctx.palette;
+        let px = |value: u32| value * scale;
+        let (tw, th) = (thumb.width(), thumb.height());
+        let body_h = th.max(px(40));
+        let (w, h) = (px(364), px(16 + 20 + 12) + body_h + px(16 + 32 + 16));
+        let rect = Rect::new(area.right() - px(12) as i32 - w as i32, panel_top - px(12) as i32 - h as i32, w, h);
+        let fill = p.tb1.over(p.tb2.color);
+        let mut surface = Surface::new(w, h, fill)?;
+        let ctx = ctx.on(fill);
+        let bounds = surface.bounds();
+        draw::rounded_stroke(&mut surface, bounds, px(theme::R_WINDOW), p.line3.color, p.line3.alpha);
+        let s = &mut surface;
+        let left = px(16) as i32;
+        let head_rect = Rect::new(left, px(16) as i32, w - px(32), px(20));
+        glyphicon::draw(s, Icon::Camera, left, head_rect.y + px(2) as i32, px(16), p.acc, 255);
+        paint::text(ctx, s, Role::Caption, left + px(24) as i32, paint::baseline(ctx, Role::Caption, head_rect), head, p.ink3);
+        let cross = Rect::new(head_rect.right() - px(24) as i32, head_rect.y - px(2) as i32, px(24), px(24));
+        let glyph = px(10);
+        glyphicon::draw(s, Icon::Close, cross.x + (cross.w as i32 - glyph as i32) / 2, cross.y + (cross.h as i32 - glyph as i32) / 2, glyph, p.ink3, 255);
+        paint::text_right(ctx, s, Role::Caption, cross.x - px(8) as i32, paint::baseline(ctx, Role::Caption, head_rect), "сейчас", p.ink4);
+
+        let body_y = head_rect.bottom() + px(12) as i32;
+        let frame = Rect::new(left - 1, body_y - 1, tw + 2, th + 2);
+        s.fill(frame, p.line3.color);
+        s.blit_from(thumb, (left, body_y), thumb.bounds());
+        let tx = left + tw as i32 + px(14) as i32;
+        let room = (w as i32 - px(16) as i32 - tx).max(0) as u32;
+        paint::text_clipped(ctx, s, Role::Label, tx, body_y, room, title, p.ink);
+        paint::text_clipped(ctx, s, Role::Caption, tx, body_y + px(20) as i32, room, text, p.ink3);
+
+        let by = body_y + body_h as i32 + px(16) as i32;
+        let face = ctx.face(Role::Body);
+        let open = Rect::new(left, by, face.width(open_label) + px(32), px(32));
+        let close = Rect::new(open.right() + px(8) as i32, by, face.width("Закрыть") + px(32), px(32));
+        draw::rounded(s, open, px(theme::R_ROW), p.acc, 255);
+        paint::text_centered(ctx.on(p.acc), s, Role::Label, open, open_label, Color::rgb(0xFF, 0xFF, 0xFF));
+        draw::rounded(s, close, px(theme::R_ROW), p.btn.over(fill), 255);
+        draw::rounded_stroke(s, close, px(theme::R_ROW), p.btnline.color, p.btnline.alpha);
+        paint::text_centered(ctx.on(p.btn.over(fill)), s, Role::Body, close, "Закрыть", p.ink);
+
+        let at = |r: Rect| r.translate(rect.x, rect.y);
+        Some(Self {
+            rect,
+            surface,
+            start,
+            rights: fpk::Rights::ALL,
+            until_ms: crate::time::uptime_ms() + LIFETIME_MS,
+            open: at(open),
+            close: at(close),
+            cross: at(cross),
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build(
         head_art: Option<&Art>,

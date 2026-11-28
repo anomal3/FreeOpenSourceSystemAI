@@ -349,6 +349,9 @@ pub struct Compositor {
     lock: Option<(super::lock::Lock, Surface)>,
     /// Screensaver (22.11, `saver`): over everything, the lock screen too.
     saver: Option<super::saver::Shown>,
+    /// «Ножницы» (28.11, Win+Shift+S): the frozen desktop under a dimmed
+    /// veil, the modes bar, the selection - over everything but the lock.
+    snip: Option<super::snip::Snip>,
     /// Уведомление (72h-2) и пакеты, о которых стол уже знает.
     toast: Option<super::toast::Toast>,
     /// «Определить» (24.11, like Windows): number plates on the monitors
@@ -586,6 +589,7 @@ impl Compositor {
             known_packages: None,
             lock: None,
             saver: None,
+            snip: None,
             reported_focus: None,
             held_keys: [None; 8],
             captured: None,
@@ -2644,6 +2648,80 @@ impl Compositor {
     /// The screensaver changed `rect` (its clock moved).
     pub fn saver_damage(&mut self, rect: Rect) {
         self.mark(rect);
+    }
+
+    /// The desktop as it is on the screens now, at full size, without the
+    /// pointer (28.11, «Ножницы», PrtScr): `area` cut out of it. Built band
+    /// by band with the same layers as the screen.
+    #[must_use]
+    pub fn grab(&self, area: Rect) -> Option<Surface> {
+        let area = area.intersect(&self.union);
+        if area.is_empty() {
+            return None;
+        }
+        let mut out = Surface::new(area.w, area.h, Color::rgb(0, 0, 0))?;
+        let rows = PEEK_STRIP.min(area.h).max(1);
+        let mut strip = Surface::new(self.union.w, rows, Color::rgb(0, 0, 0))?;
+        let mut top = area.y;
+        while top < area.bottom() {
+            let h = rows.min((area.bottom() - top) as u32);
+            let band = Rect::new(area.x, top, area.w, h);
+            self.compose_layers(&mut strip, band, false);
+            out.blit_from(&strip, (0, top - area.y), Rect::new(area.x, 0, area.w, h));
+            top += h as i32;
+        }
+        Some(out)
+    }
+
+    /// Open windows for a snip, top first: place and title.
+    #[must_use]
+    pub fn snip_windows(&self) -> Vec<(Rect, alloc::string::String)> {
+        self.windows
+            .iter()
+            .rev()
+            .filter(|window| !window.minimized && !window.popup && !window.rect.is_empty())
+            .map(|window| (window.rect.intersect(&self.union), self.label(window.app)))
+            .filter(|(rect, _)| !rect.is_empty())
+            .collect()
+    }
+
+    /// The whole desktop (every monitor).
+    #[must_use]
+    pub const fn desktop_rect(&self) -> Rect {
+        self.union
+    }
+
+    /// Start «Ножницы» over a frozen picture of the desktop.
+    pub fn snip_start(&mut self, snip: super::snip::Snip) {
+        self.snip = Some(snip);
+        if self.hw_cursor {
+            let (x, y) = self.pointer.position();
+            crate::display::cursor_visible(true, x, y);
+        }
+        self.repaint_all();
+    }
+
+    #[must_use]
+    pub const fn snipping(&self) -> bool {
+        self.snip.is_some()
+    }
+
+    /// Change the snip and repaint what it says changed.
+    pub fn snip_update<R>(&mut self, change: impl FnOnce(&mut super::snip::Snip) -> R) -> Option<R> {
+        let snip = self.snip.as_mut()?;
+        let result = change(snip);
+        let damage = snip.take_damage();
+        for rect in damage {
+            self.mark(rect);
+        }
+        Some(result)
+    }
+
+    /// End «Ножницы»: the live desktop again.
+    pub fn snip_end(&mut self) -> Option<super::snip::Snip> {
+        let snip = self.snip.take()?;
+        self.repaint_all();
+        Some(snip)
     }
 
     /// Where a notification goes (22.11, `capture`): the primary monitor and
@@ -5720,6 +5798,7 @@ impl Compositor {
         if !DIRECT.load(core::sync::atomic::Ordering::Relaxed)
             || theme::is_mobile()
             || self.lock.is_some()
+            || self.snip.is_some()
             || self.ending.is_some()
             || self.flight.is_some()
             || self.scene.is_some()
@@ -6485,6 +6564,12 @@ impl Compositor {
     /// Тень слоя рисуется **перед** самим слоем и по тем же правилам порядка:
     /// тень окна ложится на всё, что ниже него, и не задевает то, что выше.
     fn compose_band(&self, back: &mut Surface, band: Rect) {
+        self.compose_layers(back, band, true);
+    }
+
+    /// [`Self::compose_band`]; `pointer` - draw the software pointer (a
+    /// snip's picture is taken without it, 28.11).
+    fn compose_layers(&self, back: &mut Surface, band: Rect, pointer: bool) {
         let dy = -band.y;
         // «Завершение работы» (24.11) closes everything on every monitor.
         if let Some(screen) = self.ending.as_ref() {
@@ -6510,6 +6595,19 @@ impl Compositor {
                 back.blit_from(picture, (part.x, part.y + dy), part.translate(-p.x, -p.y));
             }
             if !theme::is_mobile() && !self.hw_cursor {
+                self.pointer.draw(back, dy);
+            }
+            return;
+        }
+        // «Ножницы» (28.11): the frozen desktop, dimmed, the selection and
+        // the modes bar; nothing live shows through.
+        if let Some(snip) = self.snip.as_ref() {
+            snip.draw_back(back, band, dy);
+            for (surface, rect, radius) in snip.layers() {
+                self.drop_shadow(back, rect, band, dy, radius);
+                self.stack(back, surface, rect, band, dy, radius);
+            }
+            if pointer && !theme::is_mobile() && !self.hw_cursor {
                 self.pointer.draw(back, dy);
             }
             return;
@@ -6798,7 +6896,7 @@ impl Compositor {
         // следующее нажатие, — а палец уже стоит там, куда попадёт: он сам
         // виден человеку, и второй указатель на то же место означает, что
         // система показывает ему его собственный палец с опозданием на кадр.
-        if !theme::is_mobile() && !self.hw_cursor {
+        if pointer && !theme::is_mobile() && !self.hw_cursor {
             self.pointer.draw(back, dy);
         }
         let t_end = crate::time::uptime_ns();

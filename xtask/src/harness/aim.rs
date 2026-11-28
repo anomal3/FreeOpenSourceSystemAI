@@ -587,9 +587,12 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
             // `snap:L.C` — зона макета прилипания (20.11).
             // `share:` - the picker «Демонстрация экрана» (28.11): its
             // cards `monitor-N` / `window-N`, `pointer`, `share`, `cancel`.
-            let key = match (name.strip_prefix("snap:"), name.strip_prefix("share:")) {
-                (Some(zone), _) => format!("snap spot {zone} at "),
-                (_, Some(spot)) => format!("share spot {spot} at "),
+            // `snip:` - the bar of «Ножницы» (28.11): `rect`, `window`,
+            // `screen`, `free`, `close`.
+            let key = match (name.strip_prefix("snap:"), name.strip_prefix("share:"), name.strip_prefix("snip:")) {
+                (Some(zone), _, _) => format!("snap spot {zone} at "),
+                (_, Some(spot), _) => format!("share spot {spot} at "),
+                (_, _, Some(spot)) => format!("snip spot {spot} at "),
                 _ => format!("start spot {name} at "),
             };
             let rect = log

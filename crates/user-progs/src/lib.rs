@@ -1889,6 +1889,28 @@ pub fn desktop_drop_take() -> Option<(char, alloc::vec::Vec<alloc::string::Strin
     (!paths.is_empty()).then_some((mode, paths))
 }
 
+/// The picture on the clipboard as a PNG (28.11, `CLIP_GET_IMAGE`); `None` -
+/// no picture.
+#[must_use]
+pub fn clipboard_get_image() -> Option<alloc::vec::Vec<u8>> {
+    // SAFETY: без памяти программы - спрашивается только длина.
+    let total = unsafe { syscall(user_abi::SYS_CLIPBOARD, user_abi::CLIP_GET_IMAGE, 0, 0) };
+    if total <= 0 {
+        return None;
+    }
+    let mut buffer = alloc::vec::Vec::new();
+    buffer.try_reserve_exact(total as usize).ok()?;
+    buffer.resize(total as usize, 0);
+    // SAFETY: буфер живёт в памяти программы, длина — его собственная.
+    let got = unsafe { syscall(user_abi::SYS_CLIPBOARD, user_abi::CLIP_GET_IMAGE, buffer.as_mut_ptr() as usize, buffer.len()) };
+    // The picture changed in between: take the shorter.
+    if got <= 0 {
+        return None;
+    }
+    buffer.truncate((got as usize).min(buffer.len()));
+    Some(buffer)
+}
+
 /// Номер изменения буфера обмена (растёт при каждом, 24.11).
 #[must_use]
 pub fn clipboard_seq() -> u32 {
