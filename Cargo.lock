@@ -717,6 +717,7 @@ dependencies = [
  "mini-ui",
  "nvgpu",
  "osupdate",
+ "rtl-nic",
  "slots",
  "smb",
  "swipe",
@@ -1011,6 +1012,10 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rtl-nic"
+version = "0.9.0"
 
 [[package]]
 name = "rustc_version"

@@ -1,0 +1,10 @@
+[package]
+name = "rtl-nic"
+description = "Realtek r8169-family Ethernet (RTL8169/8168/8111/8101/8125/8126): chip identification by TxConfig XID, per-revision register values, descriptor rings and PHY init sequences - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

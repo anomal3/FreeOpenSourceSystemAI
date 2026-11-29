@@ -477,7 +477,9 @@ fn rename(name: &str) -> Outcome {
 fn describe(driver: &str) -> (&'static str, &'static str, &'static str) {
     match driver {
         "e1000" => ("Ethernet", "wired", "Intel(R) PRO/1000 Gigabit Ethernet"),
-        "rtl8125" => ("Ethernet", "wired", "Realtek PCIe 2.5GbE Family Controller"),
+        name if super::r8169::product(name).is_some() => {
+            ("Ethernet", "wired", super::r8169::product(name).unwrap_or("Realtek Ethernet"))
+        }
         "atl1c" => ("Ethernet", "wired", "Qualcomm Atheros PCI-E Gigabit Ethernet"),
         "virtio-net" => ("Ethernet", "wired", "Red Hat VirtIO Ethernet Adapter"),
         "wifi" => ("Беспроводная сеть", "wireless", "MediaTek Wi-Fi"),

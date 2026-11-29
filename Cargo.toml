@@ -26,6 +26,7 @@ members = [
     "crates/osupdate",
     "crates/raster",
     "crates/rdp",
+    "crates/rtl-nic",
     "crates/screencast",
     "crates/slots",
     "crates/smb",
