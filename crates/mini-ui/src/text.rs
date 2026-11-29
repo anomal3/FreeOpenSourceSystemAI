@@ -417,6 +417,24 @@ pub struct TextGrid {
     /// вывод в неё копится в теневом буфере и прокрутке, а в поверхность не
     /// рисуется ничего. Показывает её [`TextGrid::show`].
     hidden: bool,
+    /// Scroll region (DECSTBM, 29.11: ratatui, Ink): rows `top..=bottom`
+    /// from zero; `None` - the whole screen (lines leaving it go to the
+    /// scrollback, lines leaving a region do not).
+    region: Option<(u32, u32)>,
+    /// The main screen while a full-screen program draws on the alternate
+    /// one (`CSI ?1049h`, 29.11): it comes back on `CSI ?1049l`.
+    alternate: Option<SavedScreen>,
+}
+
+/// The main screen kept under the alternate one.
+struct SavedScreen {
+    cells: Vec<char>,
+    attrs: Vec<Attr>,
+    wraps: Vec<bool>,
+    cols: u32,
+    rows: u32,
+    row: u32,
+    col: u32,
 }
 
 /// Строка прокрутки: знаки и цвета без пробелов в конце.
@@ -504,6 +522,8 @@ impl TextGrid {
             view: 0,
             selection: None,
             hidden: false,
+            region: None,
+            alternate: None,
         })
     }
 
@@ -883,6 +903,7 @@ impl TextGrid {
         self.row = self.row.min(rows - 1);
         self.view = 0;
         self.selection = None;
+        self.region = None;
         // Курсор нарисован на прежней поверхности, которой больше нет.
         self.cursor_drawn = false;
 
@@ -1039,6 +1060,165 @@ impl TextGrid {
         let area = self.area();
         surface.fill(area, self.bg);
         self.mark(area);
+    }
+
+    /// Set the scroll region (DECSTBM, `CSI top ; bottom r`, rows from
+    /// zero, inclusive); the whole screen or a wrong one - no region. The
+    /// cursor goes home, as in xterm.
+    pub fn set_scroll_region(&mut self, surface: &mut Surface, top: u32, bottom: u32) {
+        let bottom = bottom.min(self.rows - 1);
+        self.region = if top < bottom && (top > 0 || bottom < self.rows - 1) { Some((top, bottom)) } else { None };
+        self.move_to(surface, 0, 0);
+    }
+
+    /// Rows of the scroll region (the whole screen without one).
+    fn region_rows(&self) -> (u32, u32) {
+        self.region.unwrap_or((0, self.rows - 1))
+    }
+
+    /// Move rows `top..=bottom` up by `n` (negative - down); the rows let
+    /// free are blank in the current background (as erasing is). Nothing
+    /// goes to the scrollback: this is the program's own picture.
+    fn shift_rows(&mut self, surface: &mut Surface, top: u32, bottom: u32, n: i32) {
+        if top > bottom || bottom >= self.rows || n == 0 {
+            return;
+        }
+        let had_cursor = self.cursor_drawn;
+        self.erase_cursor(surface);
+        let cols = self.cols as usize;
+        let (t, b) = (top as usize, bottom as usize);
+        let count = (n.unsigned_abs() as usize).min(b - t + 1);
+        let blank = Attr { fg: 0, bg: self.attr.bg, flags: self.attr.flags & BG_SET };
+        let (free_from, free_to) = if n > 0 {
+            self.cells.copy_within((t + count) * cols..(b + 1) * cols, t * cols);
+            self.attrs.copy_within((t + count) * cols..(b + 1) * cols, t * cols);
+            self.wraps.copy_within(t + count..b + 1, t);
+            (b + 1 - count, b + 1)
+        } else {
+            self.cells.copy_within(t * cols..(b + 1 - count) * cols, (t + count) * cols);
+            self.attrs.copy_within(t * cols..(b + 1 - count) * cols, (t + count) * cols);
+            self.wraps.copy_within(t..b + 1 - count, t + count);
+            (t, t + count)
+        };
+        self.cells[free_from * cols..free_to * cols].fill(' ');
+        self.attrs[free_from * cols..free_to * cols].fill(blank);
+        self.wraps[free_from..free_to].fill(false);
+        if self.view == 0 && !self.hidden {
+            self.repaint_rows(surface, top, bottom + 1);
+        }
+        if had_cursor || self.cursor_enabled {
+            self.draw_cursor(surface);
+        }
+    }
+
+    /// Scroll the region up (`n > 0`, SU, `CSI n S`) or down (SD, `CSI n T`);
+    /// the cursor stays.
+    pub fn scroll_region(&mut self, surface: &mut Surface, n: i32) {
+        let (top, bottom) = self.region_rows();
+        self.shift_rows(surface, top, bottom, n);
+    }
+
+    /// Up a row in the same column (RI, `ESC M`): at the top of the scroll
+    /// region the region moves down instead.
+    pub fn reverse_index(&mut self, surface: &mut Surface) {
+        let (top, bottom) = self.region_rows();
+        if self.row == top {
+            self.shift_rows(surface, top, bottom, -1);
+        } else {
+            self.move_by(surface, -1, 0);
+        }
+    }
+
+    /// Insert (`n > 0`, IL, `CSI n L`) or delete (DL, `CSI n M`) lines at the
+    /// cursor's row: the rows below it down to the region's bottom move.
+    /// Outside the region - nothing, as in xterm. The cursor goes to the
+    /// row's start.
+    pub fn insert_lines(&mut self, surface: &mut Surface, n: i32) {
+        let (top, bottom) = self.region_rows();
+        if self.row < top || self.row > bottom {
+            return;
+        }
+        self.shift_rows(surface, self.row, bottom, -n);
+        let row = self.row;
+        self.move_to(surface, row, 0);
+    }
+
+    /// Insert blanks (`n > 0`, ICH, `CSI n @`) or delete characters (DCH,
+    /// `CSI n P`) at the cursor: the rest of the row moves right or left.
+    pub fn insert_chars(&mut self, surface: &mut Surface, n: i32) {
+        if self.col >= self.cols || n == 0 {
+            return;
+        }
+        let had_cursor = self.cursor_drawn;
+        self.erase_cursor(surface);
+        let start = (self.row * self.cols) as usize;
+        let (from, end) = (start + self.col as usize, start + self.cols as usize);
+        let count = (n.unsigned_abs() as usize).min(end - from);
+        let blank = Attr { fg: 0, bg: self.attr.bg, flags: self.attr.flags & BG_SET };
+        if n > 0 {
+            self.cells.copy_within(from..end - count, from + count);
+            self.attrs.copy_within(from..end - count, from + count);
+            self.cells[from..from + count].fill(' ');
+            self.attrs[from..from + count].fill(blank);
+        } else {
+            self.cells.copy_within(from + count..end, from);
+            self.attrs.copy_within(from + count..end, from);
+            self.cells[end - count..end].fill(' ');
+            self.attrs[end - count..end].fill(blank);
+        }
+        if self.view == 0 && !self.hidden {
+            self.repaint_rows(surface, self.row, self.row + 1);
+        }
+        if had_cursor || self.cursor_enabled {
+            self.draw_cursor(surface);
+        }
+    }
+
+    /// Switch to the alternate screen (`CSI ?1049h`) and back (`l`): the
+    /// main screen with its cursor is kept and comes back as it was; the
+    /// alternate one starts blank and adds nothing to the scrollback.
+    pub fn set_alternate(&mut self, surface: &mut Surface, on: bool) {
+        if on == self.alternate.is_some() {
+            return;
+        }
+        if on {
+            let saved = SavedScreen {
+                cells: self.cells.clone(),
+                attrs: self.attrs.clone(),
+                wraps: self.wraps.clone(),
+                cols: self.cols,
+                rows: self.rows,
+                row: self.row,
+                col: self.col,
+            };
+            self.alternate = Some(saved);
+            self.region = None;
+            self.cells.fill(' ');
+            self.attrs.fill(Attr::DEFAULT);
+            self.wraps.fill(false);
+            self.row = 0;
+            self.col = 0;
+        } else if let Some(saved) = self.alternate.take() {
+            self.region = None;
+            if saved.cols == self.cols && saved.rows == self.rows {
+                self.cells = saved.cells;
+                self.attrs = saved.attrs;
+                self.wraps = saved.wraps;
+                self.row = saved.row.min(self.rows - 1);
+                self.col = saved.col.min(self.cols);
+            } else {
+                // The window was resized meanwhile: the kept screen no
+                // longer fits; a clean one is honest.
+                self.cells.fill(' ');
+                self.attrs.fill(Attr::DEFAULT);
+                self.wraps.fill(false);
+                self.row = 0;
+                self.col = 0;
+            }
+        }
+        self.view = 0;
+        self.selection = None;
+        self.repaint(surface);
     }
 
     /// Цвета ячейки по её атрибуту: текст и фон.
@@ -1293,7 +1473,9 @@ impl TextGrid {
     /// Сдвинуть содержимое на строку вверх.
     fn scroll(&mut self, surface: &mut Surface) {
         let cols = self.cols as usize;
-        self.keep_line(0);
+        if self.alternate.is_none() {
+            self.keep_line(0);
+        }
         self.cells.copy_within(cols.., 0);
         self.attrs.copy_within(cols.., 0);
         self.wraps.copy_within(1.., 0);
@@ -1337,10 +1519,24 @@ impl TextGrid {
 
     fn newline(&mut self, surface: &mut Surface) {
         self.col = 0;
+        self.index(surface);
+    }
+
+    /// Down a row in the same column (IND, `ESC D`): at the bottom of the
+    /// scroll region the region moves up instead.
+    pub fn index(&mut self, surface: &mut Surface) {
+        if let Some((top, bottom)) = self.region {
+            if self.row == bottom {
+                self.shift_rows(surface, top, bottom, 1);
+                return;
+            }
+        }
         if self.row + 1 < self.rows {
             self.row += 1;
         } else {
+            let col = self.col;
             self.scroll(surface);
+            self.col = col;
         }
     }
 
@@ -1476,5 +1672,62 @@ mod reflow_tests {
         resize(&mut grid, &mut surface, 30, 10);
         assert_eq!(grid.cell_at(grid.scrolled, 0).0, 'l');
         assert_eq!(grid.cursor_at(), (8, 0));
+    }
+
+    /// Rows of the screen only, trimmed.
+    fn screen(grid: &TextGrid) -> alloc::vec::Vec<String> {
+        (0..grid.rows)
+            .map(|row| (0..grid.cols).map(|col| grid.cells[(row * grid.cols + col) as usize]).collect::<String>().trim_end().into())
+            .collect()
+    }
+
+    #[test]
+    fn scroll_region_keeps_rows_outside() {
+        let (mut grid, mut surface) = grid(10, 5);
+        grid.write_str(&mut surface, "head\na\nb\nc\nfoot");
+        // Region rows 2..4 (from one): newlines at its bottom move only it.
+        grid.set_scroll_region(&mut surface, 1, 3);
+        grid.move_to(&mut surface, 3, 0);
+        grid.write_str(&mut surface, "\nd");
+        assert_eq!(screen(&grid), ["head", "b", "c", "d", "foot"]);
+        assert_eq!(grid.scrollback.len(), 0);
+        // Reverse index at the region's top moves it down.
+        grid.move_to(&mut surface, 1, 0);
+        grid.reverse_index(&mut surface);
+        assert_eq!(screen(&grid), ["head", "", "b", "c", "foot"]);
+        // SU / SD.
+        grid.scroll_region(&mut surface, 1);
+        assert_eq!(screen(&grid), ["head", "b", "c", "", "foot"]);
+        grid.scroll_region(&mut surface, -2);
+        assert_eq!(screen(&grid), ["head", "", "", "b", "foot"]);
+    }
+
+    #[test]
+    fn insert_delete_lines_and_chars() {
+        let (mut grid, mut surface) = grid(10, 4);
+        grid.write_str(&mut surface, "one\ntwo\nthree\nfour");
+        grid.move_to(&mut surface, 1, 0);
+        grid.insert_lines(&mut surface, 1);
+        assert_eq!(screen(&grid), ["one", "", "two", "three"]);
+        grid.insert_lines(&mut surface, -2);
+        assert_eq!(screen(&grid), ["one", "three", "", ""]);
+        grid.move_to(&mut surface, 0, 1);
+        grid.insert_chars(&mut surface, 2);
+        assert_eq!(screen(&grid)[0], "o  ne");
+        grid.insert_chars(&mut surface, -3);
+        assert_eq!(screen(&grid)[0], "oe");
+    }
+
+    #[test]
+    fn alternate_screen_gives_the_main_one_back() {
+        let (mut grid, mut surface) = grid(10, 3);
+        grid.write_str(&mut surface, "$ top");
+        grid.set_alternate(&mut surface, true);
+        assert_eq!(screen(&grid), ["", "", ""]);
+        grid.write_str(&mut surface, "1\n2\n3\n4\n5");
+        assert_eq!(grid.scrollback.len(), 0);
+        grid.set_alternate(&mut surface, false);
+        assert_eq!(screen(&grid), ["$ top", "", ""]);
+        assert_eq!(grid.cursor_at(), (0, 5));
     }
 }

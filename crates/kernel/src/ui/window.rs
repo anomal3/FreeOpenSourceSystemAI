@@ -2540,6 +2540,17 @@ impl Window {
         self.damage = self.damage.union(&grid.take_damage());
     }
 
+    /// Any other edit of a text window's grid (29.11: scroll regions, line
+    /// and character insertion, the alternate screen of TUIs) - the grid and
+    /// the surface it draws on; nothing for a window that is not text.
+    pub fn term_edit(&mut self, edit: impl FnOnce(&mut mini_ui::text::TextGrid, &mut mini_ui::Surface)) {
+        let Content::Text(grid) = &mut self.content else {
+            return;
+        };
+        edit(grid, &mut self.surface);
+        self.damage = self.damage.union(&grid.take_damage());
+    }
+
     /// Цвет текста для последующего вывода.
     pub fn term_set_fg(&mut self, index: u8) {
         if let Content::Text(grid) = &mut self.content {

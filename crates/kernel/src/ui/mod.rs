@@ -1184,6 +1184,14 @@ fn remember_shell_size(desktop: &mut Compositor) {
     let before = SHELL_CELLS.swap(packed, Ordering::Relaxed);
     if before != packed && before != 0 && packed != 0 {
         kprintln!("  term        : window is now {}x{} cells", cells.0, cells.1);
+        // The programs in the terminals' foreground hear of it (SIGWINCH,
+        // 29.11) and ask the size again.
+        #[cfg(target_arch = "x86_64")]
+        for session in 0..crate::sched::MAX_SESSIONS {
+            if let Some(task) = crate::tty::foreground_of(session) {
+                crate::linux::signal::window_resized(task);
+            }
+        }
     }
 }
 

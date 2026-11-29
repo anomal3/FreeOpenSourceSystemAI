@@ -4,10 +4,11 @@
 //!
 //! Подмножество ANSI X3.64 (оно же — то, что умеет любой VT100-совместимый
 //! терминал): перемещение курсора, очистка экрана и строки, шестнадцать цветов,
-//! показ и скрытие курсора. Ни прокрутки по областям, ни альтернативного экрана,
-//! ни мыши: всё это существует ради программ, которых здесь пока нет, а
-//! невыполненная последовательность хуже неизвестной — она обещает поведение,
-//! которого не будет.
+//! показ и скрытие курсора; с 29.11 (TUI ИИ-агентов) — области прокрутки
+//! (DECSTBM, IND/RI, SU/SD), вставка и удаление строк и знаков (IL/DL,
+//! ICH/DCH) и настоящий второй экран (`?1049`). Мыши нет: невыполненная
+//! последовательность хуже неизвестной — она обещает поведение, которого не
+//! будет.
 //!
 //! Неизвестная последовательность **проглатывается целиком** и не печатается.
 //! Это важнее, чем кажется: программа, попросившая то, чего мы не умеем, иначе
@@ -191,8 +192,9 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                 // Character sets and line sizes: one byte more (29.11).
                 b'(' | b')' | b'*' | b'+' | b'#' | b'%' => parser.state = State::EscapeArg,
                 // Save and restore the cursor (DECSC/DECRC), reverse index
-                // (up a row; no scrolling at the top) - TUIs (29.11).
-                b'7' | b'8' | b'M' => {
+                // (RI: up a row, the scroll region moves down at its top),
+                // index (IND) and next line (NEL) - TUIs (29.11).
+                b'7' | b'8' | b'M' | b'D' | b'E' => {
                     if let Some(window) = window.as_deref_mut() {
                         match byte {
                             b'7' => parser.saved = window.term_cursor(),
@@ -201,7 +203,12 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                                     window.term_move_to(row, col);
                                 }
                             }
-                            _ => window.term_move_by(-1, 0),
+                            b'D' => window.term_edit(|grid, surface| grid.index(surface)),
+                            b'E' => window.term_edit(|grid, surface| {
+                                grid.write_str(surface, "\r");
+                                grid.index(surface);
+                            }),
+                            _ => window.term_edit(|grid, surface| grid.reverse_index(surface)),
                         }
                     }
                     parser.reset();
@@ -339,20 +346,35 @@ fn apply(session: usize, window: Option<&mut Window>, parser: &mut Parser, final
             }
             window.term_move_to(row, col);
         }
-        // Alternate screen (1049, 1047, 47): there is one screen - entering
-        // saves the cursor and clears, leaving clears and puts it back; what
-        // was on the screen before is not restored (TODO in ROADMAP).
+        // Alternate screen (1049, 1047, 47): the main screen with its cursor
+        // is kept and comes back when the program leaves (29.11).
         (true, b'h' | b'l') if matches!(parser.params[0], 1049 | 1047 | 47) => {
-            if final_byte == b'h' {
-                parser.saved = Some((row, col));
-                window.term_erase_display(2);
-                window.term_move_to(0, 0);
-            } else {
-                window.term_erase_display(2);
-                let (row, col) = parser.saved.unwrap_or((0, 0));
-                window.term_move_to(row, col);
-            }
+            let on = final_byte == b'h';
+            window.term_edit(|grid, surface| grid.set_alternate(surface, on));
             log(format_args!("CSI ?{}{}", parser.params[0], final_byte as char));
+        }
+        // Scroll region (DECSTBM): rows from one, inclusive; no parameters -
+        // the whole screen (29.11: ratatui's inline viewport, Ink).
+        (false, b'r') => {
+            let rows = window.size_in_cells().1;
+            let top = parser.param(0, 1) - 1;
+            let bottom = parser.param(1, rows).saturating_sub(1);
+            window.term_edit(|grid, surface| grid.set_scroll_region(surface, top, bottom));
+            log(format_args!("CSI {};{}r", top + 1, bottom + 1));
+        }
+        // Insert/delete lines (IL, DL), characters (ICH, DCH), scroll the
+        // region up/down (SU, SD).
+        (false, b'L' | b'M' | b'@' | b'P' | b'S' | b'T') => {
+            let n = parser.param(0, 1).min(1000) as i32;
+            window.term_edit(|grid, surface| match final_byte {
+                b'L' => grid.insert_lines(surface, n),
+                b'M' => grid.insert_lines(surface, -n),
+                b'@' => grid.insert_chars(surface, n),
+                b'P' => grid.insert_chars(surface, -n),
+                b'S' => grid.scroll_region(surface, n),
+                _ => grid.scroll_region(surface, -n),
+            });
+            log(format_args!("CSI {n}{}", final_byte as char));
         }
         // Курсор в заданное место. Нумерация в последовательности — с единицы
         // (так её задал DEC), внутри сетки — с нуля.
