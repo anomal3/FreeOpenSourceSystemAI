@@ -2557,6 +2557,24 @@ impl Compositor {
         self.redraw_lock();
     }
 
+    /// Первая настройка (29.11, `ui::oobe`) на месте экрана блокировки.
+    /// `all` — показать и шаг региона. Открытый экран блокировки она
+    /// заменяет.
+    pub fn setup_screen(&mut self, all: bool) {
+        let (w, h) = (self.primary.w, self.primary.h);
+        let Some(surface) = Surface::new(w, h, theme::palette().wall_top) else {
+            return;
+        };
+        self.lock = Some((super::lock::Lock::setup(all), surface));
+        self.redraw_lock();
+    }
+
+    /// Идёт ли первая настройка.
+    #[must_use]
+    pub fn in_setup(&self) -> bool {
+        self.lock.as_ref().is_some_and(|(lock, _)| lock.in_setup())
+    }
+
     /// Перерисовать экран блокировки: обои и то, что поверх.
     pub fn redraw_lock(&mut self) {
         let Some((mut lock, mut surface)) = self.lock.take() else {
@@ -2582,18 +2600,21 @@ impl Compositor {
 
     /// Часы на экране блокировки устарели — перерисовать.
     pub fn refresh_lock_clock(&mut self) {
-        let stale = self.lock.as_ref().is_some_and(|(lock, _)| lock.shown_clock != crate::time::clock_text().unwrap_or_default());
+        // 29.11: also the countdown of a delayed sign-in (`Lock::ticking`).
+        let stale = self.lock.as_ref().is_some_and(|(lock, _)| {
+            !lock.in_setup() && (lock.shown_clock != crate::time::clock_text().unwrap_or_default() || lock.ticking())
+        });
         if stale {
             self.redraw_lock();
         }
     }
 
     /// Клавиша на экране блокировки.
-    pub fn lock_key(&mut self, ch: Option<char>, enter: bool, backspace: bool, escape: bool) -> super::lock::Outcome {
+    pub fn lock_key(&mut self, code: crate::input::KeyCode, ch: Option<char>) -> super::lock::Outcome {
         let Some((lock, _)) = self.lock.as_mut() else {
             return super::lock::Outcome::Nothing;
         };
-        let outcome = lock.key(ch, enter, backspace, escape);
+        let outcome = lock.key(code, ch);
         self.after_lock(outcome)
     }
 

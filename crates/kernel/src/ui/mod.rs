@@ -55,6 +55,8 @@ pub mod dragdrop;
 pub mod ending;
 pub mod icons;
 pub mod lock;
+/// First-run setup after the installation (29.11).
+pub mod oobe;
 pub mod look;
 pub mod panel;
 pub mod powersheet;
@@ -824,6 +826,11 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
         desktop.push(terminal);
     } else {
         kprintln!("  desktop     : no console window at boot (Start -> Terminal opens the shell)");
+    }
+    // First-run setup after the installation (29.11, `oobe`): it covers the
+    // desktop like the lock screen until «Начать».
+    if oobe::wanted(boot_flags) {
+        desktop.setup_screen(false);
     }
 
     desktop.refresh_panel(&status_now());
@@ -2766,16 +2773,12 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
     // Экран блокировки (72h-4) забирает все клавиши.
     if desktop.locked() {
         if event.pressed {
-            let outcome = desktop.lock_key(
-                keymap::char_for(event),
-                event.code == KeyCode::Enter,
-                event.code == KeyCode::Backspace,
-                event.code == KeyCode::Escape,
-            );
+            let setup = desktop.in_setup();
+            let outcome = desktop.lock_key(event.code, keymap::char_for(event));
             if outcome == lock::Outcome::Unlock {
-                kprintln!("  desktop     : unlocked");
+                kprintln!("  desktop     : {}", if setup { "first-run setup done" } else { "unlocked" });
                 desktop.refresh_panel(status);
-            } else if desktop.locked() && event.code == KeyCode::Enter {
+            } else if desktop.locked() && !setup && event.code == KeyCode::Enter {
                 kprintln!("  desktop     : wrong password");
             }
         }
@@ -8111,6 +8114,13 @@ static IDENTIFY_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// Show the number of every monitor on it for `ms` (0 — 3 s), like
 /// «Определить» in Windows: «Параметры → Дисплей», OBS through
 /// `/dev/fossai-capture` and `user_abi::CAP_IDENTIFY`.
+/// `ui oobe [all]` (29.11): open the first-run setup now (test harness, or
+/// to go through it again). `all` also shows the region step.
+pub fn oobe_command(words: &str) -> Result<(), &'static str> {
+    let all = words.trim() == "all";
+    with_desktop_waiting(|desktop| desktop.setup_screen(all)).ok_or("no desktop")
+}
+
 pub fn identify_monitors(ms: u64) {
     let ms = if ms == 0 { 3_000 } else { ms.clamp(500, 15_000) };
     IDENTIFY_MS.store(ms, Ordering::Relaxed);

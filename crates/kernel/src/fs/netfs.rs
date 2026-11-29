@@ -341,7 +341,7 @@ fn open_client(host: &str, auth: &Auth) -> Result<Client<KernelTcp>, SmbError> {
     let address = lan::resolve(name, 3_000).ok_or(SmbError::Status(smb2::status::BAD_NETWORK_PATH))?;
     let tcp = KernelTcp::connect(address, port)?;
     let mut client = Client::connect(tcp, name)?;
-    client.login(auth, lan::NAME)?;
+    client.login(auth, &lan::name())?;
     if port == SMB_PORT {
         lan::note_host(name, address, client.server_name.as_deref());
     }

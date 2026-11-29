@@ -610,11 +610,19 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
             // cards `monitor-N` / `window-N`, `pointer`, `share`, `cancel`.
             // `snip:` - the bar of «Ножницы» (28.11): `rect`, `window`,
             // `screen`, `free`, `close`.
+            // `oobe:` - the first-run setup (29.11): `next`, `back`, `skip`,
+            // fields `host`/`user`/`fullname`/`password`/`repeat`/`hint`/
+            // `pin`/`pin-repeat`, `diag-on`/`diag-off`, `zoneN`, `keys-ru`.
+            // `lock:` - the sign-in card: `options`, `pin`, `password`.
             let key = match (name.strip_prefix("snap:"), name.strip_prefix("share:"), name.strip_prefix("snip:")) {
                 (Some(zone), _, _) => format!("snap spot {zone} at "),
                 (_, Some(spot), _) => format!("share spot {spot} at "),
                 (_, _, Some(spot)) => format!("snip spot {spot} at "),
-                _ => format!("start spot {name} at "),
+                _ => match (name.strip_prefix("oobe:"), name.strip_prefix("lock:")) {
+                    (Some(spot), _) => format!("oobe spot {spot} at "),
+                    (_, Some(spot)) => format!("lock spot {spot} at "),
+                    _ => format!("start spot {name} at "),
+                },
             };
             let rect = log
                 .lines()
