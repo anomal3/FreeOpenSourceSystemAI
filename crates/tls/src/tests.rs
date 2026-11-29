@@ -265,6 +265,61 @@ fn a_handshake_with_rustls_completes_and_carries_data() {
     assert_eq!(session.plaintext(), b"HTTP/1.1 200 OK\r\n\r\nhello");
 }
 
+/// The real update server over the network (30.11): RSA certificate from
+/// Let's Encrypt, RSA-PSS in CertificateVerify, the image's own `ca.pem`.
+/// Needs the internet: `cargo test -p tls -- --ignored real_server`.
+#[test]
+#[ignore = "network"]
+fn a_handshake_with_the_real_update_server() {
+    use std::io::{Read, Write};
+    let host = std::env::var("FOSSAI_TLS_HOST").unwrap_or_else(|_| "game.blueboxproduction.ru".into());
+    let pem = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../initrd/usr/share/defaults/etc/ca.pem")).expect("ca.pem");
+    let mut store_buffer = vec![0u8; 16 * 1024];
+    let roots = x509::store::Store::parse_pem(&pem, &mut store_buffer).expect("roots");
+    let mut buffers = crate::Buffers::new();
+    let mut random = [0u8; 96];
+    for (index, byte) in random.iter_mut().enumerate() {
+        *byte = (index as u8).wrapping_mul(31).wrapping_add(7);
+    }
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).expect("clock").as_secs() as i64;
+    let mut session = crate::Session::new(&mut buffers, roots, &host, now, &random).expect("ClientHello");
+    let mut socket = std::net::TcpStream::connect((host.as_str(), 443)).expect("connect");
+    socket.set_read_timeout(Some(std::time::Duration::from_secs(10))).expect("timeout");
+    let mut sent_request = false;
+    let mut reply = Vec::new();
+    for _ in 0..64 {
+        let outgoing = session.outgoing().to_vec();
+        if !outgoing.is_empty() {
+            socket.write_all(&outgoing).expect("write");
+            session.consume_outgoing(outgoing.len());
+        }
+        if session.ready() && !sent_request {
+            session.send(std::format!("HEAD /freeos/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n").as_bytes()).expect("send");
+            sent_request = true;
+            continue;
+        }
+        let mut chunk = vec![0u8; 16 * 1024];
+        let got = socket.read(&mut chunk).unwrap_or(0);
+        if got == 0 {
+            break;
+        }
+        let mut at = 0usize;
+        while at < got {
+            let used = session.feed(&chunk[at..got]).unwrap_or_else(|err| panic!("handshake: {}", err.text()));
+            if used == 0 {
+                break;
+            }
+            at += used;
+        }
+        reply.extend_from_slice(session.plaintext());
+        if reply.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+    }
+    let text = std::string::String::from_utf8_lossy(&reply);
+    assert!(text.starts_with("HTTP/1.1 "), "answer: {text}");
+}
+
 /// Тот же сервер, но корень ему не наш: цепочка обязана быть отвергнута.
 #[test]
 fn a_certificate_from_an_unknown_authority_is_refused() {

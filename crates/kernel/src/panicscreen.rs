@@ -217,8 +217,9 @@ fn sad_face(canvas: &Canvas, x: u32, y: u32, h: u32, ink: u32, bg: u32) {
             let dy = (py - cy) * 16 + 8;
             let d = isqrt((dx * dx + dy * dy) as u64) as i64;
             let mut off = (d - radius * 16).abs() - stroke * 8;
-            // Beyond the ends of the arc: distance to the end caps instead.
-            if (py - cy).abs() > half {
+            // Beyond the ends of the arc (by angle, not by row: a row cut
+            // leaves the tips sliced flat): distance to the round end caps.
+            if (py - cy).abs() * 16 * radius > half * d.max(1) {
                 let ey = if py > cy { cy + half } else { cy - half };
                 let ex = cx - end_dx;
                 let (ddx, ddy) = ((px - ex) * 16 + 8, (py - ey) * 16 + 8);
