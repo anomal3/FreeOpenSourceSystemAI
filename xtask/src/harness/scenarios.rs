@@ -20103,14 +20103,20 @@ pub const ALL: &[Scenario] = &[
                 120_000,
             ),
             Step::Await("tty         : foreground released", 300_000),
-            // The whole chain on files that are there now: the signed driver
-            // catalogue from the domain, then the package with its size and
-            // sha256 from the catalogue.
+            // The signed driver catalogue from the domain, checked against
+            // /os-keys. The package itself is not written here: a live system
+            // booted from the initrd has no writable /var (`driver-net` checks
+            // the download on an installed one).
             Step::Line("sysupdate driver 1234:11e8"),
             Step::Await("repository https://game.blueboxproduction.ru/freeos/", 30_000),
             Step::Await("the driver catalogue is signed by a key this system trusts", 120_000),
             Step::Await("the catalogue offers edu", 30_000),
-            Step::Await("downloaded and verified edu", 120_000),
+            Step::Await("tty         : foreground released", 300_000),
+            // A second TLS session by name (RSA-PSS each time, 30.11): the
+            // catalogue itself, as text.
+            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers -"),
+            Step::Await("[driver]", 60_000),
+            Step::Await(" bytes in ", 60_000),
             Step::Shot("update-domain"),
             Step::Absent("KERNEL PANIC"),
         ],
