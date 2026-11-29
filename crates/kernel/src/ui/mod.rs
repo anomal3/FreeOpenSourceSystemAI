@@ -43,6 +43,7 @@
 // иначе файловый менеджер выглядит на этом столе чужой программой. Зависимостей
 // от ядра у них не было ни одной, так что переезд свёлся к переносу двух файлов.
 pub mod appicon;
+pub mod appnote;
 pub mod capture;
 pub mod clipboard;
 pub mod compositor;
@@ -2478,6 +2479,8 @@ pub fn tick() {
         framegap::step(&"refresh panel", || desktop.refresh_panel(&status));
         check_gesture_hold(desktop, &status);
         framegap::step(&"package icons", || desktop.reload_icons_if_packages_changed());
+        // Notifications of Linux programs (29.11, org.freedesktop.Notifications).
+        framegap::step(&"app notes", || appnote::tick(desktop));
         // Каталог стола поменяли (20.11): программа сохранила туда файл,
         // терминал удалил — значки следом, без «Обновить».
         if framegap::step(&"desktop folder", || icons::desktop_folder_changed(desktop.icon_editing().is_none())) {
@@ -4194,6 +4197,14 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         desktop.present();
         return;
     }
+        // A program's notification (29.11): the card or its button activates
+        // it, the cross / «Закрыть» dismisses - the program is told.
+        if let Some(id) = desktop.toast_note() {
+            appnote::clicked(id, hit != toast::Hit::Close);
+            desktop.close_toast();
+            desktop.refresh_panel(status);
+            return;
+        }
 
     // 0б. Шторка — только жестом «потянуть сверху» (03.11, Роман: «шторка
     // сверху только по свайпу, а сейчас нажатие на батарею её открывает»).

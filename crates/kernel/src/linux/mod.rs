@@ -45,6 +45,8 @@ mod netlink;
 pub mod drm;
 pub(crate) mod evdev;
 mod fossaicap;
+// Desktop notifications for Linux programs (29.11).
+mod fossainote;
 pub mod ntsync;
 pub mod perfdiag;
 mod process;
@@ -921,6 +923,9 @@ fn open_at(dir: usize, ptr: usize, flags: usize) -> i64 {
         return answer;
     }
     // Захват экрана для программ Linux (OBS, 23.11.2026).
+    if let Some(answer) = fossainote::open(&linux, flags) {
+        return answer;
+    }
     if let Some(answer) = fossaicap::open(&linux, flags) {
         return answer;
     }
@@ -1190,7 +1195,7 @@ fn stat_path(dir: usize, ptr: usize, out: usize, follow: bool) -> i64 {
     if ipc::shm_exists(&linux) {
         return put_stat(out, S_IFREG, 0o600, 0, 0, 0, 0, ino_of(&linux));
     }
-    if fossaicap::exists(&linux) {
+    if fossaicap::exists(&linux) || fossainote::exists(&linux) {
         return put_stat(out, S_IFCHR, 0o666, 0, 0, 0, 0, ino_of(&linux));
     }
     if snd::exists(&linux) {
@@ -1356,7 +1361,7 @@ fn access(dir: usize, ptr: usize, mode: usize) -> i64 {
         Err(err) => return err,
     };
     // `/dev/fossai-capture` (24.11): `[ -r … ]` сценария `fossai-obs`.
-    if special::exists(&linux) || fossaicap::exists(&linux) {
+    if special::exists(&linux) || fossaicap::exists(&linux) || fossainote::exists(&linux) {
         return 0;
     }
     let path = crate::linux_path::resolve(&linux, crate::user::credentials());
@@ -2274,6 +2279,9 @@ unsafe fn ioctl(fd: usize, request: usize, arg: usize) -> i64 {
     }
     // Звук ALSA (`/dev/snd`, шаг 7 Proton).
     if let Some(answer) = snd::ioctl(fd, request, arg) {
+        return answer;
+    }
+    if let Some(answer) = fossainote::ioctl(fd, request, arg) {
         return answer;
     }
     if let Some(answer) = fossaicap::ioctl(fd, request, arg) {

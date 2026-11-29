@@ -2851,6 +2851,12 @@ impl Compositor {
             self.mark_layer(rect);
         }
         moving
+    /// The program notification on the screen (29.11, `appnote`).
+    #[must_use]
+    pub fn toast_note(&self) -> Option<u32> {
+        self.toast.as_ref().and_then(|toast| toast.note)
+    }
+
     }
 
     /// Что под точкой на заставке запуска.

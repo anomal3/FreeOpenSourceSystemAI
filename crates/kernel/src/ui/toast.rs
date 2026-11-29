@@ -39,6 +39,8 @@ pub struct Toast {
     open: Rect,
     close: Rect,
     cross: Rect,
+    /// A Linux program's notification (29.11, `appnote`): clicks go back to it.
+    pub note: Option<u32>,
 }
 
 /// Уведомление в истории (колокол трея, 02.11): заголовок, текст и когда.
@@ -163,6 +165,7 @@ impl Toast {
             open: at(open),
             close: at(close),
             cross: at(cross),
+            note: None,
         })
     }
 
@@ -238,7 +241,15 @@ impl Toast {
             open: at(open),
             close: at(close),
             cross: at(cross),
+            note: None,
         })
+    }
+
+    /// The card of a program's notification `id` (29.11, `appnote`).
+    #[must_use]
+    pub fn with_note(mut self, id: u32) -> Self {
+        self.note = Some(id);
+        self
     }
 
     /// Move the card (and its buttons) to `rect.x, rect.y`.
