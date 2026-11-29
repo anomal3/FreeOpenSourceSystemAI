@@ -11848,11 +11848,14 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Move(5, 5),
             Step::AwaitAny("desktop     : 2 outputs, desktop 2560x800", 60_000),
+            // Before the install (reg30fix 30.11): on a fresh disk Proton
+            // takes 5.5 minutes, the screen went off at 300 s and the saver
+            // swallowed the typed "power never".
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
             Step::Line("pkg install proton"),
             Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
-            Step::Line("power never"),
-            Step::Await("screen off: never", 15_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --debug=fixme-all,+cursor /opt/proton/share/fossai/d3dprobe.exe mouse 600"),
             Step::Await("d3dprobe: start, mouse", 1_800_000),
             Step::Await("d3dprobe: mouse window on the second monitor 1280,0 1280x800", 300_000),
