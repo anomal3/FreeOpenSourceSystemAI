@@ -18875,6 +18875,77 @@ Chromium без ANGLE; на Windows это не мешает (уходит на 
 затем снова BdsDxe). Без tmnf на носителе установка проходит за 5 мин.
 **Fixed (25.11): UEFI watchdog.** The boot manager arms a 5-minute watchdog before starting BOOTX64.EFI (UEFI spec 7.5); on expiry OVMF/real firmware cold-resets. With Proton, TMNF and the office packages the QEMU install now takes ~296 s from the installer screen (24.11: ~255-263 s), so the timer fired mid-copy. The installer (crates/installer/src/main.rs) and the loader (crates/boot-uefi/src/main.rs: boot menu, slow sticks) call SetWatchdogTimer(0) first; installer log line [boot] firmware watchdog disabled. Checked: install with FOSSAI_WITH_PROTON=1 twice (default disk and FOSSAI_TARGET_MIB=32768).
 
+## hw-log21 (0.9.1154, RTX 3060, 29.11): Little Nightmares, VK Play, IntelliJ IDEA под Proton
+
+Сценарий `proton-hw21` (цепочка `install,proton-hw21`, FOSSAI_WITH_PROTON=1;
+нужен `build/test/host-files/idea64-2022.2.exe` = `bin/idea64.exe` из
+`ideaIC-2022.2.win.zip`, sha256 9dc33508…d93b4).
+
+1. **Little Nightmares Enhanced (UE4) - чёрный экран, «не отвечает»** - причина
+   найдена, обход в fossai-proton. Окно 2560x1440 на втором мониторе, DXVK на
+   NVK, звук пошёл, но кадров 4 за 30 с, затем 0; perf-diag: 50 тыс. `read` и
+   38 тыс. `flock` (#73) за 30 с из `libvulkan_nouveau.so` (поток `wine:disk$2`
+   - дисковый кеш Mesa `mesa_shader_cache_db`), все чтения exFAT мимо кеша
+   («exfat reads 47705, 47705 went to the disk», 3-4 мс каждое, 1 КиБ на
+   передачу USB). С 25.11 на живой флешке кеши шейдеров лежали прямо на exFAT
+   `/usb1/FossAi/proton/cache`, а UE4 при первом запуске компилирует тысячи
+   конвейеров. **Сделано:** рабочая копия кешей (mesa, dxvk, vkd3d) - в RAM
+   (`~/.cache/fossai-proton`), один раз за загрузку берётся с диска (`.loaded`,
+   строка «shader caches in RAM … N file(s) … copied»), после выхода программ
+   префикса - обратно (`cache_save`, `cp -u --preserve=timestamps`, только
+   изменённое, строка «shader caches saved to … N file(s) updated»). Сеанс,
+   снятый как «не отвечает», сохраняется следующим нормальным выходом той же
+   загрузки. `FOSSAI_SHADER_CACHE_RAM=0` - по-старому. **TODO ядра:** блочный
+   кеш один на все тома (≤256 МиБ) и вымывается потоком данных игры (3,6 ГБ за
+   30 с), а частые записи (журнал `written_since` - 64 записи) отправляют
+   чтения мимо кеша (`fetch`/`read_piece` → `volume.read`): любая программа с
+   маленькой базой на exFAT рядом с большой игрой будет так же стоять.
+   **Попутно (не исправлено):** прямой вывод игры на второй монитор упал
+   «flip not on screen after 24587 ms (exception 0x10000080 0x1 0x1d)», GSP
+   `OS_ERROR_LOG exceptType 0x38` при первом флипе на буфер клиента; дальше
+   копия на кадр - работает, но это вопрос к nvidia-disp (формат/тайлинг
+   буфера DXVK 2560x1440 XR24).
+   **Проверить на железе:** первый запуск LN - строка «0 file(s) copied», игра
+   доходит до меню (компиляция в RAM), после выхода «… N file(s) updated»;
+   после перезагрузки «N file(s) (… KiB) copied», меню быстрее.
+2. **VK Play - «кривое окошко в стиле Win9x»** - это запасное окно трея Wine:
+   `explorer.exe /desktop` рисует значки `Shell_NotifyIcon` в своём окне
+   (классическая тема), потому что у winewayland трея нет (окно '' 166x52 →
+   220x120 у #3207 explorer, в нём значок GameCenter). **Сделано:** в
+   `user.reg` префикса до запуска Wine - `HKCU\Software\Wine\Explorer`
+   `ShowSystray`=0 (explorer GE-Proton11 это значение знает), если значения
+   ещё нет (`reg add … /d 1` вернёт окно). Значок трея при этом не виден -
+   **TODO:** свой трей для программ Wine (winewayland → панель задач).
+   **Чёрная область** игрового центра - другое: GameCenter 32-битный, на CEF
+   Chromium 109; поток браузерного процесса (#3288, Wine 01e4) выбрал стек
+   1 МиБ до дна (`virtual_setup_exception stack overflow … (0xf1b0000-
+   0xf1b1000-0xf2b0000)`, код в модулях Wine 0x7ae8…/0x7b0d…) через ~2 с
+   после запуска рендерера - тот же класс, что у Rupor cef-test (CEF 156,
+   8 МиБ, раздел выше). Проба `d3dprobe watch` (окно, считающее
+   WM_DISPLAYCHANGE/WM_SETTINGCHANGE/WM_DPICHANGED при неизменном экране и
+   глубину вложенности оконной процедуры, которая отвечает на них как
+   ScreenWin Chromium; Windows 11 хоста: 0/0/0, глубина 4) - в конце
+   `proton-hw21`, результат ниже.
+3. **IntelliJ IDEA 2022.2 portable - «ошибка портативной версии»** - причина
+   найдена и исправлена. Загрузчик PortableApps запускал `app\bin\idea64.exe`,
+   тот падал сразу: `page fault at 0x140047c84 … from 0xdffff3fc0b: no
+   region`, `c0000005`. В idea64.exe 2022.2 каталог релокаций (dir 5) =
+   0x157000+0xca4 - это середина `.rsrc` (ресурсы выросли после компоновки),
+   сами релокации - в секции `.reloc` на 0x159000. Windows такой EXE не
+   перекладывает (проверено на ПК: и оригинал, и исправленный - база
+   0x140000000, а cmd/powershell - 0x7ff7…). Wine (`assign_exe_map_address`)
+   кладёт любой DYNAMIC_BASE exe по другому адресу (у нас - 0xdffff00000,
+   0x7ff6… вне пространства), «перекладывает» по каталогу, на первом блоке
+   (VA 0x45004d) цикл молча обрывается, и указатели в `.data` остаются на
+   0x140000000. **Сделано:** `--open=ФАЙЛ.exe` проверяет этот exe и .exe до
+   трёх папок ниже (`pe_scan`, до 48 файлов, bash+od, Debian без grep/find):
+   если каталог не указывает на блок, а секция `.reloc` - указывает, файл
+   правится один раз: каталог → `.reloc`, снят DYNAMIC_BASE (Wine кладёт его
+   по базе, как Windows), оригинал - `ФАЙЛ.fossai-orig`, строка «relocation
+   directory 0x157000 -> .reloc 0x159000 (3236 bytes), no DYNAMIC_BASE».
+   **Проверить на железе:** idea64 через загрузчик; дальше - JBR 17 под Wine
+   (память кучи Java, Swing через winewayland) - новая территория.
+
 ## Контекстные меню как в Windows 11 и пункты из хранилища настроек (25.11, Роман) - **сделано в QEMU, проверить на железе**
 
 - **Вид**: подложка меню — свой тон (`theme::menu_bg`, ступень над цветом

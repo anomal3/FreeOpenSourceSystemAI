@@ -635,13 +635,43 @@ if [ -n "$S" ]; then
     echo "fossai-proton: live system - game saves and shader caches kept in $S"
     echo "fossai-proton: live system - game saves and shader caches kept in $S" > /dev/kmsg 2>/dev/null
 fi
-export MESA_SHADER_CACHE_DIR=${MESA_SHADER_CACHE_DIR:-$C/mesa}
+# Shader caches in RAM while programs run (29.11, hw-log21: Little Nightmares
+# - black screen, "not responding"). On the live stick the caches lived right
+# on the exFAT disk of $S: Mesa's `mesa_shader_cache_db` takes flock, fstat,
+# fseek and a small fread for every pipeline NVK compiles (UE4 compiles
+# thousands on the first run), the kernel's block cache shared with the
+# game's own streaming (3.6 GB in 30 s) keeps none of it, and every such read
+# went to the USB disk (50 000 reads in 30 s, 3-4 ms each): the game sat
+# behind its shader cache with 0 frames. Now the working copy is in RAM
+# (the home of the live system): taken from $C once per boot (`.loaded`),
+# written back after the programs of the prefix exit (cache_save, `cp -u`:
+# only what changed). A session killed as "not responding" is saved by the
+# next normal exit in the same boot. `FOSSAI_SHADER_CACHE_RAM=0` - as before
+# (caches straight on the disk). Logs and run.mark stay in $C.
+CR=
+if [ -n "$S" ] && [ "${FOSSAI_SHADER_CACHE_RAM:-1}" != 0 ]; then
+    CR=$HOME/.cache/fossai-proton
+    if [ ! -e "$CR/.loaded" ]; then
+        t=$SECONDS; cn=0
+        for d in mesa dxvk vkd3d; do
+            LD_LIBRARY_PATH= mkdir -p "$CR/$d"
+            [ -d "$C/$d" ] || continue
+            cn=$((cn + $(LD_LIBRARY_PATH= cp -rnv --preserve=timestamps "$C/$d/." "$CR/$d/" 2>/dev/null | { c=0; while read -r x; do c=$((c + 1)); done; echo $c; })))
+        done
+        kb=$(LD_LIBRARY_PATH= du -sk "$CR/mesa" "$CR/dxvk" "$CR/vkd3d" 2>/dev/null | { s=0; while read -r k rest; do s=$((s + k)); done; echo $s; })
+        : > "$CR/.loaded"
+        echo "fossai-proton: live system - shader caches in RAM ($CR), $cn file(s) ($kb KiB) copied from $C in $((SECONDS - t)) s"
+        echo "fossai-proton: live system - shader caches in RAM ($CR), $cn file(s) ($kb KiB) copied from $C in $((SECONDS - t)) s" > /dev/kmsg 2>/dev/null
+    fi
+fi
+CW=${CR:-$C}
+export MESA_SHADER_CACHE_DIR=${MESA_SHADER_CACHE_DIR:-$CW/mesa}
 export MESA_SHADER_CACHE_MAX_SIZE=${MESA_SHADER_CACHE_MAX_SIZE:-1G}
-export DXVK_SHADER_CACHE_PATH=${DXVK_SHADER_CACHE_PATH:-$C/dxvk}
-export DXVK_STATE_CACHE_PATH=${DXVK_STATE_CACHE_PATH:-$C/dxvk}
+export DXVK_SHADER_CACHE_PATH=${DXVK_SHADER_CACHE_PATH:-$CW/dxvk}
+export DXVK_STATE_CACHE_PATH=${DXVK_STATE_CACHE_PATH:-$CW/dxvk}
 export DXVK_LOG_PATH=${DXVK_LOG_PATH:-$C/log}
 # Кеш конвейеров vkd3d-proton (Direct3D 12, 20.11) - туда же.
-export VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-$C/vkd3d}
+export VKD3D_SHADER_CACHE_PATH=${VKD3D_SHADER_CACHE_PATH:-$CW/vkd3d}
 # .NET 5+ (24.11, hw-log18: Rupor Updater - .NET 8, Avalonia - ended with
 # code 3 at once): on Windows the runtime loads icu.dll; Wine's icu.dll only
 # forwards to icuuc68/icuin68, which Proton does not ship, so the lookup of
@@ -771,6 +801,80 @@ tmnf_handoff() {
     unset VK_DRIVER_FILES VK_ICD_FILENAMES
     exec /opt/debian/bin/bash /opt/tmnf/bin/tmnf "$@"
 }
+# EXE whose relocation directory points at no relocations (29.11, hw-log21:
+# IntelliJ IDEA 2022.2 portable - "error of the portable version"). JetBrains'
+# bin/idea64.exe has DYNAMIC_BASE, its data directory 5 says 0x157000+0xca4,
+# but that is the inside of .rsrc (the resources grew after linking); the
+# relocations are in the `.reloc` section at 0x159000, same size. Windows
+# does not relocate such an image and loads it at its base 0x140000000
+# (checked on Windows 11: MainModule 0x140000000). Wine (server
+# assign_exe_map_address) maps every DYNAMIC_BASE exe elsewhere, applies
+# "relocations" from the directory - the first block (VA 0x45004d beyond the
+# image) ends the loop - and the exe runs unrelocated: idea64.exe wrote to
+# 0x140047c84 (c0000005 at once), the launcher showed its error. Fix of the
+# file, once: data directory 5 -> the `.reloc` section, when the directory's
+# first block is not a block and the section's first block is (the original
+# kept as FILE.fossai-orig). Checked: the opened exe and the .exe files up to
+# three folders below its folder (portable launchers start app\bin\X.exe).
+pe_u() { R=$(( b[$1] | (b[$1+1] << 8) | (b[$1+2] << 16) | (b[$1+3] << 24) )); }
+pe_w() { R=$(( b[$1] | (b[$1+1] << 8) )); }
+# `pe_block FILE OFFSET IMAGE_SIZE DIR_SIZE` - a relocation block there?
+pe_block() {
+    local v
+    v=($(LD_LIBRARY_PATH= od -An -v -t u4 -j "$2" -N 8 -- "$1" 2>/dev/null))
+    [ ${#v[@]} -eq 2 ] && [ "${v[1]}" -ge 8 ] && [ "${v[1]}" -le "$4" ] && [ $(( v[1] % 2 )) -eq 0 ] && [ "${v[0]}" -lt "$3" ] && [ $(( v[0] & 0xfff )) -eq 0 ]
+}
+pe_reloc_fix() {
+    local f=$1 e o m d n s i soi rva sz fo va vs ra rv=
+    local -a b
+    b=($(LD_LIBRARY_PATH= od -An -v -t u1 -N 4096 -- "$f" 2>/dev/null))
+    [ ${#b[@]} -ge 1024 ] && [ "${b[0]}" = 77 ] && [ "${b[1]}" = 90 ] || return 1
+    pe_u 60; e=$R
+    [ $((e + 264)) -lt ${#b[@]} ] && [ "${b[e]}${b[e+1]}${b[e+2]}${b[e+3]}" = 806900 ] || return 1
+    pe_w $((e + 22)); [ $((R & 1)) -eq 0 ] || return 1
+    pe_w $((e + 6)); n=$R
+    pe_w $((e + 20)); s=$((e + 24 + R))
+    o=$((e + 24))
+    pe_w $o; m=$R
+    case $m in 523) d=$((o + 112)); pe_u $((o + 108)) ;; 267) d=$((o + 96)); pe_u $((o + 92)) ;; *) return 1 ;; esac
+    [ "$R" -ge 6 ] || return 1
+    pe_w $((o + 70)); [ $((R & 0x40)) -ne 0 ] || return 1
+    local dc=$R
+    pe_u $((o + 56)); soi=$R
+    pe_u $((d + 40)); rva=$R; pe_u $((d + 44)); sz=$R
+    [ "$rva" -gt 0 ] && [ "$sz" -ge 8 ] && [ $((s + 40 * n)) -le ${#b[@]} ] || return 1
+    fo=
+    for ((i = 0; i < n; i++)); do
+        pe_u $((s + 40 * i + 12)); va=$R; pe_u $((s + 40 * i + 8)); vs=$R; pe_u $((s + 40 * i + 20)); ra=$R
+        pe_u $((s + 40 * i + 16)); [ "$R" -gt "$vs" ] && vs=$R
+        [ "$rva" -ge "$va" ] && [ "$rva" -lt $((va + vs)) ] && fo=$((ra + rva - va))
+        [ "${b[s+40*i]}.${b[s+40*i+1]}.${b[s+40*i+2]}.${b[s+40*i+3]}.${b[s+40*i+4]}.${b[s+40*i+5]}.${b[s+40*i+6]}" = 46.114.101.108.111.99.0 ] && rv=$i
+    done
+    [ -n "$fo" ] && pe_block "$f" "$fo" "$soi" "$sz" && return 1
+    [ -n "$rv" ] || return 1
+    pe_u $((s + 40 * rv + 12)); va=$R; pe_u $((s + 40 * rv + 8)); vs=$R; pe_u $((s + 40 * rv + 20)); ra=$R
+    [ "$va" != "$rva" ] && [ "$vs" -ge 8 ] && pe_block "$f" "$ra" "$soi" "$vs" || return 1
+    [ "$sz" -gt "$vs" ] && sz=$vs
+    [ -w "$f" ] || { klog "fossai-proton: $f: relocation directory 0x$(printf %x $rva) holds no relocations (.reloc at 0x$(printf %x $va)), file read-only - not fixed"; return 1; }
+    [ -e "$f.fossai-orig" ] || LD_LIBRARY_PATH= cp -p -- "$f" "$f.fossai-orig" || return 1
+    local x=$(( va | (sz << 32) )) k p=
+    for ((k = 0; k < 8; k++)); do p+=$(printf '\\%03o' $(( (x >> (8 * k)) & 255 ))); done
+    printf "$p" | LD_LIBRARY_PATH= dd of="$f" bs=1 seek=$((d + 40)) conv=notrunc status=none || return 1
+    # And no DYNAMIC_BASE: Windows maps this exe at its base even with the
+    # directory fixed (checked: 0x140000000, while cmd/powershell go to
+    # 0x7ff7...); Wine does the same for an exe without the flag.
+    dc=$((dc & ~0x40))
+    printf "$(printf '\\%03o\\%03o' $((dc & 255)) $((dc >> 8)))" | LD_LIBRARY_PATH= dd of="$f" bs=1 seek=$((o + 70)) conv=notrunc status=none || return 1
+    klog "fossai-proton: $f: relocation directory 0x$(printf %x $rva) -> .reloc 0x$(printf %x $va) ($sz bytes), no DYNAMIC_BASE (loaded at its base, as Windows does); original kept as ${f##*/}.fossai-orig"
+}
+pe_scan() {
+    local f n=0
+    for f in "$1" "$2"/*.[eE][xX][eE] "$2"/*/*.[eE][xX][eE] "$2"/*/*/*.[eE][xX][eE] "$2"/*/*/*/*.[eE][xX][eE]; do
+        [ -f "$f" ] || continue
+        n=$((n + 1)); [ $n -gt 48 ] && break
+        pe_reloc_fix "$f"
+    done
+}
 # `--open=ФАЙЛ` - двойной щелчок по .exe/.msi/.lnk/.bat в «Файлах»: в общем
 # префиксе (`$WINEPREFIX`, по умолчанию ~/.proton), из каталога файла.
 # `--shortcut=ФАЙЛ.desktop` - пункт «Пуска» из ярлыка, который
@@ -796,6 +900,7 @@ case "$1" in
         r=Wine; [ -e /dev/dri/renderD128 ] || r="Wine (no GPU node: wined3d on the CPU)"; [ "$1" = --dxvk ] && r="DXVK/vkd3d-proton (GPU node present)"
         case "$1" in --d2r=*) r="D2R launcher" ;; esac
         case "$1|${f,,}" in --d2r=*) ;; *.exe) game_args "$f"; [ ${#GA[@]} -gt 0 ] && set -- "$@" "${GA[@]}" ;; esac
+        case "${f,,}" in *.exe) pe_scan "$f" "${f%/*}" ;; esac
         klog "fossai-proton: open $f via $r" ;;
     # `--with=ПРОГРАММА.exe ФАЙЛ…` (22.11) - «Открыть с помощью»: программа
     # Windows из префикса (префикс - по её пути) открывает файлы; их пути
@@ -1009,6 +1114,29 @@ keep_save() {
     LD_LIBRARY_PATH= sync 2>/dev/null
     klog "fossai-proton: live system - registry ($n files) and $m new C: folder(s) of $WINEPREFIX kept in $K"
 }
+# Shader caches back from RAM to the disk (29.11, see CR above): after the
+# programs of the prefix exit, only files newer than the disk's copy. One
+# saver at a time (a directory as the lock, with the saver's pid: a saver
+# killed midway does not block the next ones).
+cache_save() {
+    [ -n "$CR" ] && [ -e "$CR/.loaded" ] || return 0
+    local l=$CR/.saving d n=0 t=$SECONDS o
+    $P/bin/wineserver -w 2>/dev/null
+    if ! LD_LIBRARY_PATH= mkdir "$l" 2>/dev/null; then
+        read -r o < "$l/pid" 2>/dev/null
+        [ -n "$o" ] && kill -0 "$o" 2>/dev/null && return 0
+        LD_LIBRARY_PATH= mkdir -p "$l"
+    fi
+    echo $$ > "$l/pid"
+    for d in mesa dxvk vkd3d; do
+        [ -d "$CR/$d" ] || continue
+        LD_LIBRARY_PATH= mkdir -p "$C/$d" || continue
+        n=$((n + $(LD_LIBRARY_PATH= cp -ruv --preserve=timestamps "$CR/$d/." "$C/$d/" 2>/dev/null | { c=0; while read -r x; do c=$((c + 1)); done; echo $c; })))
+    done
+    LD_LIBRARY_PATH= sync 2>/dev/null
+    LD_LIBRARY_PATH= rm -rf "$l"
+    klog "fossai-proton: live system - shader caches saved to $C: $n file(s) updated in $((SECONDS - t)) s"
+}
 if [ -n "$K" ] && [ -d "$WINEPREFIX/drive_c" ]; then
     keep_restore
 fi
@@ -1029,6 +1157,23 @@ if [ -n "$S" ] && [ -d "$WINEPREFIX/drive_c/users" ]; then
         fi
         [ -e "$U/$d" ] || LD_LIBRARY_PATH= ln -s "$t" "$U/$d"
     done
+fi
+# Wine's own tray window off (29.11, hw-log21, VK Play: "a crooked Win9x
+# window" over the GameCenter). winewayland has no system tray, so
+# explorer.exe shows the icons of Shell_NotifyIcon in a window of its own -
+# classic theme, blue caption, wherever the desktop puts a new window. The
+# Explorer key `ShowSystray` (default 1 without a virtual desktop) = 0 hides
+# it; a value already in the prefix wins (`reg add HKCU\Software\Wine\Explorer
+# /v ShowSystray /t REG_DWORD /d 1 /f` - the window back).
+# (The Debian root has no grep: the file is matched by bash.)
+if [ -f "$WINEPREFIX/user.reg" ]; then
+    x=$(< "$WINEPREFIX/user.reg")
+    case $x in
+        *'"ShowSystray"='*) ;;
+        *) printf '\n[Software\\\\Wine\\\\Explorer] 0\n"ShowSystray"=dword:00000000\n' >> "$WINEPREFIX/user.reg"
+           echo "fossai-proton: Wine tray window off (ShowSystray=0)" ;;
+    esac
+    unset x
 fi
 # Буквы дисков (20.11): каждый подключённый том (/usb1.., /usb, /data,
 # /mnt/*, /media/*) - своя буква в ПРЕФИКС/dosdevices, чтобы пути вида
@@ -1174,6 +1319,7 @@ if [ -z "$B" ]; then
     # Живая флешка (28.11): реестр и новые папки C: - на постоянное место,
     # когда выйдут все программы префикса (`wineserver -w`).
     [ -n "$K" ] && keep_save
+    cache_save
     exit $rc
 fi
 # Замер (`--bench`): вывод Wine идёт через этот цикл и дальше в stderr как

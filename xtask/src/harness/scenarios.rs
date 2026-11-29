@@ -12867,6 +12867,120 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // 29.11 (hw-log21, 0.9.1154 on the RTX 3060): three fixes of fossai-proton.
+    // 1. Little Nightmares - black screen, "not responding": the shader caches
+    //    of the live stick lived on the exFAT disk and every lookup of Mesa's
+    //    cache database went to the USB disk; now they work in RAM, taken from
+    //    the disk once per boot and written back after the programs exit.
+    // 2. VK Play - "a crooked Win9x window": Wine's own tray window
+    //    (explorer.exe, no tray in winewayland) - off by ShowSystray=0.
+    // 3. IntelliJ IDEA 2022.2 portable: bin/idea64.exe has a relocation
+    //    directory pointing into .rsrc; Wine relocated it anyway and it died
+    //    at once (c0000005 writing 0x140047c84). Fixed once like Windows loads
+    //    it: directory -> .reloc, no DYNAMIC_BASE. Needs
+    //    build/test/host-files/idea64-2022.2.exe = bin/idea64.exe of
+    //    ideaIC-2022.2.win.zip (sha256 9dc33508...d93b4); without a JBR it
+    //    must reach its own message box «Error launching IDEA».
+    // Chain: `install,proton-hw21` with FOSSAI_WITH_PROTON=1 (the package
+    // with the new fossai-proton is on the medium).
+    Scenario {
+        name: "proton-hw21",
+        about: "29.11 (hw-log21): Proton fixes - shader caches in RAM and saved to the persistent disk (exFAT, as /usb1 of the live stick), Wine tray window off (ShowSystray=0 read back by `reg query`), IntelliJ IDEA 2022.2 idea64.exe with its broken relocation directory fixed and started up to its own «Error launching IDEA» box instead of c0000005.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "8G",
+        extra: &[
+            "-cpu", "max", "-smp", "4",
+            "-drive", "if=none,id=ssd,format=raw,file={exfat}",
+            "-device", "usb-storage,bus=xhci.0,drive=ssd,id=ssddev",
+        ],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::AwaitAny("exFAT volume 'Z7S' (GPT, LBA 2048) mounted read-write at /usb", 60_000),
+            Step::Line("pkg install proton"),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::Wait(10_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("run /opt/debian/bin/rm -rf /tmp/schome /tmp/sck"),
+            Step::Wait(5_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            // 1. First run of this "boot": nothing on the disk yet, D3D11 through
+            // DXVK on lavapipe fills the Mesa and DXVK caches in RAM.
+            Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=HOME=/tmp/schome --env=WINEPREFIX=/tmp/sck --dxvk /opt/proton/share/fossai/d3dprobe.exe 11 10"),
+            Step::Await("fossai-proton: live system - shader caches in RAM (/tmp/schome/.cache/fossai-proton), 0 file(s) (", 300_000),
+            // 2. The tray value goes into the fresh prefix before Wine starts.
+            Step::Await("fossai-proton: Wine tray window off (ShowSystray=0)", 300_000),
+            Step::Await("d3dprobe: done", 1_800_000),
+            Step::AtLeast("shader caches saved to /usb/FossAi/proton/cache: ", 1, 900_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            Step::Line("run /opt/debian/bin/ls /usb/FossAi/proton/cache/mesa /usb/FossAi/proton/cache/dxvk"),
+            Step::Await("mesa_shader_cache", 30_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            // Wine read the appended user.reg section.
+            Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=HOME=/tmp/schome --env=WINEPREFIX=/tmp/sck reg query HKCU\\Software\\Wine\\Explorer /v ShowSystray"),
+            Step::Await("REG_DWORD", 600_000),
+            Step::Await("0x0", 30_000),
+            Step::Await(PROMPT, 300_000),
+            Step::Wait(3_000),
+            // "Reboot": the RAM home is gone, the caches come back from the disk.
+            Step::Line("run /opt/debian/bin/rm -rf /tmp/schome"),
+            Step::Wait(5_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=HOME=/tmp/schome --env=WINEPREFIX=/tmp/sck --dxvk /opt/proton/share/fossai/d3dprobe.exe 11 10"),
+            Step::AtLeast("fossai-proton: live system - shader caches in RAM (/tmp/schome/.cache/fossai-proton), ", 1, 300_000),
+            Step::Await("d3dprobe: done", 1_800_000),
+            Step::Await("shader caches saved to /usb/FossAi/proton/cache: ", 900_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            // 3. IntelliJ IDEA's launcher, opened as from «Files».
+            Step::Line("mkdir /home/roman/Downloads"),
+            Step::Wait(1_000),
+            Step::Line("mkdir /home/roman/Downloads/idea"),
+            Step::Wait(1_000),
+            Step::Line("mkdir /home/roman/Downloads/idea/bin"),
+            Step::Wait(1_000),
+            Step::Line("run /bin/fetch http://10.0.2.2:{site}/host-file/idea64-2022.2.exe /home/roman/Downloads/idea/bin/idea64.exe"),
+            Step::Await(" bytes in", 300_000),
+            Step::Wait(2_000),
+            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --open=/home/roman/Downloads/idea/bin/idea64.exe"),
+            Step::Await("relocation directory 0x157000 -> .reloc 0x159000 (3236 bytes), no DYNAMIC_BASE", 120_000),
+            Step::AwaitAny("opened 'Error launching IDEA'", 900_000),
+            Step::Wait(5_000),
+            Step::Move(1, 0),
+            Step::Shot("01-idea-error-box"),
+            // Information for the CEF stack overflow (ROADMAP): broadcasts of
+            // display/setting changes while the screen stays as it is, and the
+            // nesting of a window procedure that reacts to them like
+            // Chromium's ScreenWin (Windows 11 on the host: 0 0 0, nesting 4).
+            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/d3dprobe.exe watch 90"),
+            Step::Await("d3dprobe: watch window up", 900_000),
+            Step::Await("d3dprobe: watch result: ", 300_000),
+            Step::Absent("Unhandled exception code c0000005"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
     Scenario {
         name: "serial-focus",
         about: "Serial lines reach the kernel shell whatever window has the focus (25.11, the Proton/CEF hang): a long-running program window (System) takes the focus and stays open, the next serial lines still run as shell commands; the keyboard still types into the window.",

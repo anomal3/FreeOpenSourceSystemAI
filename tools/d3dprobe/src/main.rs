@@ -23,7 +23,10 @@
 
 mod mouse;
 
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
+
+use windows::Win32::Graphics::Gdi::{HDC, HMONITOR};
 
 use windows::core::{w, Interface, Result};
 use windows::Win32::Foundation::{HMODULE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -603,6 +606,146 @@ fn monitors() {
     );
 }
 
+/// `d3dprobe watch` counters: WM_DISPLAYCHANGE, WM_SETTINGCHANGE,
+/// WM_DPICHANGED, the deepest nesting of the window procedure, monitors seen.
+static WATCH_DISPLAY: AtomicU32 = AtomicU32::new(0);
+static WATCH_SETTING: AtomicU32 = AtomicU32::new(0);
+static WATCH_DPI: AtomicU32 = AtomicU32::new(0);
+static WATCH_DEPTH: AtomicU32 = AtomicU32::new(0);
+static WATCH_MAX: AtomicU32 = AtomicU32::new(0);
+/// The window of the second thread (`watch`): a cross-thread SendMessage to
+/// it waits and dispatches the messages sent to this thread meanwhile.
+static WATCH_PEER: AtomicIsize = AtomicIsize::new(0);
+
+unsafe extern "system" fn watch_monitor(_: HMONITOR, _: HDC, _: *mut RECT, count: LPARAM) -> windows::core::BOOL {
+    unsafe { *(count.0 as *mut u32) += 1 };
+    true.into()
+}
+
+/// What Chromium's ScreenWin does on a display/setting change: read the
+/// monitors again (EnumDisplayMonitors + GetMonitorInfo).
+fn watch_read_displays() -> u32 {
+    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MONITORINFO, MONITOR_DEFAULTTOPRIMARY};
+    let mut count: u32 = 0;
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(watch_monitor), LPARAM(&mut count as *mut u32 as isize));
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = GetMonitorInfoW(MonitorFromPoint(Default::default(), MONITOR_DEFAULTTOPRIMARY), &mut info);
+    }
+    count
+}
+
+extern "system" fn watch_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let depth = WATCH_DEPTH.fetch_add(1, Ordering::Relaxed) + 1;
+    WATCH_MAX.fetch_max(depth, Ordering::Relaxed);
+    let changed = match msg {
+        0x007e => Some(&WATCH_DISPLAY),
+        0x001a => Some(&WATCH_SETTING),
+        0x02e0 => Some(&WATCH_DPI),
+        _ => None,
+    };
+    if let Some(counter) = changed {
+        let n = counter.fetch_add(1, Ordering::Relaxed);
+        if n < 5 {
+            eprintln!("d3dprobe: watch message {msg:#06x} wparam {:#x} at depth {depth}", wparam.0);
+        }
+        watch_read_displays();
+        // Like a browser thread resizing a window of another thread.
+        let peer = WATCH_PEER.load(Ordering::Relaxed);
+        if peer != 0 {
+            unsafe {
+                let _ = windows::Win32::UI::WindowsAndMessaging::SendMessageW(HWND(peer as *mut _), 0x0400, None, None);
+            }
+        }
+    }
+    let result = if msg == WM_DESTROY {
+        unsafe { PostQuitMessage(0) };
+        LRESULT(0)
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    };
+    WATCH_DEPTH.fetch_sub(1, Ordering::Relaxed);
+    result
+}
+
+fn watch_window(title: windows::core::PCWSTR, class_name: windows::core::PCWSTR) -> Result<HWND> {
+    unsafe {
+        let instance: HMODULE = GetModuleHandleW(None)?;
+        let class = WNDCLASSW { lpfnWndProc: Some(watch_proc), hInstance: instance.into(), lpszClassName: class_name, ..Default::default() };
+        RegisterClassW(&class);
+        let hwnd = CreateWindowExW(
+            WINDOW_EX_STYLE::default(),
+            class_name,
+            title,
+            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            320,
+            200,
+            None,
+            None,
+            Some(instance.into()),
+            None,
+        )?;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        Ok(hwnd)
+    }
+}
+
+/// `d3dprobe.exe watch [seconds]` (29.11, ROADMAP: CEF browser threads of
+/// Rupor cef-test and VK Play ran out of stack under Proton): a window that
+/// counts the broadcasts Chromium's ScreenWin reacts to - WM_DISPLAYCHANGE,
+/// WM_SETTINGCHANGE, WM_DPICHANGED - while nothing about the screen changes,
+/// reads the monitors on each (as ScreenWin does) and sends a message to a
+/// window of a second thread; every 10 s a line with the counts and the
+/// deepest nesting of the window procedure. A screen that "changes" by
+/// itself, or a nesting that grows, is the recursion that eats the stack.
+fn watch(seconds: u64) -> Result<()> {
+    std::thread::spawn(|| {
+        if let Ok(peer) = watch_window(w!("d3dprobe watch peer"), w!("d3dprobe-watch-peer")) {
+            WATCH_PEER.store(peer.0 as isize, Ordering::Relaxed);
+            loop {
+                if !pump() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+    });
+    let _hwnd = watch_window(w!("d3dprobe watch"), w!("d3dprobe-watch"))?;
+    eprintln!("d3dprobe: watch window up, {} monitor(s)", watch_read_displays());
+    let start = Instant::now();
+    let mut mark = start;
+    let mut reads = 0u64;
+    while pump() && start.elapsed() < Duration::from_secs(seconds) {
+        // Wine refreshes its display cache when asked after a while: ask
+        // as often as a busy browser does.
+        watch_read_displays();
+        reads += 1;
+        std::thread::sleep(Duration::from_millis(50));
+        if mark.elapsed() >= Duration::from_secs(10) {
+            mark = Instant::now();
+            eprintln!(
+                "d3dprobe: watch {} s: displaychange {} settingchange {} dpichanged {}, deepest nesting {}, {} display reads",
+                start.elapsed().as_secs(),
+                WATCH_DISPLAY.load(Ordering::Relaxed),
+                WATCH_SETTING.load(Ordering::Relaxed),
+                WATCH_DPI.load(Ordering::Relaxed),
+                WATCH_MAX.load(Ordering::Relaxed),
+                reads
+            );
+        }
+    }
+    eprintln!(
+        "d3dprobe: watch result: displaychange {} settingchange {} dpichanged {}, deepest nesting {}",
+        WATCH_DISPLAY.load(Ordering::Relaxed),
+        WATCH_SETTING.load(Ordering::Relaxed),
+        WATCH_DPI.load(Ordering::Relaxed),
+        WATCH_MAX.load(Ordering::Relaxed)
+    );
+    Ok(())
+}
+
 /// One DirectInput game controller (`d3dprobe pad`).
 unsafe extern "system" fn dinput_device(
     instance: *mut windows::Win32::Devices::HumanInterfaceDevice::DIDEVICEINSTANCEW,
@@ -686,6 +829,16 @@ fn main() {
             std::process::exit(1);
         }
         eprintln!("d3dprobe: done, mouse");
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("watch") {
+        let seconds = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(120);
+        eprintln!("d3dprobe: start, watch");
+        if let Err(err) = watch(seconds) {
+            eprintln!("d3dprobe: error {err}");
+            std::process::exit(1);
+        }
+        eprintln!("d3dprobe: done, watch");
         return;
     }
     if args.get(1).map(String::as_str) == Some("monitors") {
