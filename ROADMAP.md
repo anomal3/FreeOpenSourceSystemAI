@@ -18925,7 +18925,13 @@ Chromium без ANGLE; на Windows это не мешает (уходит на 
    WM_DISPLAYCHANGE/WM_SETTINGCHANGE/WM_DPICHANGED при неизменном экране и
    глубину вложенности оконной процедуры, которая отвечает на них как
    ScreenWin Chromium; Windows 11 хоста: 0/0/0, глубина 4) - в конце
-   `proton-hw21`, результат ниже.
+   `proton-hw21`. **QEMU 29.11 (один монитор): 0/0/0 за 90 с, глубина 4,
+   1500 чтений мониторов** - самопроизвольных «экран изменился» нет, гипотеза
+   о рекурсии через WM_DISPLAYCHANGE здесь не подтвердилась. **Дальше:** на
+   железе с двумя мониторами `fossai-proton /opt/proton/share/fossai/d3dprobe.exe
+   watch 120` (строки в журнале) - если там счётчики растут, причина в
+   winewayland/wl_output двух мониторов; иначе - `proton-cef` с
+   `--debug=+seh,+loaddll`, модуль адреса переполнения по базам.
 3. **IntelliJ IDEA 2022.2 portable - «ошибка портативной версии»** - причина
    найдена и исправлена. Загрузчик PortableApps запускал `app\bin\idea64.exe`,
    тот падал сразу: `page fault at 0x140047c84 … from 0xdffff3fc0b: no
@@ -18945,6 +18951,14 @@ Chromium без ANGLE; на Windows это не мешает (уходит на 
    directory 0x157000 -> .reloc 0x159000 (3236 bytes), no DYNAMIC_BASE».
    **Проверить на железе:** idea64 через загрузчик; дальше - JBR 17 под Wine
    (память кучи Java, Swing через winewayland) - новая территория.
+
+QEMU 29.11, `install,proton-hw21` (FOSSAI_WITH_PROTON=1) - ок за 15 мин 28 с:
+кеши «0 file(s)» → «saved … 152 file(s) updated»; после удаления RAM-дома
+«152 file(s) (1374 KiB) copied», повторное сохранение - «1 file(s) updated»
+(неизменённое не переписывается, время на exFAT сохраняется); `reg query` -
+`ShowSystray REG_DWORD 0x0`; idea64.exe исправлен и показал своё окно «Error
+launching IDEA: No JVM installation found» (снимок
+`photos/tests/proton-hw21-x86_64-release-01-idea-error-box.png`), c0000005 нет.
 
 ## Контекстные меню как в Windows 11 и пункты из хранилища настроек (25.11, Роман) - **сделано в QEMU, проверить на железе**
 
