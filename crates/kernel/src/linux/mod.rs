@@ -32,6 +32,7 @@ use user_abi::{
     SYS_WRITE, SYS_YIELD,
 };
 
+mod alarm;
 mod poll;
 mod fsops;
 pub(crate) mod ipc;
@@ -214,6 +215,19 @@ mod nr {
     pub const MEMFD_CREATE: usize = 319;
     pub const SENDMMSG: usize = 307;
     pub const PWRITE64: usize = 18;
+    pub const PREADV: usize = 295;
+    pub const PWRITEV: usize = 296;
+    pub const PREADV2: usize = 327;
+    pub const PWRITEV2: usize = 328;
+    pub const CLOSE_RANGE: usize = 436;
+    pub const GETITIMER: usize = 36;
+    pub const ALARM: usize = 37;
+    pub const SETITIMER: usize = 38;
+    pub const TIMER_CREATE: usize = 222;
+    pub const TIMER_SETTIME: usize = 223;
+    pub const TIMER_GETTIME: usize = 224;
+    pub const TIMER_GETOVERRUN: usize = 225;
+    pub const TIMER_DELETE: usize = 226;
     pub const FLOCK: usize = 73;
     pub const CREAT: usize = 85;
     pub const MSYNC: usize = 26;
@@ -266,6 +280,8 @@ mod nr {
 /// `errno` Linux, которые здесь отдаются.
 mod e {
     pub const EPERM: i64 = 1;
+    /// Positional I/O on a terminal, pipe or socket (29.11).
+    pub const ESPIPE: i64 = 29;
     pub const ENOENT: i64 = 2;
     pub const EINTR: i64 = 4;
     pub const ECHILD: i64 = 10;
@@ -473,7 +489,30 @@ unsafe fn dispatch(number: usize, args: [usize; 6], frame: &mut crate::arch::Tra
             nr::MEMFD_CREATE => ipc::memfd_create(a0, a1),
             nr::FTRUNCATE => ftruncate(a0, a1),
             // Фаза 71h — то, чего потребовал Chromium.
+            nr::PWRITE64 if unseekable(a0) => -e::ESPIPE,
             nr::PWRITE64 => no_space(fsops::pwrite(a0, a1, a2, a3)),
+            // Vectored reads and writes at a place (29.11: libuv and Bun;
+            // `-1` as the place of the `…2` forms - the current position).
+            // Flags (`RWF_*`) only hint; the call is done as asked.
+            nr::PREADV => vectored_at(a0, a1, a2, a3, false),
+            nr::PWRITEV => no_space(vectored_at(a0, a1, a2, a3, true)),
+            nr::PREADV2 if a3 == usize::MAX => ipc::object_readv(a0, a1, a2).unwrap_or_else(|| readv(a0, a1, a2)),
+            nr::PWRITEV2 if a3 == usize::MAX => {
+                no_space(ipc::object_writev(a0, a1, a2).unwrap_or_else(|| writev(a0, a1, a2)))
+            }
+            nr::PREADV2 => vectored_at(a0, a1, a2, a3, false),
+            nr::PWRITEV2 => no_space(vectored_at(a0, a1, a2, a3, true)),
+            nr::CLOSE_RANGE => close_range(a0, a1, a2),
+            // Timers that end in a signal (29.11, `alarm.rs`): Debian's
+            // `timeout` never ended a hung program without them.
+            nr::ALARM => alarm::alarm(a0),
+            nr::SETITIMER => alarm::setitimer(a0, a1, a2),
+            nr::GETITIMER => alarm::getitimer(a0, a1),
+            nr::TIMER_CREATE => alarm::timer_create(a0, a1, a2),
+            nr::TIMER_SETTIME => alarm::timer_settime(a0, a1, a2, a3),
+            nr::TIMER_GETTIME => alarm::timer_gettime(a0, a1),
+            nr::TIMER_GETOVERRUN => alarm::timer_getoverrun(a0),
+            nr::TIMER_DELETE => alarm::timer_delete(a0),
             nr::MKDIR => fsops::mkdir(AT_FDCWD, a0, a1),
             nr::MKDIRAT => fsops::mkdir(a0, a1, a2),
             nr::RENAME => fsops::rename(AT_FDCWD, a0, AT_FDCWD, a1, 0),
@@ -512,16 +551,14 @@ unsafe fn dispatch(number: usize, args: [usize; 6], frame: &mut crate::arch::Tra
             nr::SCHED_GETATTR => sched_prio::sched_getattr(a0, a1, a2, a3),
             nr::UNLINK => unlink(AT_FDCWD, a0),
             nr::UNLINKAT => unlink(a0, a1),
-            nr::CLOSE => {
-                crate::user::with_current(|program| program.linux_dirs.retain(|(fd, _)| *fd != a0));
-                errno(native(SYS_CLOSE, a0, 0, 0))
-            }
+            nr::CLOSE => close_fd(a0),
             nr::OPEN => open_at(AT_FDCWD, a0, a1, a2),
             // `creat` — `open` с `O_CREAT | O_WRONLY | O_TRUNC`.
             nr::CREAT => open_at(AT_FDCWD, a0, 0o1101, a1),
             nr::OPENAT => open_at(a0, a1, a2, a3),
             nr::STAT => stat_path(AT_FDCWD, a0, a1, true),
             nr::LSTAT => stat_path(AT_FDCWD, a0, a1, false),
+            nr::PREAD64 if unseekable(a0) => -e::ESPIPE,
             nr::PREAD64 => pread(a0, a1, a2, a3),
             nr::ACCESS => access(AT_FDCWD, a0, a1),
             nr::FACCESSAT | nr::FACCESSAT2 => access(a0, a1, a2),
@@ -1012,7 +1049,10 @@ fn open_at(dir: usize, ptr: usize, flags: usize, mode: usize) -> i64 {
         crate::user::with_current(|program| program.files.set_append(fd, true));
     }
     // Names of libraries for the diagnostic lines (24.11.2026, hw-log17).
-    if !directory && mapnames::wanted(&linux) {
+    // And of anything opened with `O_PATH` (29.11): that is how `realpath`
+    // of Bun asks for a path, through `/proc/self/fd/N` ([`fd_link`]).
+    const O_PATH: usize = 0o10_000_000;
+    if !directory && (mapnames::wanted(&linux) || flags & O_PATH != 0) {
         crate::user::with_current(|program| {
             if let Ok(node) = program.files.file_or_dir(fd) {
                 mapnames::remember(&node, &linux);
@@ -1045,6 +1085,23 @@ fn remember_dir(node: &alloc::sync::Arc<dyn crate::vfs::Node>, linux: &str) {
         return;
     }
     paths.push((alloc::sync::Arc::downgrade(node), String::from(linux)));
+}
+
+/// The target of `/proc/self/fd/N` (also `thread-self` and the own pid):
+/// the Linux path the descriptor was opened by (29.11). Bun's `realpath`
+/// opens a path with `O_PATH` and reads this link; `ENOENT` made Claude Code
+/// say "Path / does not exist" about its working directory and quit.
+fn fd_link(path: &str) -> Option<String> {
+    let (who, fd) = path.strip_prefix("/proc/")?.split_once("/fd/")?;
+    let fd: usize = fd.parse().ok()?;
+    let own = crate::user::with_current(|program| program.linux_pid).unwrap_or(0);
+    if who != "self" && who != "thread-self" && who.parse::<u32>().ok() != Some(own) {
+        return None;
+    }
+    dir_path(fd).or_else(|| {
+        crate::user::with_current(|program| program.files.file_or_dir(fd).ok().and_then(|node| mapnames::name_of(&node)))
+            .flatten()
+    })
 }
 
 /// Путь Linux каталога, открытого дескриптором `fd` этой программы: свой
@@ -1499,6 +1556,15 @@ fn readlink(dir: usize, ptr: usize, buf: usize, size: usize) -> i64 {
     if let Some(answer) = evdev::readlink(&path, buf, size) {
         return answer;
     }
+    if let Some(target) = fd_link(&path) {
+        let len = target.len().min(size);
+        if !space::user_can(buf, len, PageFlags::WRITE) {
+            return -e::EFAULT;
+        }
+        // SAFETY: проверено строкой выше.
+        unsafe { core::ptr::copy_nonoverlapping(target.as_ptr(), buf as *mut u8, len) };
+        return len as i64;
+    }
     if path == "/proc/self/exe" {
         let exe = crate::user::with_current(|program| String::from(crate::linux_path::shown(&program.path)))
             .unwrap_or_default();
@@ -1547,6 +1613,9 @@ unsafe fn fcntl(fd: usize, cmd: usize, arg: usize) -> i64 {
         // SAFETY: адрес `struct flock` проверяет сам `fcntl_lock`.
         return unsafe { fcntl_lock(fd, cmd, arg) };
     }
+    // Asked before the process lock: `isatty` takes it itself.
+    // SAFETY: the contract of `syscall`.
+    let tty = matches!(cmd, F_GETFL | F_SETFL) && unsafe { native(SYS_ISATTY, fd, 0, 0) } > 0;
     let result = crate::user::with_current(|program| {
         let files = &mut program.files;
         match cmd {
@@ -1566,7 +1635,8 @@ unsafe fn fcntl(fd: usize, cmd: usize, arg: usize) -> i64 {
             // дескриптор «только на чтение» разделяемой памяти и правда такой).
             F_GETFL => {
                 files.cloexec(fd)?;
-                let nonblock = files.describe(fd).is_ok_and(|info| info.kind == FdKind::Pipe) && files.nonblock(fd)?;
+                let nonblock = (files.describe(fd).is_ok_and(|info| info.kind == FdKind::Pipe) && files.nonblock(fd)?)
+                    || (tty && crate::tty::nonblock());
                 let access = files.access_mode(fd)? as i64;
                 let append = if files.append(fd) { 0o2000 } else { 0 };
                 Ok(if nonblock { access | O_NONBLOCK as i64 | append } else { access | append })
@@ -1580,6 +1650,12 @@ unsafe fn fcntl(fd: usize, cmd: usize, arg: usize) -> i64 {
             F_GETLK | F_SETLK | F_SETLKW | F_OFD_GETLK | F_OFD_SETLK | F_OFD_SETLKW => Ok(0),
             F_SETFL => {
                 files.cloexec(fd)?;
+                // The terminal (29.11: Codex sets `O_NONBLOCK` on a `dup` of
+                // fd 0 and read 0 - "end of input" - instead of `EAGAIN`):
+                // one open terminal for all its descriptors, as in Linux.
+                if tty {
+                    crate::tty::set_nonblock(arg & O_NONBLOCK != 0);
+                }
                 files.set_nonblock(fd, arg & O_NONBLOCK != 0)?;
                 files.set_append(fd, arg & 0o2000 != 0)?;
                 Ok(0)
@@ -1862,6 +1938,92 @@ unsafe fn writev(fd: usize, iov: usize, count: usize) -> i64 {
         }
     }
     total
+}
+
+/// `preadv`/`pwritev` (and the `…2` forms with a place): piece by piece
+/// through `pread64`/`pwrite64` at `offset` plus what is already done.
+fn vectored_at(fd: usize, iov: usize, count: usize, offset: usize, write: bool) -> i64 {
+    if unseekable(fd) {
+        return -e::ESPIPE;
+    }
+    if count > 1024 || !space::user_can(iov, count * 16, PageFlags::READ) {
+        return -e::EINVAL;
+    }
+    if offset > i64::MAX as usize {
+        return -e::EINVAL;
+    }
+    let mut total = 0usize;
+    for index in 0..count {
+        // SAFETY: the `iovec` array is checked for reading above.
+        let (base, len) = unsafe {
+            let entry = (iov + index * 16) as *const usize;
+            (core::ptr::read_unaligned(entry), core::ptr::read_unaligned(entry.add(1)))
+        };
+        if len == 0 {
+            continue;
+        }
+        let done = if write { fsops::pwrite(fd, base, len, offset + total) } else { pread(fd, base, len, offset + total) };
+        if done < 0 {
+            return if total > 0 { total as i64 } else { done };
+        }
+        total += done as usize;
+        if (done as usize) < len {
+            break;
+        }
+    }
+    total as i64
+}
+
+/// A descriptor without places - a terminal, a pipe, a socket: positional
+/// reads and writes on it are `ESPIPE`, as in Linux (29.11). OpenCode (Bun)
+/// writes its screen with `pwritev(1, …, 0)`, took `EINVAL` for a failed
+/// write and drew nothing; `ESPIPE` sends it to plain `write`.
+fn unseekable(fd: usize) -> bool {
+    // SAFETY: the contract of `syscall`.
+    if unsafe { native(SYS_ISATTY, fd, 0, 0) } > 0 {
+        return true;
+    }
+    matches!(
+        crate::user::with_current(|program| program.files.describe(fd).map(|info| info.kind)),
+        Some(Ok(FdKind::Pipe | FdKind::Socket))
+    )
+}
+
+/// `close` of a Linux descriptor: the layer's directory cursor goes with it.
+unsafe fn close_fd(fd: usize) -> i64 {
+    crate::user::with_current(|program| program.linux_dirs.retain(|(open, _)| *open != fd));
+    // SAFETY: the contract of `syscall`.
+    errno(unsafe { native(SYS_CLOSE, fd, 0, 0) })
+}
+
+/// `close_range(first, last, flags)` (29.11: Bun calls it at its start and
+/// glibc's `posix_spawn` in the child): close the open descriptors of the
+/// range, or with `CLOSE_RANGE_CLOEXEC` only mark them close-on-exec.
+/// `CLOSE_RANGE_UNSHARE` changes nothing here - descriptor tables are never
+/// shared between processes.
+unsafe fn close_range(first: usize, last: usize, flags: usize) -> i64 {
+    const UNSHARE: usize = 2;
+    const CLOEXEC: usize = 4;
+    const F_SETFD: usize = 2;
+    const FD_CLOEXEC: usize = 1;
+    if first > last || flags & !(UNSHARE | CLOEXEC) != 0 {
+        return -e::EINVAL;
+    }
+    let open = crate::user::with_current(|program| {
+        (first..=last.min(1024 + 3)).filter(|fd| program.files.is_open(*fd)).collect::<Vec<usize>>()
+    })
+    .unwrap_or_default();
+    for fd in open {
+        // SAFETY: the contract of `syscall`.
+        unsafe {
+            if flags & CLOEXEC != 0 {
+                fcntl(fd, F_SETFD, FD_CLOEXEC);
+            } else {
+                close_fd(fd);
+            }
+        }
+    }
+    0
 }
 
 /// Строки журнала об отказах `mprotect`/`mmap(MAP_FIXED)` — не больше стольких
@@ -2325,9 +2487,10 @@ unsafe fn ioctl(fd: usize, request: usize, arg: usize) -> i64 {
             }
             // SAFETY: проверено выше.
             let on = unsafe { core::ptr::read_unaligned(arg as *const i32) } != 0;
-            // The terminal as stdin (29.11): libuv reads it non-blocking.
+            // The terminal (29.11): libuv reads it non-blocking through fd 0,
+            // crossterm through a `dup` of it.
             // SAFETY: контракт `syscall`.
-            if fd == 0 && unsafe { native(SYS_ISATTY, 0, 0, 0) } > 0 {
+            if unsafe { native(SYS_ISATTY, fd, 0, 0) } > 0 {
                 crate::tty::set_nonblock(on);
                 return 0;
             }

@@ -191,7 +191,7 @@ pub fn kill(pid: usize, sig: usize) -> i64 {
 }
 
 /// Главный поток процесса Linux `pid`: слот и процесс.
-fn find_process(pid: u32) -> Option<(usize, alloc::sync::Arc<crate::sync::Mutex<crate::user::Program>>)> {
+pub(super) fn find_process(pid: u32) -> Option<(usize, alloc::sync::Arc<crate::sync::Mutex<crate::user::Program>>)> {
     let (slot, state) = sched::lookup(sched::TaskId::new(pid))?;
     if state == sched::TaskState::Finished {
         return None;
@@ -377,6 +377,22 @@ fn raise_on(slot: usize, sig: usize) -> i64 {
     }
     LINUX_PENDING[slot].fetch_or(bit(sig), Ordering::Relaxed);
     0
+}
+
+/// `SIGWINCH` to the program in a terminal's foreground whose window changed
+/// size (29.11: TUIs - Ink, ratatui - redraw for the new `TIOCGWINSZ`).
+/// Marked on its main thread like `tgkill`, without the process lock: the
+/// desktop calls this, and the default action is to ignore it anyway.
+pub fn window_resized(task: sched::TaskId) {
+    const SIGWINCH: usize = 28;
+    let Some((slot, state)) = sched::lookup(task) else {
+        return;
+    };
+    if state == sched::TaskState::Finished {
+        return;
+    }
+    raise_on(slot, SIGWINCH);
+    sched::wake(task);
 }
 
 /// Ждёт ли поток незаблокированный сигнал — для `poll` и долгих ожиданий.

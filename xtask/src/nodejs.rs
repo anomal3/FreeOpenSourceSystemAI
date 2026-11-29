@@ -217,13 +217,13 @@ for (const [cmd, { pkg, target }] of want) {
   // A script for node (or without #!) runs under our node; anything else
   // (ELF, sh) runs as it is.
   const viaNode = !head.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46])) && (!first.startsWith('#!') || /node/.test(first));
-  // Native programs (Bun, Rust) run as they are; with FOSSAI_AGENT_JIT=1
-  // through fossai-jit-exec, which passes them the package's `jit` right
-  // (QEMU 29.11: Bun's JavaScriptCore with the JIT hung `claude --version`,
-  // without it the agents answer - the JIT path of Bun is a TODO).
+  // Native programs (Bun builds of Claude Code and OpenCode, Rust) run
+  // through fossai-jit-exec, which passes them the package's `jit` right:
+  // Bun's JavaScriptCore needs write+execute memory (OpenCode's bun:ffi has
+  // no other way). FOSSAI_AGENT_JIT=0 runs them without it.
   const run = viaNode
     ? `exec "$NODE" "${target}" "$@"`
-    : `[ "$FOSSAI_AGENT_JIT" = 1 ] && exec "$N/libexec/fossai-jit-exec" "${target}" "$@"\nexec "${target}" "$@"`;
+    : `[ "$FOSSAI_AGENT_JIT" = 0 ] && exec "${target}" "$@"\nexec "$N/libexec/fossai-jit-exec" "${target}" "$@"`;
   const text = `#!/bin/bash\n${MARK} ${pkg}\n. /opt/nodejs/share/fossai/env.sh\n${run}\n`;
   const file = path.join(out, cmd);
   let old = '';
@@ -335,11 +335,11 @@ for a in "$@"; do
         continue
     fi
     start=$(date +%s)
-    out=$(timeout 900 "$a" --version 2>&1 </dev/null); code=$?
+    out=$(timeout 300 "$a" --version 2>&1 </dev/null); code=$?
     first=$(printf '%s\n' "$out" 2>/dev/null | head -n 3 2>/dev/null | tr '\n' ' ' | cut -c1-200)
     echo "ai-check: $a --version -> exit $code in $(( $(date +%s) - start )) s: $first"
     start=$(date +%s)
-    help=$(timeout 900 "$a" --help 2>&1 </dev/null); hcode=$?
+    help=$(timeout 300 "$a" --help 2>&1 </dev/null); hcode=$?
     usage=""; lines=0
     while IFS= read -r l; do
         lines=$((lines + 1))
@@ -348,6 +348,22 @@ for a in "$@"; do
     echo "ai-check: $a --help -> exit $hcode in $(( $(date +%s) - start )) s, $lines lines: $usage"
     [ $code -eq 0 ] && [ $hcode -eq 0 ] && ok=$((ok + 1))
 done
+# Processors as Node sees them (libuv reads /proc/stat).
+echo "ai-check: node sees $("$NODE" -e 'console.log(require("os").cpus().length)' 2>&1) cpu(s)"
+# Bluegent as the PC: OpenSSH's sftp-server where Bluegent looks for it, and
+# a real exchange with it (sftp -D talks to a local server without ssh).
+for p in /usr/lib/openssh/sftp-server /usr/libexec/sftp-server /usr/libexec/openssh/sftp-server; do
+    if [ -x "$p" ]; then echo "ai-check: sftp-server at $p"; else echo "ai-check: sftp-server missing at $p"; fi
+done
+d=$(mktemp -d)
+printf 'fossai sftp check\n' > "$d/a.txt"
+printf 'put %s/a.txt %s/b.txt\nget %s/b.txt %s/c.txt\nls %s\n' "$d" "$d" "$d" "$d" "$d" > "$d/batch"
+if sftp -D /usr/lib/openssh/sftp-server -b "$d/batch" > "$d/out" 2>&1 && [ "$(cat "$d/c.txt" 2>/dev/null)" = "fossai sftp check" ]; then
+    echo "ai-check: sftp-server answers: put, get, ls"
+else
+    echo "ai-check: sftp-server FAILED: $(tr '\n' ' ' < "$d/out" | cut -c1-200)"
+fi
+rm -rf "$d"
 echo "ai-check: done, $ok/$all agent(s) answer"
 "#;
 
