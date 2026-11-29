@@ -526,31 +526,36 @@ impl Line {
             return Some(changed);
         }
         match code {
+            // Ctrl — by words (29.11, `crate::words`), as in Windows.
             BACKSPACE => {
                 if !self.take_selection() && self.caret > 0 {
-                    let (a, b) = (self.byte(self.caret - 1), self.byte(self.caret));
+                    let from = if ctrl { crate::words::left(&self.text, self.caret) } else { self.caret - 1 };
+                    let (a, b) = (self.byte(from), self.byte(self.caret));
                     self.text.replace_range(a..b, "");
-                    self.caret -= 1;
+                    self.caret = from;
                 }
                 Some(true)
             }
             KEY_DELETE => {
                 if !self.take_selection() && self.caret < self.len() {
-                    let (a, b) = (self.byte(self.caret), self.byte(self.caret + 1));
+                    let to = if ctrl { crate::words::right(&self.text, self.caret) } else { self.caret + 1 };
+                    let (a, b) = (self.byte(self.caret), self.byte(to));
                     self.text.replace_range(a..b, "");
                 }
                 Some(true)
             }
             KEY_LEFT => {
-                match (shift, self.range()) {
-                    (false, Some((from, _))) => self.move_to(from, false),
+                match (shift, ctrl, self.range()) {
+                    (false, false, Some((from, _))) => self.move_to(from, false),
+                    (_, true, _) => self.move_to(crate::words::left(&self.text, self.caret), shift),
                     _ => self.move_to(self.caret.saturating_sub(1), shift),
                 }
                 Some(false)
             }
             KEY_RIGHT => {
-                match (shift, self.range()) {
-                    (false, Some((_, to))) => self.move_to(to, false),
+                match (shift, ctrl, self.range()) {
+                    (false, false, Some((_, to))) => self.move_to(to, false),
+                    (_, true, _) => self.move_to(crate::words::right(&self.text, self.caret), shift),
                     _ => self.move_to(self.caret + 1, shift),
                 }
                 Some(false)
@@ -2732,6 +2737,21 @@ mod tests {
         line.key(KEY_HOME, MOD_SHIFT, 0);
         line.key(KEY_DELETE, 0, 0);
         assert!(line.text.is_empty());
+    }
+
+    #[test]
+    fn line_words() {
+        // Ctrl+Backspace / Ctrl+Delete / Ctrl+arrows by words (29.11).
+        let mut line = Line::new("hello fossai world");
+        line.key(BACKSPACE, MOD_CTRL, 0);
+        assert_eq!(line.text, "hello fossai ");
+        line.key(KEY_LEFT, MOD_CTRL, 0);
+        assert_eq!(line.caret, 6);
+        line.key(KEY_DELETE, MOD_CTRL, 0);
+        assert_eq!(line.text, "hello ");
+        line.key(KEY_HOME, 0, 0);
+        line.key(KEY_RIGHT, MOD_CTRL | MOD_SHIFT, 0);
+        assert_eq!(line.selection().as_deref(), Some("hello "));
     }
 
     #[test]

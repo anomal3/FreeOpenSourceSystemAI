@@ -75,6 +75,8 @@ pub mod text;
 pub mod theme;
 pub mod typeface;
 pub mod widget;
+/// Word steps of text editing (29.11): Ctrl+arrows, Ctrl+Backspace/Delete.
+pub mod words;
 
 use core::sync::atomic::{AtomicU32, Ordering};
 

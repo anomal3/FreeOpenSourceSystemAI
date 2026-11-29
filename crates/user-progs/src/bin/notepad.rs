@@ -752,6 +752,36 @@ impl Editor {
         self.touch(self.row);
     }
 
+    /// Where Ctrl+Left stops (29.11, `mini_ui::words`): at the start of a
+    /// line - the end of the previous one, as in Windows.
+    fn word_left(&self) -> Pos {
+        if self.col == 0 {
+            return if self.row > 0 { (self.row - 1, self.line_len(self.row - 1)) } else { (0, 0) };
+        }
+        (self.row, mini_ui::words::left(&self.lines[self.row], self.col))
+    }
+
+    /// Where Ctrl+Right stops: at the end of a line - the next one's start.
+    fn word_right(&self) -> Pos {
+        if self.col >= self.line_len(self.row) {
+            return if self.row + 1 < self.lines.len() { (self.row + 1, 0) } else { (self.row, self.col) };
+        }
+        (self.row, mini_ui::words::right(&self.lines[self.row], self.col))
+    }
+
+    /// Ctrl+Backspace (`back`) / Ctrl+Delete: erase to the word stop; with a
+    /// selection - the selection, as the plain keys.
+    fn delete_word(&mut self, back: bool) {
+        self.checkpoint(EditKind::Other);
+        if self.delete_selection() {
+            return;
+        }
+        let stop = if back { self.word_left() } else { self.word_right() };
+        self.anchor = Some(stop);
+        self.delete_selection();
+        println(&format!("notepad: word {}, caret {}:{}", if back { "erased back" } else { "erased" }, self.row + 1, self.col + 1));
+    }
+
     fn copy(&mut self) -> bool {
         let Some(text) = self.selected_text() else {
             return false;
@@ -2119,6 +2149,19 @@ impl App for Editor {
             CTRL_O if latin == 0 => self.guarded(Then::Open),
             CTRL_N if latin == 0 => self.guarded(Then::New),
             ENTER => self.newline(),
+            // Ctrl — by words (29.11), as in Windows; Ctrl+Shift selects.
+            BACKSPACE | 0x7F if ctrl => self.delete_word(true),
+            WIN_KEY_DELETE if ctrl => self.delete_word(false),
+            WIN_KEY_LEFT if ctrl => {
+                let (row, col) = self.word_left();
+                self.move_caret(row, col, shift);
+                println(&format!("notepad: word left, caret {}:{}", self.row + 1, self.col + 1));
+            }
+            WIN_KEY_RIGHT if ctrl => {
+                let (row, col) = self.word_right();
+                self.move_caret(row, col, shift);
+                println(&format!("notepad: word right, caret {}:{}", self.row + 1, self.col + 1));
+            }
             BACKSPACE => self.backspace(),
             WIN_KEY_DELETE => self.delete(),
             WIN_KEY_LEFT => {
