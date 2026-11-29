@@ -1200,10 +1200,46 @@ fn flush_deferred(desktop: &mut Compositor) {
     while let Some((session, text)) = take_deferred() {
         feed_session(desktop, session, &text);
         desktop.present();
+            // A menu-like window (Win+X, 29.11) closes when the focus leaves.
+            if code == 0 && window.transient {
+                window.transient = false;
+                window.push_event(WinEvent { kind: WIN_CLOSE, code: 0, x: 0, y: 0 });
+                if let Some(app) = app {
+                    let name = name_of(desktop, app);
+                    kprintln!("  desktop     : '{name}' closed: focus went away");
+                }
+            }
+        }
+    }
+}
+
+/// A button went down at `x, y` (29.11): menu-like windows
+/// (`WIN_STYLE_TRANSIENT`, Win+X) not under the point are asked to close,
+/// as a menu closes on a click outside it - on the desktop or the taskbar
+/// too, where the focus does not move.
+fn close_transients(desktop: &mut Compositor, x: i32, y: i32) {
+    for app in desktop.program_apps() {
+        let Some(window) = desktop.find(app) else {
+            continue;
+        };
+        if window.transient && !window.rect.contains(x, y) {
+            window.transient = false;
+            window.push_event(WinEvent { kind: WIN_CLOSE, code: 0, x: 0, y: 0 });
+            let name = name_of(desktop, app);
+            kprintln!("  desktop     : '{name}' closed: click outside");
     }
 }
 
 /// Где на экране стоит окно программы.
+/// Win+R / Win+X (29.11): with no focused window the launch comes from the
+/// monitor under the pointer (`origin`), not the primary.
+fn note_keyboard_origin(desktop: &Compositor) {
+    if desktop.focused_app().is_none() {
+        let (x, y) = desktop.pointer_position();
+        origin::note_click(x, y);
+    }
+}
+
 ///
 /// Новые окна открываются на основном мониторе: раскладка считается в его
 /// координатах и сдвигается на его место на столе.
@@ -2916,6 +2952,7 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
             return None;
         }
         // Alt+Tab по кругу поднимает окна. До фазы N7h это делал голый Tab, и
+            note_keyboard_origin(desktop);
         // окну программы он не доставался вовсе: форма WinForms не могла
         // перейти от поля к кнопке — первое, что пробует человек, пришедший из
         // Windows. Там окна переключает Alt+Tab, и здесь теперь так же, а Tab
@@ -2923,6 +2960,7 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         KeyCode::Tab if event.mods.contains(Modifiers::ALT) => {
             desktop.focus_next();
             log_focus(desktop);
+            note_keyboard_origin(desktop);
             desktop.refresh_panel(status);
             desktop.present();
             return None;
@@ -3544,6 +3582,9 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
                 | PanelHit::Stack
                 | PanelHit::Search => None,
             }
+    if event.pressed(Buttons::LEFT) || event.pressed(Buttons::RIGHT) || event.pressed(Buttons::MIDDLE) {
+        close_transients(desktop, x, y);
+    }
         } else if let Some((index, hit)) = desktop.window_at(x, y) {
             // Правая кнопка внутри окна программы доходит до неё событием с
             // кодом 2 — так у файлового менеджера появляется своё меню. Окно
@@ -7893,8 +7934,7 @@ fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32) -> Re
         // У кнопки «Пуск» (20.11, «Выполнить»): в угол рабочей области,
         // ближайший к кнопке, — у нижней панели это левый нижний.
         if flags & user_abi::WIN_STYLE_AT_START != 0 && !theme::is_mobile() {
-            let work = desktop.primary_work();
-            let home = desktop.start_button_rect();
+            let (work, home) = desktop.start_corner_at(origin::of_task(task, None));
             let margin = (12u32 * desktop.scale()) as i32;
             let placed = desktop.find(app).map(|window| {
                 let (w, h) = (window.rect.w as i32, window.rect.h as i32);
@@ -8007,6 +8047,11 @@ pub fn cursor_window(task: u32, slot: u32, shape: pointer::Shape) -> Result<(), 
     .unwrap_or_else(|| Err(unavailable()))
 }
 
+        let transient = flags & user_abi::WIN_STYLE_TRANSIENT != 0;
+        let became = desktop.find(app).is_some_and(|window| !core::mem::replace(&mut window.transient, transient) && transient);
+        if became {
+            kprintln!("  desktop     : '{}' is transient", name_of(desktop, app));
+        }
 /// Сменить имя окна программы (фаза 62c, `user_abi::SYS_WINTITLE`).
 pub fn title_window(task: u32, slot: u32, title: &str) -> Result<(), WindowError> {
     let app = App::Program(task, slot);

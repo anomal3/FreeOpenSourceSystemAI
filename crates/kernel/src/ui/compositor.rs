@@ -779,6 +779,21 @@ impl Compositor {
             return;
         }
         self.menu_output = output;
+    /// Work area and Start button of the monitor under `at` (29.11, Roman:
+    /// Win+X and «Выполнить» opened on the primary monitor while he worked on
+    /// the right one): the primary's when `at` is `None`; a monitor without
+    /// its own taskbar has an empty button (its corner nearest to the
+    /// primary's taskbar side is taken then).
+    #[must_use]
+    pub fn start_corner_at(&self, at: Option<(i32, i32)>) -> (Rect, Rect) {
+        let Some((x, y)) = at.filter(|_| !theme::is_mobile()) else {
+            return (self.primary_work(), self.start_button_rect());
+        };
+        let output = self.output_near(x, y);
+        let home = self.panel_on(output).map_or(Rect::EMPTY, Panel::home);
+        (self.work_rect_of(output), home)
+    }
+
         if let Some(menu) = self.new_menu() {
             self.menu = Some(menu);
         }

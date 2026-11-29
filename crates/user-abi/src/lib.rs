@@ -2328,6 +2328,11 @@ pub const MAX_DMA_BYTES: usize = 64 * 1024;
 
 /// [`SYS_FUTEX_WAIT`]: по адресу лежало не то, чего ждали, — спать не о чем.
 ///
+/// [`SYS_WINSTYLE`] (29.11, Win+X): a menu-like window - a click outside it
+/// (on the desktop, the taskbar, another window) or the focus going to
+/// another window closes it ([`WIN_CLOSE`]), as a menu does.
+pub const WIN_STYLE_TRANSIENT: u32 = 16;
+
 /// Не ошибка: это самый обычный исход состязания за замок, и отличать его от
 /// «проснулся» программе нужно только затем, чтобы посчитать, сколько раз она
 /// на самом деле спала.

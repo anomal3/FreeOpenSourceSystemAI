@@ -921,7 +921,8 @@ impl App for WinX {
     }
 
     fn window_style(&self) -> u32 {
-        user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START
+        // 29.11: a click outside or the focus leaving closes it, as a menu.
+        user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_TRANSIENT
     }
 
     fn title(&self) -> Option<String> {
