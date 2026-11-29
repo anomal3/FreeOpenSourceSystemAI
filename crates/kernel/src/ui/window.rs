@@ -509,12 +509,12 @@ pub struct Window {
     /// Маленький диалог программы (20.11, `user_abi::WIN_STYLE_DIALOG`,
     /// «Выполнить»): в заголовке только крестик.
     pub dialog: bool,
-    /// Size limits the program declared (24.11, [`SizeLimits`]); empty —
-    /// the built-in ones of [`App::min_content`].
-    limits: SizeLimits,
     /// A menu-like window (29.11, `user_abi::WIN_STYLE_TRANSIENT`, Win+X):
     /// a click elsewhere or the focus going away closes it.
     pub transient: bool,
+    /// Size limits the program declared (24.11, [`SizeLimits`]); empty —
+    /// the built-in ones of [`App::min_content`].
+    limits: SizeLimits,
     /// G3 (21.11): the window is shown straight from the program pixels
     /// (fullscreen fast path, `Compositor::direct_plan`) and its own surface
     /// was not updated since - copy everything before composing it again.
@@ -854,11 +854,11 @@ impl Window {
             full_size: (0, 0),
             self_sized: false,
             dialog: false,
+            transient: false,
             limits: SizeLimits { min: app.min_content(), max: (0, 0), logical: true },
             stale: false,
             direct_phys: None,
         }
-            transient: false,
     }
 
     /// Окно программы на телефоне (05.11): рамку держит стол, пиксели ложатся
