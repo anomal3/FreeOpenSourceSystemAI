@@ -1410,7 +1410,8 @@ impl Compositor {
     /// экрана; вне кнопок подсветка снимается.
     pub fn hover_title(&mut self, x: i32, y: i32) {
         let under = self.window_at(x, y).and_then(|(index, hit)| {
-            matches!(hit, Hit::Close | Hit::Maximize | Hit::Minimize).then(|| (self.windows[index].app, hit))
+            // Tabs of the terminal too (29.11): the tab and its cross light up.
+            matches!(hit, Hit::Close | Hit::Maximize | Hit::Minimize | Hit::Tab(_) | Hit::TabClose(_)).then(|| (self.windows[index].app, hit))
         });
         // Указатель на «Развернуть» — отсчёт до макетов прилипания (20.11).
         match under {

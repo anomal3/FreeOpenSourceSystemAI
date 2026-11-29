@@ -453,6 +453,9 @@ pub struct Window {
     /// Вкладки терминала в порядке полосы — номера сессий. Пусто — окно
     /// без вкладок.
     tab_order: Vec<usize>,
+    /// Terminal tab (or its cross) under the pointer (29.11): lit in the
+    /// strip.
+    tab_hot: Option<Hit>,
     /// Вкладки, которых не видно (сетка видимой — в `content`).
     tabs: Vec<TermTab>,
     /// Сессия видимой вкладки.
@@ -833,6 +836,7 @@ impl Window {
             art: None,
             group: String::new(),
             tab_order: Vec::new(),
+            tab_hot: None,
             tabs: Vec::new(),
             session: 0,
             tab_titles: Vec::new(),
@@ -1744,6 +1748,13 @@ impl Window {
     /// Подсветить кнопку заголовка под указателем (`None` — никакую).
     /// Перерисовываются только кнопки и обводка окна над ними.
     pub fn set_hot(&mut self, hot: Option<Hit>, focused: bool) {
+        // The terminal's tab under the pointer and its cross (29.11, Roman:
+        // the cross should light up on hover, as in Windows Terminal).
+        let tab = hot.filter(|hit| matches!(hit, Hit::Tab(_) | Hit::TabClose(_)));
+        if tab != self.tab_hot && !self.tab_order.is_empty() && !self.popup && !self.frameless {
+            self.tab_hot = tab;
+            self.draw_strip(focused);
+        }
         let hot = hot.filter(|hit| matches!(hit, Hit::Close | Hit::Maximize | Hit::Minimize | Hit::Keyboard));
         if self.hot == hot || self.popup || self.frameless {
             return;
@@ -2360,6 +2371,14 @@ impl Window {
         let (tabs, plus) = self.strip_layout();
         for (session, tab, close) in tabs {
             let active = session == self.session;
+            let close_hot = self.tab_hot == Some(Hit::TabClose(session));
+            let tab_hot = close_hot || self.tab_hot == Some(Hit::Tab(session));
+            // A tab under the pointer gets a plate (29.11).
+            if tab_hot && !active {
+                let inset = ctx.px(3);
+                let plate = Rect::new(tab.x + inset as i32, tab.y + inset as i32, tab.w.saturating_sub(inset * 2), tab.h.saturating_sub(inset * 2));
+                draw::rounded(&mut self.surface, plate, ctx.px(5), p.hover1.color, p.hover1.alpha);
+            }
             if active {
                 // Видимая вкладка сливается с терминалом под ней: скругление
                 // сверху, низ прямой. Не ниже полосы (20.11): прямоугольник
@@ -2413,13 +2432,18 @@ impl Window {
                 self.surface.fill(Rect::new(caret, field.y + ctx.px(4) as i32, ctx.px(1).max(1), field.h.saturating_sub(ctx.px(8))), mini_ui::text::TERM_FG);
             }
             let cross = ctx.px(10);
+            // The cross under the pointer: a light plate and a brighter
+            // glyph, as the cross of a tab in Windows Terminal (29.11).
+            if close_hot {
+                draw::rounded(&mut self.surface, close, ctx.px(4), Color::rgb(0xFF, 0xFF, 0xFF), 40);
+            }
             glyphicon::draw(
                 &mut self.surface,
                 Icon::Close,
                 close.x + (close.w as i32 - cross as i32) / 2,
                 close.y + (close.h as i32 - cross as i32) / 2,
                 cross,
-                p.ink4,
+                if close_hot { mini_ui::text::TERM_FG } else if active || tab_hot { p.ink3 } else { p.ink4 },
                 255,
             );
         }
