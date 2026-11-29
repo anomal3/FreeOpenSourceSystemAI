@@ -153,6 +153,13 @@ pub trait App {
         self.wheel(clicks)
     }
 
+    /// Wheel with the held modifiers (`WIN_MOD_*`, 29.11: the desktop sends
+    /// them in the event's `code`): Ctrl+wheel switches the views of
+    /// «Файлы». By default — [`App::wheel_at`].
+    fn wheel_with(&mut self, area: Rect, ctx: Ctx, clicks: i32, _mods: i32) -> bool {
+        self.wheel_at(area, ctx, clicks)
+    }
+
     /// Указатель движется без нажатых кнопок — подсветить полосу прокрутки,
     /// вкладку под ним.
     fn hover(&mut self, _area: Rect, _ctx: Ctx, _x: i32, _y: i32) -> bool {
@@ -510,7 +517,7 @@ pub fn run<A: App>(spec: &Spec, info: &SysInfo, size: (u32, u32), make: impl FnO
                     false
                 }
                 WIN_POINTER => app.click_with(area, ctx, event.x, event.y, core::mem::take(&mut pointer_mods)),
-                WIN_WHEEL => app.wheel_at(area, ctx, event.x),
+                WIN_WHEEL => app.wheel_with(area, ctx, event.x, event.code as i32),
                 user_abi::WIN_MOVE if event.code & 1 != 0 => app.drag(area, ctx, event.x, event.y),
                 user_abi::WIN_MOVE if event.code == 0 => app.hover(area, ctx, event.x, event.y),
                 user_abi::WIN_LEAVE => app.leave(),

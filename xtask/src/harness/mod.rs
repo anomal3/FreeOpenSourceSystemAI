@@ -1252,6 +1252,14 @@ fn play(
                 hmp.mouse_wheel(*dz).with_context(|| format!("шаг {index}"))?;
                 std::thread::sleep(KEY_DELAY);
             }
+            Step::WheelWith(keys, dz) => {
+                say!("  [{at:>6} мс] шаг {index}: {keys}+колесо на {dz}");
+                // Как у ClickWith: клавишу держит монитор, колесо — внутри срока.
+                hmp.sendkey(&format!("{keys} 700")).with_context(|| format!("шаг {index}"))?;
+                std::thread::sleep(Duration::from_millis(200));
+                hmp.mouse_wheel(*dz).with_context(|| format!("шаг {index}"))?;
+                std::thread::sleep(Duration::from_millis(700) + KEY_DELAY);
+            }
             Step::Click => {
                 say!("  [{at:>6} мс] шаг {index}: щелчок");
                 press_button(qmp.as_deref_mut(), hmp, true)

@@ -84,6 +84,11 @@ pub fn adopt() {
     if let Some(places) = sysconf::value(text, "icon_places") {
         super::icons::set_places(places);
     }
+    // Size of the desktop icons (29.11, Ctrl+wheel over the desktop).
+    if let Some(size) = sysconf::value(text, "icon_size").and_then(|tag| super::icons::ICON_SIZE_TAGS.iter().position(|t| *t == tag.trim())) {
+        super::icons::set_icon_size(size as u8);
+        crate::kprintln!("  desktop     : icon size {} from {}", super::icons::ICON_SIZE_TAGS[size], path);
+    }
     // Громкость (02.11, трей).
     if let Some(volume) = sysconf::value(text, "volume").and_then(|value| value.trim().parse::<u8>().ok()) {
         crate::sound::set_volume(volume);
@@ -206,6 +211,11 @@ pub fn store_title_bar(height: u32) -> Result<(), crate::vfs::VfsError> {
 /// Запомнить выбор масштаба.
 pub fn store_scale(choice: u32) -> Result<(), crate::vfs::VfsError> {
     store_key("scale", mini_ui::theme::scale_choice_tag(choice))
+}
+
+/// Remember the size of the desktop icons (29.11).
+pub fn store_icon_size(size: u8) -> Result<(), crate::vfs::VfsError> {
+    store_key("icon_size", super::icons::ICON_SIZE_TAGS[usize::from(size.min(2))])
 }
 
 /// Запомнить места значков стола (`место=ключ` через `|`).

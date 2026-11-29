@@ -3255,7 +3255,23 @@ fn wheel(desktop: &mut Compositor, x: i32, y: i32, clicks: i32) {
         desktop.program_under(x, y).map(|(app, _, _)| app).filter(|app| !desktop.has_modal(*app))
     };
     if let Some(window) = target.and_then(|app| desktop.find(app)) {
-        window.push_event(WinEvent { kind: WIN_WHEEL, code: 0, x: clicks, y: 0 });
+        // code — the held modifiers (`WIN_MOD_*`, 29.11): Ctrl+wheel switches
+        // the views of «Файлы» as in Windows Explorer.
+        let mods = program_mods(crate::input::modifiers()) as u32;
+        window.push_event(WinEvent { kind: WIN_WHEEL, code: mods, x: clicks, y: 0 });
+        return;
+    }
+    // Ctrl+wheel over the bare desktop (29.11, Roman, as in Windows): the
+    // size of the desktop icons, kept in the settings.
+    if target.is_none()
+        && desktop.dragging().is_none()
+        && !desktop.menu_open()
+        && !desktop.context_open()
+        && desktop.window_under(x, y).is_none()
+        && crate::input::modifiers().contains(Modifiers::CTRL)
+    {
+        desktop.step_icon_size(clicks.signum());
+        desktop.present();
         return;
     }
     // Окно ядра под указателем — «Параметры» прокручиваются (фаза 69b).

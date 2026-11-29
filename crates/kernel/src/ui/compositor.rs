@@ -759,21 +759,6 @@ impl Compositor {
         self.panel.as_ref().map_or(Rect::EMPTY, |panel| panel.home())
     }
 
-    /// Work area and Start button of the monitor under `at` (29.11, Roman:
-    /// Win+X and «Выполнить» opened on the primary monitor while he worked on
-    /// the right one): the primary's when `at` is `None`; a monitor without
-    /// its own taskbar has an empty button (its corner nearest to the
-    /// primary's taskbar side is taken then).
-    #[must_use]
-    pub fn start_corner_at(&self, at: Option<(i32, i32)>) -> (Rect, Rect) {
-        let Some((x, y)) = at.filter(|_| !theme::is_mobile()) else {
-            return (self.primary_work(), self.start_button_rect());
-        };
-        let output = self.output_near(x, y);
-        let home = self.panel_on(output).map_or(Rect::EMPTY, Panel::home);
-        (self.work_rect_of(output), home)
-    }
-
     /// «Пуск» под нынешнюю панель.
     fn new_menu(&self) -> Option<Menu> {
         // У «Пуска» монитора, на кнопке которого его открыли (20.11).
@@ -794,6 +779,21 @@ impl Compositor {
             return;
         }
         self.menu_output = output;
+    /// Work area and Start button of the monitor under `at` (29.11, Roman:
+    /// Win+X and «Выполнить» opened on the primary monitor while he worked on
+    /// the right one): the primary's when `at` is `None`; a monitor without
+    /// its own taskbar has an empty button (its corner nearest to the
+    /// primary's taskbar side is taken then).
+    #[must_use]
+    pub fn start_corner_at(&self, at: Option<(i32, i32)>) -> (Rect, Rect) {
+        let Some((x, y)) = at.filter(|_| !theme::is_mobile()) else {
+            return (self.primary_work(), self.start_button_rect());
+        };
+        let output = self.output_near(x, y);
+        let home = self.panel_on(output).map_or(Rect::EMPTY, Panel::home);
+        (self.work_rect_of(output), home)
+    }
+
         if let Some(menu) = self.new_menu() {
             self.menu = Some(menu);
         }
@@ -2877,6 +2877,26 @@ impl Compositor {
         self.toast.as_ref().and_then(|toast| toast.hit(x, y))
     }
 
+    /// Size of the desktop icons (29.11, Ctrl+wheel over the desktop):
+    /// `delta` > 0 — bigger. The grid is laid out again and the choice kept.
+    pub fn step_icon_size(&mut self, delta: i32) {
+        let now = super::icons::icon_size();
+        let next = (i32::from(now) + delta).clamp(0, 2) as u8;
+        if !super::icons::set_icon_size(next) {
+            return;
+        }
+        self.invalidate_under();
+        let before = self.icons.bounds();
+        self.place_icon_grid();
+        let after = self.icons.bounds();
+        self.mark_layer(before.union(&after));
+        let tag = super::icons::ICON_SIZE_TAGS[usize::from(next)];
+        match super::prefs::store_icon_size(next) {
+            Ok(()) => crate::kprintln!("  desktop     : icon size {tag}, saved"),
+            Err(err) => crate::kprintln!("  desktop     : icon size {tag}, not saved: {err}"),
+        }
+    }
+
     pub fn reload_icons(&mut self) {
         self.invalidate_under();
         let before = self.icons.bounds();
@@ -4925,19 +4945,6 @@ impl Compositor {
 
     /// Где на экране кнопка окна на панели задач.
     #[must_use]
-    /// The button of `app` on the taskbar under the point `(x, y)` - where a
-    /// right click on it happened (29.11, Roman: the menu of a button on the
-    /// right monitor's taskbar opened over the primary one: the window lives
-    /// on the primary, and [`Self::button_of`] looks there); not on that
-    /// taskbar - [`Self::button_of`].
-    #[must_use]
-    pub fn button_under(&self, app: App, x: i32, y: i32) -> Option<Rect> {
-        self.all_panels()
-            .find(|panel| panel.rect.contains(x, y))
-            .and_then(|panel| panel.anchor(app))
-            .or_else(|| self.button_of(app))
-    }
-
     pub fn button_of(&self, app: App) -> Option<Rect> {
         let own = self.rect_of(app).and_then(|rect| self.panel_on(self.panel_output_of(rect))).and_then(|panel| panel.anchor(app));
         own.or_else(|| self.all_panels().find_map(|panel| panel.anchor(app)))
@@ -5249,6 +5256,19 @@ impl Compositor {
             }
         }
         box_blur(&mut small, 3);
+    /// The button of `app` on the taskbar under the point `(x, y)` - where a
+    /// right click on it happened (29.11, Roman: the menu of a button on the
+    /// right monitor's taskbar opened over the primary one: the window lives
+    /// on the primary, and [`Self::button_of`] looks there); not on that
+    /// taskbar - [`Self::button_of`].
+    #[must_use]
+    pub fn button_under(&self, app: App, x: i32, y: i32) -> Option<Rect> {
+        self.all_panels()
+            .find(|panel| panel.rect.contains(x, y))
+            .and_then(|panel| panel.anchor(app))
+            .or_else(|| self.button_of(app))
+    }
+
         box_blur(&mut small, 3);
         crate::kprintln!(
             "  desktop     : peek backdrop {}x{} built in {} us",

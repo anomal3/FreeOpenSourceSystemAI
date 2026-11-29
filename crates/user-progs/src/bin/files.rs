@@ -1292,38 +1292,90 @@ struct Band {
 }
 
 /// Вид списка.
+///
+/// 29.11 (Roman: Ctrl+wheel goes through the views as in Explorer): the eight
+/// views of Windows Explorer in its order — huge, large, medium and small
+/// icons, list, details, tiles, content. Every one but the list and the table
+/// is a grid of cells ([`Grid`]): the icon above its name or beside it.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ViewMode {
-    Table,
+    Huge,
+    Large,
+    /// «Обычные значки» — the grid «Файлы» had as «Плитка» before 29.11 (its
+    /// tag stays `tiles`: settings and the bench know it so).
+    Medium,
+    Small,
     List,
-    Tiles,
+    Table,
+    /// «Плитка»: the icon beside the name, the type and the size.
+    Tile,
+    /// «Содержимое»: one item per row, the type under the name, the date and
+    /// the size on the right.
+    Content,
 }
 
 impl ViewMode {
-    const ALL: [ViewMode; 3] = [ViewMode::Table, ViewMode::List, ViewMode::Tiles];
+    /// In Explorer's order: Ctrl+wheel away from you goes left (bigger).
+    const ALL: [ViewMode; 8] = [
+        ViewMode::Huge,
+        ViewMode::Large,
+        ViewMode::Medium,
+        ViewMode::Small,
+        ViewMode::List,
+        ViewMode::Table,
+        ViewMode::Tile,
+        ViewMode::Content,
+    ];
+
+    /// The toggles in the status bar: table, list, icons.
+    const BUTTONS: [ViewMode; 3] = [ViewMode::Table, ViewMode::List, ViewMode::Medium];
 
     const fn tag(self) -> &'static str {
         match self {
-            ViewMode::Table => "table",
+            ViewMode::Huge => "huge",
+            ViewMode::Large => "large",
+            ViewMode::Medium => "tiles",
+            ViewMode::Small => "small",
             ViewMode::List => "list",
-            ViewMode::Tiles => "tiles",
+            ViewMode::Table => "table",
+            ViewMode::Tile => "tile",
+            ViewMode::Content => "content",
         }
     }
 
     const fn title(self) -> &'static str {
         match self {
-            ViewMode::Table => "Таблица",
+            ViewMode::Huge => "Огромные значки",
+            ViewMode::Large => "Крупные значки",
+            ViewMode::Medium => "Обычные значки",
+            ViewMode::Small => "Мелкие значки",
             ViewMode::List => "Список",
-            ViewMode::Tiles => "Плитка",
+            ViewMode::Table => "Таблица",
+            ViewMode::Tile => "Плитка",
+            ViewMode::Content => "Содержимое",
         }
     }
 
     const fn icon(self) -> Icon {
         match self {
             ViewMode::Table => Icon::Log,
-            ViewMode::List => Icon::List,
-            ViewMode::Tiles => Icon::Grid,
+            ViewMode::List | ViewMode::Small | ViewMode::Content => Icon::List,
+            _ => Icon::Grid,
         }
+    }
+
+    /// Laid out as a grid of cells ([`Plan::grid`]).
+    const fn is_grid(self) -> bool {
+        !matches!(self, ViewMode::List | ViewMode::Table)
+    }
+
+    /// The next view for Ctrl+wheel: `clicks > 0` (away from you) — bigger
+    /// icons, as in Explorer; round the circle at the ends (Roman).
+    fn wheeled(self, clicks: i32) -> ViewMode {
+        let n = ViewMode::ALL.len() as i32;
+        let at = ViewMode::ALL.iter().position(|mode| *mode == self).unwrap_or(5) as i32;
+        let step = if clicks > 0 { -1 } else { 1 };
+        ViewMode::ALL[(at + step).rem_euclid(n) as usize]
     }
 }
 
@@ -2090,15 +2142,15 @@ impl Files {
             (Command::Sort, 0..=3) => self.set_sort(SortKey::ALL[index], self.descending),
             (Command::Sort, 4) => self.set_sort(self.sort, false),
             (Command::Sort, _) => self.set_sort(self.sort, true),
-            (_, 0..=2) => {
+            (_, 0..=7) => {
                 self.set_view(ViewMode::ALL[index]);
             }
-            (_, 3) => {
+            (_, 8) => {
                 self.friendly = !self.friendly;
                 println(&format!("files: system files {}", if self.friendly { "hidden" } else { "shown" }));
                 self.reload();
             }
-            (_, 4) => {
+            (_, 9) => {
                 // С 24.11 — настройка «Параметров папок» (хранится и у стола).
                 self.hidden = !self.hidden;
                 println(&format!("files: hidden files {}", if self.hidden { "shown" } else { "hidden" }));
@@ -2218,7 +2270,7 @@ impl Files {
                 false
             }
             // `T` — плитка или таблица, `L` — «Список» или таблица.
-            TILES => self.set_view(if self.view == ViewMode::Tiles { ViewMode::Table } else { ViewMode::Tiles }),
+            TILES => self.set_view(if self.view.is_grid() { ViewMode::Table } else { ViewMode::Medium }),
             LIST => self.set_view(if self.view == ViewMode::List { ViewMode::Table } else { ViewMode::List }),
             // В «Списке» строки идут столбцами (21.11): стрелки вбок — в
             // соседний столбец, как в Проводнике.
@@ -3958,7 +4010,7 @@ impl Files {
 
         // Вид переехал в строку состояния (макет 14): две кнопки справа.
         if let Some(at) = plan.view.iter().position(|rect| rect.contains(x, y)) {
-            return self.set_view(ViewMode::ALL[at]);
+            return self.set_view(ViewMode::BUTTONS[at]);
         }
         if let Some((command, _)) = plan.commands.iter().find(|(_, rect)| rect.contains(x, y)) {
             self.searching = false;
@@ -4239,7 +4291,9 @@ impl Files {
     /// Где строка `index` на экране — в том виде, что открыт.
     fn item_rect(&self, ctx: Ctx, plan: &Plan, index: usize) -> Rect {
         match self.view {
-            ViewMode::Tiles => plan.tile_rect(&plan.grid(ctx), index, self.scroll.offset()).unwrap_or(Rect::EMPTY),
+            ViewMode::Huge | ViewMode::Large | ViewMode::Medium | ViewMode::Small | ViewMode::Tile | ViewMode::Content => {
+                plan.tile_rect(&plan.grid(ctx, self.view), index, self.scroll.offset()).unwrap_or(Rect::EMPTY)
+            }
             ViewMode::List => {
                 let list = self.list_plan(ctx, plan);
                 self.list_item_rect(&list, index, self.scroll.offset())
@@ -4537,8 +4591,8 @@ impl Files {
             }
             return Some(index);
         }
-        if self.view == ViewMode::Tiles {
-            let grid = plan.grid(ctx);
+        if self.view.is_grid() {
+            let grid = plan.grid(ctx, self.view);
             let area = plan.list.union(&plan.header);
             if grid.cols == 0 || !area.contains(x, y) {
                 return None;
@@ -4575,8 +4629,8 @@ impl Files {
             // У клавиатуры точки нет: карточка встаёт у строки.
             let plan = layout(ctx, area);
             match menu.target {
-                Some(index) if self.view == ViewMode::Tiles => {
-                    let grid = plan.grid(ctx);
+                Some(index) if self.view.is_grid() => {
+                    let grid = plan.grid(ctx, self.view);
                     plan.tile_rect(&grid, index, self.scroll.offset())
                         .map_or((plan.list.x, plan.list.y), |r| (r.x + r.w as i32 / 2, r.bottom()))
                 }
@@ -4650,7 +4704,7 @@ impl Files {
             self.draw_computer(surface, ctx, &plan);
         } else if self.draw_net_state(surface, ctx, &plan) {
             // «Сеть»: loading, the password window, nobody found (24.11).
-        } else if self.view == ViewMode::Tiles {
+        } else if self.view.is_grid() {
             self.draw_tiles(surface, ctx, &plan);
         } else if self.view == ViewMode::List {
             self.draw_list_view(surface, ctx, &plan);
@@ -4817,6 +4871,8 @@ impl Files {
         (card, pause, cancel)
     }
 
+    /// The copy window as in Windows 11 (29.11, Roman): «37% завершено», the
+    /// speed graph, time and items left, «Подробнее/Меньше», pause, cancel.
     fn draw_job(&self, s: &mut Surface, ctx: Ctx, plan: &Plan) {
         let Some(job) = &self.job else {
             return;
@@ -4980,7 +5036,7 @@ impl Files {
             let x = area.x + ctx.px(28) as i32;
             paint::caps(ctx, s, x, area.y + ctx.px(14) as i32, "ТОМА");
         }
-        let grid = plan.grid(ctx);
+        let grid = plan.grid(ctx, self.view);
         // Прокрутка рядами по точкам (20.11), как у списка.
         let (view, content, _) = self.view_metrics(ctx, plan);
         let top = plan.tiles_top(&grid) as i32;
@@ -5015,7 +5071,11 @@ impl Files {
             } else if hot == Hot::Row(index) {
                 draw::rounded(s, cell, ctx.px(theme::R_CARD), p.hover1.color, p.hover1.alpha);
             }
-            let side = ctx.px(theme::ICON_TILE);
+            if grid.beside {
+                self.draw_beside(s, ctx, &grid, cell, row, selected);
+                continue;
+            }
+            let side = grid.icon;
             let tile = Rect::new(
                 cell.x + (cell.w as i32 - side as i32) / 2,
                 cell.y + ctx.px(10) as i32,
@@ -5050,6 +5110,64 @@ impl Files {
         }
         if self.on_computer() {
             self.draw_computer_facts(s, ctx, plan, &grid);
+        }
+    }
+
+    /// A cell with the name beside the icon (29.11): «Мелкие значки» — the
+    /// name only; «Плитка» — the name, the type and the size; «Содержимое» —
+    /// the type under the name, the date and the size on the right.
+    fn draw_beside(&self, s: &mut Surface, ctx: Ctx, grid: &Grid, cell: Rect, row: &Row, selected: bool) {
+        let p = ctx.palette;
+        let small = grid.icon <= ctx.px(24);
+        let pad = ctx.px(if small { 4 } else { 8 });
+        let icon = Rect::new(cell.x + pad as i32, cell.y + (cell.h as i32 - grid.icon as i32) / 2, grid.icon, grid.icon);
+        let (kind_icon, kind_name) = self.row_art(row);
+        if !draw_design_icon(&self.icons, s, icon, kind_icon) {
+            let (glyph, tone, filled) = row.icon();
+            paint::icon_tile(ctx, s, icon, glyph, tone, filled);
+        }
+        let ink = if selected { p.ink } else { p.ink2 };
+        let tx = icon.right() + ctx.px(8) as i32;
+        let room = (cell.right() - tx - ctx.px(6) as i32).max(0) as u32;
+        let name = self.tile_name(row);
+        let kind = if !row.directory && row.program && row.mode & 0o111 != 0 { "Приложение" } else { kind_name };
+        let size = if row.is_volume() {
+            row.volume.clone()
+        } else if row.directory {
+            String::new()
+        } else {
+            human_size(row.size)
+        };
+        let line = i32::from(ctx.face(Role::Body).line);
+        if small {
+            let y = cell.y + (cell.h as i32 - line) / 2;
+            paint::text_clipped(ctx, s, Role::Body, tx, y, room, &name, ink);
+            return;
+        }
+        if grid.cols <= 1 {
+            // «Содержимое»: name and type on the left, date and size on the right.
+            let right_w = ctx.px(230).min(room / 2);
+            let left_room = room.saturating_sub(right_w + ctx.px(12));
+            let top = cell.y + (cell.h as i32 - line * 2) / 2;
+            paint::text_clipped(ctx, s, Role::Strong, tx, top, left_room, &name, ink);
+            paint::text_clipped(ctx, s, Role::Body, tx, top + line, left_room, &format!("Тип: {kind}"), p.ink4);
+            let rx = cell.right() - ctx.px(6) as i32 - right_w as i32;
+            if row.mtime != 0 {
+                paint::text_clipped(ctx, s, Role::Body, rx, top, right_w, &format!("Изменён: {}", date_text(row.mtime, self.offset)), p.ink3);
+            }
+            if !size.is_empty() {
+                paint::text_clipped(ctx, s, Role::Body, rx, top + line, right_w, &format!("Размер: {size}"), p.ink3);
+            }
+            draw::hline(s, cell.x + pad as i32, cell.bottom() + (grid.gap / 2) as i32, cell.w.saturating_sub(pad * 2), p.line.color, p.line.alpha);
+            return;
+        }
+        // «Плитка»: three lines.
+        let lines = if size.is_empty() { 2 } else { 3 };
+        let top = cell.y + (cell.h as i32 - line * lines) / 2;
+        paint::text_clipped(ctx, s, Role::Body, tx, top, room, &name, ink);
+        paint::text_clipped(ctx, s, Role::Body, tx, top + line, room, kind, p.ink4);
+        if !size.is_empty() {
+            paint::text_clipped(ctx, s, Role::Body, tx, top + line * 2, room, &size, p.ink4);
         }
     }
 
@@ -5640,9 +5758,10 @@ impl Files {
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         kit::status_line(ctx, s, plan.status, &parts, "", plan.view.len());
         // Вид — кнопки справа (макет 14): таблица, «Список», плитка.
-        for (rect, mode) in plan.view.iter().zip(ViewMode::ALL) {
+        for (rect, mode) in plan.view.iter().zip(ViewMode::BUTTONS) {
             if !rect.is_empty() {
-                kit::status_toggle(ctx, s, *rect, mode.icon(), mode == self.view);
+                let on = mode == self.view || (mode == ViewMode::Medium && self.view.is_grid());
+                kit::status_toggle(ctx, s, *rect, mode.icon(), on);
             }
         }
     }
@@ -5694,6 +5813,12 @@ struct Grid {
     cell_w: u32,
     cell_h: u32,
     margin: u32,
+    /// Gap between cells (part of `cell_w`/`cell_h`).
+    gap: u32,
+    /// Icon side.
+    icon: u32,
+    /// The name beside the icon (small icons, tiles, content), not under it.
+    beside: bool,
 }
 
 /// Раскладка вида «Список»: область, поля, шаг и высота строки, зазор
@@ -5736,14 +5861,25 @@ struct Plan {
 
 impl Plan {
     /// Сетка плиток в области списка.
-    fn grid(&self, ctx: Ctx) -> Grid {
+    fn grid(&self, ctx: Ctx, view: ViewMode) -> Grid {
         let area = self.list.union(&self.header);
         let margin = ctx.px(theme::ICON_MARGIN) / 2;
-        let cell_w = ctx.px(theme::ICON_CELL_W) + ctx.px(theme::ICON_GAP);
-        let cell_h = ctx.px(theme::ICON_CELL_H) + ctx.px(theme::ICON_GAP);
+        // (icon, cell width, cell height, gap, beside) in layout points.
+        let (icon, w, h, gap, beside) = match view {
+            ViewMode::Huge => (160, 196, 204, theme::ICON_GAP, false),
+            ViewMode::Large => (88, 132, 138, theme::ICON_GAP, false),
+            ViewMode::Small => (18, 230, 28, 4, true),
+            ViewMode::Tile => (48, 290, 70, 8, true),
+            ViewMode::Content => (40, 0, 60, 2, true),
+            _ => (theme::ICON_TILE, theme::ICON_CELL_W, theme::ICON_CELL_H, theme::ICON_GAP, false),
+        };
+        let gap = ctx.px(gap);
+        // «Содержимое» — one item per row across the whole width.
+        let cell_w = if w == 0 { area.w.saturating_sub(margin * 2).max(1) } else { ctx.px(w) + gap };
+        let cell_h = ctx.px(h) + gap;
         let cols = (area.w.saturating_sub(margin * 2) / cell_w.max(1)) as usize;
         let rows = (area.h.saturating_sub(margin * 2) / cell_h.max(1)) as usize;
-        Grid { cols, rows, cell_w, cell_h, margin }
+        Grid { cols, rows, cell_w, cell_h, margin, gap, icon: ctx.px(icon), beside }
     }
 
     /// Отступ первого ряда плиток от верха их области.
@@ -5764,8 +5900,8 @@ impl Plan {
         Some(Rect::new(
             area.x + (grid.margin + col as u32 * grid.cell_w) as i32,
             area.y + (self.tiles_top(grid) + row as u32 * grid.cell_h) as i32 - scroll,
-            grid.cell_w.saturating_sub(ctx_gap()),
-            grid.cell_h.saturating_sub(ctx_gap()),
+            grid.cell_w.saturating_sub(grid.gap),
+            grid.cell_h.saturating_sub(grid.gap),
         ))
     }
 
@@ -6243,11 +6379,6 @@ fn error_text(code: i64) -> String {
         user_abi::ERR_NO_SPACE => String::from("нет места"),
         _ => format!("код {code}"),
     }
-}
-
-/// Зазор между плитками.
-fn ctx_gap() -> u32 {
-    theme::ICON_GAP
 }
 
 /// Разложить быстрый доступ по колонке.
@@ -7043,6 +7174,12 @@ impl App for Files {
         if let Some(handled) = self.key_address(code, mods, latin) {
             return handled;
         }
+        // Ctrl+Shift+1…8 — the views in Explorer's order (29.11).
+        if mods & WIN_MOD_CTRL != 0 && mods & WIN_MOD_SHIFT != 0 && self.menu.is_none() {
+            if let Some(digit @ 1..=8) = char::from_u32(latin).and_then(|ch| ch.to_digit(10)) {
+                return self.set_view(ViewMode::ALL[digit as usize - 1]);
+            }
+        }
         // Вкладки (20.11): Ctrl+T — новая, Ctrl+W — закрыть, Ctrl+Tab и
         // Ctrl+Shift+Tab — соседняя, Ctrl+Enter — папку в новой вкладке.
         if mods & WIN_MOD_CTRL != 0 && self.menu.is_none() {
@@ -7240,6 +7377,17 @@ impl App for Files {
     /// **вид**, а выделение остаётся, где было (Роман: «при прокрутке
     /// выделение прыгает по папкам»). В просмотре листает текст; в открытом
     /// меню и в поле переименования ничего не делает.
+    /// Ctrl+wheel (29.11, Roman, as in Explorer): the next view — away from
+    /// you bigger icons, towards you the list, the table, tiles, content.
+    fn wheel_with(&mut self, area: Rect, ctx: Ctx, clicks: i32, mods: i32) -> bool {
+        if mods & WIN_MOD_CTRL != 0 && clicks != 0 && self.preview.is_none() && self.menu.is_none() && !self.on_computer() {
+            let next = self.view.wheeled(clicks);
+            println(&format!("files: Ctrl+wheel {clicks}: {} -> {}", self.view.tag(), next.tag()));
+            return self.set_view(next);
+        }
+        self.wheel_at(area, ctx, clicks)
+    }
+
     fn wheel_at(&mut self, area: Rect, ctx: Ctx, clicks: i32) -> bool {
         // Окно выбора программы листает свой список (22.11).
         if let Some(MenuMode::Choose(chooser)) = self.menu.as_mut().map(|menu| &mut menu.mode) {
@@ -8189,8 +8337,8 @@ impl Files {
             let list = self.list_plan(ctx, plan);
             return (list.area, list.content, (list.col_w / 3).max(1));
         }
-        if self.view == ViewMode::Tiles {
-            let grid = plan.grid(ctx);
+        if self.view.is_grid() {
+            let grid = plan.grid(ctx, self.view);
             let area = plan.list.union(&plan.header);
             let rows = self.rows.len().div_ceil(grid.cols.max(1)) as u32;
             return (area, plan.tiles_top(&grid) + rows * grid.cell_h + grid.margin, grid.cell_h);

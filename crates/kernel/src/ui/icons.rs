@@ -58,6 +58,41 @@ use crate::vfs::NodeKind;
 /// проверка целится не туда, куда нарисовано.
 const CELL_PAD: u32 = 10;
 
+/// Size of the desktop icons (29.11, Roman: Ctrl+wheel over the desktop, as
+/// in Windows): 0 — small, 1 — medium (the theme's grid, the default the
+/// bench aims by), 2 — large. Kept as `icon_size` in the desktop settings.
+static ICON_SIZE: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(1);
+
+/// Names of the sizes for the log and the settings.
+pub const ICON_SIZE_TAGS: [&str; 3] = ["small", "medium", "large"];
+
+/// The icon size now (0..=2).
+#[must_use]
+pub fn icon_size() -> u8 {
+    ICON_SIZE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Set the icon size (clamped to 0..=2); the grid follows at the next
+/// `set_area`. `true` — it changed.
+pub fn set_icon_size(size: u8) -> bool {
+    ICON_SIZE.swap(size.min(2), core::sync::atomic::Ordering::Relaxed) != size.min(2)
+}
+
+/// Cell width of the grid at the icon size (layout points).
+fn cell_w() -> u32 {
+    [86, theme::ICON_CELL_W, 140][usize::from(icon_size())]
+}
+
+/// Cell height of the grid at the icon size (layout points).
+fn cell_h() -> u32 {
+    [84, theme::ICON_CELL_H, 136][usize::from(icon_size())]
+}
+
+/// Icon side at the icon size (layout points).
+fn tile() -> u32 {
+    [32, theme::ICON_TILE, 76][usize::from(icon_size())]
+}
+
 /// Сколько записей каталога стола показывается.
 ///
 /// Предел не косметический: имена приходят с носителя, и каталог с тысячей
@@ -645,8 +680,8 @@ impl Icons {
         }
         let ctx = self.ctx();
         let margin = ctx.px(theme::ICON_MARGIN) as i32;
-        let step_x = ctx.px(theme::ICON_CELL_W + theme::ICON_GAP).max(1) as i32;
-        let step_y = ctx.px(theme::ICON_CELL_H + theme::ICON_GAP).max(1) as i32;
+        let step_x = ctx.px(cell_w() + theme::ICON_GAP).max(1) as i32;
+        let step_y = ctx.px(cell_h() + theme::ICON_GAP).max(1) as i32;
         let (fx, fy) = (x - self.origin.0 - margin, y - self.origin.1 - margin);
         if fx < 0 || fy < 0 {
             return None;
@@ -712,7 +747,7 @@ impl Icons {
     pub fn set_area(&mut self, work_bottom: i32) {
         let ctx = self.ctx();
         let usable = (work_bottom - ctx.px(theme::ICON_MARGIN) as i32).max(0) as u32;
-        self.rows = (usable / ctx.px(theme::ICON_CELL_H + theme::ICON_GAP).max(1)).max(1);
+        self.rows = (usable / ctx.px(cell_h() + theme::ICON_GAP).max(1)).max(1);
         self.rebuild();
     }
 
@@ -907,15 +942,15 @@ impl Icons {
     fn place(&self, slot: usize) -> Rect {
         let ctx = self.ctx();
         let margin = ctx.px(theme::ICON_MARGIN) as i32;
-        let step_x = ctx.px(theme::ICON_CELL_W + theme::ICON_GAP);
-        let step_y = ctx.px(theme::ICON_CELL_H + theme::ICON_GAP);
+        let step_x = ctx.px(cell_w() + theme::ICON_GAP);
+        let step_y = ctx.px(cell_h() + theme::ICON_GAP);
         let column = slot as u32 / self.rows.max(1);
         let row = slot as u32 % self.rows.max(1);
         Rect::new(
             self.origin.0 + margin + (column * step_x) as i32,
             self.origin.1 + margin + (row * step_y) as i32,
-            ctx.px(theme::ICON_CELL_W),
-            ctx.px(theme::ICON_CELL_H),
+            ctx.px(cell_w()),
+            ctx.px(cell_h()),
         )
     }
 
@@ -972,8 +1007,8 @@ impl Icons {
         Rect::new(
             self.origin.0 + ctx.px(theme::ICON_MARGIN) as i32,
             self.origin.1 + ctx.px(theme::ICON_MARGIN) as i32,
-            columns * ctx.px(theme::ICON_CELL_W + theme::ICON_GAP),
-            self.rows * ctx.px(theme::ICON_CELL_H + theme::ICON_GAP),
+            columns * ctx.px(cell_w() + theme::ICON_GAP),
+            self.rows * ctx.px(cell_h() + theme::ICON_GAP),
         )
     }
 
@@ -989,7 +1024,7 @@ impl Icons {
         })?;
         let cell = self.cell(index);
         let ctx = self.ctx();
-        let side = ctx.px(if theme::is_mobile() { theme::M_TILE } else { theme::ICON_TILE });
+        let side = ctx.px(if theme::is_mobile() { theme::M_TILE } else { tile() });
         Some(Rect::new(cell.x + (cell.w as i32 - side as i32) / 2, cell.y + ctx.px(CELL_PAD) as i32, side, side))
     }
 
@@ -1252,7 +1287,7 @@ impl Icons {
         let ctx = self.ctx();
         let p = ctx.palette;
         let shift = ctx.px(7) as i32;
-        let (w, h) = (ctx.px(theme::ICON_CELL_W), ctx.px(theme::ICON_CELL_H));
+        let (w, h) = (ctx.px(cell_w()), ctx.px(cell_h()));
         let under = ctx.under;
         let mut face = Surface::new(w + shift as u32 * 2, h + shift as u32 * 2, under)?;
         let cell = Rect::new(0, shift * 2, w, h);
@@ -1315,8 +1350,8 @@ impl Icons {
             return (damage, None);
         };
         let ctx = self.ctx();
-        let step_x = ctx.px(theme::ICON_CELL_W + theme::ICON_GAP) as i32;
-        let step_y = ctx.px(theme::ICON_CELL_H + theme::ICON_GAP) as i32;
+        let step_x = ctx.px(cell_w() + theme::ICON_GAP) as i32;
+        let step_y = ctx.px(cell_h() + theme::ICON_GAP) as i32;
         let rows = self.rows.max(1) as i32;
         // Сдвиг в ячейках — по ближайшей, как прилипание к сетке у Windows.
         let shift_c = (dx + dx.signum() * step_x / 2) / step_x.max(1);
@@ -1485,7 +1520,7 @@ impl Icons {
         // Плитка на телефоне крупнее: в неё целятся пальцем, а не курсором.
         // Сорок шесть точек — это девять миллиметров на мониторе и четыре с
         // половиной на панели телефона, то есть вдвое меньше подушечки пальца.
-        let side = ctx.px(if theme::is_mobile() { theme::M_TILE } else { theme::ICON_TILE });
+        let side = ctx.px(if theme::is_mobile() { theme::M_TILE } else { tile() });
         Rect::new(cell.x + (cell.w as i32 - side as i32) / 2, cell.y + ctx.px(CELL_PAD) as i32, side, side)
     }
 
