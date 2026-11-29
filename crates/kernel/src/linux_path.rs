@@ -39,9 +39,23 @@ pub fn resolve(path: &str, cred: Credentials) -> String {
     }
     match crate::fs::resolve_as(cred, &inside, Access::NONE) {
         Some(Ok(_)) => inside,
-        _ => String::from(path),
+        _ => match ALIASES.iter().find(|(linux, _)| *linux == path) {
+            Some((_, system)) if matches!(crate::fs::resolve_as(cred, system, Access::NONE), Some(Ok(_))) => String::from(*system),
+            _ => String::from(path),
+        },
     }
 }
+
+/// Well-known Linux paths a package provides outside the Debian root (29.11):
+/// OpenSSH's `sftp-server` of the `nodejs` package where Bluegent (and sshfs
+/// setups) look for it - Bluegent on FossAi serves this computer's files to
+/// its server through a local `sftp-server`. Used only while the Debian root
+/// has no file of its own there.
+const ALIASES: &[(&str, &str)] = &[
+    ("/usr/lib/openssh/sftp-server", "/opt/nodejs/bin/sftp-server"),
+    ("/usr/libexec/sftp-server", "/opt/nodejs/bin/sftp-server"),
+    ("/usr/libexec/openssh/sftp-server", "/opt/nodejs/bin/sftp-server"),
+];
 
 /// Обратное: системный путь — так, как его видит программа Linux (для
 /// `/proc/self/exe` и `getcwd`).
