@@ -88,8 +88,8 @@ pub mod wallart;
 pub mod wallpaper;
 pub mod window;
 pub mod winapps;
-pub mod xdgentry;
 pub mod openwith;
+pub mod xdgentry;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -2486,8 +2486,6 @@ pub fn tick() {
         framegap::step(&"refresh panel", || desktop.refresh_panel(&status));
         check_gesture_hold(desktop, &status);
         framegap::step(&"package icons", || desktop.reload_icons_if_packages_changed());
-        // Notifications of Linux programs (29.11, org.freedesktop.Notifications).
-        framegap::step(&"app notes", || appnote::tick(desktop));
         // Каталог стола поменяли (20.11): программа сохранила туда файл,
         // терминал удалил — значки следом, без «Обновить».
         if framegap::step(&"desktop folder", || icons::desktop_folder_changed(desktop.icon_editing().is_none())) {
@@ -2524,6 +2522,8 @@ pub fn tick() {
         framegap::step(&"share picker", || sharepick::tick(desktop));
         // «Ножницы» (28.11): a snip encoded in the background - its notification.
         framegap::step(&"snip", || snip::tick(desktop));
+        // Notifications of Linux programs (29.11, org.freedesktop.Notifications).
+        framegap::step(&"app notes", || appnote::tick(desktop));
         // A btrfs commit failed (24.11): the batch of changes is lost - say so.
         if let Some(text) = crate::fs::btrfsfs::take_commit_failure() {
             let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
@@ -4204,14 +4204,6 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         desktop.present();
         return;
     }
-        // A program's notification (29.11): the card or its button activates
-        // it, the cross / «Закрыть» dismisses - the program is told.
-        if let Some(id) = desktop.toast_note() {
-            appnote::clicked(id, hit != toast::Hit::Close);
-            desktop.close_toast();
-            desktop.refresh_panel(status);
-            return;
-        }
 
     // 0б. Шторка — только жестом «потянуть сверху» (03.11, Роман: «шторка
     // сверху только по свайпу, а сейчас нажатие на батарею её открывает»).
@@ -4253,6 +4245,14 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
 
     // 0-toast. Уведомление (72h-2): «Открыть» запускает программу.
     if let Some(hit) = desktop.toast_hit(x, y) {
+        // A program's notification (29.11): the card or its button activates
+        // it, the cross / «Закрыть» dismisses - the program is told.
+        if let Some(id) = desktop.toast_note() {
+            appnote::clicked(id, hit != toast::Hit::Close);
+            desktop.close_toast();
+            desktop.refresh_panel(status);
+            return;
+        }
         match hit {
             toast::Hit::Open => {
                 if let Some((start, rights)) = desktop.close_toast() {
@@ -5993,19 +5993,6 @@ fn launch(desktop: &mut Compositor, app: App) {
     }
     // Памяти под ещё одно окно может не хватить, и это не повод останавливать
     // систему: меню просто не откроет программу.
-        // A Linux shortcut (`.desktop`, 29.11: Chromium's web apps) - its `Exec=`.
-        Some(icons::Kind::File) if desktop.icon_path(index).is_some_and(|path| xdgentry::is_entry(&path)) => {
-            let Some(path) = desktop.icon_path(index) else {
-                return;
-            };
-            match xdgentry::read(&path).filter(|entry| !entry.command.is_empty()) {
-                Some(entry) => {
-                    kprintln!("  desktop     : shortcut '{}' ({path})", entry.name);
-                    start(desktop, &entry.command);
-                }
-                None => start(desktop, &alloc::format!("/bin/notepad {path}")),
-            }
-        }
     if let Some(window) = build(desktop, app) {
         desktop.push(window);
         // A fresh terminal window has an empty grid while the shell of the
@@ -6057,6 +6044,19 @@ fn open_icon(desktop: &mut Compositor, index: usize) {
                 return;
             }
             start(desktop, &command);
+        }
+        // A Linux shortcut (`.desktop`, 29.11: Chromium's web apps) - its `Exec=`.
+        Some(icons::Kind::File) if desktop.icon_path(index).is_some_and(|path| xdgentry::is_entry(&path)) => {
+            let Some(path) = desktop.icon_path(index) else {
+                return;
+            };
+            match xdgentry::read(&path).filter(|entry| !entry.command.is_empty()) {
+                Some(entry) => {
+                    kprintln!("  desktop     : shortcut '{}' ({path})", entry.name);
+                    start(desktop, &entry.command);
+                }
+                None => start(desktop, &alloc::format!("/bin/notepad {path}")),
+            }
         }
         // Ярлык или программа Windows в файле на столе (`.lnk`, `.exe`, 21.11)
         // — через Proton, префикс — где нашлась цель ярлыка.
