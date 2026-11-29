@@ -95,9 +95,13 @@ fn choose_mode(gop: &mut GraphicsOutput, policy: Policy) {
     // Просьба человека идёт первой, а список по умолчанию — за ней: если
     // прошивка такого режима не предлагает, выбор всё равно состоится, а не
     // оставит экран в том, что дала прошивка.
+    // Порядок по умолчанию: на эмуляторе (прошивка EDK II) - 1280x720, чтобы окно помещалось на экран
+    // разработчика; на настоящей машине - сначала 1920x1080 (24.11, Роман: <экран по умолчанию побольше>).
+    let emulator = alloc::format!("{}", uefi::system::firmware_vendor()).starts_with("EDK II");
+    let defaults: [(usize, usize); 3] = if emulator { WANTED_MODES } else { [(1920, 1080), (1280, 720), (1024, 768)] };
     let wanted = preferred
         .into_iter()
-        .chain(WANTED_MODES)
+        .chain(defaults)
         .collect::<alloc::vec::Vec<_>>();
     for (width, height) in wanted {
         // Режим забирается из итератора копией: итератор заимствует протокол, а
@@ -121,6 +125,33 @@ fn choose_mode(gop: &mut GraphicsOutput, policy: Policy) {
                 return;
             }
             Err(err) => println!("  [gop] cannot switch to {width}x{height} ({err:?})"),
+        }
+    }
+    // Ни одного из привычных режимов нет (так бывает у видеокарт со своей прошивкой GOP: она предлагает
+    // 800x600 и редкие размеры). На настоящей машине берём самый большой из предложенных, до 2560x1600:
+    // 800x600 на большом мониторе - то, что хотелось исправить (24.11, Роман).
+    if !emulator {
+        let mut best = (0usize, 0usize);
+        let mut offered = 0usize;
+        for mode in gop.modes() {
+            let (w, h) = mode.info().resolution();
+            if !matches!(mode.info().pixel_format(), GopPixelFormat::Rgb | GopPixelFormat::Bgr) {
+                continue;
+            }
+            offered += 1;
+            if w <= 2560 && h <= 1600 && w * h > best.0 * best.1 {
+                best = (w, h);
+            }
+        }
+        println!("  [gop] none of the usual modes; the firmware offers {offered} RGB/BGR modes, largest up to 2560x1600: {}x{}", best.0, best.1);
+        if best != (0, 0) && best != gop.current_mode_info().resolution() {
+            let found = gop.modes().find(|mode| mode.info().resolution() == best && matches!(mode.info().pixel_format(), GopPixelFormat::Rgb | GopPixelFormat::Bgr));
+            if let Some(mode) = found {
+                match gop.set_mode(&mode) {
+                    Ok(()) => println!("  [gop] switched to {}x{}", best.0, best.1),
+                    Err(err) => println!("  [gop] cannot switch to {}x{} ({err:?})", best.0, best.1),
+                }
+            }
         }
     }
 }

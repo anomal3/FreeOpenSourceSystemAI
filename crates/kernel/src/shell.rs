@@ -1196,6 +1196,7 @@ fn run_builtin(line: &str) -> bool {
         "ui" => ui_status(argument),
         "tasks" => tasks(),
         "gpu" => gpu(argument),
+        "amd" => amd(argument),
         "outputs" => outputs(argument),
         #[cfg(target_arch = "x86_64")]
         "lxstat" => linux_stat(argument),
@@ -1267,6 +1268,27 @@ fn run_builtin(line: &str) -> bool {
                 if crate::linux::drm::hw() { "on" } else { "off" },
                 if soft { "on" } else { "off" },
                 if crate::linux::drm::trace() { "on" } else { "off" }
+            );
+        }
+        // Узел DRM для Mesa RADV (22.11.2026): `amdnode soft on` — программный
+        // узел AMD (QEMU, пробы `amdprobe`); пока он включён, `renderD128` его.
+        #[cfg(target_arch = "x86_64")]
+        "amdnode" => {
+            let mut words = argument.split_whitespace();
+            match (words.next(), words.next()) {
+                (Some("soft"), Some(on @ ("on" | "off"))) => crate::linux::drm::amdgpu::set_soft(on == "on"),
+                (Some("hw"), Some(on @ ("on" | "off"))) => {
+                    for line in crate::linux::drm::amdgpu::set_hw(on == "on") {
+                        sprintln!("  amdnode: {line}");
+                    }
+                }
+                (None, None) => {}
+                _ => sprintln!("  amdnode: usage `amdnode soft|hw on|off`"),
+            }
+            sprintln!(
+                "  amdnode: /dev/dri/renderD128 {} ({})",
+                if crate::linux::drm::node_visible() { "present" } else { "absent" },
+                crate::linux::drm::amdgpu::status()
             );
         }
         // Способ `memcpy`/`memset` ядра (19.11.2026): без аргумента — замер
@@ -2516,6 +2538,7 @@ fn help() {
     sprintln!("  panic now     stop this machine with a kernel panic (to test the snapshot)");
     sprintln!("  pci           every device on the bus, with its identifiers");
     sprintln!("  acpidump SIG  an ACPI table (DSDT, FACP, APIC...) in hex to the kernel log");
+    sprintln!("  amd [vbios|smc [start]|ucode|ring|gart|cs|shader]  AMD graphics card: PCI, IP discovery or Polaris registers; vbios reads the ROM, smc the power controller");
     sprintln!("  ui [reset]    compositor state and frame timing; reset zeroes it");
     sprintln!("  tasks         scheduler state");
     sprintln!("  ls [path]     list a directory of the mounted filesystem");
@@ -3031,6 +3054,79 @@ fn outputs(argument: &str) {
     }
     sprintln!("  outputs: layout sent to the desktop");
     crate::ui::apply_layout(plan);
+}
+
+/// `amd`: что разведка (этап A1) узнала о видеокарте AMD — те же строки,
+/// что ушли в журнал на загрузке.
+fn amd(argument: &str) {
+    // `amd vbios` — прочитать VBIOS Polaris из ПЗУ карты (пишет индексные
+    // регистры SMC, поэтому не на загрузке, а по команде).
+    // `amd smc` — состояние микроконтроллера питания Polaris (только чтение;
+    // пишет лишь индекс косвенного доступа).
+    // `amd smc start` — залить образ в SMC и запустить (ПИШЕТ в карту; только
+    // по команде, образ берётся с флешки `FREEOS/AMD/SMC.BIN`).
+    // `amd ucode` — загрузить микрокод RLC/CP/SDMA через SMC (ПИШЕТ в
+    // видеопамять и просит SMC загрузить блоки; нужна работающая SMC).
+    // `amd ring` — запустить CP и проверить кольцо GFX (ПИШЕТ в регистры CP и
+    // видеопамять; нужны SMC, микрокод и апертура MC: `amd smc start`, `amd ucode`).
+    // `amd gart` — включить GART для VMID0 и проверить доступ GPU к системной
+    // памяти (ПИШЕТ в регистры MC/VM и видеопамять; нужно работающее кольцо).
+    // `amd hw` — самопроверка бэкенда DRM: IB и compute-шейдер в VMID 1, видеопамять, очередь отправок.
+    if argument.trim() == "hw" {
+        for line in crate::display::amd::hw::selftest() {
+            sprintln!("  amd: {line}");
+        }
+        return;
+    }
+    if argument.trim() == "gart" {
+        for line in crate::display::amd::polaris_gart() {
+            sprintln!("  amd: {line}");
+        }
+        return;
+    }
+    if argument.trim() == "ring" {
+        for line in crate::display::amd::polaris_ring() {
+            sprintln!("  amd: {line}");
+        }
+        return;
+    }
+    if argument.trim() == "ucode" {
+        for line in crate::display::amd::polaris_ucode() {
+            sprintln!("  amd: {line}");
+        }
+        return;
+    }
+    if argument.trim() == "smc start" {
+        for line in crate::display::amd::polaris_smc_start() {
+            sprintln!("  amd: {line}");
+        }
+        return;
+    }
+    if argument.trim() == "smc" {
+        for line in crate::display::amd::polaris_smc() {
+            sprintln!("  amd: {line}");
+            crate::kprintln!("  amdgpu      : smc: {line}");
+        }
+        return;
+    }
+    if argument.trim() == "vbios" {
+        for line in crate::display::amd::polaris_vbios() {
+            sprintln!("  amd: {line}");
+            // И в журнал ядра: он попадает в `\FREEOS\LOG.TXT` живой флешки, а
+            // вывод оболочки после перезагрузки пропадает (19.11, Роман).
+            crate::kprintln!("  amdgpu      : vbios: {line}");
+        }
+        return;
+    }
+    let lines = crate::display::amd::report();
+    if lines.is_empty() {
+        sprintln!("  amd: no AMD display card found");
+        return;
+    }
+    for line in lines {
+        sprintln!("  amd: {line}");
+    }
+    crate::kprintln!("  amdgpu      : (amd command run: report shown on screen)");
 }
 
 fn gpu(argument: &str) {

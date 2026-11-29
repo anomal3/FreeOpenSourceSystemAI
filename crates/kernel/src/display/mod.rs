@@ -30,6 +30,7 @@
 mod bochs;
 #[cfg(target_arch = "x86_64")]
 pub mod intel;
+pub mod amd;
 pub mod nvidia;
 pub mod nvidia_disp;
 // `gpu gametest` (20.11): утренняя проверка игры на видеокарте одной командой.

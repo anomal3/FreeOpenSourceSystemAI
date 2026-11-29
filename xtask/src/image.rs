@@ -312,6 +312,46 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     payload.push(read_payload(esp, &source)?);
                 }
             }
+            // Прошивка SMC видеокарты AMD Polaris (19.11): linux-firmware
+            // `amdgpu/polaris10_k_smc.bin` (для RX 590, `ASICID_IS_P20`),
+            // положенная в `build/amd-fw`. Её нет — образ собирается без неё,
+            // и `amd smc start` скажет, что прошивки нет.
+            let amd_firmware = crate::paths::work_dir().join("amd-fw");
+            // Микрокод CP/RLC/SDMA (P3, 21.11): `*_2.bin` — их Linux 6.12 пробует
+            // первыми (при их отсутствии откатывается на `*.bin`).
+            for (name, esp) in [
+                ("polaris10_k_smc.bin", "FREEOS/AMD/SMC.BIN"),
+                ("polaris10_ce_2.bin", "FREEOS/AMD/CE.BIN"),
+                ("polaris10_pfp_2.bin", "FREEOS/AMD/PFP.BIN"),
+                ("polaris10_me_2.bin", "FREEOS/AMD/ME.BIN"),
+                ("polaris10_mec_2.bin", "FREEOS/AMD/MEC.BIN"),
+                ("polaris10_mec2_2.bin", "FREEOS/AMD/MEC2.BIN"),
+                ("polaris10_rlc.bin", "FREEOS/AMD/RLC.BIN"),
+                ("polaris10_sdma.bin", "FREEOS/AMD/SDMA0.BIN"),
+                ("polaris10_sdma1.bin", "FREEOS/AMD/SDMA1.BIN"),
+            ] {
+                let source = amd_firmware.join(name);
+                if source.is_file() {
+                    payload.push(read_payload(esp, &source)?);
+                }
+            }
+            // Драйвер AMD поднимается при загрузке сам; маркеры только просят проверки: FOSSAI_AMD_HW=1 -
+            // самотест железа, FOSSAI_AMD_RADV=2 - прогон Vulkan, Direct3D, игр и программ.
+            if let Some(mode) = std::env::var("FOSSAI_AMD_RADV").ok().filter(|v| v == "1" || v == "2") {
+                payload.push(Payload {
+                    path: String::from("FREEOS/AMD/RADV.TXT"),
+                    data: if mode == "2" { b"radv d3d\n".to_vec() } else { b"radv\n".to_vec() },
+                    source: PathBuf::from(format!("(FOSSAI_AMD_RADV={mode})")),
+                });
+            }
+            // The seventh marker (FOSSAI_AMD_HW=1): the hardware DRM backend self-test (VMID 1 over 64 GiB).
+            if std::env::var("FOSSAI_AMD_HW").is_ok_and(|v| v == "1") {
+                payload.push(Payload {
+                    path: String::from("FREEOS/AMD/HW.TXT"),
+                    data: b"hw\n".to_vec(),
+                    source: PathBuf::from("(FOSSAI_AMD_HW=1)"),
+                });
+            }
             // Браузер OBSOS (16.11, Роман: «в образ ещё браузер обсос запиши,
             // хочу на ПК проверить на живом»). Корень живой системы только на
             // чтение, поэтому пакет едет файлом `\FREEOS\PKG\OBSOS.FPK`, а ядро,
@@ -364,6 +404,10 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     (crate::proton::package_path(), "PROTON.FPK"),
                     (crate::tmnf::package_path(), "TMNF.FPK"),
                 ] {
+                    // FOSSAI_LIVE_NO_GAME=1: без Trackmania (0,5 ГиБ) - для проверки видеокарты она не нужна.
+                    if esp == "TMNF.FPK" && std::env::var("FOSSAI_LIVE_NO_GAME").is_ok_and(|v| v == "1") {
+                        continue;
+                    }
                     if path.is_file() {
                         payload.push(read_payload(&format!("{}/{esp}", arch::PAYLOAD_PKG_DIR), &path)?);
                     } else {
@@ -693,6 +737,12 @@ fn assemble(payload: &[Payload], kind: Kind) -> Result<Vec<u8>> {
         // Настройки живой системы (21.11): два снимка по 128 КиБ, ядро
         // переписывает их на месте (`usb::stick_settings`). Пробелы — «снимка
         // ещё нет».
+        // Снимки экрана AMD-теста (25.11): ядро пишет в этот файл кадры с монитора (`display::amd::shots`).
+        // Только в тестовом образе (`FOSSAI_AMD_RADV`): в обычном это 24 МиБ впустую.
+        if std::env::var("FOSSAI_AMD_RADV").is_ok_and(|v| v == "1" || v == "2") {
+            logs.write_file_path(&mut dev, "FREEOS/SHOTS.BIN", &vec![0u8; 24 * 1024 * 1024])
+                .map_err(|err| anyhow::anyhow!("не удалось записать файл снимков: {err}"))?;
+        }
         logs.write_file_path(&mut dev, "FREEOS/SETTINGS.DAT", &vec![b' '; 256 * 1024])
             .map_err(|err| anyhow::anyhow!("не удалось записать файл настроек: {err}"))?;
         logs.finish(&mut dev)
