@@ -36,6 +36,7 @@ pub mod locks;
 pub mod netfs;
 // Наблюдение за каталогами (20.11): события создания, удаления, записи.
 pub mod notify;
+pub mod orphan;
 pub mod ramvol;
 
 pub use btrfsfs::BtrfsFs;

@@ -3083,6 +3083,11 @@ fn unlink(dir: usize, ptr: usize) -> i64 {
     }
     let cred = crate::user::credentials();
     let path = crate::linux_path::resolve(&linux, cred);
+    // A file still open somewhere keeps its data until the last close, as in
+    // Unix (29.11, Chromium's swap file: `open` + `unlink` + pass the fd).
+    if crate::fs::orphan::unlink_open(cred, &path) {
+        return 0;
+    }
     match crate::fs::remove_as(cred, &path) {
         Some(Ok(())) => {
             // `unlinkat(AT_REMOVEDIR)` of `rm -rf`: the links inside go too.

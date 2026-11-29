@@ -100,6 +100,9 @@ struct Open {
     path: Option<alloc::boxed::Box<str>>,
     /// Писали ли в файл через этот открытый.
     wrote: AtomicBool,
+    /// Counted in [`crate::fs::orphan`] (29.11): a file deleted while open
+    /// lives until the last open file of it goes.
+    held: Option<(usize, u64)>,
 }
 
 impl Drop for Open {
@@ -112,6 +115,9 @@ impl Drop for Open {
         if let Some(path) = self.path.as_deref().filter(|_| self.wrote.load(Ordering::Relaxed)) {
             crate::fs::notify::emit(path, crate::fs::notify::MODIFY);
             crate::fs::notify::emit(path, crate::fs::notify::CLOSE_WRITE);
+        }
+        if let Some(key) = self.held {
+            crate::fs::orphan::drop_hold(key);
         }
     }
 }
@@ -219,7 +225,7 @@ impl Handle {
     /// (`SCM_RIGHTS`; раскладка клавиатуры Wayland, фаза 71i).
     #[must_use]
     pub fn of_node(node: Arc<dyn Node>, writable: bool) -> Self {
-        Self(Slot::File(Arc::new(Open { node, offset: AtomicU64::new(0), pos: crate::sync::Mutex::new(()), writable, entries: None, append: AtomicBool::new(false), ofd_locked: AtomicBool::new(false), path: None, wrote: AtomicBool::new(false) })))
+        Self(Slot::File(Arc::new(Open { held: crate::fs::orphan::hold(&*node), node, offset: AtomicU64::new(0), pos: crate::sync::Mutex::new(()), writable, entries: None, append: AtomicBool::new(false), ofd_locked: AtomicBool::new(false), path: None, wrote: AtomicBool::new(false) })))
     }
 
     /// The write end of a kernel pipe as a descriptor for a program (a
@@ -833,6 +839,7 @@ impl Table {
         }
 
         Ok(Handle(Slot::File(Arc::new(Open {
+            held: crate::fs::orphan::hold(&*node),
             node: Arc::from(node),
             offset: AtomicU64::new(0),
             pos: crate::sync::Mutex::new(()),
@@ -852,7 +859,7 @@ impl Table {
         // Каталог в памяти (`/proc`, фаза 71h) — со снимком имён, как у
         // открытого с диска.
         let entries = if node.metadata().kind == NodeKind::Directory { node.list().ok() } else { None };
-        self.put(fd, Slot::File(Arc::new(Open { node, offset: AtomicU64::new(0), pos: crate::sync::Mutex::new(()), writable, entries, append: AtomicBool::new(false), ofd_locked: AtomicBool::new(false), path: None, wrote: AtomicBool::new(false) })));
+        self.put(fd, Slot::File(Arc::new(Open { held: crate::fs::orphan::hold(&*node), node, offset: AtomicU64::new(0), pos: crate::sync::Mutex::new(()), writable, entries, append: AtomicBool::new(false), ofd_locked: AtomicBool::new(false), path: None, wrote: AtomicBool::new(false) })));
         Ok(fd)
     }
 
@@ -877,6 +884,7 @@ impl Table {
 
         let fd = self.free_fd(0)?;
         self.put(fd, Slot::File(Arc::new(Open {
+            held: crate::fs::orphan::hold(&*node),
             node: Arc::from(node),
             offset: AtomicU64::new(0),
             pos: crate::sync::Mutex::new(()),

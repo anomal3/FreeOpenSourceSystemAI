@@ -1206,6 +1206,8 @@ fn mount_disk_root(info: &BootInfo) {
     let root = crate::vfs::perm::Credentials::ROOT;
     let _ = fs::mkdir_as(root, "/var/tmp", 0o1777);
     let _ = fs::chmod_as(root, "/var/tmp", 0o1777);
+    // Files deleted while open in the last run (29.11, fs/orphan.rs).
+    fs::orphan::clean();
     // Каталоги именованных мьютексов .NET (`/tmp/.dotnet/shm`): .NET создаёт
     // только верхний, а без второго его мьютексы не открываются.
     for dir in ["/var/tmp/.dotnet", "/var/tmp/.dotnet/shm"] {
