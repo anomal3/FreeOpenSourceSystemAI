@@ -5984,6 +5984,9 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("hda         : capture stopped (", 10_000),
             Step::Absent("miccheck: FAILED"),
             Step::Absent("miccheck: no microphone"),
+            // The boot sound (rising C E G C', 560..1140 Hz, since e371541) is
+            // in the WAV too: the 523 Hz tone is looked for only from here.
+            Step::SoundMark,
             Step::Line("beep 523 1000"),
             Step::AtLeast("  beep     played 523 Hz for 1000 ms in ", 800, 30_000),
             Step::Wait(1_000),
