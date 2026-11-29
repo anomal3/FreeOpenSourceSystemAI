@@ -829,8 +829,12 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
     }
     // First-run setup after the installation (29.11, `oobe`): it covers the
     // desktop like the lock screen until «Начать».
+    // Then the programs chosen in the installer are installed in the
+    // background; a boot after an interrupted install resumes them.
     if oobe::wanted(boot_flags) {
-        desktop.setup_screen(false);
+        desktop.setup_screen(false, true);
+    } else {
+        oobe::resume_packages(boot_flags);
     }
 
     desktop.refresh_panel(&status_now());
@@ -2563,6 +2567,17 @@ pub fn tick() {
                     desktop.show_toast(card.with_more("Подробнее", scale));
                 }
                 kprintln!("  desktop     : notification 'Система перезапустилась после ошибки' ({code})");
+            }
+        }
+        // Programs chosen in the installer being installed (30.11, `oobe`).
+        if !desktop.locked() {
+            if let Some((title, text)) = oobe::take_notice() {
+                let art = appicon::tool_art("settings").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Accent, true));
+                let (area, panel_top) = desktop.toast_place();
+                if let Some(toast) = toast::Toast::notice("FossAi", &title, &text, "Понятно", &art, String::new(), fpk::Rights::NONE, area, panel_top, desktop.scale()) {
+                    desktop.show_toast(toast);
+                }
+                kprintln!("  desktop     : notification '{title}' ({text})");
             }
         }
         desktop.refresh_lock_clock();
@@ -8157,11 +8172,25 @@ static IDENTIFY_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// Show the number of every monitor on it for `ms` (0 — 3 s), like
 /// «Определить» in Windows: «Параметры → Дисплей», OBS through
 /// `/dev/fossai-capture` and `user_abi::CAP_IDENTIFY`.
-/// `ui oobe [all]` (29.11): open the first-run setup now (test harness, or
-/// to go through it again). `all` also shows the region step.
-pub fn oobe_command(words: &str) -> Result<(), &'static str> {
-    let all = words.trim() == "all";
-    with_desktop_waiting(|desktop| desktop.setup_screen(all)).ok_or("no desktop")
+/// `ui oobe [all] [packages]` (29.11): open the first-run setup now (test
+/// harness, or to go through it again). `all` also shows the region step,
+/// `packages` installs the installer's `packages=` after «Начать».
+/// `ui oobe install` (30.11) only starts installing those packages.
+pub fn oobe_command(words: &str) -> Result<(), String> {
+    let words: alloc::vec::Vec<&str> = words.split_whitespace().collect();
+    if words.contains(&"install") {
+        return oobe::start_packages().map(|count| kprintln!("  oobe        : {count} package(s) queued"));
+    }
+    // The harness after a real installation (no `\FREEOS\CONSOLE`): mark the
+    // setup done and uncover the desktop, packages untouched.
+    if words.contains(&"skip") {
+        crate::user::signin::mark_oobe_done()?;
+        let closed = with_desktop_waiting(|desktop| desktop.close_setup()).unwrap_or(false);
+        kprintln!("  oobe        : skipped ({})", if closed { "setup closed" } else { "was not shown" });
+        return Ok(());
+    }
+    let (all, packages) = (words.contains(&"all"), words.contains(&"packages"));
+    with_desktop_waiting(|desktop| desktop.setup_screen(all, packages)).ok_or_else(|| String::from("no desktop"))
 }
 
 pub fn identify_monitors(ms: u64) {

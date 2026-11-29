@@ -122,9 +122,9 @@ impl Lock {
 
     /// Экран первой настройки (`ui::oobe`). `all` — с шагом региона.
     #[must_use]
-    pub fn setup(all: bool) -> Self {
+    pub fn setup(all: bool, packages: bool) -> Self {
         let mut lock = Self::new();
-        lock.setup = Some(super::oobe::Oobe::new(all));
+        lock.setup = Some(super::oobe::Oobe::new(all, packages));
         lock
     }
 

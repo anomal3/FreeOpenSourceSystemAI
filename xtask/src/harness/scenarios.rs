@@ -10304,6 +10304,14 @@ pub const ALL: &[Scenario] = &[
             // Leave the disk as the other installed scenarios expect it.
             Step::Line("rm /etc/hostname"),
             Step::Wait(1_000),
+            // The harness's way past the setup after a real installation
+            // (no console marker): `ui oobe skip` closes it and marks it done.
+            Step::Line("ui oobe all"),
+            Step::Await("oobe        : step 1 of 7: region", 15_000),
+            Step::Line("ui oobe skip"),
+            Step::Await("oobe        : skipped (setup closed)", 15_000),
+            Step::Line("cat /etc/oobe.cfg"),
+            Step::Await("done=1", 15_000),
             Step::Line("rm /etc/oobe.cfg"),
             Step::Wait(1_000),
             Step::Absent("KERNEL PANIC"),

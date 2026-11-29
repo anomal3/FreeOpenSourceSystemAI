@@ -2748,7 +2748,7 @@ fn ui_status(argument: &str) {
     // First-run setup (29.11): `ui oobe [all]`.
     if let Some(words) = argument.trim().strip_prefix("oobe") {
         match ui::oobe_command(words) {
-            Ok(()) => sprintln!("  ui oobe: first-run setup shown"),
+            Ok(()) => sprintln!("  ui oobe: ok"),
             Err(why) => sprintln!("  ui oobe: FAILED {why}"),
         }
         return;

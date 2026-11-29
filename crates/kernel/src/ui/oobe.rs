@@ -187,6 +187,8 @@ pub struct Oobe {
     spots: Vec<(Spot, Rect)>,
     /// Шаг, места которого уже напечатаны.
     logged: Option<usize>,
+    /// После «Начать» поставить программы из `packages=` (30.11).
+    packages: bool,
 }
 
 /// Нужна ли первая настройка на этой загрузке. Стенд (`\FREEOS\CONSOLE`,
@@ -205,9 +207,10 @@ pub fn wanted(boot_flags: u64) -> bool {
 }
 
 impl Oobe {
-    /// `all` — показать и шаг региона, даже если установщик его передал.
+    /// `all` — показать и шаг региона, даже если установщик его передал;
+    /// `packages` — после «Начать» поставить выбранные в установщике программы.
     #[must_use]
-    pub fn new(all: bool) -> Self {
+    pub fn new(all: bool, packages: bool) -> Self {
         let account = signin::account();
         let mut steps = Vec::new();
         if all || !signin::installer_set_region() {
@@ -236,6 +239,7 @@ impl Oobe {
             had_password: account.is_some_and(|account| account.has_password),
             spots: Vec::new(),
             logged: None,
+            packages,
         };
         let names: Vec<&str> = oobe.steps.iter().map(|step| step.tag()).collect();
         kprintln!("  oobe        : first-run setup, steps {}", names.join(" "));
@@ -427,6 +431,11 @@ impl Oobe {
         }
         if self.step() == Step::Done {
             kprintln!("  oobe        : finished, desktop opens");
+            if self.packages {
+                if let Err(err) = start_packages() {
+                    kprintln!("  oobe        : packages not started: {err}");
+                }
+            }
             return Outcome::Finished;
         }
         if self.step() == Step::Pin {
@@ -916,4 +925,114 @@ fn pill(ctx: Ctx, s: &mut Surface, rect: Rect, label: &str, chosen: bool) {
 /// раскладке.
 fn digit(code: KeyCode) -> Option<char> {
     keymap::latin(code).filter(char::is_ascii_digit)
+}
+
+// ── Программы, выбранные в установщике (30.11) ───────────────────────────────
+//
+// Установщик кладёт в `/media` только выбранные пакеты и пишет в
+// `/etc/install.cfg` `packages=` (файлы в порядке установки: debian раньше
+// proton и т. д.) и `installed=0`. После «Начать» (и на следующих загрузках,
+// пока `installed=0`) задача `firstpkgs` ставит их по одному через
+// `/bin/pkg install <имя>`, стол показывает уведомления о ходе, в конце —
+// `installed=1`. Стенд (`\FREEOS\CONSOLE`) этого сам не делает: его сценарии
+// ставят и снимают пакеты сами; `ui oobe packages` запускает вручную.
+
+static PACKAGES_RUNNING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Уведомления для стола: заголовок и текст.
+static NOTICES: crate::sync::SpinLock<Vec<(String, String)>> = crate::sync::SpinLock::new(Vec::new());
+
+/// Следующее уведомление о ходе установки (забирает стол в своём такте).
+pub fn take_notice() -> Option<(String, String)> {
+    let mut queue = NOTICES.lock();
+    if queue.is_empty() { None } else { Some(queue.remove(0)) }
+}
+
+fn notice(title: &str, text: String) {
+    NOTICES.lock().push((String::from(title), text));
+}
+
+/// Пакеты из `packages=`, если `installed=0`.
+fn pending_packages() -> Vec<String> {
+    let text = crate::config::text("install.cfg", 8192);
+    let installed = text.lines().any(|line| line.trim() == "installed=1");
+    if installed {
+        return Vec::new();
+    }
+    text.lines()
+        .find_map(|line| line.trim().strip_prefix("packages="))
+        .map(|list| list.split_whitespace().map(String::from).collect())
+        .unwrap_or_default()
+}
+
+/// Имя пакета по файлу `name-1.2.fpk` (как его ищет `pkg`).
+fn package_name(file: &str) -> String {
+    let stem = file.rsplit('/').next().unwrap_or(file);
+    let stem = stem.strip_suffix(".fpk").unwrap_or(stem);
+    stem.rsplit_once('-').map_or(stem, |(name, _)| name).to_string()
+}
+
+/// Запустить установку выбранных программ, если она нужна и ещё не идёт.
+/// `Ok(n)` — сколько пакетов в очереди.
+pub fn start_packages() -> Result<usize, String> {
+    let list = pending_packages();
+    if list.is_empty() {
+        return Ok(0);
+    }
+    if PACKAGES_RUNNING.swap(true, core::sync::atomic::Ordering::AcqRel) {
+        return Err(String::from("установка уже идёт"));
+    }
+    if let Err(err) = crate::sched::spawn("firstpkgs", install_packages) {
+        PACKAGES_RUNNING.store(false, core::sync::atomic::Ordering::Release);
+        return Err(format!("задача не создана: {err:?}"));
+    }
+    kprintln!("  oobe        : installing {} package(s) chosen in the installer", list.len());
+    Ok(list.len())
+}
+
+/// На загрузке установленной системы: первая настройка пройдена, а
+/// программы ещё не поставлены (выключили посередине) — продолжить.
+pub fn resume_packages(boot_flags: u64) {
+    if boot_flags & boot_info::BOOT_CONSOLE != 0 || mini_ui::theme::is_mobile() || !signin::oobe_done() {
+        return;
+    }
+    let _ = start_packages();
+}
+
+/// Задача `firstpkgs`.
+fn install_packages() {
+    let list = pending_packages();
+    let total = list.len();
+    notice("Установка программ", format!("Устанавливаются выбранные программы: {total}. Можно работать — это идёт фоном."));
+    let mut failed: Vec<String> = Vec::new();
+    for (index, file) in list.iter().enumerate() {
+        let name = package_name(file);
+        // По имени — `pkg` ставит и зависимости из `/media`; без имени — файлом.
+        let line = if name.is_empty() { format!("/bin/pkg install /media/{file}") } else { format!("/bin/pkg install {name}") };
+        kprintln!("  oobe        : package {}/{total}: {line}", index + 1);
+        match crate::user::spawn(&line, crate::vfs::perm::Credentials::ROOT) {
+            Ok(id) => {
+                let started = crate::time::uptime_ms();
+                while matches!(crate::sched::lookup(id), Some((_, state)) if state != crate::sched::TaskState::Finished) {
+                    crate::sched::sleep_ms(500);
+                }
+                kprintln!("  oobe        : package {name} finished in {} s", (crate::time::uptime_ms() - started) / 1000);
+            }
+            Err(err) => {
+                kprintln!("  oobe        : package {name} not started: {err}");
+                failed.push(name.clone());
+                continue;
+            }
+        }
+        notice("Установка программ", format!("Готово {} из {total}: {name}", index + 1));
+    }
+    let text = crate::config::text("install.cfg", 8192);
+    let marked = crate::config::write("install.cfg", &crate::config::replace_key(&text, "installed", "1")).is_ok();
+    kprintln!("  oobe        : packages done, {} failed, installed=1 {}", failed.len(), if marked { "written" } else { "NOT written" });
+    if failed.is_empty() {
+        notice("Установка программ", format!("Все выбранные программы установлены ({total}). Они в меню «Пуск»."));
+    } else {
+        notice("Установка программ", format!("Не установились: {}. Поставить можно в Параметрах → Приложения.", failed.join(", ")));
+    }
+    PACKAGES_RUNNING.store(false, core::sync::atomic::Ordering::Release);
 }

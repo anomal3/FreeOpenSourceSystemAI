@@ -2560,13 +2560,24 @@ impl Compositor {
     /// Первая настройка (29.11, `ui::oobe`) на месте экрана блокировки.
     /// `all` — показать и шаг региона. Открытый экран блокировки она
     /// заменяет.
-    pub fn setup_screen(&mut self, all: bool) {
+    pub fn setup_screen(&mut self, all: bool, packages: bool) {
         let (w, h) = (self.primary.w, self.primary.h);
         let Some(surface) = Surface::new(w, h, theme::palette().wall_top) else {
             return;
         };
-        self.lock = Some((super::lock::Lock::setup(all), surface));
+        self.lock = Some((super::lock::Lock::setup(all, packages), surface));
         self.redraw_lock();
+    }
+
+    /// Убрать первую настройку, не проходя её (`ui oobe skip`, стенд).
+    pub fn close_setup(&mut self) -> bool {
+        if !self.in_setup() {
+            return false;
+        }
+        self.lock = None;
+        super::wallpaper::lock_done();
+        self.repaint_all();
+        true
     }
 
     /// Идёт ли первая настройка.
