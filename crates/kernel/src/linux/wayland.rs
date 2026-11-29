@@ -4782,7 +4782,9 @@ impl Client {
                         // lock no absolute motion came with a frame, so the
                         // deltas piled up unsent (proton-mouse: `accum=200,60`
                         // and 0 WM_INPUT - the camera/turret did not move).
-                        if any {
+                        // Only for wl_seat v5+: an older client has no `frame`
+                        // listener and libwayland kills it (vkcube on RADV, 24.11).
+                        if any && self.seat_version >= 5 {
                             let pointers: Vec<u32> = self.objects.iter().filter(|(_, obj)| matches!(obj, Obj::Pointer)).map(|(id, _)| *id).collect();
                             for pointer in pointers {
                                 self.send(Msg::new(pointer, 5));
