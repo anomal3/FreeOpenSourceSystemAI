@@ -991,7 +991,12 @@ fn with_desktop<R>(action: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
     // их напечатала.
     flush_deferred(&mut desktop);
     let result = action(&mut desktop);
+    // A program the desktop starts (Start, a shortcut, a file opened) has no
+    // terminal: its output goes to the kernel log, not into the first tab
+    // of the terminal (29.11, `sched::detached`).
+    crate::sched::set_detach_children(true);
     // Окно оболочки могли растянуть или развернуть — а всё, что двигает окна,
+    crate::sched::set_detach_children(false);
     // проходит здесь.
     remember_shell_size(&mut desktop);
     // И фокус меняет только то, что проходит здесь.

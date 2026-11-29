@@ -1597,6 +1597,10 @@ pub fn spawn_raw(
     // Сессия терминала — от того, кто порождает.
     let parent = sched.current();
     SESSION[slot].store(SESSION[parent].load(Ordering::Relaxed), Ordering::Relaxed);
+    // Без терминала (29.11) — от родителя, или родитель запускает со стола.
+    let detached = DETACHED[parent].load(Ordering::Relaxed) || DETACH_CHILDREN[parent].load(Ordering::Relaxed);
+    DETACHED[slot].store(detached, Ordering::Relaxed);
+    DETACH_CHILDREN[slot].store(false, Ordering::Relaxed);
     // Контекст ведёт в общий батут, а настоящая точка входа ждёт в самой задаче:
     // первое, что обязан сделать новый стек, — снять метку с того, кто уступил
     // ему процессор (см. [`task_start`]).
@@ -1665,6 +1669,27 @@ pub fn session() -> usize {
 /// старте).
 pub fn set_session(session: usize) {
     SESSION[current_slot()].store(session.min(MAX_SESSIONS - 1) as u8, Ordering::Relaxed);
+}
+
+/// The task has no terminal (29.11, Roman: «the first terminal tab always
+/// writes logs»): a program started from the desktop - Start, a shortcut,
+/// «Файлы» - and its children. What it prints without a pipe goes to the
+/// kernel log (serial, `dmesg`), not into the first terminal tab.
+static DETACHED: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
+
+/// Tasks spawned by this task now are [`DETACHED`] (the desktop launching).
+static DETACH_CHILDREN: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
+
+/// Whether the current task has no terminal ([`DETACHED`]).
+#[must_use]
+pub fn detached() -> bool {
+    DETACHED[current_slot()].load(Ordering::Relaxed)
+}
+
+/// Tasks the current task spawns from now on have no terminal (`true`, the
+/// desktop starts a program) or have it as usual (`false`).
+pub fn set_detach_children(on: bool) {
+    DETACH_CHILDREN[current_slot()].store(on, Ordering::Relaxed);
 }
 
 /// Задать базу хранилища потока для исполняющейся задачи.

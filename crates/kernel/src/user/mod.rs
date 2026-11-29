@@ -5760,7 +5760,7 @@ extern "C" fn program_entry(arg: usize) -> ! {
             code
         }
         Err(err) => {
-            crate::shell::print(format_args!("  {} {path}: {err}\n", sched::current()));
+            print_program(format_args!("  {} {path}: {err}\n", sched::current()));
             user_abi::EXIT_FAULTED
         }
     };
@@ -5773,7 +5773,24 @@ extern "C" fn program_entry(arg: usize) -> ! {
 /// `shell::print`, а не `write!` по частям: с вытеснением строка, собираемая из
 /// кусков, разрывается чужим выводом посередине.
 fn report_line(path: &str, what: &str) {
-    crate::shell::print(format_args!("  {} {path}: {what}\n", sched::current()));
+    print_program(format_args!("  {} {path}: {what}\n", sched::current()));
+}
+
+/// What a program prints to «its terminal» (stdout/stderr without a pipe,
+/// the line about its end). 29.11, Roman: «the first terminal tab always
+/// writes logs, to type I open a second one» - every program started from
+/// the desktop printed into the first tab. A program without a terminal
+/// (`sched::detached`: started from Start, a shortcut, «Файлы») now prints
+/// into the kernel log only - the serial line and the ring `dmesg` shows;
+/// one started in a terminal prints there, as before.
+pub fn print_program(args: core::fmt::Arguments<'_>) {
+    // Services (daemons) have no terminal either.
+    if crate::ui::graphics() && (sched::detached() || sched::is_daemon()) {
+        crate::serial::_print(args);
+        crate::klog::_print(args);
+    } else {
+        crate::shell::print(args);
+    }
 }
 
 /// Текст «exited with code N» без выделения памяти.

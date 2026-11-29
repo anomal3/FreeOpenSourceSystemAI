@@ -336,7 +336,8 @@ fn write(fd: usize, ptr: usize, len: usize) -> i64 {
                 // Печать оболочки и так дублируется в журнал.
                 let piped = super::with_current(|program| program.stdout.is_some()).unwrap_or(true);
                 if !piped {
-                    crate::shell::print(format_args!("{text}"));
+                    // Started from the desktop - into the log (29.11).
+                    super::print_program(format_args!("{text}"));
                 } else if crate::ui::is_active() {
                     crate::serial::_print(format_args!("{text}"));
                 } else {
@@ -375,7 +376,9 @@ fn write(fd: usize, ptr: usize, len: usize) -> i64 {
     // вывода, а не проверка программы, — поэтому не ошибка.
     match core::str::from_utf8(bytes) {
         Ok(text) => {
-            crate::shell::print(format_args!("{text}"));
+            // A program started from the desktop has no terminal: its
+            // output goes to the kernel log, not the first tab (29.11).
+            super::print_program(format_args!("{text}"));
             len as i64
         }
         Err(_) => ERR_BAD_ADDRESS,
