@@ -29,11 +29,12 @@ impl SettingsView {
             Section::Home => self.home(pass, x, y, w),
             Section::System => {
                 let mut y = y;
-                for section in [Section::Display, Section::Power, Section::Storage, Section::About] {
+                for section in [Section::Display, Section::Sound, Section::Power, Section::Storage, Section::About] {
                     y = nav_row(pass, x, y, w, section);
                 }
             }
             Section::Display => self.display(pass, x, y, w),
+            Section::Sound => sound_page(pass, x, y, w),
             Section::Power => power(pass, x, y, w),
             Section::Storage => self.storage(pass, x, y, w),
             Section::About => self.about(pass, x, y, w),
@@ -884,6 +885,29 @@ fn power(pass: &mut Pass, x: i32, y: i32, w: u32) {
     }
     y = row(pass, x, y, w, Some(Fi::Restart), "Перезагрузка", "Загрузчик снова выберет активный слот", Ctl::Button("Перезагрузить", Weight::Normal), Some(Deed::Restart));
     pass.note(x, y + ctx.px(4) as i32, w, "Настоящего сна (ACPI S3) здесь нет — машина не засыпает, а гасит мониторы и перестаёт рисовать.");
+}
+
+/// «Система → Звук» (29.11): громкость и звуки системы (`ui::sounds`).
+fn sound_page(pass: &mut Pass, x: i32, y: i32, w: u32) {
+    use super::super::sounds::{self, Cue};
+    let ctx = pass.ctx;
+    let present = crate::sound::present();
+    let mut y = pass.group(x, y, w, "Вывод");
+    let volume = if present { format!("{} %", crate::sound::volume()) } else { String::from("Нет звуковой карты") };
+    y = row(pass, x, y, w, Some(Fi::Volume), "Громкость", "Меняется значком динамика на панели задач", Ctl::Value(&volume), None);
+    y = pass.group(x, y, w, "Звуки системы");
+    let on = sounds::enabled();
+    y = row(pass, x, y, w, Some(Fi::Volume), "Звуки системы", "Загрузка, открытие папки, выключение, изменение громкости", Ctl::Toggle(on), Some(Deed::SystemSounds(!on)));
+    for (cue, title, blurb) in [
+        (Cue::Boot, "Загрузка системы", "Рабочий стол готов"),
+        (Cue::Folder, "Открытие папки", "Окно «Файлов», переход в папку"),
+        (Cue::Volume, "Громкость", "Короткий звук на новой громкости"),
+        (Cue::Shutdown, "Завершение работы", "Выключение и перезагрузка"),
+    ] {
+        let deed = (on && present).then_some(Deed::HearSound(cue));
+        y = row(pass, x, y, w, None, title, blurb, Ctl::Button("Прослушать", Weight::Normal), deed);
+    }
+    pass.note(x, y + ctx.px(4) as i32, w, "Звуки свои, синтезированные системой. Пока звук играет программа, звуки системы молчат — смесителя нет.");
 }
 
 /// «Заставка» на странице «Питание» (22.11, `saver`).

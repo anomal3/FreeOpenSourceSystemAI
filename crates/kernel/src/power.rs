@@ -222,6 +222,9 @@ pub fn service_task() {
                 Source::PowerButton => announce!("  power       : power button pressed"),
                 Source::Desktop => announce!("  power       : confirmed in the start menu"),
             }
+            // The shutdown sound (29.11): plays while programs close;
+            // `shut_down` waits for its end before the power goes.
+            crate::ui::sounds::play(crate::ui::sounds::Cue::Shutdown);
             if soft {
                 graceful(restart);
             }
@@ -298,6 +301,9 @@ pub fn shut_down(restart: bool) {
     // пока USB ещё обслуживается.
     crate::usb::stick_settings::save_now();
     crate::usb::stick_log::flush_now();
+
+    // Let the shutdown sound end (29.11, `ui::sounds`) - at most 2 s.
+    crate::ui::sounds::finish_shutdown(2_000);
 
     sched::set_preemption(false);
 

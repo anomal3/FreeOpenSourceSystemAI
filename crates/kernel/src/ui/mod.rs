@@ -64,6 +64,7 @@ pub mod saver;
 pub mod settings;
 pub mod sharepick;
 pub mod snip;
+pub mod sounds;
 pub mod flight;
 pub mod framegap;
 pub mod gesture;
@@ -2407,6 +2408,7 @@ pub fn tick() {
     // стола (см. `launch`).
     framegap::phase(&"tick: launches, status");
     launch::poll();
+    sounds::tick();
     let status = status_now();
     framegap::phase_end();
     let request = MODE_REQUEST.swap(0, core::sync::atomic::Ordering::Relaxed);
@@ -3768,6 +3770,7 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
             if let Err(err) = prefs::store_volume(value) {
                 kprintln!("  desktop     : volume not saved: {err}");
             }
+            sounds::play(sounds::Cue::Volume);
         }
         if VOLUME_DRAG.swap(false, Ordering::Relaxed) {
             let value = crate::sound::volume();
@@ -3775,6 +3778,8 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
                 kprintln!("  desktop     : volume not saved: {err}");
             }
             kprintln!("  desktop     : volume {value} (dragged)");
+            // The new loudness heard (29.11, as Windows' volume flyout).
+            sounds::play(sounds::Cue::Volume);
         }
         release_pointer(desktop, x, y, 1, status);
         end_tab_drag();
@@ -5628,7 +5633,8 @@ fn section_named(name: &str) -> Option<Section> {
         "power" | "powersleep" | "batterysaver" => Section::Power,
         "storage" | "storagesense" => Section::Storage,
         "about" => Section::About,
-        "devices" | "sound" | "mousetouchpad" | "mouse" | "bluetooth" | "printers" => Section::Devices,
+        "sound" | "sounds" | "apps-volume" => Section::Sound,
+        "devices" | "mousetouchpad" | "mouse" | "bluetooth" | "printers" => Section::Devices,
         "keyboard" | "typing" | "regionlanguage" | "language" => Section::Keyboard,
         "usb" | "autoplay" => Section::Usb,
         "network" | "network-status" | "network-ethernet" | "network-wifi" | "network-proxy" => Section::Network,

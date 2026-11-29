@@ -3623,6 +3623,13 @@ fn sound(op: usize, ptr: usize, len: usize) -> i64 {
     if matches!(op, user_abi::SOUND_MIC_OPEN | user_abi::SOUND_MIC_READ | user_abi::SOUND_MIC_CLOSE | user_abi::SOUND_MIC_INFO) {
         return sound_mic(op, ptr, len);
     }
+    // System sound asked by a program (29.11, «Файлы» opening a folder).
+    if op == user_abi::SOUND_CUE {
+        if ptr == user_abi::CUE_FOLDER {
+            crate::ui::sounds::play(crate::ui::sounds::Cue::Folder);
+        }
+        return 0;
+    }
     if !crate::sound::present() {
         return ERR_UNSUPPORTED;
     }

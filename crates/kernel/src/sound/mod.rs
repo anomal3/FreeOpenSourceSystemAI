@@ -73,6 +73,22 @@ pub fn set_volume(value: u8) {
 /// до громкости и перед тем, как период ждёт места в карте: так время копии
 /// идёт за временем звука.
 pub fn feed(bytes: &[u8]) -> Result<(), SoundError> {
+    LAST_FEED_MS.store(crate::time::uptime_ms(), core::sync::atomic::Ordering::Relaxed);
+    feed_quiet(bytes)
+}
+
+/// When a program (or `beep`) last fed the card, ms since boot - the system
+/// sounds (`ui::sounds`, 29.11) keep off a card that is playing something.
+static LAST_FEED_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// See [`LAST_FEED_MS`]; zero - never.
+#[must_use]
+pub fn last_feed_ms() -> u64 {
+    LAST_FEED_MS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`feed`] that does not count as «the card is busy» (a system sound).
+pub fn feed_quiet(bytes: &[u8]) -> Result<(), SoundError> {
     let volume = u32::from(volume());
     if volume >= 100 {
         if !loopback::armed() {

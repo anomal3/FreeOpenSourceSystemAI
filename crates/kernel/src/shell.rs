@@ -1161,6 +1161,21 @@ fn run_builtin(line: &str) -> bool {
         }
         "usb" => usb_status(),
         "dmesg" => kernel_log(argument),
+        // System sounds (29.11, `ui::sounds`): on/off as in «Параметрах»,
+        // or play one now.
+        "syssound" => {
+            use crate::ui::sounds::{self, Cue};
+            match argument {
+                "on" | "off" => match sounds::set_enabled(argument == "on") {
+                    Ok(said) | Err(said) => sprintln!("  syssound: {said}"),
+                },
+                "boot" => sounds::play(Cue::Boot),
+                "folder" => sounds::play(Cue::Folder),
+                "volume" => sounds::play(Cue::Volume),
+                "shutdown" => sounds::play(Cue::Shutdown),
+                _ => sprintln!("  syssound on|off|boot|folder|volume|shutdown (now {})", if sounds::enabled() { "on" } else { "off" }),
+            }
+        }
         "lastpanic" => last_panic(argument),
         // Нарочная паника: иначе путь снимка проверить нечем. Слово `now`
         // обязательно — опечатка в `pa<Tab>` не должна ронять машину.

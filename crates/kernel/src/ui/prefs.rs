@@ -88,6 +88,8 @@ pub fn adopt() {
     if let Some(volume) = sysconf::value(text, "volume").and_then(|value| value.trim().parse::<u8>().ok()) {
         crate::sound::set_volume(volume);
     }
+    // Звуки системы (29.11, `sounds`).
+    super::sounds::adopt(text, &path);
     // Программы для типов файлов (02.11, «Всегда открывать этой программой»).
     if let Some(list) = sysconf::value(text, "open_with") {
         *OPEN_WITH.lock() = alloc::string::String::from(list);

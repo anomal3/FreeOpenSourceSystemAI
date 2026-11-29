@@ -57,6 +57,8 @@ pub enum Section {
     Home,
     System,
     Display,
+    /// «Звук» (29.11): громкость и звуки системы (`ui::sounds`).
+    Sound,
     Power,
     Storage,
     About,
@@ -109,10 +111,11 @@ const NAV: [Section; 13] = [
 ];
 
 /// Все страницы — для поиска.
-const ALL: [Section; 28] = [
+const ALL: [Section; 29] = [
     Section::Home,
     Section::System,
     Section::Display,
+    Section::Sound,
     Section::Power,
     Section::Storage,
     Section::About,
@@ -147,6 +150,7 @@ impl Section {
             Section::Home => "Главная",
             Section::System => "Система",
             Section::Display => "Дисплей",
+            Section::Sound => "Звук",
             Section::Power => "Питание",
             Section::Storage => "Хранилище",
             Section::About => "О системе",
@@ -187,7 +191,7 @@ impl Section {
     /// Чей это подраздел.
     pub const fn parent(self) -> Option<Section> {
         match self {
-            Section::Display | Section::Power | Section::Storage | Section::About => {
+            Section::Display | Section::Sound | Section::Power | Section::Storage | Section::About => {
                 Some(Section::System)
             }
             Section::Keyboard | Section::Usb => Some(Section::Devices),
@@ -212,6 +216,7 @@ impl Section {
             Section::Home => Fi::Home,
             Section::System => Fi::Cpu,
             Section::Display => Fi::Monitor,
+            Section::Sound => Fi::Volume,
             Section::Power => Fi::Power,
             Section::Storage => Fi::Drive,
             Section::About => Fi::Info,
@@ -267,6 +272,7 @@ impl Section {
             Section::Home => "Обзор машины и быстрые настройки",
             Section::System => "Дисплей, питание, хранилище, сведения",
             Section::Display => "Мониторы, разрешение, частота, масштаб",
+            Section::Sound => "Громкость, звуки системы",
             Section::Power => "Гашение экрана, выключение, перезагрузка",
             Section::Storage => "Диски, тома, проверка файловых систем",
             Section::About => "Версия, архитектура, оборудование",
@@ -301,6 +307,7 @@ impl Section {
             Section::Home => "главная обзор",
             Section::System => "система уведомления",
             Section::Display => "дисплей экран разрешение масштаб режим монитор мониторы частота основной расположение глубина цвета бит цветов",
+            Section::Sound => "звук звуки системы громкость динамики колонки сигнал загрузка выключение папка",
             Section::Power => "питание выключить перезагрузить гасить экран сон",
             Section::Storage => "хранилище диск том проверка fsck смонтировано место",
             Section::About => "о системе версия архитектура процессор память время работы сборка",
@@ -401,6 +408,10 @@ enum Deed {
     Saver(super::saver::Deed),
     /// «Подробная загрузка» (24.11): журнал вместо логотипа со следующей загрузки.
     BootLog(bool),
+    /// «Звуки системы» (29.11, `ui::sounds`): вкл/выкл.
+    SystemSounds(bool),
+    /// «Прослушать» звук системы (29.11).
+    HearSound(super::sounds::Cue),
     /// Плитка «Выберите тему» в «Персонализации» (24.11): номер в `pages::THEMES`.
     ThemeSet(u8),
     /// «Значки рабочего стола» (24.11): окно оболочки стола.
@@ -1369,6 +1380,16 @@ impl SettingsView {
                     (crate::net::lan::KEY_PASSWORD_PROTECTED, false) => "парольная защита выключена",
                     _ => "сохранено",
                 })));
+            }
+            Deed::SystemSounds(on) => {
+                self.report = Some(match super::sounds::set_enabled(on) {
+                    Ok(said) => Report::ok(said),
+                    Err(said) => Report::bad(said),
+                });
+            }
+            Deed::HearSound(cue) => {
+                kprintln!("  settings    : hear the {} sound", cue.name());
+                super::sounds::play(cue);
             }
             Deed::BootLog(on) => {
                 self.report = Some(match super::prefs::set_boot_verbose(on) {

@@ -2131,6 +2131,13 @@ pub fn mic_info(out: &mut [u8]) -> i64 {
     unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_MIC_INFO, out.as_mut_ptr() as usize, out.len()) }
 }
 
+/// Ask the kernel for a system sound ([`user_abi::SOUND_CUE`], 29.11):
+/// `cue` - `user_abi::CUE_*`. The kernel decides (setting, busy card).
+pub fn sound_cue(cue: usize) {
+    // SAFETY: two plain integers, no program memory.
+    let _ = unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_CUE, cue, 0) };
+}
+
 /// Исполнить команду оболочки ядра (фаза 68o). `out` — не короче
 /// [`user_abi::KERNEL_COMMAND_OUT`]; ответ — сколько байт вывода или ошибка.
 pub fn kernel_command(line: &str, out: &mut [u8]) -> i64 {

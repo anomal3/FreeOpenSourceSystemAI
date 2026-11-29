@@ -1475,6 +1475,8 @@ impl Files {
         view.load_settings();
         view.load_options();
         view.reload();
+        // A folder window opened: its system sound (29.11, «Звуки системы»).
+        user_progs::sound_cue(user_abi::CUE_FOLDER);
         view
     }
 
@@ -3661,6 +3663,8 @@ impl Files {
         // «мы вошли внутрь» печатают одно и то же — путь и число строк, — и
         // отличить одно от другого снаружи было бы нечем.
         println(&format!("files: entered '{}'", self.path));
+        // The system sound of an opened folder (29.11, «Звуки системы»).
+        user_progs::sound_cue(user_abi::CUE_FOLDER);
     }
 
     /// Подняться на уровень выше. Из корня — на страницу «Этот компьютер»,

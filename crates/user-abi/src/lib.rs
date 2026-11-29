@@ -1600,6 +1600,12 @@ pub const SOUND_MIC_CLOSE: usize = 6;
 /// recorded - "Mic in, rear pink jack" - into `a1`/`a2` (UTF-8). Answer - the
 /// whole length (buffer shorter - cut); [`ERR_UNSUPPORTED`] - no input.
 pub const SOUND_MIC_INFO: usize = 7;
+/// [`SYS_SOUND`] (29.11): play a system sound `a1` (`CUE_*`) - the kernel's
+/// own short sound, if «Звуки системы» are on and nothing else plays. Does
+/// not wait. Answer zero (also when skipped).
+pub const SOUND_CUE: usize = 8;
+/// [`SOUND_CUE`]: a folder opened («Файлы»).
+pub const CUE_FOLDER: usize = 1;
 
 /// Argument of [`SOUND_MIC_READ`].
 #[repr(C)]
