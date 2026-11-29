@@ -5235,6 +5235,19 @@ impl Compositor {
             }
         }
         box_blur(&mut small, 3);
+    /// The button of `app` on the taskbar under the point `(x, y)` - where a
+    /// right click on it happened (29.11, Roman: the menu of a button on the
+    /// right monitor's taskbar opened over the primary one: the window lives
+    /// on the primary, and [`Self::button_of`] looks there); not on that
+    /// taskbar - [`Self::button_of`].
+    #[must_use]
+    pub fn button_under(&self, app: App, x: i32, y: i32) -> Option<Rect> {
+        self.all_panels()
+            .find(|panel| panel.rect.contains(x, y))
+            .and_then(|panel| panel.anchor(app))
+            .or_else(|| self.button_of(app))
+    }
+
         box_blur(&mut small, 3);
         crate::kprintln!(
             "  desktop     : peek backdrop {}x{} built in {} us",

@@ -314,7 +314,7 @@ fn open_list_of(
         items.push(if members.len() > 1 { context::Action::CloseAll } else { context::Action::CloseOne });
     }
     let (x, y) = desktop.pointer_position();
-    let button = desktop.button_of(anchor).unwrap_or(Rect::new(x, y, 1, 1));
+    let button = desktop.button_under(anchor, x, y).unwrap_or(Rect::new(x, y, 1, 1));
     *GROUP.lock() = members;
     desktop.context_handlers(labels);
     desktop.open_context(button.x, button.y, &items);
@@ -350,7 +350,8 @@ fn open_close_menu(desktop: &mut Compositor, app: App, status: &Status) {
     }
     let single = members.len() < 2;
     let (x, y) = desktop.pointer_position();
-    let button = desktop.button_of(app).unwrap_or(Rect::new(x, y, 1, 1));
+    // The button that was clicked - on the taskbar under the pointer (29.11).
+    let button = desktop.button_under(app, x, y).unwrap_or(Rect::new(x, y, 1, 1));
     *GROUP.lock() = members;
     // «Недавние» этой программы (макет 11) — над закреплением и закрытием.
     let group = desktop.find(app).map(|window| window.group.clone()).unwrap_or_default();
