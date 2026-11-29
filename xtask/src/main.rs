@@ -47,6 +47,7 @@ mod proton;
 mod tmnf;
 mod wine;
 mod vlc;
+mod nodejs;
 mod rider;
 mod rupor;
 mod ruststd;

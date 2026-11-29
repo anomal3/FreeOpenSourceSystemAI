@@ -119,6 +119,102 @@ static FOREGROUND: [AtomicU32; SESSIONS] = [const { AtomicU32::new(NO_TASK) }; S
 /// Прямой режим: нажатия едут байтами, без сборки строки и без эха.
 static RAW: [AtomicBool; SESSIONS] = [const { AtomicBool::new(false) }; SESSIONS];
 
+/// `struct termios` of the Linux kernel (36 bytes: iflag, oflag, cflag, lflag,
+/// c_line, 19 c_cc) per terminal (29.11, AI agents): Node's `setRawMode`
+/// (libuv `uv_tty_set_mode`), crossterm and Ink keep and restore it with
+/// `TCGETS`/`TCSETS*`. Raw mode of the terminal follows `ICANON`.
+pub const TERMIOS_LEN: usize = 36;
+/// `c_iflag` bit `ICRNL` (Enter arrives as `\n` when set, as `\r` when not).
+const ICRNL: u32 = 0o400;
+/// `c_lflag` bit `ICANON`.
+const ICANON: u32 = 0o2;
+
+/// What a fresh Linux terminal answers: cooked mode with echo and signals,
+/// UTF-8, 38400 baud (as `stty sane`).
+const fn default_termios() -> [u8; TERMIOS_LEN] {
+    let mut t = [0u8; TERMIOS_LEN];
+    let words: [u32; 4] = [
+        0o400 | 0o2000 | 0o40000,                                       // ICRNL IXON IUTF8
+        0o1 | 0o4,                                                      // OPOST ONLCR
+        0o17 | 0o60 | 0o200,                                            // B38400 CS8 CREAD
+        0o1 | 0o2 | 0o10 | 0o20 | 0o40 | 0o1000 | 0o4000 | 0o100000,    // ISIG ICANON ECHO ECHOE ECHOK ECHOCTL ECHOKE IEXTEN
+    ];
+    let mut w = 0;
+    while w < 4 {
+        let bytes = words[w].to_le_bytes();
+        t[w * 4] = bytes[0];
+        t[w * 4 + 1] = bytes[1];
+        t[w * 4 + 2] = bytes[2];
+        t[w * 4 + 3] = bytes[3];
+        w += 1;
+    }
+    // c_cc after c_line (16): VINTR VQUIT VERASE VKILL VEOF VTIME VMIN VSWTC
+    // VSTART VSTOP VSUSP VEOL VREPRINT VDISCARD VWERASE VLNEXT VEOL2.
+    let cc: [u8; 17] = [3, 0x1c, 0x7f, 0x15, 4, 0, 1, 0, 0x11, 0x13, 0x1a, 0, 0x12, 0x0f, 0x17, 0x16, 0];
+    let mut i = 0;
+    while i < cc.len() {
+        t[17 + i] = cc[i];
+        i += 1;
+    }
+    t
+}
+
+static TERMIOS: [SpinLock<[u8; TERMIOS_LEN]>; SESSIONS] = [const { SpinLock::new(default_termios()) }; SESSIONS];
+
+/// Non-blocking reads of the terminal by a Linux program (`FIONBIO` or
+/// `O_NONBLOCK` on fd 0; libuv reads its tty that way under epoll).
+static NONBLOCK: [AtomicBool; SESSIONS] = [const { AtomicBool::new(false) }; SESSIONS];
+
+fn termios_word(t: &[u8; TERMIOS_LEN], index: usize) -> u32 {
+    u32::from_le_bytes([t[index * 4], t[index * 4 + 1], t[index * 4 + 2], t[index * 4 + 3]])
+}
+
+/// The termios of this terminal (`TCGETS`).
+#[must_use]
+pub fn termios() -> [u8; TERMIOS_LEN] {
+    *TERMIOS[here()].lock()
+}
+
+/// Set the termios (`TCSETS`, `TCSETSW`; `flush` - `TCSETSF`, unread input
+/// dropped). Raw mode follows `ICANON`.
+pub fn set_termios(t: [u8; TERMIOS_LEN], flush: bool) {
+    *TERMIOS[here()].lock() = t;
+    if flush {
+        let mut buffer = BUFFER[here()].lock();
+        buffer.head = 0;
+        buffer.len = 0;
+    }
+    let raw = termios_word(&t, 3) & ICANON == 0;
+    if raw != is_raw() {
+        set_raw(raw);
+    }
+}
+
+/// Enter as `\r`: a Linux program took `ICRNL` away (raw mode of Node, Ink,
+/// crossterm - they know Enter only as `\r`).
+#[must_use]
+pub fn enter_is_cr() -> bool {
+    termios_word(&TERMIOS[here()].lock(), 0) & ICRNL == 0
+}
+
+/// Non-blocking terminal reads on or off (fd 0 of a Linux program).
+pub fn set_nonblock(on: bool) {
+    NONBLOCK[here()].store(on, Ordering::Relaxed);
+}
+
+/// Are terminal reads non-blocking.
+#[must_use]
+pub fn nonblock() -> bool {
+    NONBLOCK[here()].load(Ordering::Relaxed)
+}
+
+/// Drop unread input (`TCFLSH`).
+pub fn flush_input() {
+    let mut buffer = BUFFER[here()].lock();
+    buffer.head = 0;
+    buffer.len = 0;
+}
+
 /// Терминал текущей задачи.
 fn here() -> usize {
     crate::sched::session()
@@ -151,6 +247,10 @@ pub fn set_foreground(task: Option<TaskId>) {
         buffer.eof = false;
     }
     RAW[here()].store(false, Ordering::Relaxed);
+    // A new program (or the shell again) gets a sane terminal: a TUI killed
+    // by Ctrl+C does not leave raw mode or non-blocking reads behind.
+    *TERMIOS[here()].lock() = default_termios();
+    NONBLOCK[here()].store(false, Ordering::Relaxed);
     FOREGROUND[here()].store(task.map_or(NO_TASK, TaskId::as_u32), Ordering::Relaxed);
     // Строка в журнале — единственное, чем снаружи видно, кому достаётся ввод.
     // Снимок экрана этого не показывает, а без неё «клавиша уехала в программу»
@@ -207,6 +307,19 @@ pub fn push(bytes: &[u8]) {
     // через минуту работы было бы странно. Отметка та же, что у клавиатуры и
     // мыши (см. `power::note_input`).
     crate::power::note_input();
+    crate::sched::wake_input();
+}
+
+/// Answers of the terminal itself into the input of terminal `session` (29.11:
+/// cursor position report `ESC [ row ; col R`, device attributes) - the
+/// program asked by writing a query, the answer arrives as if typed.
+pub fn push_to(session: usize, bytes: &[u8]) {
+    {
+        let mut buffer = BUFFER[session.min(SESSIONS - 1)].lock();
+        for byte in bytes {
+            buffer.push(*byte);
+        }
+    }
     crate::sched::wake_input();
 }
 

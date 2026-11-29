@@ -772,6 +772,11 @@ fn read_input(buffer: &mut [u8]) -> i64 {
         if crate::tty::at_eof() {
             return 0;
         }
+        // A Linux program reading its terminal without blocking (libuv
+        // under epoll, 29.11): nothing typed yet is EAGAIN, not a wait.
+        if crate::tty::nonblock() {
+            return ERR_AGAIN;
+        }
         // Программу могли попросить остановиться, пока она спала. Проверка
         // именно здесь: снимает её [`super::check_kill`] на возврате в третье
         // кольцо, а до возврата надо ещё дойти — то есть выйти из этого цикла.

@@ -63,6 +63,9 @@ enum State {
     Osc,
     /// `ESC` внутри OSC: если следом `\` — конец.
     OscEscape,
+    /// `ESC (`, `ESC )`, `ESC #` and the like (29.11): one more byte (the
+    /// character set) belongs to the sequence and is eaten, not printed.
+    EscapeArg,
 }
 
 struct Parser {
@@ -72,11 +75,16 @@ struct Parser {
     /// Была ли у последовательности приватная приставка `?` — ею отмечены
     /// режимы DEC (`ESC [ ? 25 h` — показать курсор).
     private: bool,
+    /// Another prefix, `>`, `<` or `=` (29.11: `CSI > c`, `CSI > 4 ; 1 m`,
+    /// `CSI < u` of TUIs) - such sequences are swallowed, not taken for ours.
+    other: bool,
+    /// Cursor saved by `ESC 7` / `CSI s` (and by the alternate screen).
+    saved: Option<(u32, u32)>,
 }
 
 impl Parser {
     const fn new() -> Self {
-        Self { state: State::Ground, params: [0; MAX_PARAMS], count: 0, private: false }
+        Self { state: State::Ground, params: [0; MAX_PARAMS], count: 0, private: false, other: false, saved: None }
     }
 
     fn reset(&mut self) {
@@ -84,6 +92,7 @@ impl Parser {
         self.params = [0; MAX_PARAMS];
         self.count = 0;
         self.private = false;
+        self.other = false;
     }
 
     /// Параметр по номеру; `default`, если его не было или он ноль.
@@ -170,6 +179,7 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                 parser.params = [0; MAX_PARAMS];
                 parser.count = 0;
                 parser.private = false;
+                parser.other = false;
             }
             State::Escape => match byte {
                 b'[' => parser.state = State::Csi,
@@ -178,10 +188,29 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                 // клавиатуры. На выводе они не значат ничего, но пришедшую
                 // печатать нельзя: это команда, а не текст.
                 b'O' => parser.reset(),
+                // Character sets and line sizes: one byte more (29.11).
+                b'(' | b')' | b'*' | b'+' | b'#' | b'%' => parser.state = State::EscapeArg,
+                // Save and restore the cursor (DECSC/DECRC), reverse index
+                // (up a row; no scrolling at the top) - TUIs (29.11).
+                b'7' | b'8' | b'M' => {
+                    if let Some(window) = window.as_deref_mut() {
+                        match byte {
+                            b'7' => parser.saved = window.term_cursor(),
+                            b'8' => {
+                                if let Some((row, col)) = parser.saved {
+                                    window.term_move_to(row, col);
+                                }
+                            }
+                            _ => window.term_move_by(-1, 0),
+                        }
+                    }
+                    parser.reset();
+                }
                 // Что угодно ещё после ESC — короткая последовательность из
                 // двух байтов; ни одна из них здесь не выполняется.
                 _ => parser.reset(),
             },
+            State::EscapeArg => parser.reset(),
             State::Osc => match byte {
                 0x07 => parser.reset(),
                 0x1B => parser.state = State::OscEscape,
@@ -217,12 +246,13 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                         }
                     }
                     b'?' => parser.private = true,
+                    b'<' | b'=' | b'>' => parser.other = true,
                     // Промежуточные байты спецификации: их содержимое нас не
                     // касается, но доесть последовательность до финального
                     // байта обязательно.
                     0x20..=0x2F => {}
                     _ => {
-                        apply(window.as_deref_mut(), &parser, byte);
+                        apply(session, window.as_deref_mut(), &mut parser, byte);
                         parser.reset();
                     }
                 }
@@ -242,12 +272,88 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
 /// Названа она в журнале в любом случае — даже когда применять её некуда: то,
 /// что терминал **понял** команду, и то, что кадр в этот момент рисовался, —
 /// разные утверждения, и проверяется снаружи первое.
-fn apply(window: Option<&mut Window>, parser: &Parser, final_byte: u8) {
+fn apply(session: usize, window: Option<&mut Window>, parser: &mut Parser, final_byte: u8) {
+    // `CSI > …`, `CSI < …`, `CSI = …` (secondary attributes, keyboard
+    // protocols, xterm modifiers): not ours, swallowed (29.11).
+    if parser.other {
+        return;
+    }
+    // Queries of TUIs (29.11: crossterm, Ink) - the answer goes into the
+    // terminal's input as if typed; without it they wait seconds or fail.
+    if !parser.private && (final_byte == b'n' || final_byte == b'c') {
+        let mut reply = [0u8; 24];
+        let len = match (final_byte, parser.params[0]) {
+            // Cursor position report.
+            (b'n', 6) => {
+                let (row, col) = window.as_deref().and_then(Window::term_cursor).unwrap_or((0, 0));
+                let mut out = Cursor { buf: &mut reply, len: 0 };
+                let _ = core::fmt::write(&mut out, format_args!("\x1b[{};{}R", row + 1, col + 1));
+                out.len
+            }
+            // Status: fine.
+            (b'n', 5) => {
+                reply[..4].copy_from_slice(b"\x1b[0n");
+                4
+            }
+            // Primary device attributes: a VT220-class terminal.
+            (b'c', 0) => {
+                reply[..9].copy_from_slice(b"\x1b[?62;22c");
+                9
+            }
+            _ => 0,
+        };
+        if len > 0 {
+            crate::tty::push_to(session, &reply[..len]);
+            log(format_args!("CSI {}{} answered", parser.params[0], final_byte as char));
+        }
+        return;
+    }
     let Some(window) = window else {
         log_only(parser, final_byte);
         return;
     };
+    let (row, col) = window.term_cursor().unwrap_or((0, 0));
     match (parser.private, final_byte) {
+        // Column (CHA, HPA) and row (VPA) alone, the next or previous line's
+        // start (CNL, CPL) - Ink and ratatui place lines this way (29.11).
+        (false, b'G' | b'`') => window.term_move_to(row, parser.param(0, 1) - 1),
+        (false, b'd') => window.term_move_to(parser.param(0, 1) - 1, col),
+        (false, b'E') => window.term_move_to(row + parser.param(0, 1), 0),
+        (false, b'F') => window.term_move_to(row.saturating_sub(parser.param(0, 1)), 0),
+        (false, b's') => parser.saved = Some((row, col)),
+        (false, b'u') => {
+            if let Some((row, col)) = parser.saved {
+                window.term_move_to(row, col);
+            }
+        }
+        // Erase characters (ECH): blanks from the cursor, the cursor stays.
+        (false, b'X') => {
+            let cols = window.size_in_cells().0;
+            let n = parser.param(0, 1).min(cols.saturating_sub(col)) as usize;
+            const BLANKS: &str = "                                                                ";
+            let mut left = n;
+            while left > 0 {
+                let piece = left.min(BLANKS.len());
+                window.write_str(&BLANKS[..piece]);
+                left -= piece;
+            }
+            window.term_move_to(row, col);
+        }
+        // Alternate screen (1049, 1047, 47): there is one screen - entering
+        // saves the cursor and clears, leaving clears and puts it back; what
+        // was on the screen before is not restored (TODO in ROADMAP).
+        (true, b'h' | b'l') if matches!(parser.params[0], 1049 | 1047 | 47) => {
+            if final_byte == b'h' {
+                parser.saved = Some((row, col));
+                window.term_erase_display(2);
+                window.term_move_to(0, 0);
+            } else {
+                window.term_erase_display(2);
+                let (row, col) = parser.saved.unwrap_or((0, 0));
+                window.term_move_to(row, col);
+            }
+            log(format_args!("CSI ?{}{}", parser.params[0], final_byte as char));
+        }
         // Курсор в заданное место. Нумерация в последовательности — с единицы
         // (так её задал DEC), внутри сетки — с нуля.
         (false, b'H' | b'f') => {
@@ -306,6 +412,26 @@ fn apply(window: Option<&mut Window>, parser: &Parser, final_byte: u8) {
         }
         // Всё остальное проглочено: см. заголовок модуля.
         _ => {}
+    }
+}
+
+/// A small text buffer for the terminal's answers (no allocation under the
+/// parser's lock).
+struct Cursor<'a> {
+    buf: &'a mut [u8],
+    len: usize,
+}
+
+impl core::fmt::Write for Cursor<'_> {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        let bytes = s.as_bytes();
+        let end = self.len + bytes.len();
+        if end > self.buf.len() {
+            return Err(core::fmt::Error);
+        }
+        self.buf[self.len..end].copy_from_slice(bytes);
+        self.len = end;
+        Ok(())
     }
 }
 

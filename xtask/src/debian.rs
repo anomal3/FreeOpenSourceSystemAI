@@ -367,7 +367,7 @@ fn data_tar(deb: &[u8]) -> Result<Vec<u8>> {
 
 /// Разобрать tar (ustar, pax и длинные имена GNU) в `root`. Возвращает число
 /// записей.
-fn read_tar(tar: &[u8], root: &mut BTreeMap<String, Node>) -> Result<usize> {
+pub(crate) fn read_tar(tar: &[u8], root: &mut BTreeMap<String, Node>) -> Result<usize> {
     let mut at = 0;
     let mut count = 0;
     let mut long_name: Option<String> = None;
@@ -450,7 +450,7 @@ fn read_tar(tar: &[u8], root: &mut BTreeMap<String, Node>) -> Result<usize> {
     Ok(count)
 }
 
-fn digest(bytes: &[u8]) -> String {
+pub(crate) fn digest(bytes: &[u8]) -> String {
     let mut hasher = fpk::Hasher::new();
     hasher.update(bytes);
     hasher.finish().iter().map(|byte| format!("{byte:02x}")).collect()

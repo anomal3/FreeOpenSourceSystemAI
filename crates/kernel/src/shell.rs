@@ -1927,10 +1927,13 @@ fn find_program(name: &str) -> Option<String> {
     }
     let mut packages: alloc::vec::Vec<String> = match fs::list("/opt") {
         Some(Ok(entries)) => entries.into_iter().filter(|entry| entry.kind == NodeKind::Directory).map(|entry| entry.name).collect(),
-        _ => return None,
+        _ => alloc::vec::Vec::new(),
     };
     packages.sort();
-    let path = packages.iter().map(|pkg| alloc::format!("/opt/{pkg}/bin/{name}")).find(|path| exists(path))?;
+    // Then the user's own programs, `~/.local/bin` (29.11): the scripts the
+    // nodejs package writes there for `npm install -g` (claude, codex, ...).
+    let local = alloc::format!("{}/.local/bin/{name}", crate::ui::context::home_dir().trim_end_matches('/'));
+    let path = packages.iter().map(|pkg| alloc::format!("/opt/{pkg}/bin/{name}")).chain(core::iter::once(local)).find(|path| exists(path))?;
     let head = match fs::read(&path, 128) {
         Some(Ok((bytes, _))) => bytes,
         _ => return Some(path),
@@ -3517,6 +3520,10 @@ fn foreground(id: sched::TaskId, label: &str) {
             if tty::is_raw() {
                 let mut bytes = [0u8; tty::MAX_ENCODED];
                 let len = tty::encode(event, &mut bytes);
+                // Enter of a Linux program without ICRNL (Node raw mode) is `\r`.
+                if len == 1 && bytes[0] == b'\n' && tty::enter_is_cr() {
+                    bytes[0] = b'\r';
+                }
                 if len > 0 {
                     tty::push(&bytes[..len]);
                 }

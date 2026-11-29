@@ -516,10 +516,10 @@ unsafe fn dispatch(number: usize, args: [usize; 6], frame: &mut crate::arch::Tra
                 crate::user::with_current(|program| program.linux_dirs.retain(|(fd, _)| *fd != a0));
                 errno(native(SYS_CLOSE, a0, 0, 0))
             }
-            nr::OPEN => open_at(AT_FDCWD, a0, a1),
+            nr::OPEN => open_at(AT_FDCWD, a0, a1, a2),
             // `creat` — `open` с `O_CREAT | O_WRONLY | O_TRUNC`.
-            nr::CREAT => open_at(AT_FDCWD, a0, 0o1101),
-            nr::OPENAT => open_at(a0, a1, a2),
+            nr::CREAT => open_at(AT_FDCWD, a0, 0o1101, a1),
+            nr::OPENAT => open_at(a0, a1, a2, a3),
             nr::STAT => stat_path(AT_FDCWD, a0, a1, true),
             nr::LSTAT => stat_path(AT_FDCWD, a0, a1, false),
             nr::PREAD64 => pread(a0, a1, a2, a3),
@@ -882,8 +882,8 @@ fn no_space(answer: i64) -> i64 {
     if answer == -e::ENOMEM { -e::ENOSPC } else { answer }
 }
 
-/// `openat(dir, path, flags)`.
-fn open_at(dir: usize, ptr: usize, flags: usize) -> i64 {
+/// `openat(dir, path, flags, mode)`.
+fn open_at(dir: usize, ptr: usize, flags: usize, mode: usize) -> i64 {
     const O_ACCMODE: usize = 3;
     const O_CREAT: usize = 0o100;
     const O_EXCL: usize = 0o200;
@@ -996,6 +996,15 @@ fn open_at(dir: usize, ptr: usize, flags: usize) -> i64 {
     }
     if flags & O_CLOEXEC != 0 {
         crate::user::with_current(|program| program.files.set_cloexec(fd, true));
+    }
+    // A new file gets the asked mode less the umask (29.11): npm (node-tar)
+    // unpacks programs with `open(O_CREAT, 0755)` and no chmod after - the
+    // native Codex binary got no x bit, and its `execve` answered EACCES.
+    if flags & O_CREAT != 0 && !exists && !directory {
+        const UMASK: usize = 0o022;
+        if let Some(Ok(node)) = crate::user::with_current(|program| program.files.file_or_dir(fd)) {
+            let _ = crate::fs::chmod_node(cred, &*node, (mode & 0o777 & !UMASK) as u16);
+        }
     }
     // `O_APPEND` (фаза 74): запись — в конец файла.
     const O_APPEND: usize = 0o2000;
@@ -2316,6 +2325,12 @@ unsafe fn ioctl(fd: usize, request: usize, arg: usize) -> i64 {
             }
             // SAFETY: проверено выше.
             let on = unsafe { core::ptr::read_unaligned(arg as *const i32) } != 0;
+            // The terminal as stdin (29.11): libuv reads it non-blocking.
+            // SAFETY: контракт `syscall`.
+            if fd == 0 && unsafe { native(SYS_ISATTY, 0, 0, 0) } > 0 {
+                crate::tty::set_nonblock(on);
+                return 0;
+            }
             return match crate::user::with_current(|program| program.files.set_nonblock(fd, on)) {
                 Some(Ok(())) => 0,
                 Some(Err(err)) => file_errno(err),
@@ -2332,28 +2347,73 @@ unsafe fn ioctl(fd: usize, request: usize, arg: usize) -> i64 {
     if tty == 0 {
         return -e::ENOTTY;
     }
+    // Terminal control of TUIs (29.11, AI agents: Node `setRawMode`, Ink,
+    // crossterm): set termios, flush, process group, size changes.
+    const TCSETS: usize = 0x5402;
+    const TCSETSW: usize = 0x5403;
+    const TCSETSF: usize = 0x5404;
+    const TCSBRK: usize = 0x5409;
+    const TCXONC: usize = 0x540A;
+    const TCFLSH: usize = 0x540B;
+    const TIOCSCTTY: usize = 0x540E;
+    const TIOCGPGRP: usize = 0x540F;
+    const TIOCSPGRP: usize = 0x5410;
+    const TIOCOUTQ: usize = 0x5411;
+    const TIOCSWINSZ: usize = 0x5414;
+    const TIOCGSID: usize = 0x5429;
     match request {
         TCGETS => {
             // `struct termios` **ядра** Linux — 36 байт: четыре слова флагов,
             // `c_line` и 19 управляющих символов. У glibc своя, на 60, и
             // перекладывает она в неё сама: записать 60 значило бы затереть её
             // буфер на стеке вместе с канарейкой (так и было в первом прогоне
-            // 71b — «stack smashing detected» у `echo`). Нули — «сырой» режим
-            // без флагов; узнать, что перед ней терминал, программе хватает.
-            const KERNEL_TERMIOS: usize = 36;
+            // 71b — «stack smashing detected» у `echo`). Since 29.11 - the
+            // terminal's own termios (`tty::termios`), cooked by default: with
+            // zeros libuv took raw mode for the original and "restored" it.
+            const KERNEL_TERMIOS: usize = crate::tty::TERMIOS_LEN;
             if !space::user_can(arg, KERNEL_TERMIOS, PageFlags::WRITE) {
                 return -e::EFAULT;
             }
+            let termios = crate::tty::termios();
             // SAFETY: проверено строкой выше.
-            unsafe { core::ptr::write_bytes(arg as *mut u8, 0, KERNEL_TERMIOS) };
+            unsafe { core::ptr::copy_nonoverlapping(termios.as_ptr(), arg as *mut u8, KERNEL_TERMIOS) };
+            0
+        }
+        TCSETS | TCSETSW | TCSETSF => {
+            if !space::user_can(arg, crate::tty::TERMIOS_LEN, PageFlags::READ) {
+                return -e::EFAULT;
+            }
+            // SAFETY: проверено строкой выше.
+            let termios = unsafe { core::ptr::read_unaligned(arg as *const [u8; crate::tty::TERMIOS_LEN]) };
+            crate::tty::set_termios(termios, request == TCSETSF);
+            0
+        }
+        TCFLSH => {
+            // TCIFLUSH (0) and TCIOFLUSH (2) drop unread input.
+            if arg == 0 || arg == 2 {
+                crate::tty::flush_input();
+            }
+            0
+        }
+        TCSBRK | TCXONC | TIOCSCTTY | TIOCSPGRP | TIOCSWINSZ => 0,
+        TIOCGPGRP | TIOCGSID | TIOCOUTQ => {
+            if !space::user_can(arg, 4, PageFlags::WRITE) {
+                return -e::EFAULT;
+            }
+            // The foreground group and the session are the program itself.
+            let value = if request == TIOCOUTQ { 0 } else { crate::user::with_current(|program| program.linux_pid).unwrap_or(1) as i32 };
+            // SAFETY: проверено строкой выше.
+            unsafe { core::ptr::write_unaligned(arg as *mut i32, value) };
             0
         }
         TIOCGWINSZ => {
             if !space::user_can(arg, 8, PageFlags::WRITE) {
                 return -e::EFAULT;
             }
-            // `struct winsize`: строки, столбцы, пиксели — 25×80 терминала.
-            let size: [u16; 4] = [25, 80, 0, 0];
+            // `struct winsize`: строки, столбцы, пиксели — the shell window in
+            // cells (29.11; 25x80 when there is no picture).
+            let (cols, rows) = crate::ui::shell_size();
+            let size: [u16; 4] = if cols == 0 || rows == 0 { [25, 80, 0, 0] } else { [rows.min(999) as u16, cols.min(999) as u16, 0, 0] };
             // SAFETY: проверено строкой выше.
             unsafe { core::ptr::write_unaligned(arg as *mut [u16; 4], size) };
             0

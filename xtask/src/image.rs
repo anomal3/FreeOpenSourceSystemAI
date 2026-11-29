@@ -411,6 +411,21 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     say!("на живую флешку не попал {}: нет файла", path.display());
                 }
             }
+            // Node.js for AI agents (29.11) - with `FOSSAI_WITH_NODE=1`; on the
+            // Debian root too, installed after it (`LIVE_ORDER`).
+            if built.release && crate::nodejs::enabled() {
+                let debian = format!("{}/DEBIAN.FPK", arch::PAYLOAD_PKG_DIR);
+                let path = crate::debian::package_path();
+                if !payload.iter().any(|item| item.path == debian) && path.is_file() {
+                    payload.push(read_payload(&debian, &path)?);
+                }
+                let path = crate::nodejs::package_path();
+                if path.is_file() {
+                    payload.push(read_payload(&format!("{}/NODEJS.FPK", arch::PAYLOAD_PKG_DIR), &path)?);
+                } else {
+                    say!("на живую флешку не попал {}: нет файла", path.display());
+                }
+            }
         }
         Kind::Installer => {
             let installer = built.get(Component::Installer).ok_or_else(|| {

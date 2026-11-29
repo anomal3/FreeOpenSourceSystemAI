@@ -2582,6 +2582,16 @@ impl Window {
         }
     }
 
+    /// Cursor cell (row, column from zero) of a text window (29.11: CHA, VPA,
+    /// cursor report of TUIs). `None` - not text.
+    #[must_use]
+    pub fn term_cursor(&self) -> Option<(u32, u32)> {
+        match &self.content {
+            Content::Text(grid) => Some(grid.cursor_at()),
+            _ => None,
+        }
+    }
+
     /// Размер сетки в символах. Для нетекстовых окон — нули.
     #[must_use]
     pub fn size_in_cells(&self) -> (u32, u32) {

@@ -3466,31 +3466,49 @@ fn place_linux_args(
     // Шестнадцать случайных байт: `put` дописал бы семнадцатым ноль — он
     // безвреден и остаётся.
     let random_at = put(&random).unwrap_or(0);
-    let mut pointers: Vec<usize> = Vec::new();
-    let mut argc = 0;
-    for arg in args {
-        if pointers.len() >= MAX_POINTERS || pointers.try_reserve(1).is_err() {
-            break;
-        }
-        match put(arg.as_bytes()) {
-            Some(at) => {
-                pointers.push(at);
-                argc += 1;
-            }
-            None => break,
-        }
-    }
-    let mut envc = 0;
+    // The argument and environment strings - one block in **ascending**
+    // order, argv[0] lowest, then the environment, as Linux lays them out
+    // (29.11): libuv takes the argv strings for one contiguous area (process
+    // title: capacity = end of the last argument - argv[0]); laid top down,
+    // the capacity went negative and `process.title = ...` of npm wrote past
+    // the top of the stack (SIGSEGV of every `npm`).
     let home = alloc::format!("HOME={}", crate::ui::context::home_dir());
     let defaults = [ENV[0], home.as_str(), ENV[1], ENV[2]];
-    for var in env.unwrap_or(&defaults) {
-        if pointers.len() >= MAX_POINTERS || pointers.try_reserve(1).is_err() {
+    let mut strings: Vec<&str> = Vec::new();
+    let mut argc = 0;
+    let mut room = top - floor;
+    for arg in args {
+        let need = arg.len() + 1;
+        if strings.len() >= MAX_POINTERS || need > room || strings.try_reserve(1).is_err() {
             break;
         }
-        if let Some(at) = put(var.as_bytes()) {
-            pointers.push(at);
-            envc += 1;
+        room -= need;
+        strings.push(arg);
+        argc += 1;
+    }
+    let mut envc = 0;
+    for var in env.unwrap_or(&defaults) {
+        let need = var.len() + 1;
+        if strings.len() >= MAX_POINTERS || strings.try_reserve(1).is_err() {
+            break;
         }
+        if need > room {
+            continue;
+        }
+        room -= need;
+        strings.push(var);
+        envc += 1;
+    }
+    let block = top - ((top - floor) - room);
+    top = block;
+    let mut pointers: Vec<usize> = Vec::new();
+    let _ = pointers.try_reserve(strings.len());
+    let mut at = block;
+    for text in &strings {
+        write(at, text.as_bytes());
+        write(at + text.len(), &[0]);
+        pointers.push(at);
+        at += text.len() + 1;
     }
 
     let hwcap = {

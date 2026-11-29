@@ -141,6 +141,9 @@ enum How {
     /// Rupor (24.11): the Linux client of Roman's messenger, Xwayland and
     /// WebKitGTK from Debian 13 - see [`crate::rupor`].
     Rupor,
+    /// Node.js 24 LTS with npm, git, ripgrep and OpenSSH for AI coding agents
+    /// (29.11) - see [`crate::nodejs`].
+    Nodejs,
 }
 
 /// Что распаковывать из архива LLVM для [`How::LlvmRuntimes`]: сборка
@@ -208,7 +211,7 @@ struct Project {
 /// проверка компилятора, `Makefile`, работа с файлами и с памятью, и никакой
 /// зависимости от Linux. Ровно тот класс проекта, ради которого набор и
 /// существует.
-const PROJECTS: [Project; 30] = [
+const PROJECTS: [Project; 31] = [
     Project {
         name: "zlib",
         version: "1.3.1",
@@ -758,6 +761,17 @@ const PROJECTS: [Project; 30] = [
         how: How::Rupor,
         installs: &[],
     },
+    // Node.js 24 LTS (29.11): the official linux-x64 build from nodejs.org,
+    // plus git, ripgrep and OpenSSH from Debian 12 - for AI coding agents.
+    Project {
+        name: "nodejs",
+        version: crate::nodejs::VERSION,
+        url: crate::nodejs::URL,
+        sha256: crate::nodejs::SHA256,
+        unpacked: "nodejs",
+        how: How::Nodejs,
+        installs: &[],
+    },
 ];
 
 /// Собрать чужие проекты под все указанные архитектуры: все или только
@@ -847,6 +861,16 @@ pub fn build_all(arches: &[Arch], refresh: bool, only: &[String]) -> Result<()> 
             }
             for &arch in arches {
                 crate::rupor::build(arch)?;
+            }
+            continue;
+        }
+        if project.how == How::Nodejs {
+            if only.is_empty() && !crate::nodejs::enabled() {
+                say!("nodejs skipped: FOSSAI_WITH_NODE=1 or --only nodejs");
+                continue;
+            }
+            for &arch in arches {
+                crate::nodejs::build(arch)?;
             }
             continue;
         }
@@ -1181,7 +1205,7 @@ fn build(project: &Project, source: &Path, arch: Arch) -> Result<()> {
         }
         // Файлы не собираются: их кладёт `build_all`, один раз на обе
         // архитектуры.
-        How::Files(_) | How::Games(_) | How::Model | How::Debian | How::Chromium | How::Java | How::Wine | How::Proton | How::Obs | How::Vlc | How::SevenZip | How::Rupor => {
+        How::Files(_) | How::Games(_) | How::Model | How::Debian | How::Chromium | How::Java | How::Wine | How::Proton | How::Obs | How::Vlc | How::SevenZip | How::Rupor | How::Nodejs => {
             return Ok(());
         }
         How::NetSurf => crate::netsurf::build(source, &work, arch)?,
