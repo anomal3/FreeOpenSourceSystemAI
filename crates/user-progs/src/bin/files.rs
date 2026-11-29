@@ -7300,6 +7300,9 @@ impl App for Files {
         // Вкладку, вытянутую из полосы, — другому окну «Файлов», если её
         // бросили на него, иначе в своё окно (20.11).
         if let Some(drag) = self.tab_drag.take() {
+            if drag.out {
+                drag_ghost(&[], 0);
+            }
             return if drag.out { self.offer_tab(drag.index) } else { false };
         }
         self.on_release()
@@ -8053,6 +8056,24 @@ impl Files {
         drag.at = (x, y);
         let was = drag.out;
         drag.out = several && (y > plan.tabs.bottom() + ctx.px(24) as i32 || y < area.y - ctx.px(8) as i32 || x < area.x || x >= area.right());
+        // A torn-off tab follows the pointer as a translucent ghost — the
+        // desktop's (CLIP_DRAG, 29.11, Roman), seen outside the window too.
+        if drag.out != was {
+            let index = drag.index;
+            let out = drag.out;
+            if out {
+                let title = self.tab_titles().get(index).cloned().unwrap_or_default();
+                drag_ghost(&[(true, title.as_str())], 1);
+                println(&format!("files: tab {} ghost under the pointer", index + 1));
+            } else {
+                drag_ghost(&[], 0);
+                println(&format!("files: tab {} back in the strip", index + 1));
+            }
+            return true;
+        }
+        let Some(drag) = self.tab_drag.as_mut() else {
+            return false;
+        };
         if !drag.out {
             let mid = plan.tabs.y + plan.tabs.h as i32 / 2;
             if let Some(kit::TabHit::Tab(over) | kit::TabHit::Close(over)) = strip.hit(x, mid) {
@@ -8164,8 +8185,7 @@ impl Files {
     /// Вытянутая вкладка у указателя и меню вкладки.
     fn draw_tab_extras(&self, s: &mut Surface, ctx: Ctx, area: Rect) {
         if let Some(drag) = self.tab_drag.as_ref().filter(|drag| drag.out) {
-            let title = self.tab_titles().get(drag.index).cloned().unwrap_or_default();
-            let label = format!("Переместить: {title}");
+            let label = String::from("Переместить в новое окно");
             let w = ctx.face(Role::Body).width(&label) + ctx.px(20);
             let chip = Rect::new(drag.at.0 + ctx.px(14) as i32, drag.at.1 + ctx.px(10) as i32, w, ctx.px(28));
             let inner = kit::card(ctx, s, chip);
