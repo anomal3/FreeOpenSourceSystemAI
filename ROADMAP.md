@@ -20577,7 +20577,7 @@ open + unlink + `SCM_RIGHTS`, 3 МиБ записано и прочитано), 
 - Экран входа FossAi в удалённом окне вместо отказа, если клиент пришёл без пароля.
 - Поле «Кто может подключаться» в Параметрах - сейчас только показ (`users=` правится в `/etc/rdp.cfg`).
 
-## ИИ-агенты в FossAi: Node.js, npm, git, ripgrep (29.11, Роман: «чтобы ЛЮБОЙ агент мог работать, не только наш») — **Node и npm работают, агенты — см. «Проверено»**
+## ИИ-агенты в FossAi: Node.js, npm, git, ripgrep (29.11, Роман: «чтобы ЛЮБОЙ агент мог работать, не только наш») — **Claude Code, OpenCode, Gemini CLI до своих экранов, Codex `--version`; этап 2 — см. ниже**
 
 ### Что нужно агентам и Bluegent
 
@@ -20596,6 +20596,20 @@ open + unlink + `SCM_RIGHTS`, 3 МиБ записано и прочитано), 
   - **Неблокирующее чтение терминала** (`FIONBIO` на fd 0): нечего читать — `EAGAIN` (libuv читает tty под epoll; иначе цикл событий Node вставал до нажатия).
   - **Терминал (`ui/term.rs`)**: CHA/HPA (`G`, `` ` ``), VPA (`d`), CNL/CPL (`E`/`F`), сохранение курсора (`ESC 7/8`, `CSI s/u`), `ESC M`, ECH (`X`), альтернативный экран `?1049/1047/47` (приближённо: очистка и возврат курсора), ответы терминала в ввод программы — положение курсора `CSI 6n` → `ESC[r;cR`, `CSI 5n`, первичные атрибуты `CSI c` → VT220; `CSI >…`/`<…`/`=…` и `ESC ( B` больше не печатают хвост.
 
+### Этап 2 (29.11, вечер): Bun с JIT, Codex, Bluegent-ПК, терминал для TUI
+
+- **Bun/JavaScriptCore с JIT работает.** Разбор — журналом `lxtrace` (отладочный сценарий `ai-bun`) против эталона `strace` того же Claude Code 2.1.332 на Linux: JSC просит RWX 64 МиБ `JSJITCode` (MAP_NORESERVE, края — PROT_NONE), резерв 8 ГиБ `JSStructureHeap` с подрезкой `munmap`, SIGPWR для остановки потоков, `MADV_POPULATE_READ` — всё это слой уже держал. «`claude --version` с JIT висит >15 мин» оказалось не JIT: Debian `timeout`, которым меряла `fossai-ai-check`, не умел снять программу (`timer_create`, `alarm` — ENOSYS), и зависший агент держал проверку вечно. С правом `jit` `claude --version` и `opencode --version` отвечают за 1–6 с, с `BUN_JSC_usePollingTraps=1`, `useConcurrentGC=0`, `useConcurrentJIT=0` — тоже. Шимы npm запускают нативные программы через `fossai-jit-exec` **по умолчанию** (`FOSSAI_AGENT_JIT=0` — без JIT). Опции JSC задаются переменными `BUN_JSC_<опция>` (`BUN_JSC_dumpOptions=2` — список).
+- **Таймеры с сигналом** (`linux/alarm.rs`): `alarm`, `setitimer/getitimer` (ITIMER_REAL), `timer_create/settime/gettime/getoverrun/delete` (SIGEV_SIGNAL, SIGEV_THREAD_ID, SIGEV_NONE; TIMER_ABSTIME по REALTIME/MONOTONIC); задача ядра `lx-timers` спит до ближайшего срока.
+- **TUI Claude Code**: выходил с «Can't access working directory /: Path "/" does not exist» — `realpath` Bun делает `openat(O_PATH)` и `readlink("/proc/self/fd/N")`, а слой отвечал ENOENT. Теперь `/proc/self/fd/N` (и `thread-self`, свой pid) — путь дескриптора (`fd_link`: каталоги, запомненные имена узлов; файлы, открытые с `O_PATH`, запоминаются).
+- **TUI OpenCode**: Bun пишет экран `pwritev(1, …, 0)`; позиционный ввод-вывод на терминале, канале и сокете теперь `ESPIPE`, как у Linux, и Bun переходит на `write` (с EINVAL он молча не рисовал ничего).
+- **Codex**: Rust static-PIE на musl (ET_DYN без `PT_INTERP` и без заметки ABI) ядро принимало за родную программу — без `auxv`, самоперемещение musl читало адрес 0x2b8. Признак программы Linux теперь и `PT_PHDR`/`PT_GNU_EH_FRAME` у ET_DYN (родные PIE из `user.ld` их не несут). `codex --version` → `codex-cli 0.172.0`. TUI: crossterm читает `dup(0)` с `O_NONBLOCK` от `fcntl(F_SETFL)`, а слой держал неблокирующим только fd 0 через `FIONBIO` — `read` блокировался; теперь `O_NONBLOCK`/`FIONBIO` на любом дескрипторе терминала.
+- **Вызовы**: `close_range` (436; Bun на старте, `posix_spawn`), `preadv/pwritev/preadv2/pwritev2` (295/296/327/328).
+- **`os.cpus()`**: `/proc/stat` со строками `cpuN` (простой — тики простоя планировщика, `sched::idle_ms`).
+- **Bluegent как ПК**: `/usr/lib/openssh/sftp-server`, `/usr/libexec/sftp-server`, `/usr/libexec/openssh/sftp-server` в слое Linux ведут на `sftp-server` пакета (`linux_path::ALIASES`, только пока такого файла нет в корне Debian). Входящий sftp (с хоста в FossAi) sshd обслуживает сам — `subsystem sftp` своим `/bin/sftp-server` (фаза 38c, сценарий `sftp`: штатные `sftp`/`scp` Windows).
+- **Терминал для TUI** (`mini_ui::text::TextGrid`, `ui/term.rs`): области прокрутки DECSTBM, IND/RI/NEL, SU/SD, IL/DL, ICH/DCH, настоящий второй экран `?1049/1047/47` (основной с курсором возвращается, второй не пишет в прокрутку; `cargo test -p mini-ui text` — 5 тестов). **SIGWINCH** программам переднего плана вкладок при смене размера окна терминала.
+- **`fossai-ai-check`**: `timeout 300` (теперь работает), сколько ЦП видит Node, три пути `sftp-server` и обмен `sftp -D /usr/lib/openssh/sftp-server` (put, get, ls).
+- **Стенд**: `FOSSAI_TEST_FRESH_KERNEL=1` кладёт свежие ядро и initrd на ESP установленной системы (`diskfile::refresh_esp_kernel`) — ядро пробуется на диске, где уже стоят npm-пакеты, без `install` (круг 6 мин вместо 25). Сценарий `ai-bun`: пробы — однострочные сценарии bash через `echo … > файл` (у оболочки FossAi нет кавычек и путей к программам Linux), каждая команда закрыта ожиданием своей подсказки.
+
 ### Как поставить (живая флешка или установленная система)
 
 ```
@@ -20609,24 +20623,24 @@ claude      (или codex, gemini, opencode)
 
 ### Проверено
 
-Сценарий **`ai-agents`** (установленная система, сеть хоста; `set FOSSAI_WITH_NODE=1&& cargo xtask thirdparty --only nodejs`, затем цепочка `install,ai-agents`), QEMU 29.11, TCG, 8 ГБ, 4 ЦП:
+Этап 1 (29.11 день, QEMU, TCG, 8 ГБ, 4 ЦП; `set FOSSAI_WITH_NODE=1&& cargo xtask thirdparty --only nodejs`, цепочка `install,ai-agents`): `node --version` v24.22.3, `npm --version` 11.19.1, git 2.39.5, ripgrep 13.0.0, OpenSSH_9.2p1; `nodecheck.js` 13/13 (worker_threads, `/bin/sh`, git и rg через PATH, дочерний процесс с каналами, zlib/brotli/crypto, TCP, DNS, HTTPS к registry.npmjs.org, tty, raw-режим); `npm install -g` всех четырёх агентов из настоящего реестра; Gemini CLI 0.71.1 рисует свой TUI (`photos/tests/ai-agents-x86_64-release-ai-03-gemini.png`).
 
-- `node --version` v24.22.3, `npm --version` 11.19.1, `git version 2.39.5`, `ripgrep 13.0.0`, `OpenSSH_9.2p1` — коды 0.
-- `nodecheck.js` — **13/13**: worker_threads, `/bin/sh`, git и rg через PATH, дочерний процесс с каналами, zlib/brotli/crypto, TCP, DNS, HTTPS к registry.npmjs.org (HTTP 200), tty 126×30, raw-режим.
-- `npm install -g` всех четырёх агентов из настоящего реестра — успешно (Claude Code ≈ 2 мин, остальные быстрее); шимы `~/.local/bin`: 4.
-- `fossai-ai-check` (прогон до `fossai-jit-exec`): **Claude Code 2.1.332, Gemini CLI 0.71.1, OpenCode 1.19.6** — `--version` и `--help` с кодом 0; Codex — `execve` его бинарника `EACCES` (npm распаковал без бита x) — исправлено правкой `open(O_CREAT, mode)`, в QEMU ещё не перепроверено.
-- Запуск в терминале: **Gemini CLI рисует свой TUI** (советы, предупреждения, рамка «Do you trust the files in this folder?» с выбором) — снимок `photos/tests/ai-agents-x86_64-release-ai-03-gemini.png`. Claude Code (нативный бинарник Bun) за 90 с экрана не нарисовал; OpenCode — «bun:ffi requires the JIT».
-- С `fossai-jit-exec` (право `jit` бинарникам Bun) `claude --version` завис (>15 мин) — поэтому по умолчанию нативные программы идут без JIT, `FOSSAI_AGENT_JIT=1` включает его для отладки.
+Этап 2 (29.11 вечер, сценарий `ai-bun` на диске после `install,ai-agents`, `FOSSAI_TEST_FRESH_KERNEL=1`, прогоны bun7–bun9):
+
+- Без JIT и с JIT (`fossai-jit-exec`): `claude --version` → 2.1.332 (Claude Code), `opencode --version` → 1.19.6, с `BUN_JSC_usePollingTraps=1` / `useConcurrentGC=0` / `useConcurrentJIT=0` — тоже; RWX `mmap` 64 МиБ JSC выдаётся, потоки `JITWorker` работают. `codex --version` → `codex-cli 0.172.0`, `gemini --version` — код 0.
+- TUI (каждый снимается `timeout --foreground 75` — таймеры работают): **Claude Code** с JIT — «Welcome to Claude Code v2.1.332», рисунок, «Checking connectivity…» (`photos/tests/ai-bun-x86_64-release-bun-01-claude.png`); **OpenCode** с JIT — полный первый экран («Ask anything…», «Build · Big Pickle», «/connect to add an AI provider», 1.19.6; `bun-03-opencode.png`); **Codex** — второй экран, мышь, очистка — и пусто (`bun-02-codex.png`, см. TODO); **Gemini CLI** — свой экран (`bun-04-gemini.png`).
+- `cargo test -p mini-ui text` — 5 тестов (области прокрутки, IL/DL/ICH/DCH, второй экран); `cargo xtask check` в чистом worktree — пройдена.
+
+Строгий `ai-agents` (`install,ai-agents` с пакетом этапа 2: шимы с JIT по умолчанию, новый `fossai-ai-check`), прогон ai5 29.11: установка, node/npm/git/rg/ssh, nodecheck и `npm install -g` четырёх агентов прошли; `fossai-ai-check` к моменту коммита шёл больше 15 мин (какой-то вызов упирался в `timeout 300`, у шага sftp срока не было — теперь `timeout 60`) — **итог строгого прогона не получен, первым делом перепрогнать** `set FOSSAI_WITH_NODE=1&& cargo xtask thirdparty --only nodejs` и цепочку `install,ai-agents`; если висит `--help` одного из агентов на Bun с JIT — снять его под `lxtrace` в `ai-bun` (пробы b5/b6 с `--help`).
+
+Bluegent с хоста: входящий sftp проверяет сценарий `sftp` (штатные `sftp`/`scp` Windows против sshd FossAi, put/get/rename/rm/отказы); исходящий путь Bluegent (`sftp -D /usr/lib/openssh/sftp-server`) — в `fossai-ai-check`.
 
 ### Не сделано / TODO
 
-- SIGWINCH при смене размера окна не шлётся (размер берётся при старте и по `TIOCGWINSZ`).
-- Ctrl+C в raw-режиме по-прежнему снимает программу целиком (не SIGINT и не байт 0x03): агентам это «выход», но двойное Ctrl+C Claude Code не отличить от одиночного.
-- Нет псевдотерминалов (`/dev/ptmx`, node-pty): агенты, открывающие свой pty для команд, получат ошибку; sshd FossAi не даёт `pty-req`.
-- Терминал не умеет области прокрутки (DECSTBM), IL/DL, ICH/DCH, SU/SD и настоящий второй экран — полноэкранные TUI (Codex, OpenCode) могут рисоваться неточно.
-- Bluegent как «ПК»: `sftp-server` лежит в `/opt/nodejs/libexec`, а Bluegent ищет его в `/usr/libexec` и `/usr/lib/openssh` — нужен путь в настройке или ссылка в корне Debian; сам `bluegent` на FossAi не запускался.
-- `io_uring_setup` (425) — `ENOSYS`, libuv обходится. `pwritev` (296) не реализован — libuv эмулирует, но журнал засыпан строками «system call 296».
-- **Бинарники на Bun (Claude Code 2.1, OpenCode)**: без JIT JavaScriptCore Claude Code не доходит до экрана, OpenCode не грузит OpenTUI; с JIT (`FOSSAI_AGENT_JIT=1`) Claude Code висит — разобрать, чего JSC ждёт от слоя Linux (сигналы, `membarrier`, двойное отображение кода). Обходной путь для Claude Code — старый JS-пакет (`npm i -g @anthropic-ai/claude-code@1`), не проверен.
-- Codex: перепроверить `--version` и TUI после правки `mode` (ratatui: области прокрутки, см. выше).
-- `os.cpus()` в Node возвращает 0 процессоров (libuv читает `/proc/stat` построчно `cpuN`) — агентам, считающим потоки по нему, надо отдать `/proc/stat` с `cpuN`.
-- Сценарий `ai-agents` пока разведочный (ожидания с вариантами провала); после починки Bun — строгие `Expect` на версии и снимки TUI всех агентов.
+- **TUI Codex**: доходит до второго экрана (`?1049h`, мышь, `CSI 1;1H CSI J`) и не рисует первый экран — перед ним `pidfd_open` (434) на дочерний процесс отвечает ENOSYS; tokio должен перейти на SIGCHLD — проверить, дождаться ли `wait4`, или сделать `pidfd_open`/`pidfd_send_signal` (дескриптор с `POLLIN` по завершении ребёнка).
+- **Псевдотерминалы** (`/dev/ptmx`, `/dev/pts/N`, `TIOCGPTN/TIOCSPTLCK`, node-pty): план — объект слоя Linux «пара pty» поверх двух колец (ведущий пишет в ввод ведомого, ведомый — в вывод ведущего), termios и `TIOCGWINSZ/TIOCSWINSZ` у пары свои, `SIGWINCH` при `TIOCSWINSZ` группе переднего плана ведомого, `TIOCSCTTY`; sshd FossAi — `pty-req` через ту же пару. Нужен агентам, открывающим свой pty для команд, и полноценному удалённому терминалу.
+- Ctrl+C в raw-режиме по-прежнему снимает программу целиком (не SIGINT и не байт 0x03).
+- Ответы терминала на OSC 10/11 (цвета), DECRQM (`CSI ?…$p`), запрос клавиатуры kitty (`CSI ?u`) — не даются (программы обходятся по ответу DA1).
+- `io_uring_setup` (425) — ENOSYS, libuv обходится; `prctl(PR_SET_VMA)` — EINVAL (имена областей Bun, безвредно).
+- Сам `bluegent` на FossAi не запускался (нужен сервер Bluegent с ключом).
+- Gemini CLI, Claude Code, OpenCode — только первые экраны: вход и работа с ключами не проверялись (ключей нет и не должно быть в стенде).

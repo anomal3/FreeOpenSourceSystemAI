@@ -126,6 +126,40 @@ pub fn remove_esp_file(path: &Path, dir: &str, name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Replace the kernel and initrd on the ESP of an installed system with the
+/// ones just built (29.11, `FOSSAI_TEST_FRESH_KERNEL=1`): a scenario on the
+/// installed disk tries a kernel change without `install` wiping what the
+/// earlier runs left there (npm packages of `ai-agents`). Only the files the
+/// installer wrote are replaced (`kernel.elf` or the slots' `kernel-a/b.elf`,
+/// the same for `initrd*.img`). Returns how many files were replaced.
+pub fn refresh_esp_kernel(path: &Path, kernel: &Path, initrd: &Path) -> Result<usize> {
+    let kernel_bytes = std::fs::read(kernel).with_context(|| format!("не удалось прочитать {}", kernel.display()))?;
+    let initrd_bytes = std::fs::read(initrd).with_context(|| format!("не удалось прочитать {}", initrd.display()))?;
+    let fs = open_esp(path)?;
+    let mut replaced = 0;
+    {
+        let root = fs.root_dir();
+        let names: Vec<String> = root.iter().filter_map(|entry| entry.ok()).map(|entry| entry.file_name()).collect();
+        for name in names {
+            let lower = name.to_ascii_lowercase();
+            let bytes = if matches!(lower.as_str(), "kernel.elf" | "kernel-a.elf" | "kernel-b.elf") {
+                &kernel_bytes
+            } else if matches!(lower.as_str(), "initrd.img" | "initrd-a.img" | "initrd-b.img") {
+                &initrd_bytes
+            } else {
+                continue;
+            };
+            let mut file = root.open_file(&name).with_context(|| format!("не удалось открыть \\{name} на ESP"))?;
+            file.truncate()?;
+            file.write_all(bytes)?;
+            file.flush()?;
+            replaced += 1;
+        }
+    }
+    fs.unmount().context("ESP образа не закрылась")?;
+    Ok(replaced)
+}
+
 /// The FAT of the image's EFI system partition.
 fn open_esp(path: &Path) -> Result<fatfs::FileSystem<Partition>> {
     let (first, last) = {

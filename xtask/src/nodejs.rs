@@ -358,7 +358,7 @@ done
 d=$(mktemp -d)
 printf 'fossai sftp check\n' > "$d/a.txt"
 printf 'put %s/a.txt %s/b.txt\nget %s/b.txt %s/c.txt\nls %s\n' "$d" "$d" "$d" "$d" "$d" > "$d/batch"
-if sftp -D /usr/lib/openssh/sftp-server -b "$d/batch" > "$d/out" 2>&1 && [ "$(cat "$d/c.txt" 2>/dev/null)" = "fossai sftp check" ]; then
+if timeout 60 sftp -D /usr/lib/openssh/sftp-server -b "$d/batch" > "$d/out" 2>&1 && [ "$(cat "$d/c.txt" 2>/dev/null)" = "fossai sftp check" ]; then
     echo "ai-check: sftp-server answers: put, get, ls"
 else
     echo "ai-check: sftp-server FAILED: $(tr '\n' ' ' < "$d/out" | cut -c1-200)"

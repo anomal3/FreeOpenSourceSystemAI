@@ -3722,6 +3722,15 @@ fn prepare_drives(
             } else {
                 crate::diskfile::put_esp_file(&disk, "FREEOS", "CONSOLE", b"console\n")?;
             }
+            // A kernel change tried on the disk as earlier runs left it
+            // (29.11, ai-agents: the npm packages stay, `install` is skipped).
+            if std::env::var_os("FOSSAI_TEST_FRESH_KERNEL").is_some_and(|value| value == "1") {
+                let (Some(kernel), Some(initrd)) = (built.get(crate::arch::Component::Kernel), built.initrd()) else {
+                    bail!("FOSSAI_TEST_FRESH_KERNEL: нет собранных ядра и initrd");
+                };
+                let replaced = crate::diskfile::refresh_esp_kernel(&disk, kernel, initrd)?;
+                println!("  FOSSAI_TEST_FRESH_KERNEL: на ESP установленной системы заменено файлов: {replaced}");
+            }
             let forgotten = scenarios::forgotten_on_state(scenario.name);
             if !forgotten.is_empty() {
                 forget_on_state(&disk, forgotten)?;
