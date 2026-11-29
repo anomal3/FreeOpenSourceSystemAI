@@ -108,6 +108,10 @@ pub enum Aim {
     /// верхнего угла под полосой заголовка — в тех же координатах, в каких
     /// программа получает щелчок (фаза N6a: форма WinForms).
     Program(&'static str, i32, i32),
+    /// A point the program printed itself (29.11): the last line with
+    /// `<key> at X,Y` gives the point in its window's content (the column
+    /// border of «Файлы», the buttons of the progress window).
+    ProgramSpot(&'static str, &'static str),
     /// Точка содержимого окна программы, отсчитанная от его правого нижнего
     /// угла: `(dx, dy)` левее и выше. Так стенд попадает в кнопки окна
     /// сообщения (фаза N7c): размер окна зависит от ширины текста, а место
@@ -485,6 +489,21 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
         }
         Aim::Program(title, x, y) => {
             let rect = window(log, title)?;
+            (rect.x + x, rect.y + title_h(log) + y)
+        }
+        Aim::ProgramSpot(title, key) => {
+            let rect = window(log, title)?;
+            let needle = format!("{key} at ");
+            let (x, y) = log
+                .lines()
+                .filter_map(|line| {
+                    let rest = line.split(&needle).nth(1)?;
+                    let (x, rest) = rest.split_once(',')?;
+                    let y: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
+                    Some((x.trim().parse::<i32>().ok()?, y.parse::<i32>().ok()?))
+                })
+                .last()
+                .with_context(|| format!("в журнале нет места '{key}'"))?;
             (rect.x + x, rect.y + title_h(log) + y)
         }
         // Высота окна из журнала уже включает полосу заголовка, поэтому низ

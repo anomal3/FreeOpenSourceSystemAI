@@ -457,16 +457,70 @@ fn shown_columns(ctx: Ctx, body_w: u32, widths: &[u32], drop: &[usize]) -> Vec<b
 /// The first column of a table keeps at least this much (layout points).
 const FIRST_MIN_W: u32 = 150;
 
+/// Widths of the process table's columns after «Имя» (layout points).
+const PROC_W: [u32; 5] = [100, 64, 92, 92, 104];
+
+/// A column dragged by its border keeps between these (layout points).
+const COL_MIN_W: u32 = 40;
+const COL_MAX_W: u32 = 600;
+
+/// Default widths (after the first column) and the order the columns give
+/// way of the table of `section` (29.11: the person may drag them).
+fn table_spec(section: Section) -> (&'static [u32], &'static [usize]) {
+    match section {
+        Section::Processes => (&PROC_W, &[]),
+        Section::Startup => (&[220, 80, 120, 110], &[2, 3, 4, 1]),
+        Section::Users => (&[80, 80, 90, 120], &[1, 2, 3, 4]),
+        Section::Details => (&[60, 90, 130, 110, 60, 100, 110, 90, 150], &[7, 6, 4, 3, 2, 5, 1, 9, 8]),
+        Section::Services => (&[150, 70, 120, 220], &[4, 3, 2, 1]),
+        _ => (&[], &[]),
+    }
+}
+
+/// Columns of a generic table: fixed widths from the right, the first takes
+/// what is left; `None` — a column that gave way.
+fn table_cols(ctx: Ctx, body: Rect, widths: &[u32], drop: &[usize]) -> Vec<Option<Rect>> {
+    let shown = shown_columns(ctx, body.w, widths, drop);
+    let mut cols: Vec<Option<Rect>> = Vec::new();
+    let mut x = body.right() - ctx.px(12) as i32;
+    for (index, width) in widths.iter().enumerate().rev() {
+        if !shown[index + 1] {
+            cols.push(None);
+            continue;
+        }
+        x -= ctx.px(*width) as i32;
+        cols.push(Some(Rect::new(x, body.y, ctx.px(*width), body.h)));
+    }
+    let first_x = body.x + ctx.px(16) as i32;
+    cols.push(Some(Rect::new(first_x, body.y, (x - first_x).max(0) as u32, body.h)));
+    cols.reverse();
+    cols
+}
+
+/// The column whose left border (`col.x - 6`) is within 5 points of `x` in
+/// the header `head`.
+fn border_hit(ctx: Ctx, head: Rect, cols: &[Option<Rect>], x: i32, y: i32) -> Option<usize> {
+    if !head.contains(x, y) {
+        return None;
+    }
+    cols.iter().enumerate().skip(1).find_map(|(index, col)| {
+        let col = (*col)?;
+        ((x - (col.x - ctx.px(6) as i32)).abs() <= ctx.px(5) as i32).then_some(index)
+    })
+}
+
 fn button_w(ctx: Ctx, label: &str) -> u32 {
     ctx.face(Role::Body).width(label) + ctx.px(52)
 }
 
 /// Колонки таблицы процессов: имя, состояние, ЦП, память, диск, сеть (макет
 /// 17; переключения — в «Подробностях»).
-fn process_columns(ctx: Ctx, body: Rect) -> [Rect; COLUMNS] {
+fn process_columns(ctx: Ctx, body: Rect, points: &[u32]) -> [Rect; COLUMNS] {
     let right = body.right() - ctx.px(12) as i32;
     // Числа — по 92, как в макете; «ЦП» уже: больше «100%» там не бывает.
-    let mut widths = [ctx.px(100), ctx.px(64), ctx.px(92), ctx.px(92), ctx.px(104)];
+    // 29.11: the person drags them wider or narrower (`points`).
+    let at = |i: usize| ctx.px(points.get(i).copied().unwrap_or(PROC_W[i]));
+    let mut widths = [at(0), at(1), at(2), at(3), at(4)];
     // Узкому окну (экран 1024) не хватает места на имя: первым уходит
     // «Состояние» — в макете его нет, а точка цвета остаётся у имени.
     let numbers: u32 = widths[1..].iter().sum();
@@ -526,6 +580,16 @@ struct Manager {
     scroll: kit::Scroll,
     /// Где указатель над окном (20.11): строка таблицы под ним подсвечена.
     pointer: Option<(i32, i32)>,
+    /// Column widths the person dragged (29.11), per section in
+    /// `Section::ALL` order; `None` — the defaults ([`table_spec`]).
+    col_widths: [Option<Vec<u32>>; 7],
+    /// A column border being dragged: the column right of it, the pointer x
+    /// at the press, the widths then.
+    col_drag: Option<(usize, i32, Vec<u32>)>,
+    /// The pointer is over a column border (for the log line once).
+    on_border: bool,
+    /// Where the first column border was said in the log (for the bench).
+    said_border: core::cell::Cell<(i32, i32)>,
     /// Подсвеченная строка — окно перерисовывается при её смене.
     hot_row: Option<usize>,
 }
@@ -562,9 +626,14 @@ impl Manager {
             last_summary: String::new(),
             scroll: kit::Scroll::new(),
             pointer: None,
+            col_widths: [None, None, None, None, None, None, None],
+            col_drag: None,
+            on_border: false,
+            said_border: core::cell::Cell::new((i32::MIN, 0)),
             hot_row: None,
         };
         manager.refresh();
+        manager.load_widths();
         manager
     }
 
@@ -1101,7 +1170,7 @@ impl Manager {
 
     fn draw_processes(&self, s: &mut Surface, ctx: Ctx, plan: &Plan) {
         let p = ctx.palette;
-        let cols = process_columns(ctx, plan.body);
+        let cols = process_columns(ctx, plan.body, &self.widths(Section::Processes));
 
         // ── Строки ──────────────────────────────────────────────────────────
         // Первыми (20.11): строки едут по точкам, и край строки, ушедшей
@@ -1180,6 +1249,134 @@ impl Manager {
                 paint::text(ctx, s, Role::Caption, x, bottom, name, p.ink4);
             }
         }
+        let shown: Vec<Option<Rect>> = cols.iter().map(|col| (col.w > 0).then_some(*col)).collect();
+        self.draw_borders(s, ctx, head, &shown);
+    }
+
+    /// Column borders in the header (29.11): a faint line at each, the one
+    /// under the pointer or being dragged in the accent.
+    fn draw_borders(&self, s: &mut Surface, ctx: Ctx, head: Rect, cols: &[Option<Rect>]) {
+        let p = ctx.palette;
+        let hot = self.col_drag.as_ref().map(|drag| drag.0).or_else(|| self.pointer.and_then(|(x, y)| border_hit(ctx, head, cols, x, y)));
+        if let Some((index, col)) = cols.iter().enumerate().skip(1).find_map(|(i, col)| col.map(|col| (i, col))) {
+            let spot = (col.x - ctx.px(6) as i32, head.y + head.h as i32 / 2);
+            if self.said_border.get() != spot {
+                self.said_border.set(spot);
+                println(&format!("taskmgr: column border {index} at {},{}", spot.0, spot.1));
+            }
+        }
+        for (index, col) in cols.iter().enumerate().skip(1) {
+            let Some(col) = col else { continue };
+            let x = col.x - ctx.px(6) as i32;
+            let h = head.h / 2;
+            if hot == Some(index) {
+                draw::vline(s, x, head.y + (head.h - h) as i32 / 2, h, p.acc, 255);
+                draw::vline(s, x + 1, head.y + (head.h - h) as i32 / 2, h, p.acc, 255);
+            } else {
+                draw::vline(s, x, head.y + (head.h - h) as i32 / 2, h, p.line3.color, p.line3.alpha);
+            }
+        }
+    }
+
+    /// Where the dragged column widths are kept: `~/.config/taskmgr.cfg`,
+    /// lines `<section>=w1,w2,...` (29.11).
+    fn widths_file() -> String {
+        format!("{}/.config/taskmgr.cfg", user_progs::filedlg::home_dir())
+    }
+
+    fn load_widths(&mut self) {
+        let Some(text) = read_small(&Self::widths_file()) else {
+            return;
+        };
+        for (index, section) in Section::ALL.into_iter().enumerate() {
+            let defaults = table_spec(section).0;
+            let Some(list) = text.lines().find_map(|line| line.strip_prefix(section.log_name()).and_then(|rest| rest.strip_prefix('='))) else {
+                continue;
+            };
+            let widths: Vec<u32> = list.split(',').filter_map(|w| w.trim().parse().ok()).map(|w: u32| w.clamp(COL_MIN_W, COL_MAX_W)).collect();
+            if !defaults.is_empty() && widths.len() == defaults.len() {
+                self.col_widths[index] = Some(widths);
+            }
+        }
+    }
+
+    fn save_widths(&self) {
+        let mut text = String::new();
+        for (index, section) in Section::ALL.into_iter().enumerate() {
+            if let Some(widths) = &self.col_widths[index] {
+                let list: Vec<String> = widths.iter().map(|w| format!("{w}")).collect();
+                text.push_str(&format!("{}={}\n", section.log_name(), list.join(",")));
+            }
+        }
+        let _ = user_progs::mkdir(&format!("{}/.config", user_progs::filedlg::home_dir()), 0o755);
+        let fd = user_progs::open_write(&Self::widths_file(), true, true);
+        if fd < 0 || user_progs::write(fd, text.as_bytes()) < 0 {
+            println("taskmgr: column widths not saved");
+        }
+        if fd >= 0 {
+            close(fd);
+        }
+    }
+
+    /// Widths of the table of `section`: dragged by the person or the defaults.
+    fn widths(&self, section: Section) -> Vec<u32> {
+        let index = Section::ALL.iter().position(|one| *one == section).unwrap_or(0);
+        let defaults = table_spec(section).0;
+        match &self.col_widths[index] {
+            Some(widths) if widths.len() == defaults.len() => widths.clone(),
+            _ => defaults.to_vec(),
+        }
+    }
+
+    /// The columns of the table shown now (`None` — gave way or hidden).
+    fn columns_now(&self, ctx: Ctx, plan: &Plan) -> Vec<Option<Rect>> {
+        let widths = self.widths(self.section);
+        if self.section == Section::Processes {
+            return process_columns(ctx, plan.body, &widths).iter().map(|col| (col.w > 0).then_some(*col)).collect();
+        }
+        table_cols(ctx, plan.body, &widths, table_spec(self.section).1)
+    }
+
+    /// The column whose left border is under the pointer in the header.
+    fn border_under(&self, ctx: Ctx, plan: &Plan, x: i32, y: i32) -> Option<usize> {
+        if table_spec(self.section).0.is_empty() {
+            return None;
+        }
+        let head = Rect::new(plan.body.x, plan.body.y, plan.body.w, ctx.px(HEAD_H));
+        border_hit(ctx, head, &self.columns_now(ctx, plan), x, y)
+    }
+
+    /// Move the border left of column `column` by `dx` points of the screen
+    /// from where it was at the press (`start` — the widths then). The first
+    /// column takes what is left, so the border next to it changes only the
+    /// column right of it; between two fixed columns the width moves from one
+    /// to the other.
+    fn drag_border(&mut self, ctx: Ctx, plan: &Plan, column: usize, dx: i32, start: &[u32]) -> bool {
+        let unit = ctx.px(100).max(1) as i32;
+        let dx = dx * 100 / unit;
+        let cols = self.columns_now(ctx, plan);
+        let Some(left) = (0..column).rev().find(|i| cols.get(*i).is_some_and(Option::is_some)) else {
+            return false;
+        };
+        let mut widths = start.to_vec();
+        let j = column - 1;
+        if left == 0 {
+            // The first column keeps FIRST_MIN_W.
+            let first = cols[0].map_or(0, |col| col.w as i32 * 100 / unit);
+            let room = (first - FIRST_MIN_W as i32).max(0);
+            let grown = (-dx).min(room);
+            widths[j] = (start[j] as i32 + grown).clamp(COL_MIN_W as i32, COL_MAX_W as i32) as u32;
+        } else {
+            let i = left - 1;
+            let total = (start[i] + start[j]) as i32;
+            let a = (start[i] as i32 + dx).clamp(COL_MIN_W as i32, (total - COL_MIN_W as i32).max(COL_MIN_W as i32));
+            widths[i] = a as u32;
+            widths[j] = (total - a).max(COL_MIN_W as i32) as u32;
+        }
+        let index = Section::ALL.iter().position(|one| *one == self.section).unwrap_or(0);
+        let changed = self.col_widths[index].as_deref() != Some(widths.as_slice());
+        self.col_widths[index] = Some(widths);
+        changed
     }
 
     fn draw_task_row(&self, s: &mut Surface, ctx: Ctx, rect: Rect, cols: &[Rect; COLUMNS], task: &Task) {
@@ -1377,21 +1574,12 @@ impl Manager {
         let p = ctx.palette;
         let body = plan.body;
         let head = Rect::new(body.x, body.y, body.w, ctx.px(HEAD_H));
-        let shown = shown_columns(ctx, body.w, widths, drop);
-        // Колонки справа налево фиксированной ширины, первая — что осталось.
-        let mut cols: Vec<Option<Rect>> = Vec::new();
-        let mut x = body.right() - ctx.px(12) as i32;
-        for (index, width) in widths.iter().enumerate().rev() {
-            if !shown[index + 1] {
-                cols.push(None);
-                continue;
-            }
-            x -= ctx.px(*width) as i32;
-            cols.push(Some(Rect::new(x, body.y, ctx.px(*width), body.h)));
-        }
+        // Колонки справа налево фиксированной ширины, первая — что осталось;
+        // 29.11 — those the person dragged.
+        let dragged = self.widths(self.section);
+        let widths: &[u32] = if dragged.len() == widths.len() { &dragged } else { widths };
+        let cols = table_cols(ctx, body, widths, drop);
         let first_x = body.x + ctx.px(16) as i32;
-        cols.push(Some(Rect::new(first_x, body.y, (x - first_x).max(0) as u32, body.h)));
-        cols.reverse();
         // Строки — первыми и по точкам (20.11); края, ушедшие за вид,
         // закрывают шапка и полоса под таблицей.
         let (area, content, row_h) = self.view_metrics(ctx, plan);
@@ -1435,6 +1623,7 @@ impl Manager {
             let tx = if col.x == first_x { col.x + ctx.px(28) as i32 } else { col.x };
             paint::text_clipped(ctx, s, Role::Caption, tx, base, col.w, title, p.ink4);
         }
+        self.draw_borders(s, ctx, head, &cols);
     }
 
     fn user_name(&self, uid: Option<u32>) -> String {
@@ -1871,6 +2060,13 @@ impl App for Manager {
             bar.press(&self.scroll, x, y);
             return true;
         }
+        // A column border in the header (29.11): dragged to a new width.
+        if let Some(column) = self.border_under(ctx, &plan, x, y) {
+            self.col_drag = Some((column, x, self.widths(self.section)));
+            app::set_cursor(user_abi::WIN_CURSOR_RESIZE_EW);
+            println(&format!("taskmgr: dragging the border of column {column}"));
+            return true;
+        }
         if matches!(self.section, Section::Processes | Section::Details) {
             if plan.has_search(ctx) && plan.search.contains(x, y) {
                 self.searching = true;
@@ -1974,10 +2170,20 @@ impl App for Manager {
 
     fn drag(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
         let plan = Plan::new(ctx, area, self.folded);
+        if let Some((column, from, start)) = self.col_drag.clone() {
+            return self.drag_border(ctx, &plan, column, x - from, &start);
+        }
         self.bar(ctx, &plan).is_some_and(|bar| bar.drag(&self.scroll, x, y))
     }
 
     fn release(&mut self, _area: Rect, _ctx: Ctx, _x: i32, _y: i32) -> bool {
+        if self.col_drag.take().is_some() {
+            let widths = self.widths(self.section);
+            let text: Vec<String> = widths.iter().map(|w| format!("{w}")).collect();
+            println(&format!("taskmgr: column widths {}", text.join(",")));
+            self.save_widths();
+            return true;
+        }
         self.scroll.release()
     }
 
@@ -1996,13 +2202,25 @@ impl App for Manager {
         let bar = self.bar(ctx, &plan);
         let hot = self.scroll.hover(bar.as_ref(), x, y);
         self.pointer = Some((x, y));
+        // «↔» over a column border (29.11, Roman), as in Windows.
+        let border = self.border_under(ctx, &plan, x, y).is_some();
+        app::set_cursor(if border || self.col_drag.is_some() { user_abi::WIN_CURSOR_RESIZE_EW } else { user_abi::WIN_CURSOR_ARROW });
+        let border_changed = border != self.on_border;
+        if border && border_changed {
+            println("taskmgr: pointer over a column border");
+        }
+        self.on_border = border;
         let row = self.row_under(ctx, &plan);
         let changed = row != self.hot_row;
         self.hot_row = row;
-        hot | changed
+        hot | changed | border_changed
     }
 
     fn leave(&mut self) -> bool {
+        if self.col_drag.is_none() {
+            app::set_cursor(user_abi::WIN_CURSOR_ARROW);
+        }
+        self.on_border = false;
         self.pointer = None;
         let changed = self.hot_row.take().is_some();
         self.scroll.hover(None, 0, 0) | changed

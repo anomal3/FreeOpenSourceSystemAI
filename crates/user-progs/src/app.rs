@@ -431,6 +431,20 @@ pub fn window_id() -> i64 {
     WINDOW_ID.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Shape of the pointer over this program's window (29.11,
+/// `user_abi::SYS_WINCURSOR`, `user_abi::WIN_CURSOR_*`): «↔» over a column
+/// border of a table, a hand over a link. Asked again only when it changes
+/// (the desktop keeps the last one until the next call).
+pub fn set_cursor(shape: usize) {
+    static SHAPE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    let id = window_id();
+    if id <= 0 || SHAPE.swap(shape, core::sync::atomic::Ordering::Relaxed) == shape {
+        return;
+    }
+    // SAFETY: SYS_WINCURSOR takes two plain integers and touches no memory of ours.
+    let _ = unsafe { crate::syscall(user_abi::SYS_WINCURSOR, id as usize, shape, 0) };
+}
+
 /// Открыть окно размера `size` и крутить его, пока не закроют.
 ///
 /// Состояние программы строится **после** открытия окна (`make`): строка

@@ -1034,6 +1034,9 @@ struct Files {
     emptying: Option<(String, usize)>,
     /// Shift+Delete (29.11, as in Windows): past the Recycle Bin, asked first.
     delete_forever: bool,
+    /// Where the first column border and the progress window's buttons were
+    /// said in the log (the bench aims at them, `Aim::ProgramSpot`).
+    said_spots: Cell<(i32, i32, i32, i32)>,
     /// Ctrl зажат — перетаскивание копирует (нажатие и `WIN_KEYUP`).
     ctrl_held: bool,
     /// Shift held (27.11): a drag moves, even to another volume.
@@ -1498,6 +1501,7 @@ impl Files {
             press_mods: 0,
             emptying: None,
             delete_forever: false,
+            said_spots: Cell::new((i32::MIN, 0, i32::MIN, 0)),
             ctrl_held: false,
             shift_held: false,
             band: None,
@@ -5652,6 +5656,13 @@ impl Files {
             return;
         }
         let [date_x, type_x, _] = bounds;
+        // The first column border — said for the bench (29.11).
+        let border = (date_x - ctx.px(8) as i32, plan.header.y + plan.header.h as i32 / 2);
+        let said = self.said_spots.get();
+        if (said.0, said.1) != border {
+            self.said_spots.set((border.0, border.1, said.2, said.3));
+            println(&format!("files: column border 0 at {},{}", border.0, border.1));
+        }
         s.fill(plan.header, theme::window_bg());
         let y = paint::baseline(ctx, Role::Caption, plan.header);
         // Столбец сортировки — со стрелкой (↑ по возрастанию, ↓ по убыванию).
@@ -7443,6 +7454,12 @@ impl App for Files {
         let hot = self.hot_at(ctx, &plan, x, y);
         let changed = hot != self.hot;
         self.hot = hot;
+        // «↔» over a column border of the table (29.11, Roman), as in Windows.
+        let grip = matches!(hot, Hot::Grip(_)) || self.col_drag.is_some();
+        app::set_cursor(if grip { user_abi::WIN_CURSOR_RESIZE_EW } else { user_abi::WIN_CURSOR_ARROW });
+        if changed && matches!(hot, Hot::Grip(_)) {
+            println("files: pointer over a column border");
+        }
         // Desktop icons dropped here (27.11): the desktop pushes the pointer
         // to the window right after the release.
         if entered && self.take_desktop_drop() {
@@ -7473,6 +7490,9 @@ impl App for Files {
     }
 
     fn leave(&mut self) -> bool {
+        if self.col_drag.is_none() {
+            app::set_cursor(user_abi::WIN_CURSOR_ARROW);
+        }
         self.pointer = None;
         self.tip = None;
         let changed = self.hot != Hot::Nothing;
