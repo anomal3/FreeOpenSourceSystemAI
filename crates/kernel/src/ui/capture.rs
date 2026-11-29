@@ -99,6 +99,18 @@ static SAVED: SpinLock<Option<String>> = SpinLock::new(None);
 
 static NEXT_ID: AtomicU32 = AtomicU32::new(1);
 
+/// 29.11 (hw-log21, D2R «полосы в записи при беге и в меню»): the generation
+/// of the mirrors. Odd while the desktop composes a frame ([`frame_begin`]);
+/// every band written into a mirror adds 2. A grab that saw it change while
+/// copying copied half of one desktop frame and half of the next - it copies
+/// again ([`grab_with`]).
+static MIRROR_GEN: AtomicU64 = AtomicU64::new(0);
+
+/// Copies of a grab before it takes what it has, and how long it waits for
+/// the desktop to finish a frame before each.
+const GRAB_TRIES: u32 = 4;
+const GRAB_WAIT_MS: u64 = 20;
+
 static SESSIONS: SpinLock<Vec<Session>> = SpinLock::new(Vec::new());
 
 /// The recorder's session (`SYS_SCREENCAP`).
@@ -134,6 +146,10 @@ struct Session {
     /// contiguous client buffer - its physical address and pitch
     /// ([`note_direct`]).
     direct: Option<(u64, u32)>,
+    /// 29.11: grabs copied again because the desktop drew meanwhile, and
+    /// grabs that never got a still frame ([`GRAB_TRIES`]).
+    redone: u64,
+    torn: u64,
 }
 
 impl Session {
@@ -218,6 +234,47 @@ pub fn take_repaint() -> Option<Rect> {
     (!out.is_empty()).then_some(out)
 }
 
+/// The desktop composes a frame while this lives ([`frame_begin`]).
+pub struct MirrorFrame(bool);
+
+impl Drop for MirrorFrame {
+    fn drop(&mut self) {
+        if self.0 {
+            MIRROR_GEN.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Compositor hook around one frame (29.11): the bands of one desktop frame
+/// reach the mirrors one by one; a grab waits until the frame is whole
+/// instead of copying its top half with the bottom half of the frame before.
+#[must_use]
+pub fn frame_begin() -> MirrorFrame {
+    let on = active();
+    if on {
+        MIRROR_GEN.fetch_add(1, Ordering::AcqRel);
+    }
+    MirrorFrame(on)
+}
+
+/// The mirror generation once no desktop frame is half written (waits at
+/// most [`GRAB_WAIT_MS`]; then the odd one - the copy is checked anyway).
+fn settled_gen() -> u64 {
+    let stamp = MIRROR_GEN.load(Ordering::Acquire);
+    if stamp & 1 == 0 {
+        return stamp;
+    }
+    let until = crate::time::uptime_ms() + GRAB_WAIT_MS;
+    loop {
+        crate::sched::yield_now();
+        core::hint::spin_loop();
+        let stamp = MIRROR_GEN.load(Ordering::Acquire);
+        if stamp & 1 == 0 || crate::time::uptime_ms() >= until {
+            return stamp;
+        }
+    }
+}
+
 /// Compositor hook: `part` (desktop coordinates) now shows the pixels of
 /// `src` at `(sx, sy)` — a composed band.
 pub fn put(part: Rect, src: &Surface, sx: i32, sy: i32) {
@@ -283,6 +340,8 @@ fn copy_into(id: u32, rect: Rect, part: Rect, src: &Surface, sx: i32, sy: i32) {
         if row + rows >= clip.h {
             session.seq += 1;
         }
+        // Under the lock, with the band: a grab between two bands sees it.
+        MIRROR_GEN.fetch_add(2, Ordering::AcqRel);
         drop(sessions);
         row += rows;
     }
@@ -438,6 +497,8 @@ pub fn open_session(spec: &CapSpec) -> Result<u32, i64> {
                 grabs: 0,
                 started_ms: now,
                 direct: None,
+                redone: 0,
+                torn: 0,
             });
             let count = sessions.len();
             drop(sessions);
@@ -505,6 +566,13 @@ pub fn close_session(id: u32, pointer: bool, client: bool) -> Option<u64> {
     let gone = sessions.swap_remove(at);
     ACTIVE.store(!sessions.is_empty(), Ordering::Relaxed);
     drop(sessions);
+    if gone.redone > 0 || gone.torn > 0 {
+        crate::kprintln!(
+            "  capture     : session {id}: {} grab(s) copied again (the desktop drew a frame meanwhile), {} without a still frame",
+            gone.redone,
+            gone.torn
+        );
+    }
     let grabs = gone.grabs;
     drop(gone);
     Some(grabs)
@@ -812,21 +880,38 @@ pub fn grab_with<S: FrameSink>(id: u32, have: u64, pointer: bool, make: impl FnO
         Ok(out) => out,
         Err(err) => return err,
     };
-    let mut row = 0;
-    while row < h {
-        let rows = GRAB_ROWS.min(h - row);
-        let sessions = SESSIONS.lock();
-        let Some(session) = sessions.iter().find(|session| session.id == id) else {
-            return ERR_NOT_FOUND;
-        };
-        let from = row as usize * w as usize;
-        let to = from + rows as usize * w as usize;
-        out.put_rows(row, w, &session.mirror[from..to]);
-        drop(sessions);
-        row += rows;
+    // 29.11: copied again when the desktop wrote the mirror meanwhile (the
+    // lock is let go every GRAB_ROWS rows) - else the top of the frame is
+    // one desktop frame and the bottom the next: the stripes of hw-log21.
+    let mut seq = seq;
+    let mut redone = 0;
+    let mut still = false;
+    for _ in 0..GRAB_TRIES {
+        let stamp = settled_gen();
+        let mut row = 0;
+        while row < h {
+            let rows = GRAB_ROWS.min(h - row);
+            let sessions = SESSIONS.lock();
+            let Some(session) = sessions.iter().find(|session| session.id == id) else {
+                return ERR_NOT_FOUND;
+            };
+            let from = row as usize * w as usize;
+            let to = from + rows as usize * w as usize;
+            out.put_rows(row, w, &session.mirror[from..to]);
+            seq = session.seq;
+            drop(sessions);
+            row += rows;
+        }
+        if stamp & 1 == 0 && MIRROR_GEN.load(Ordering::Acquire) == stamp {
+            still = true;
+            break;
+        }
+        redone += 1;
     }
     if let Some(session) = SESSIONS.lock().iter_mut().find(|session| session.id == id) {
         session.grabs += 1;
+        session.redone += u64::from(redone.min(GRAB_TRIES - 1));
+        session.torn += u64::from(!still);
     }
     if pointer {
         patch_pointer(&mut out, rect);
@@ -967,7 +1052,8 @@ pub fn set_client(id: u32, on: bool) {
 // ---------------------------------------------------------------------------
 
 /// Game buffers handed to a source by `FRAME`: `(consumer key, physical
-/// address, length, ms of uptime when handed)`. One per consumer.
+/// address, length, ms of uptime when handed or last named busy)`. The one
+/// handed last, and (29.11) those the source says it may still sample.
 static GAME_HELD: SpinLock<Vec<(usize, u64, u64, u64)>> = SpinLock::new(Vec::new());
 
 /// A held buffer is let go after this long without the next `FRAME` (a
@@ -984,10 +1070,27 @@ const GAME_HOLD_MS: u64 = 250;
 /// buffer» 30 times a second while the game was already drawing a newer
 /// frame into it - frames out of order and half drawn in the preview and
 /// the recording.
-pub fn hold_game(key: usize, buffer: Option<(u64, u64)>) {
+///
+/// 29.11 (hw-log21, «полосы» in D2R recorded by OBS): «until the next
+/// `FRAME`» was not enough - OBS's render thread samples the texture on its
+/// own clock, and the GPU later still: a buffer handed at one `FRAME` was
+/// often drawn by OBS just before the next `FRAME` let it go, and the game
+/// drew its next frame into it under OBS's sampling. Buffers listed in
+/// `busy` (first physical frames; OBS names the textures its render thread
+/// used in the last frames) stay held as well.
+pub fn hold_game(key: usize, buffer: Option<(u64, u64)>, busy: &[u64]) {
     let now = crate::time::uptime_ms();
     let mut held = GAME_HELD.lock();
-    held.retain(|&(k, _, _, _)| k != key);
+    held.retain_mut(|entry| {
+        if entry.0 != key || Some(entry.1) == buffer.map(|(phys, _)| phys) {
+            return entry.0 != key;
+        }
+        let keep = busy.contains(&entry.1);
+        if keep {
+            entry.3 = now;
+        }
+        keep
+    });
     if let Some((phys, len)) = buffer {
         held.push((key, phys, len, now));
     }

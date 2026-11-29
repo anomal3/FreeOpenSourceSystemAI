@@ -730,6 +730,56 @@ if [ "$1" = --check-colors ]; then
     echo "fossai-obs: colors FAILED ($bad of 8 bars off)"
     exit 1
 fi
+# `--check-tear [ФАЙЛ|last [С [СЕКУНД]]]` (29.11, hw-log21 «полосы в записи
+# D2R при беге и в меню»): запись `waylandcheck flash` (каждый кадр - один
+# цвет из восьми) с секунды С (по умолчанию 8) СЕКУНД секунд (12): каждый
+# кадр - верхняя половина минус нижняя (lavfi blend difference +
+# signalstats), у ровного кадра около 0; кадр из двух цветов (источник взял
+# буфер, пока в него рисовали) - разрыв. И середина кадра - сколько цветов
+# вспышки видно вообще (запись не чёрная и не застывшая).
+if [ "$1" = --check-tear ]; then
+    f=$2 from=${3:-8} len=${4:-12}
+    if [ -z "$f" ] || [ "$f" = last ]; then
+        f=
+        for m in "$HOME"/Videos/*.mp4 "$HOME"/Videos/*.mkv; do [ -e "$m" ] && { [ -z "$f" ] || [ "$m" -nt "$f" ]; } && f=$m; done
+    fi
+    [ -n "$f" ] && [ -e "$f" ] || { echo "fossai-obs: tear FAILED: no recording ${f:-in $HOME/Videos}"; exit 1; }
+    { export LOCPATH=$P/locale LC_ALL=C.UTF-8; } 2>/dev/null
+    out=$($P/bin/ffprobe -v error -f lavfi -i "movie='$f',trim=start=$from:duration=$len,split[a][b];[a]crop=iw:ih/2:0:0[t];[b]crop=iw:ih/2:0:ih/2[u];[t][u]blend=all_mode=difference,signalstats" -show_entries frame_tags=lavfi.signalstats.YAVG,lavfi.signalstats.UAVG,lavfi.signalstats.VAVG -of default=nw=1 2>&1)
+    # Y, U, V of the difference by their exact names (signalstats also
+    # has SATAVG/HUEAVG - about 181/45 for a zero difference), in tenths;
+    # a frame ends with its VAVG.
+    n=0 torn=0 worst=0 at=0 score=0
+    tenths() { local v=$1 i d; i=${v%%.*}; d=0; [ "$i" != "$v" ] && d=${v#*.} && d=${d:0:1}; T=$((${i:-0} * 10 + ${d:-0})); }
+    set -f; IFS=$'\n'
+    for line in $out; do
+        case "$line" in
+            *signalstats.YAVG=*|*signalstats.UAVG=*) tenths "${line#*=}"; score=$((score + T)) ;;
+            *signalstats.VAVG=*)
+                tenths "${line#*=}"; score=$((score + T)); n=$((n + 1))
+                ((score > worst)) && { worst=$score; at=$n; }
+                ((score >= 30)) && torn=$((torn + 1))
+                score=0 ;;
+        esac
+    done
+    IFS=$' \t\n'; set +f
+    mid=$($P/bin/ffprobe -v error -f lavfi -i "movie='$f',trim=start=$from:duration=$len,crop=iw/4:ih/4:iw*3/8:ih*3/8,signalstats" -show_entries frame_tags=lavfi.signalstats.YAVG -of default=nw=1 2>&1)
+    seen=
+    set -f; IFS=$'\n'
+    for line in $mid; do
+        case "$line" in *signalstats.YAVG=*) v=${line#*=}; v=${v%%.*}; b=$((v / 24)); case " $seen " in *" $b "*) ;; *) seen="$seen $b" ;; esac ;; esac
+    done
+    IFS=$' \t\n'; set +f
+    colours=$(set -- $seen; echo $#)
+    echo "fossai-obs: tear check of $f from ${from}s for ${len}s: $n frames, $torn torn (two colours), worst difference $((worst / 10)).$((worst % 10)) at frame $at, $colours brightness level(s) seen"
+    if [ $n -gt 0 ] && [ $torn = 0 ] && [ $colours -ge 4 ]; then
+        echo "fossai-obs: tear OK"
+        exit 0
+    fi
+    [ $n = 0 ] && echo "fossai-obs: tear: no frames decoded (${out:0:300})"
+    echo "fossai-obs: tear FAILED"
+    exit 1
+fi
 # OpenGL (25.11, Роман: видеокарта по умолчанию, но только с откатом): есть
 # узел рендера (/dev/dri/renderD128 - NVIDIA через узел nouveau ядра) -
 # zink (OpenGL поверх Vulkan) на NVK, с проверкой до запуска (eglinfo должен
@@ -840,13 +890,14 @@ newest; before=$NEWEST
 # 25.11: what OBS renders on and how the screen reaches it - from OBS's log
 # into launch.log and the kernel log (Roman sends that one): `OBS: Loading
 # up OpenGL on adapter ...`, `OBS: [fossai-capture] frames: ...` (the
-# encoder lines too if recording starts early). Every 15 s for 2 minutes.
+# encoder lines too if recording starts early). Every 15 s for 5 minutes (29.11; was 2).
 # 27.11 (hw-log20): a relay keeps the log it found first - the relay of a GPU
 # start went on reading the log of the next OBS (on the CPU) and reported
 # llvmpipe for it.
 relay() {
     local i log= line n shown=0
-    for ((i = 0; i < 8; i++)); do
+    # 29.11: 5 minutes (the readback checks of a source added later).
+    for ((i = 0; i < 20; i++)); do
         LD_LIBRARY_PATH= sleep 15
         if [ -z "$log" ]; then
             newest
@@ -856,7 +907,7 @@ relay() {
         n=0
         while IFS= read -r line; do
             case "$line" in
-                *"Loading up OpenGL on adapter"*|*"[fossai-capture] frames:"*|*"[fossai-capture] dma-buf"*|*"[fossai-capture] colours"*|*"[fossai-capture] game buffer"*|*"[x264 encoder"*"preset:"*|*"[x264 encoder"*"threads"*|*"Failed to "*)
+                *"Loading up OpenGL on adapter"*|*"[fossai-capture] frames:"*|*"[fossai-capture] dma-buf"*|*"[fossai-capture] colours"*|*"[fossai-capture] game buffer"*|*"[fossai-capture] the GPU"*|*"[x264 encoder"*"preset:"*|*"[x264 encoder"*"threads"*|*"Failed to "*)
                     n=$((n + 1)); [ $n -gt $shown ] && { shown=$n; say "OBS: ${line#*: }"; } ;;
             esac
         done < "$log"

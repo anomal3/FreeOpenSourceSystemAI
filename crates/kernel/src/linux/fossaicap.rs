@@ -173,7 +173,25 @@ struct CapFrame {
     modifier: u64,
     /// Out: always -1 - the frame is complete on return (see the module).
     fence_fd: i32,
+    /// In: [`FRAME_BUSY`] - a [`CapFrameBusy`] follows the structure; out: 0.
     flags: u32,
+}
+
+/// `CapFrame::flags` in (29.11): the caller says what its render side may
+/// still sample.
+const FRAME_BUSY: u32 = 1;
+
+/// After `CapFrame` when [`FRAME_BUSY`] (`struct cap_frame_busy` of
+/// obs-fossai.c, 29.11): game buffers (`buffer` ids) and ring slots (bit per
+/// slot) the caller's render thread drew lately or may draw any moment - the
+/// game does not get those buffers back and the next copy goes to a slot
+/// not in `slots`.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapFrameBusy {
+    buffers: [u64; 4],
+    slots: u32,
+    _pad: u32,
 }
 
 /// The dma-buf ring of one open.
@@ -296,7 +314,7 @@ fn stop(device: &Device, why: &str) -> i64 {
         return -ENODATA;
     };
     *device.ring.lock() = None;
-    crate::ui::capture::hold_game(key_of(device), None);
+    crate::ui::capture::hold_game(key_of(device), None, &[]);
     match crate::ui::capture::close_session(used.session, used.pointer, used.client) {
         Some(grabs) => crate::kprintln!("  capture     : stopped after {grabs} grab(s) (session {}, {why})", used.session),
         None => crate::kprintln!("  capture     : one consumer of session {} left ({why})", used.session),
@@ -376,7 +394,7 @@ pub fn ioctl(fd: usize, request: usize, arg: usize) -> Option<i64> {
                 // 25.11: a source back on the CPU copy needs the mirror kept
                 // up to date (see `FRAME`).
                 set_client(device, false);
-                crate::ui::capture::hold_game(key_of(device), None);
+                crate::ui::capture::hold_game(key_of(device), None, &[]);
                 errno(crate::ui::capture::grab(used.session, buf as usize, have, used.pointer))
             }
             (Err(err), _) => err,
@@ -522,6 +540,17 @@ fn close_fds(fds: &[i32]) {
 /// `FOSSAI_CAP_FRAME`: the newest frame - a game's buffer or a ring slot.
 fn frame(device: &Device, arg: usize) -> i64 {
     let Ok(mut args) = get::<CapFrame>(arg) else { return -e::EFAULT };
+    // 29.11: what the caller's render side may still sample (older modules
+    // send flags 0 and a shorter structure).
+    let busy = if args.flags & FRAME_BUSY != 0 {
+        match get::<CapFrameBusy>(arg + core::mem::size_of::<CapFrame>()) {
+            Ok(busy) => busy,
+            Err(err) => return err,
+        }
+    } else {
+        CapFrameBusy::default()
+    };
+    let busy_buffers: Vec<u64> = busy.buffers.iter().copied().filter(|&id| id != 0).collect();
     let Some(used) = used(device) else { return -ENODATA };
     let id = used.session;
     let mut ring = device.ring.lock();
@@ -539,8 +568,9 @@ fn frame(device: &Device, arg: usize) -> i64 {
         (pitch >= ring.width * 4 && u64::from(pitch) * u64::from(ring.height) <= bo.size).then_some((phys, pitch, bo))
     });
     set_client(device, game.is_some());
-    // 27.11: the buffer stays away from the game until the next `FRAME`.
-    crate::ui::capture::hold_game(key_of(device), game.as_ref().map(|(phys, pitch, _)| (*phys, u64::from(*pitch) * u64::from(ring.height))));
+    // 27.11: the buffer stays away from the game until the next `FRAME`;
+    // 29.11: and those the caller still samples, after that too.
+    crate::ui::capture::hold_game(key_of(device), game.as_ref().map(|(phys, pitch, _)| (*phys, u64::from(*pitch) * u64::from(ring.height))), &busy_buffers);
     if let Some((phys, pitch, bo)) = game {
         crate::ui::capture::touch(id);
         args.buffer = phys;
@@ -564,8 +594,22 @@ fn frame(device: &Device, arg: usize) -> i64 {
         }
         return 0;
     }
-    // The composed frame: copied into the next slot when it changed.
-    let next = (ring.shown + 1) % ring.bos.len();
+    // The composed frame: copied into the next slot when it changed - 29.11:
+    // a slot the caller's render side does not sample now (with a ring of 3
+    // and OBS lagging, the slot shown two frames ago could still be on the
+    // GPU). Every other slot busy: no copy now, the frame waits.
+    let count = ring.bos.len();
+    let Some(next) = (1..count).map(|step| (ring.shown + step) % count).find(|&slot| busy.slots & (1 << slot) == 0) else {
+        args.seq = ring.copied;
+        args.buffer = 0;
+        args.slot = ring.shown as i32;
+        args.width = ring.width;
+        args.height = ring.height;
+        args.stride = ring.stride;
+        args.fourcc = ring.fourcc;
+        args.modifier = DRM_FORMAT_MOD_LINEAR;
+        return if super::ipc::put(arg, args).is_err() { -e::EFAULT } else { 0 };
+    };
     let stride = ring.stride as usize;
     let answer = {
         let Some(frames) = ring.bos[next].frames() else { return -e::EINVAL };

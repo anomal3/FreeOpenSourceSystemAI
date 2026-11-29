@@ -41,6 +41,7 @@
 // Built by xtask (obs.rs) with clang against the Debian 12 sysroot and the
 // libobs-dev headers of Debian 13; linked against libobs.so.0.
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -137,7 +138,25 @@ struct cap_frame {
 	uint32_t width, height, stride, fourcc;
 	uint64_t modifier;
 	int32_t fence_fd; // -1: complete on return
-	uint32_t flags;
+	uint32_t flags; // in: CAP_FRAME_BUSY; out: 0
+};
+
+// 29.11 (hw-log21, stripes in D2R recordings): with CAP_FRAME_BUSY in
+// `flags` a `cap_frame_busy` follows `cap_frame` - game buffers and ring
+// slots the render thread drew lately or may draw any moment. The kernel
+// keeps those buffers from the game and copies the next frame into a slot
+// not listed (an older kernel ignores both).
+#define CAP_FRAME_BUSY 1u
+
+struct cap_frame_busy {
+	uint64_t buffers[GAME_MAX];
+	uint32_t slots;
+	uint32_t pad;
+};
+
+struct cap_frame_ext {
+	struct cap_frame frame;
+	struct cap_frame_busy busy;
 };
 
 // FOSSAI_CAP_CURSOR (user_abi::CapCursor): in `image`, `image_len`,
@@ -409,14 +428,32 @@ struct stream {
 		uint64_t id;
 		gs_texture_t *tex;
 		uint64_t used;
+		uint64_t used_ns; // 29.11: last drawn (os_gettime_ns)
+		void *fence;      // 29.11: GL fence after its last draw, NULL - done
+		uint64_t fence_ns;
 	} game_tex[GAME_MAX];
+	/// 29.11: when each ring slot was last drawn (0 - never), and the GL
+	/// fence after that draw (NULL - the GPU is done with it).
+	uint64_t slot_ns[RING_MAX];
+	void *slot_fence[RING_MAX];
+	uint64_t slot_fence_ns[RING_MAX];
+	/// What frame_texture_locked returned last: 1 - ring slot, 2 - game
+	/// texture, 0 - other; and its index.
+	int drawn_kind, drawn_index;
 	enum frame_mode logged;
 	/// How colours were drawn, as last logged (0 - not yet).
 	int srgb_logged;
-	/// 27.11: the first CHECK_SIDE rows of the ring buffers mapped for the
-	/// readback check of the first import (NULL - none or done).
+	/// 27.11/29.11: the ring buffers mapped whole for the readback checks
+	/// (NULL - none or the checks are done), `check_size` bytes each.
 	void *check_map[RING_MAX];
+	size_t check_size;
 	uint32_t check_stride;
+	/// 29.11: readback checks still to pass, the time of the next one,
+	/// failed checks in a row, checks that could not tell (one colour).
+	int check_left;
+	uint64_t check_next;
+	int check_bad;
+	int check_blind;
 	gs_texture_t *cursor_tex;
 	uint32_t cursor_serial;
 };
@@ -424,6 +461,65 @@ struct stream {
 static pthread_mutex_t g_frame_lock = PTHREAD_MUTEX_INITIALIZER;
 static struct stream *g_streams; // under `g_frame_lock`
 static uint64_t g_render_frames;  // under `g_frame_lock`
+
+// 29.11: a game buffer or ring slot drawn by the render thread within this
+// long counts as still sampled (the GPU runs behind the render thread; the
+// game texture is flushed right after its draw): 1.25 frames of OBS video,
+// at least 25 ms. Set by the capture thread from the video rate.
+static volatile uint64_t g_busy_hold_ns = 42000000ULL;
+
+// 29.11 (QEMU obs-tear: OBS on llvmpipe at 1-2 fps sampled the game buffer
+// hundreds of ms after the draw call, long after a time-based hold ran
+// out): a GL fence after each draw of a dma-buf texture. The buffer (slot)
+// counts as busy until the fence is signalled - polled without waiting by
+// the render thread - and for g_busy_hold_ns after the draw; at most
+// FENCE_MAX_NS (a fence never seen again must not keep a game's buffer).
+// Without GL sync objects the time-based hold alone.
+#define GL_SYNC_GPU_COMMANDS_COMPLETE 0x9117
+#define GL_ALREADY_SIGNALED 0x911A
+#define GL_CONDITION_SATISFIED 0x911C
+#define FENCE_MAX_NS 1000000000ULL
+typedef void *(*fence_sync_fn)(unsigned condition, unsigned flags);
+typedef unsigned (*client_wait_fn)(void *sync, unsigned flags, uint64_t timeout);
+typedef void (*delete_sync_fn)(void *sync);
+static fence_sync_fn g_fence_sync;
+static client_wait_fn g_client_wait;
+static delete_sync_fn g_delete_sync;
+static int g_sync_state; // 0 - not looked up, 1 - there, -1 - none
+
+// Render thread (GL context current).
+static bool gl_sync_ready(void)
+{
+	if (g_sync_state == 0) {
+		void *(*get)(const char *) = (void *(*)(const char *))dlsym(RTLD_DEFAULT, "eglGetProcAddress");
+		if (get) {
+			g_fence_sync = (fence_sync_fn)get("glFenceSync");
+			g_client_wait = (client_wait_fn)get("glClientWaitSync");
+			g_delete_sync = (delete_sync_fn)get("glDeleteSync");
+		}
+		g_sync_state = g_fence_sync && g_client_wait && g_delete_sync ? 1 : -1;
+		blog(LOG_INFO, "[fossai-capture] buffers held until the GPU is done: %s",
+		     g_sync_state > 0 ? "GL fences" : "no GL sync objects - for a while after the draw");
+	}
+	return g_sync_state > 0;
+}
+
+static void drop_fence(void **fence)
+{
+	if (*fence && g_delete_sync)
+		g_delete_sync(*fence);
+	*fence = NULL;
+}
+
+// A fence signalled (or too old): drop it.
+static void poll_fence(void **fence, uint64_t since, uint64_t now)
+{
+	if (!*fence)
+		return;
+	unsigned r = g_client_wait(*fence, 0, 0);
+	if (r == GL_ALREADY_SIGNALED || r == GL_CONDITION_SATISFIED || now - since > FENCE_MAX_NS)
+		drop_fence(fence);
+}
 
 static bool same_rect(const struct cap_spec *a, const struct cap_spec *b)
 {
@@ -570,10 +666,33 @@ static void start_cpu(struct stream *s, uint32_t format)
 // ring is gone (the kernel restarted the capture): ask again.
 static bool ring_frame(struct stream *s)
 {
+	struct cap_frame_ext ext;
 	struct cap_frame frame;
+	memset(&ext, 0, sizeof(ext));
 	memset(&frame, 0, sizeof(frame));
 	frame.have = s->have;
 	pthread_mutex_lock(&g_frame_lock);
+	// 29.11: what the render thread may still sample - the buffer it shows
+	// now (it may draw it any moment until this FRAME answers) and those it
+	// drew within g_busy_hold_ns.
+	{
+		const uint64_t now = os_gettime_ns(), hold = g_busy_hold_ns;
+		int n = 0;
+		if (s->mode == MODE_GAME && s->game)
+			ext.busy.buffers[n++] = s->game;
+		for (int k = 0; k < GAME_MAX && n < GAME_MAX; k++) {
+			uint64_t id = s->game_tex[k].id;
+			if (id && s->game_tex[k].tex &&
+			    (now - s->game_tex[k].used_ns < hold || s->game_tex[k].fence) &&
+			    !(s->mode == MODE_GAME && id == s->game))
+				ext.busy.buffers[n++] = id;
+		}
+		if (s->slot >= 0 && s->slot < RING_MAX)
+			ext.busy.slots |= 1u << s->slot;
+		for (int i = 0; i < RING_MAX; i++)
+			if ((s->slot_ns[i] && now - s->slot_ns[i] < hold) || s->slot_fence[i])
+				ext.busy.slots |= 1u << i;
+	}
 	memcpy(frame.known, s->known, sizeof(frame.known));
 	// Buffers handed over and not imported yet are known too.
 	for (int i = 0; i < GAME_MAX; i++) {
@@ -587,8 +706,19 @@ static bool ring_frame(struct stream *s)
 		}
 	}
 	pthread_mutex_unlock(&g_frame_lock);
-	if (ioctl(s->fd, CAP_FRAME, &frame) != 0)
+	// FOSSAI_OBS_BUSY=0: as before 29.11 (for comparing in tests).
+	static int busy_on = -1;
+	if (busy_on < 0) {
+		const char *v = getenv("FOSSAI_OBS_BUSY");
+		busy_on = !(v && strcmp(v, "0") == 0);
+		if (!busy_on)
+			blog(LOG_INFO, "[fossai-capture] FOSSAI_OBS_BUSY=0: the kernel is not told what the render thread samples");
+	}
+	frame.flags = busy_on ? CAP_FRAME_BUSY : 0;
+	ext.frame = frame;
+	if (ioctl(s->fd, CAP_FRAME, &ext) != 0)
 		return errno != ENODATA;
+	frame = ext.frame;
 	s->have = frame.seq;
 	pthread_mutex_lock(&g_frame_lock);
 	if (frame.buffer) {
@@ -774,6 +904,10 @@ static void *capture_thread(void *data)
 		int video_fps = obs_get_video_info(&ovi) && ovi.fps_den
 					? (int)((ovi.fps_num + ovi.fps_den - 1) / ovi.fps_den)
 					: 30;
+		if (video_fps > 0) {
+			uint64_t hold = 1250000000ULL / (uint64_t)video_fps;
+			g_busy_hold_ns = hold < 25000000ULL ? 25000000ULL : hold;
+		}
 		// What every source wants now (windows are looked up twice a second):
 		// the distinct rectangles, each with the pointer if a source wants it.
 		struct cap_spec wants[MAX_STREAMS];
@@ -899,9 +1033,9 @@ static enum gs_color_format gs_format_of(uint32_t format)
 	return format == PIXEL_RGB ? GS_RGBA : GS_BGRX;
 }
 
-// Is LINEAR among the modifiers OpenGL takes for `fourcc` (else the import
-// goes without a modifier - implicit, linear for our buffers).
-static bool linear_modifier_ok(uint32_t fourcc)
+// Is LINEAR among the modifiers OpenGL takes for `fourcc`; `count` - how
+// many it offers at all.
+static bool linear_modifier_ok(uint32_t fourcc, size_t *count)
 {
 	uint64_t *mods = NULL;
 	size_t n = 0;
@@ -911,9 +1045,19 @@ static bool linear_modifier_ok(uint32_t fourcc)
 			found = found || mods[i] == DRM_FORMAT_MOD_LINEAR;
 	}
 	bfree(mods);
+	if (count)
+		*count = n;
 	return found;
 }
 
+static bool g_import_logged;
+
+// 29.11 (hw-log21, «на GPU не видно экранов»): the buffers are linear, so
+// the import names LINEAR whenever the kernel says so, offered by OpenGL or
+// not - before, LINEAR missing from the list meant an import without a
+// modifier, and zink/NVK may take an implicit import for its own tiled
+// layout (the picture then is scrambled memory). Without a modifier only
+// when the explicit one is refused; the way is logged once.
 static gs_texture_t *import_dmabuf(int fd, uint32_t width, uint32_t height, uint32_t stride, uint32_t fourcc,
 				   uint64_t modifier)
 {
@@ -921,47 +1065,95 @@ static gs_texture_t *import_dmabuf(int fd, uint32_t width, uint32_t height, uint
 	uint32_t offsets[1] = {0};
 	uint64_t modifiers[1] = {modifier};
 	int fds[1] = {fd};
-	bool with_modifier = modifier != DRM_FORMAT_MOD_INVALID && linear_modifier_ok(fourcc);
 	enum gs_color_format color = fourcc == 0x34324258 /* XB24 */ ? GS_RGBA : GS_BGRX;
-	gs_texture_t *tex = gs_texture_create_from_dmabuf(width, height, fourcc, color, 1, fds, strides, offsets,
-							  with_modifier ? modifiers : NULL);
-	if (!tex && with_modifier)
+	gs_texture_t *tex = NULL;
+	bool explicit_mod = false;
+	if (modifier != DRM_FORMAT_MOD_INVALID) {
+		tex = gs_texture_create_from_dmabuf(width, height, fourcc, color, 1, fds, strides, offsets, modifiers);
+		explicit_mod = tex != NULL;
+	}
+	if (!tex)
 		tex = gs_texture_create_from_dmabuf(width, height, fourcc, color, 1, fds, strides, offsets, NULL);
+	if (tex && !g_import_logged) {
+		g_import_logged = true;
+		size_t offered = 0;
+		bool linear = linear_modifier_ok(fourcc, &offered);
+		char text[8];
+		blog(LOG_INFO, "[fossai-capture] dma-buf %s imported %s (OpenGL offers %zu modifier(s) for it, LINEAR %s)",
+		     fourcc_text(fourcc, text),
+		     explicit_mod ? "with the LINEAR modifier" : "without a modifier (implicit layout)", offered,
+		     linear ? "among them" : "not among them");
+	}
 	return tex;
 }
 
-// Side of the square the readback check compares (top left of the frame).
-#define CHECK_SIDE 16
+// ---- readback checks (27.11, 29.11) -------------------------------------------
+//
+// 27.11 compared the top left 16x16 points of the first frame only - on
+// Roman's PC that corner is the wallpaper, one colour: a wrong layout (rows
+// read at another pitch, a tiled reading of linear memory) passes such a
+// check (hw-log21: «matches», while the sources showed nothing usable).
+// Now CHECK_GRID x CHECK_GRID points spread over the whole frame, sampled
+// one by one, against the same points of the memory; a check needs some
+// colours to tell anything (a one-colour screen is retried later); a few
+// checks over the first seconds (memory the GPU might cache stale); two
+// failed checks in a row and the source goes to the CPU copy (OBS stays on
+// the GPU). The alpha the GPU reads is logged too: the source draws opaque.
 
-static void drop_check_map(struct stream *s, int i)
+#define CHECK_GRID 16
+#define CHECK_POINTS (CHECK_GRID * CHECK_GRID)
+// Checks to pass, their spacing, and how long a one-colour screen is retried.
+#define CHECKS_WANTED 3
+#define CHECK_EVERY_NS 2000000000ULL
+#define CHECK_BLIND_MAX 120
+// Points allowed off (a pointer patched in by an old kernel and the like).
+#define CHECK_BAD_OK 8
+
+struct check_result {
+	int bad;
+	int distinct;
+	bool told;
+	uint32_t got, want;
+	uint32_t at_x, at_y;
+	int alpha_min;
+};
+
+static uint32_t grid_at(uint32_t i, uint32_t size, uint32_t salt)
 {
-	if (s->check_map[i])
-		munmap(s->check_map[i], (size_t)s->check_stride * CHECK_SIDE);
-	s->check_map[i] = NULL;
+	uint32_t at = (uint32_t)(((uint64_t)(2 * i + 1) * size) / (2 * CHECK_GRID)) + (i * salt) % 5;
+	return at < size ? at : size - 1;
 }
 
-// Draw the top left CHECK_SIDE square of `tex` into a texture of ours, read it
-// back and compare it with the same pixels through the CPU (`map`, rows at
-// `stride`). Colour channels only, off by at most 2. Unable to tell (no
-// render target, no staging) counts as the same.
-static bool readback_matches(gs_texture_t *tex, const uint8_t *map, uint32_t stride)
+// Draw the grid points of `tex` (w x h) one by one into a texture of ours,
+// read it back and compare it with the memory (`map`, rows at `stride`).
+static void readback_grid(gs_texture_t *tex, uint32_t w, uint32_t h, const uint8_t *map, uint32_t stride,
+			  struct check_result *r)
 {
-	const uint32_t n = CHECK_SIDE;
+	const uint32_t n = CHECK_GRID;
+	memset(r, 0, sizeof(*r));
+	r->alpha_min = 255;
 	gs_texrender_t *tr = gs_texrender_create(GS_BGRA, GS_ZS_NONE);
 	gs_stagesurf_t *stage = gs_stagesurface_create(n, n, GS_BGRA);
-	bool same = true, told = false;
-	int bad = 0;
-	uint32_t got = 0, want = 0;
 	if (tr && stage && gs_texrender_begin(tr, n, n)) {
 		gs_ortho(0.0f, (float)n, 0.0f, (float)n, -100.0f, 100.0f);
 		const bool previous = gs_framebuffer_srgb_enabled();
 		gs_enable_framebuffer_srgb(false);
 		gs_blend_state_push();
 		gs_enable_blending(false);
-		gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_OPAQUE);
+		// The default effect hands the sampled alpha through (the source
+		// itself draws with the opaque one).
+		gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_DEFAULT);
 		gs_effect_set_texture(gs_effect_get_param_by_name(effect, "image"), tex);
-		while (gs_effect_loop(effect, "Draw"))
-			gs_draw_sprite_subregion(tex, 0, 0, 0, n, n);
+		while (gs_effect_loop(effect, "Draw")) {
+			for (uint32_t j = 0; j < n; j++) {
+				for (uint32_t i = 0; i < n; i++) {
+					gs_matrix_push();
+					gs_matrix_translate3f((float)i, (float)j, 0.0f);
+					gs_draw_sprite_subregion(tex, 0, grid_at(i, w, 3), grid_at(j, h, 7), 1, 1);
+					gs_matrix_pop();
+				}
+			}
+		}
 		gs_blend_state_pop();
 		gs_enable_framebuffer_srgb(previous);
 		gs_texrender_end(tr);
@@ -969,18 +1161,29 @@ static bool readback_matches(gs_texture_t *tex, const uint8_t *map, uint32_t str
 		uint8_t *data = NULL;
 		uint32_t line = 0;
 		if (gs_stagesurface_map(stage, &data, &line)) {
-			told = true;
-			for (uint32_t y = 0; y < n; y++) {
-				for (uint32_t x = 0; x < n; x++) {
-					const uint8_t *a = data + (size_t)y * line + x * 4;
-					const uint8_t *b = map + (size_t)y * stride + x * 4;
+			r->told = true;
+			uint32_t seen[CHECK_POINTS];
+			for (uint32_t j = 0; j < n; j++) {
+				for (uint32_t i = 0; i < n; i++) {
+					const uint8_t *a = data + (size_t)j * line + i * 4;
+					const uint8_t *b = map + (size_t)grid_at(j, h, 7) * stride + (size_t)grid_at(i, w, 3) * 4;
+					uint32_t want = (uint32_t)b[0] | (uint32_t)b[1] << 8 | (uint32_t)b[2] << 16;
+					bool known = false;
+					for (int k = 0; k < r->distinct && !known; k++)
+						known = seen[k] == want;
+					if (!known)
+						seen[r->distinct++] = want;
+					if (a[3] < r->alpha_min)
+						r->alpha_min = a[3];
 					for (int c = 0; c < 3; c++) {
 						if (abs((int)a[c] - (int)b[c]) > 2) {
-							if (!bad) {
-								memcpy(&got, a, 4);
-								memcpy(&want, b, 4);
+							if (!r->bad) {
+								memcpy(&r->got, a, 4);
+								memcpy(&r->want, b, 4);
+								r->at_x = grid_at(i, w, 3);
+								r->at_y = grid_at(j, h, 7);
 							}
-							bad++;
+							r->bad++;
 							break;
 						}
 					}
@@ -993,20 +1196,46 @@ static bool readback_matches(gs_texture_t *tex, const uint8_t *map, uint32_t str
 		gs_stagesurface_destroy(stage);
 	if (tr)
 		gs_texrender_destroy(tr);
-	if (bad) {
-		same = false;
-		blog(LOG_WARNING, "[fossai-capture] dma-buf readback differs: %d of %u points (first: GPU 0x%08x, memory 0x%08x)",
-		     bad, n * n, got, want);
-	} else {
-		blog(LOG_INFO, "[fossai-capture] dma-buf readback %s",
-		     told ? "matches the memory (16x16 points)" : "not possible - trusted");
+}
+
+static bool g_alpha_logged;
+
+// Log a check; true - the GPU read wrong pixels (more than CHECK_BAD_OK).
+static bool check_report(const char *what, const struct check_result *r, uint32_t w, uint32_t h)
+{
+	if (r->told && r->alpha_min < 250 && !g_alpha_logged) {
+		g_alpha_logged = true;
+		blog(LOG_INFO, "[fossai-capture] the GPU reads alpha %d from the X byte of %s - the source draws it opaque",
+		     r->alpha_min, what);
 	}
-	return same;
+	if (!r->told)
+		return false;
+	if (r->bad > CHECK_BAD_OK) {
+		blog(LOG_WARNING,
+		     "[fossai-capture] dma-buf readback of %s differs: %d of %d points over %ux%u (first at %u,%u: GPU 0x%08x, memory 0x%08x)",
+		     what, r->bad, CHECK_POINTS, w, h, r->at_x, r->at_y, r->got, r->want);
+		return true;
+	}
+	return false;
+}
+
+static void drop_check_map(struct stream *s, int i)
+{
+	if (s->check_map[i])
+		munmap(s->check_map[i], s->check_size);
+	s->check_map[i] = NULL;
+}
+
+static void drop_check_maps(struct stream *s)
+{
+	for (int i = 0; i < RING_MAX; i++)
+		drop_check_map(s, i);
 }
 
 static void drop_ring_textures(struct stream *s)
 {
 	for (int i = 0; i < RING_MAX; i++) {
+		drop_fence(&s->slot_fence[i]);
 		if (s->ring_tex[i])
 			gs_texture_destroy(s->ring_tex[i]);
 		s->ring_tex[i] = NULL;
@@ -1016,6 +1245,7 @@ static void drop_ring_textures(struct stream *s)
 static void drop_game_textures(struct stream *s)
 {
 	for (int i = 0; i < GAME_MAX; i++) {
+		drop_fence(&s->game_tex[i].fence);
 		if (s->game_tex[i].tex)
 			gs_texture_destroy(s->game_tex[i].tex);
 		s->game_tex[i].tex = NULL;
@@ -1023,6 +1253,9 @@ static void drop_game_textures(struct stream *s)
 		s->known[i] = 0;
 	}
 }
+
+// Game buffers read back so far (the first two are).
+static int g_game_checks;
 
 static void dmabuf_failed(const char *what)
 {
@@ -1043,8 +1276,7 @@ static void sweep_streams_locked(void)
 		*at = s->next;
 		drop_ring_textures(s);
 		drop_game_textures(s);
-		for (int i = 0; i < RING_MAX; i++)
-			drop_check_map(s, i);
+		drop_check_maps(s);
 		if (s->cpu_tex)
 			gs_texture_destroy(s->cpu_tex);
 		if (s->cursor_tex)
@@ -1075,18 +1307,26 @@ static gs_texture_t *frame_texture_locked(struct stream *s)
 										 r->fourcc, r->modifier)
 								 : NULL;
 				ok = ok && s->ring_tex[i];
-				// 27.11: a CPU view of the same memory for the readback check.
+				// 27.11/29.11: a CPU view of the whole buffer for the
+				// readback checks.
 				drop_check_map(s, i);
-				if (ok && g_dmabuf == 0 && r->fds[i] >= 0) {
-					void *map = mmap(NULL, (size_t)r->stride * CHECK_SIDE, PROT_READ, MAP_SHARED, r->fds[i], 0);
+				if (ok && g_dmabuf >= 0 && r->fds[i] >= 0) {
+					size_t size = (size_t)r->stride * r->height;
+					void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, r->fds[i], 0);
 					s->check_map[i] = map == MAP_FAILED ? NULL : map;
+					s->check_size = size;
 				}
 			}
 			s->check_stride = r->stride;
+			s->check_left = CHECKS_WANTED;
+			s->check_next = 0;
+			s->check_bad = 0;
+			s->check_blind = 0;
 			// The textures keep the buffers; the descriptors are not needed.
 			close_ring_fds_locked(s);
 			if (!ok) {
 				drop_ring_textures(s);
+				drop_check_maps(s);
 				dmabuf_failed("ring");
 				return NULL;
 			}
@@ -1094,18 +1334,48 @@ static gs_texture_t *frame_texture_locked(struct stream *s)
 				blog(LOG_INFO, "[fossai-capture] dma-buf import works");
 			g_dmabuf = 1;
 		}
-		// 27.11: the first frame shown is read back from the GPU and compared
-		// with the memory the kernel wrote (zink/NVK importing system memory
-		// can only be checked on real hardware).
-		if (s->slot >= 0 && s->slot < RING_MAX && s->check_map[s->slot] && s->ring_tex[s->slot]) {
-			bool same = readback_matches(s->ring_tex[s->slot], s->check_map[s->slot], s->check_stride);
-			for (int i = 0; i < RING_MAX; i++)
-				drop_check_map(s, i);
-			if (!same) {
-				drop_ring_textures(s);
-				dmabuf_failed("the GPU reads other pixels than the kernel wrote");
-				return NULL;
+		// 27.11/29.11: frames shown are read back from the GPU and compared
+		// with the memory the kernel wrote - zink/NVK importing system
+		// memory can only be checked on real hardware. The kernel does not
+		// write a slot the render thread drew lately (CAP_FRAME_BUSY), so the
+		// memory holds the frame drawn.
+		const uint64_t now = os_gettime_ns();
+		const int slot = s->slot;
+		if (s->check_left > 0 && now >= s->check_next && slot >= 0 && slot < RING_MAX && s->check_map[slot] &&
+		    s->ring_tex[slot]) {
+			struct check_result r;
+			readback_grid(s->ring_tex[slot], s->ring.width, s->ring.height, s->check_map[slot], s->check_stride,
+				      &r);
+			if (check_report("the ring", &r, s->ring.width, s->ring.height)) {
+				if (++s->check_bad >= 2) {
+					drop_ring_textures(s);
+					drop_check_maps(s);
+					dmabuf_failed("the GPU reads other pixels than the kernel wrote");
+					return NULL;
+				}
+				s->check_next = 0; // again with the next frame
+			} else if (r.told && r.distinct < 6) {
+				// One colour or near: a wrong layout reads the same.
+				s->check_bad = 0;
+				s->check_next = now + 1000000000ULL;
+				if (++s->check_blind == CHECK_BLIND_MAX) {
+					blog(LOG_INFO, "[fossai-capture] dma-buf readback could not tell for %d s (the screen is one colour) - trusted",
+					     CHECK_BLIND_MAX);
+					s->check_left = 0;
+				}
+			} else {
+				s->check_bad = 0;
+				s->check_next = now + CHECK_EVERY_NS;
+				if (s->check_left == CHECKS_WANTED || !r.told)
+					blog(LOG_INFO, "[fossai-capture] dma-buf readback %s (%d points over %ux%u, %d colours)",
+					     r.told ? "matches the memory" : "not possible - trusted", CHECK_POINTS,
+					     s->ring.width, s->ring.height, r.distinct);
+				s->check_left = r.told ? s->check_left - 1 : 0;
+				if (s->check_left == 0 && r.told)
+					blog(LOG_INFO, "[fossai-capture] dma-buf readback: %d checks passed", CHECKS_WANTED);
 			}
+			if (s->check_left == 0)
+				drop_check_maps(s);
 		}
 		if (!s->game)
 			drop_game_textures(s);
@@ -1113,7 +1383,12 @@ static gs_texture_t *frame_texture_locked(struct stream *s)
 			blog(LOG_INFO, "[fossai-capture] frames: dma-buf ring (one kernel copy, no copy in OBS)");
 			s->logged = MODE_RING;
 		}
-		return s->slot >= 0 && s->slot < RING_MAX ? s->ring_tex[s->slot] : NULL;
+		if (slot < 0 || slot >= RING_MAX || !s->ring_tex[slot])
+			return NULL;
+		s->slot_ns[slot] = now;
+		s->drawn_kind = 1;
+		s->drawn_index = slot;
+		return s->ring_tex[slot];
 	}
 	case MODE_GAME: {
 		// Import what the thread handed over.
@@ -1130,15 +1405,34 @@ static gs_texture_t *frame_texture_locked(struct stream *s)
 				if (s->game_tex[k].used < s->game_tex[at].used)
 					at = k;
 			}
+			drop_fence(&s->game_tex[at].fence);
 			if (s->game_tex[at].tex)
 				gs_texture_destroy(s->game_tex[at].tex);
 			s->game_tex[at].tex = import_dmabuf(b->fd, b->width, b->height, b->stride, b->fourcc, b->modifier);
 			s->game_tex[at].id = s->game_tex[at].tex ? b->id : 0;
 			s->game_tex[at].used = g_render_frames;
+			s->game_tex[at].used_ns = 0;
 			s->known[at] = s->game_tex[at].id;
 			if (!s->game_tex[at].tex)
 				dmabuf_failed("game buffer");
-			else
+			// 29.11: the first game buffers are read back too (the kernel
+			// keeps them from the game while handed: the memory is the frame).
+			if (s->game_tex[at].tex && g_game_checks < 2) {
+				size_t size = (size_t)b->stride * b->height;
+				void *map = mmap(NULL, size, PROT_READ, MAP_SHARED, b->fd, 0);
+				if (map != MAP_FAILED) {
+					struct check_result r;
+					readback_grid(s->game_tex[at].tex, b->width, b->height, map, b->stride, &r);
+					munmap(map, size);
+					g_game_checks++;
+					if (check_report("a game buffer", &r, b->width, b->height))
+						dmabuf_failed("the GPU reads other pixels of the game buffer than it has");
+					else if (r.told)
+						blog(LOG_INFO, "[fossai-capture] dma-buf readback of a game buffer matches (%d points, %d colours)",
+						     CHECK_POINTS, r.distinct);
+				}
+			}
+			if (s->game_tex[at].tex)
 				blog(LOG_INFO, "[fossai-capture] game buffer 0x%llx %ux%u imported",
 				     (unsigned long long)b->id, b->width, b->height);
 			close(b->fd);
@@ -1152,11 +1446,19 @@ static gs_texture_t *frame_texture_locked(struct stream *s)
 		for (int k = 0; k < GAME_MAX; k++) {
 			if (s->game_tex[k].tex && s->game_tex[k].id == s->game) {
 				s->game_tex[k].used = g_render_frames;
+				s->game_tex[k].used_ns = os_gettime_ns();
+				s->drawn_kind = 2;
+				s->drawn_index = k;
 				return s->game_tex[k].tex;
 			}
 		}
 		// Not imported yet: the last ring frame meanwhile.
-		return s->slot >= 0 && s->slot < RING_MAX ? s->ring_tex[s->slot] : NULL;
+		if (s->slot < 0 || s->slot >= RING_MAX || !s->ring_tex[s->slot])
+			return NULL;
+		s->slot_ns[s->slot] = os_gettime_ns();
+		s->drawn_kind = 1;
+		s->drawn_index = s->slot;
+		return s->ring_tex[s->slot];
 	}
 	case MODE_CPU: {
 		if (s->logged != MODE_CPU) {
@@ -1252,6 +1554,15 @@ static void capture_render(void *data, gs_effect_t *unused)
 	for (struct stream *at = g_streams; want_ok && at && !s; at = at->next)
 		if (!at->dead && same_rect(&at->spec, &want))
 			s = at;
+	if (s && gl_sync_ready()) {
+		const uint64_t now = os_gettime_ns();
+		for (int i = 0; i < RING_MAX; i++)
+			poll_fence(&s->slot_fence[i], s->slot_fence_ns[i], now);
+		for (int k = 0; k < GAME_MAX; k++)
+			poll_fence(&s->game_tex[k].fence, s->game_tex[k].fence_ns, now);
+	}
+	if (s)
+		s->drawn_kind = 0;
 	gs_texture_t *tex = s ? frame_texture_locked(s) : NULL;
 	if (tex) {
 		const bool linear_srgb = gs_get_linear_srgb();
@@ -1265,8 +1576,13 @@ static void capture_render(void *data, gs_effect_t *unused)
 		// washed-out picture in the preview and in every recording). Such
 		// textures are decoded in the shader (DrawSrgbDecompress); OBS's own
 		// textures (CPU copy) keep the sRGB view.
+		//
+		// 29.11: with the opaque effect (its DrawSrgbDecompress too) - alpha
+		// 1 whatever the GPU reads from the X byte of XR24 (zink maps XR24 to
+		// a format with alpha; a source with alpha 0 vanishes wherever OBS
+		// divides by alpha or blends: scene items drawn through a texture).
 		const bool dmabuf_tex = s->mode != MODE_CPU;
-		gs_effect_t *effect = obs_get_base_effect(linear_srgb && dmabuf_tex ? OBS_EFFECT_DEFAULT : OBS_EFFECT_OPAQUE);
+		gs_effect_t *effect = obs_get_base_effect(OBS_EFFECT_OPAQUE);
 		const char *tech = linear_srgb && dmabuf_tex ? "DrawSrgbDecompress" : "Draw";
 		gs_eparam_t *image = gs_effect_get_param_by_name(effect, "image");
 		if (linear_srgb && !dmabuf_tex)
@@ -1281,10 +1597,24 @@ static void capture_render(void *data, gs_effect_t *unused)
 			gs_draw_sprite_subregion(tex, 0, 0, 0, want.w, want.h);
 		gs_blend_state_pop();
 		gs_enable_framebuffer_srgb(previous);
+		// 29.11: a game's buffer goes back to the game soon after the render
+		// thread stopped naming it busy (g_busy_hold_ns): the GPU starts the
+		// sampling now instead of at the end of OBS's frame.
+		if (s->mode == MODE_GAME)
+			gs_flush();
+		// 29.11: busy until the GPU has sampled it (a newer fence covers the
+		// older ones - the GPU runs commands in order).
+		if (s->drawn_kind && gl_sync_ready()) {
+			void **fence = s->drawn_kind == 1 ? &s->slot_fence[s->drawn_index] : &s->game_tex[s->drawn_index].fence;
+			uint64_t *since = s->drawn_kind == 1 ? &s->slot_fence_ns[s->drawn_index] : &s->game_tex[s->drawn_index].fence_ns;
+			drop_fence(fence);
+			*fence = g_fence_sync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
+			*since = os_gettime_ns();
+		}
 		if (s->srgb_logged != (int)(linear_srgb && dmabuf_tex) + 1) {
 			s->srgb_logged = (int)(linear_srgb && dmabuf_tex) + 1;
 			blog(LOG_INFO, "[fossai-capture] colours: %s", linear_srgb && dmabuf_tex
-				? "dma-buf frame decoded from sRGB in the shader (linear canvas)"
+				? "dma-buf frame decoded from sRGB in the shader, opaque (linear canvas)"
 				: (linear_srgb ? "sRGB texture view (linear canvas)" : "frame drawn as is (sRGB canvas)"));
 		}
 		// The pointer: unless it is in the frame already (the compositor

@@ -6092,6 +6092,8 @@ impl Compositor {
         // И наружу, в атомик: среднее на кадр считает тот, кто спрашивает по
         // кабелю, а стол к тому времени уже занят (см. [`super::timing`]).
         super::note_frame();
+        // 29.11: grabs of the capture mirrors wait for the whole frame.
+        let _mirror = super::capture::frame_begin();
 
         if self.damage_overflow {
             let all = self.union;

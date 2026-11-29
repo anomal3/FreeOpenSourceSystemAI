@@ -99,8 +99,12 @@ enum {
     /* 26.11: own cursor image (wl_pointer.set_cursor with a surface). */
     ID_CSURF, ID_CPOOL, ID_CBUF, ID_SYNC8,
     /* 28.11: a scale-2 cursor surface, cursor shapes by name, pointer warp. */
-    ID_CSURF2, ID_CPOOL2, ID_CBUF2, ID_SYNC9, ID_CSHAPE, ID_CSHAPEDEV, ID_SYNC10, ID_WARP, ID_SYNC11
+    ID_CSURF2, ID_CPOOL2, ID_CBUF2, ID_SYNC9, ID_CSHAPE, ID_CSHAPEDEV, ID_SYNC10, ID_WARP, ID_SYNC11,
+    /* 29.11: `flash` - four dma-bufs like a game's MAILBOX swapchain. */
+    ID_FLP0, ID_FLP1, ID_FLP2, ID_FLP3, ID_FLB0, ID_FLB1, ID_FLB2, ID_FLB3
 };
+/* `flash`: buffers the compositor holds (attached, not given back yet). */
+static int fl_held[4], fl_released, fl_never;
 static int synced8, synced9, synced10, synced11, warp_seen;
 static uint32_t global_cshape, global_warp;
 static uint32_t global_dcm, dc_offer;
@@ -384,6 +388,9 @@ static void handle(uint32_t id, uint32_t opcode, uint32_t *args, int words) {
         released = 1;
     } else if (id == ID_FRAME && opcode == 0) {
         frame_done = 1;
+    } else if (id >= ID_FLB0 && id <= ID_FLB3 && opcode == 0) {
+        fl_held[id - ID_FLB0] = 0;
+        fl_released++;
     } else if (id == ID_DBUF1 && opcode == 0) {
         dbuf1_released = 1;
     } else if (id == ID_FRAME4 && opcode == 0) {
@@ -1239,6 +1246,158 @@ static int clipimg(int w, int h) {
     return failed;
 }
 
+/* `waylandcheck flash [seconds] [fps]` (29.11, hw-log21: stripes in OBS
+ * recordings of D2R when running or opening the menu): a fullscreen window
+ * like a game presenting in MAILBOX - four monitor-sized dma-bufs, every
+ * frame one flat colour of a palette, drawn by the CPU top to bottom into a
+ * buffer the compositor gave back (`wl_buffer.release`), committed without
+ * waiting for frame callbacks. A capture that samples a buffer while it is
+ * drawn (or copies a frame while the desktop writes the next) records a
+ * frame of two colours: `fossai-obs --check-tear` counts them. Needs
+ * `nvk soft on` in QEMU. */
+static int flash(int seconds, int fps) {
+    static const uint32_t palette[8] = {0x00ffffffu, 0x00000000u, 0x00ff0000u, 0x0000ffffu,
+                                        0x000000ffu, 0x00ffff00u, 0x0000ff00u, 0x00ff00ffu};
+    begin(ID_DISPLAY, 1);
+    put(ID_REGISTRY);
+    end();
+    begin(ID_DISPLAY, 0);
+    put(ID_SYNC);
+    end();
+    wait_for(&synced, 5000);
+    int drm = open("/dev/dri/renderD128", O_RDWR | O_CLOEXEC);
+    if (!synced || !global_compositor || !global_wm || !global_dmabuf || !global_output || drm < 0) {
+        printf("waylandcheck: flash FAILED - no compositor, output, dma-buf or /dev/dri/renderD128\n");
+        return 1;
+    }
+    bind_global(global_compositor, "wl_compositor", 4, ID_COMPOSITOR);
+    bind_global(global_wm, "xdg_wm_base", 2, ID_WM);
+    bind_global(global_dmabuf, "zwp_linux_dmabuf_v1", 3, ID_DMABUF);
+    bind_global(global_output, "wl_output", 2, ID_OUTPUT);
+    begin(ID_DISPLAY, 0);
+    put(ID_SYNC2);
+    end();
+    wait_for(&synced2, 5000);
+    begin(ID_COMPOSITOR, 0);
+    put(ID_SURFACE);
+    end();
+    begin(ID_WM, 2);
+    put(ID_XDG);
+    put(ID_SURFACE);
+    end();
+    begin(ID_XDG, 1);
+    put(ID_TOPLEVEL);
+    end();
+    begin(ID_TOPLEVEL, 2);
+    put_str("waylandcheck flash");
+    end();
+    begin(ID_TOPLEVEL, 11);
+    put(0);
+    end();
+    begin(ID_SURFACE, 6);
+    end();
+    wait_for(&configured, 5000);
+    begin(ID_XDG, 4);
+    put((uint32_t)configure_serial);
+    end();
+    int w = out_w, h = out_h;
+    if (w <= 0 || h <= 0 || w > 8192 || h > 8192) {
+        printf("waylandcheck: flash FAILED - output mode %dx%d\n", w, h);
+        return 1;
+    }
+    size_t bytes = (size_t)w * (size_t)h * 4;
+    uint32_t *px[4];
+    for (int b = 0; b < 4; b++) {
+        struct { uint32_t handle, domain; uint64_t size, offset, map_handle; uint32_t tile_mode, tile_flags, channel_hint, align; } gem = {0};
+        gem.domain = 4 | 8;
+        gem.size = bytes;
+        struct { uint32_t handle, flags; int32_t fd; } prime = {0};
+        if (ioctl(drm, 0xC0306480, &gem) != 0) {
+            printf("waylandcheck: flash FAILED - no GEM buffer\n");
+            return 1;
+        }
+        px[b] = mmap(NULL, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, drm, (off_t)gem.map_handle);
+        if (px[b] == MAP_FAILED) {
+            printf("waylandcheck: flash FAILED - mmap\n");
+            return 1;
+        }
+        prime.handle = gem.handle;
+        prime.flags = 02000000;
+        if (ioctl(drm, 0xC00C642D, &prime) != 0) return 1;
+        begin(ID_DMABUF, 1);
+        put(ID_FLP0 + (uint32_t)b);
+        end();
+        begin(ID_FLP0 + (uint32_t)b, 1);
+        put(0);
+        put(0);
+        put((uint32_t)w * 4);
+        put(0);
+        put(0);
+        end_fd(prime.fd);
+        close(prime.fd);
+        begin(ID_FLP0 + (uint32_t)b, 3);
+        put(ID_FLB0 + (uint32_t)b);
+        put((uint32_t)w);
+        put((uint32_t)h);
+        put(0x34325258);
+        put(0);
+        end();
+    }
+    if (fps <= 0 || fps > 1000) fps = 120;
+    printf("waylandcheck: flash start, %d s of %dx%d at up to %d fps, 4 buffers\n", seconds, w, h, fps);
+    fflush(stdout);
+    long started = now_ms(), until = started + (long)seconds * 1000, next = started;
+    int frames = 0, waited = 0;
+    while (now_ms() < until && !protocol_error) {
+        int b = -1;
+        for (int k = 0; k < 4 && b < 0; k++)
+            if (!fl_held[(frames + k) & 3]) b = (frames + k) & 3;
+        if (b < 0) {
+            /* All four with the compositor (shown, or kept by a capture). */
+            waited++;
+            wait_for(&fl_never, 2);
+            continue;
+        }
+        uint32_t colour = palette[frames & 7];
+        for (int y = 0; y < h; y++) {
+            uint32_t *row = px[b] + (size_t)y * w;
+            for (int x = 0; x < w; x++) row[x] = colour;
+        }
+        begin(ID_SURFACE, 1);
+        put(ID_FLB0 + (uint32_t)b);
+        put(0);
+        put(0);
+        end();
+        begin(ID_SURFACE, 2);
+        put(0);
+        put(0);
+        put((uint32_t)w);
+        put((uint32_t)h);
+        end();
+        begin(ID_SURFACE, 6);
+        end();
+        fl_held[b] = 1;
+        frames++;
+        next += 1000 / fps;
+        long now = now_ms();
+        /* Read what came (releases), and keep the pace. */
+        wait_for(&fl_never, next > now + 1 ? (int)(next - now) : 1);
+        if (next < now - 100) next = now;
+    }
+    long spent = now_ms() - started;
+    printf("waylandcheck: flash done, %d frames in %ld ms (%ld fps), %d given back, %d waits for a free buffer\n", frames, spent,
+           spent > 0 ? frames * 1000L / spent : 0, fl_released, waited);
+    fflush(stdout);
+    begin(ID_TOPLEVEL, 0);
+    end();
+    begin(ID_XDG, 0);
+    end();
+    begin(ID_SURFACE, 0);
+    end();
+    close(sock);
+    return frames > 0 && !protocol_error ? 0 : 1;
+}
+
 int main(int argc, char **argv) {
     const char *dir = getenv("XDG_RUNTIME_DIR");
     const char *display = getenv("WAYLAND_DISPLAY");
@@ -1247,6 +1406,8 @@ int main(int argc, char **argv) {
     snprintf(addr.sun_path, sizeof addr.sun_path, "%s/%s", dir ? dir : "/run/user/0", display ? display : "wayland-0");
     sock = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int connected = sock >= 0 && connect(sock, (struct sockaddr *)&addr, sizeof addr) == 0;
+    if (argc > 1 && !strcmp(argv[1], "flash"))
+        return connected ? flash(argc > 2 ? atoi(argv[2]) : 20, argc > 3 ? atoi(argv[3]) : 120) : 1;
     if (argc > 1 && !strcmp(argv[1], "bench"))
         return connected ? bench(argc > 2 ? atoi(argv[2]) : 300) : 1;
     if (argc > 1 && !strcmp(argv[1], "clip")) {
