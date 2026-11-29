@@ -1259,11 +1259,14 @@ fn play(
             }
             Step::WheelWith(keys, dz) => {
                 say!("  [{at:>6} мс] шаг {index}: {keys}+колесо на {dz}");
-                // Как у ClickWith: клавишу держит монитор, колесо — внутри срока.
-                hmp.sendkey(&format!("{keys} 700")).with_context(|| format!("шаг {index}"))?;
-                std::thread::sleep(Duration::from_millis(200));
+                // Как у ClickWith: клавишу держит монитор, колесо — внутри
+                // срока. Срок длиннее, чем у щелчка: клавиатура USB
+                // опрашивается, и нажатие доходит до гостя позже колеса
+                // (29.11: второй Ctrl+поворот подряд терялся).
+                hmp.sendkey(&format!("{keys} 1200")).with_context(|| format!("шаг {index}"))?;
+                std::thread::sleep(Duration::from_millis(400));
                 hmp.mouse_wheel(*dz).with_context(|| format!("шаг {index}"))?;
-                std::thread::sleep(Duration::from_millis(700) + KEY_DELAY);
+                std::thread::sleep(Duration::from_millis(1200) + KEY_DELAY);
             }
             Step::Click => {
                 say!("  [{at:>6} мс] шаг {index}: щелчок");

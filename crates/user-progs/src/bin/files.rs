@@ -1455,7 +1455,7 @@ struct CopyJob {
     /// Speed history for the progress window's graph (29.11).
     meter: mini_ui::transfer::Meter,
     /// The bench slows copying down to see the progress window
-    /// (`/tmp/.files-slow-copy` exists): 64 KiB a step.
+    /// (`/tmp/.files-slow-copy` exists): 16 KiB a step.
     slow: bool,
 }
 
@@ -2038,7 +2038,7 @@ impl Files {
         if job.paused || job.error.is_some() {
             return false;
         }
-        let mut budget = if job.slow { 64 * 1024 } else { COPY_STEP };
+        let mut budget = if job.slow { 16 * 1024 } else { COPY_STEP };
         let mut buffer = alloc::vec![0u8; 64 * 1024];
         while budget > 0 {
             let Some(op) = job.ops.get(job.next) else {

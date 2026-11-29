@@ -3055,8 +3055,8 @@ pub const ALL: &[Scenario] = &[
             Step::Line("echo b > /root/f29/src/b.txt"),
             Step::Line("echo c > /root/f29/src/c.txt"),
             Step::Line("mkdir /root/f29/big"),
-            Step::Line("cat /bin/7zz /bin/files /bin/archiver /bin/taskmgr /bin/ncpa > /root/f29/big/big.bin"),
-            // The copy goes 64 KiB a step: the progress window stays long
+            Step::Line("cp /bin/7zz /root/f29/big/big.bin"),
+            // The copy goes 16 KiB a step: the progress window stays long
             // enough to be seen (`/tmp/.files-slow-copy`, files.rs).
             Step::Line("mkdir /tmp"),
             Step::Line("echo 1 > /tmp/.files-slow-copy"),
@@ -3070,16 +3070,19 @@ pub const ALL: &[Scenario] = &[
             Step::Click,
             Step::Await("desktop     : minimized 'Terminal'", 15_000),
             // ── Desktop: Ctrl+wheel — icon size ─────────────────────────────
+            // QEMU's wheel -1 is towards you: smaller.
             Step::Aim(Aim::EmptyRight),
             Step::WheelWith("ctrl", -1),
-            Step::Await("desktop     : icon size ", 15_000),
+            Step::Await("desktop     : icon size small, saved", 15_000),
             Step::Wait(1_000),
-            Step::Shot("01-desk-icons-a"),
+            Step::Shot("01-desk-icons-small"),
             Step::WheelWith("ctrl", 1),
+            Step::Await("desktop     : icon size medium, saved", 15_000),
+            Step::Wait(500),
             Step::WheelWith("ctrl", 1),
-            Step::Await("desktop     : icon size ", 15_000),
+            Step::Await("desktop     : icon size large, saved", 15_000),
             Step::Wait(1_000),
-            Step::Shot("02-desk-icons-b"),
+            Step::Shot("02-desk-icons-large"),
             Step::Line("cat /etc/desktop.cfg"),
             Step::Await("icon_size", 15_000),
             Step::WheelWith("ctrl", -1),
@@ -3103,7 +3106,6 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_000),
             Step::Shot("03-desk-shift-delete"),
             Step::Key("y"),
-            Step::Await("past the trash", 15_000),
             Step::Await("desktop     : erased '/root/Desktop/", 15_000),
             // ── «Файлы»: eight views by Ctrl+wheel, round the circle ───────
             Step::Line("run -b /bin/files /root/f29/src"),

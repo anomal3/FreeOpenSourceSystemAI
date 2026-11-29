@@ -373,7 +373,7 @@ impl Dialog {
         match self {
             Dialog::Status => (380, 452),
             Dialog::Details => (400, 476),
-            Dialog::Props { .. } => (400, 520),
+            Dialog::Props { .. } => (430, 520),
             Dialog::Ipv4(_) => (450, 520),
             Dialog::Diag(_) => (450, 330),
         }
@@ -1970,7 +1970,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         let (w, h) = match solo.kind.as_str() {
             "status" => Dialog::Status.size(),
             "details" => Dialog::Details.size(),
-            "props" => (400, 520),
+            "props" => (430, 520),
             "ipv4" => (450, 520),
             _ => (450, 330),
         };
