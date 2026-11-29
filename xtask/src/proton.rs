@@ -1662,6 +1662,9 @@ fn windows_tool(name: &str) -> Result<Vec<u8>> {
         .current_dir(&dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        // The .exe is read from the tool's own target/ below; an inherited
+        // CARGO_TARGET_DIR (a scratch target of the outer build) would put it elsewhere.
+        .env_remove("CARGO_TARGET_DIR")
         .status()?;
     anyhow::ensure!(status.success(), "{name} не собрался");
     Ok(fs::read(dir.join(format!("target/x86_64-pc-windows-msvc/release/{name}.exe")))?)
