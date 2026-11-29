@@ -1034,6 +1034,8 @@ struct Files {
     emptying: Option<(String, usize)>,
     /// Shift+Delete (29.11, as in Windows): past the Recycle Bin, asked first.
     delete_forever: bool,
+    /// «Подробнее» of the progress window opened (29.11; folded by «Меньше»).
+    job_expanded: bool,
     /// Where the first column border and the progress window's buttons were
     /// said in the log (the bench aims at them, `Aim::ProgramSpot`).
     said_spots: Cell<(i32, i32, i32, i32)>,
@@ -1440,7 +1442,6 @@ struct CopyJob {
     files: Option<(i64, i64)>,
     total: u64,
     done: u64,
-    started: u64,
     paused: bool,
     /// Перенос: что стереть, когда всё скопировано.
     remove_after: Vec<String>,
@@ -1451,6 +1452,11 @@ struct CopyJob {
     dest: String,
     current: String,
     error: Option<String>,
+    /// Speed history for the progress window's graph (29.11).
+    meter: mini_ui::transfer::Meter,
+    /// The bench slows copying down to see the progress window
+    /// (`/tmp/.files-slow-copy` exists): 64 KiB a step.
+    slow: bool,
 }
 
 /// Сколько байт копировать за виток цикла.
@@ -1501,6 +1507,7 @@ impl Files {
             press_mods: 0,
             emptying: None,
             delete_forever: false,
+            job_expanded: true,
             said_spots: Cell::new((i32::MIN, 0, i32::MIN, 0)),
             ctrl_held: false,
             shift_held: false,
@@ -2006,7 +2013,6 @@ impl Files {
             files: None,
             total,
             done: 0,
-            started: monotonic_ms(),
             paused: false,
             remove_after,
             items: paths.len(),
@@ -2015,6 +2021,11 @@ impl Files {
             dest: dir.clone(),
             current: String::new(),
             error: None,
+            meter: mini_ui::transfer::Meter::new(monotonic_ms()),
+            slow: {
+                let mut info = Stat::default();
+                stat("/tmp/.files-slow-copy", &mut info) >= 0
+            },
         });
         true
     }
@@ -2027,7 +2038,7 @@ impl Files {
         if job.paused || job.error.is_some() {
             return false;
         }
-        let mut budget = COPY_STEP;
+        let mut budget = if job.slow { 64 * 1024 } else { COPY_STEP };
         let mut buffer = alloc::vec![0u8; 64 * 1024];
         while budget > 0 {
             let Some(op) = job.ops.get(job.next) else {
@@ -3909,10 +3920,17 @@ impl Files {
 
         // Идёт копирование — его окно отвечает первым.
         if self.job.is_some() {
-            let (card, pause, cancel) = Self::job_plan(ctx, &plan);
+            let job_plan = self.job_plan(ctx, &plan);
+            let (card, pause, cancel) = (job_plan.card, job_plan.pause, job_plan.cancel);
+            if job_plan.toggle.contains(x, y) {
+                self.job_expanded = !self.job_expanded;
+                println(&format!("files: progress window {}", if self.job_expanded { "details shown" } else { "folded" }));
+                return true;
+            }
             if pause.contains(x, y) {
                 if let Some(job) = self.job.as_mut() {
                     job.paused = !job.paused;
+                    println(&format!("files: copying {}", if job.paused { "paused" } else { "resumed" }));
                     if job.error.is_some() {
                         // После ошибки «Продолжить» — пропустить файл.
                         job.error = None;
@@ -4862,17 +4880,9 @@ impl Files {
     }
 
     /// Окно копирования (макет 14): ход, скорость, сколько осталось.
-    fn job_plan(ctx: Ctx, plan: &Plan) -> (Rect, Rect, Rect) {
-        let area = plan.list.union(&plan.header);
-        let w = ctx.px(520).min(area.w.saturating_sub(ctx.px(24)));
-        let h = ctx.px(210);
-        let card = Rect::new(area.x + (area.w as i32 - w as i32) / 2, area.y + (area.h as i32 - h as i32) / 3, w, h);
-        let pad = ctx.px(20) as i32;
-        let bw = ctx.px(110);
-        let by = card.bottom() - pad - ctx.px(32) as i32;
-        let cancel = Rect::new(card.right() - pad - bw as i32, by, bw, ctx.px(32));
-        let pause = Rect::new(cancel.x - ctx.px(8) as i32 - bw as i32, by, bw, ctx.px(32));
-        (card, pause, cancel)
+    /// The progress window (29.11, `mini_ui::transfer`): a card over the list.
+    fn job_plan(&self, ctx: Ctx, plan: &Plan) -> mini_ui::transfer::Plan {
+        mini_ui::transfer::plan(ctx, plan.list.union(&plan.header), self.job_expanded)
     }
 
     /// The copy window as in Windows 11 (29.11, Roman): «37% завершено», the
@@ -4881,38 +4891,40 @@ impl Files {
         let Some(job) = &self.job else {
             return;
         };
-        let p = ctx.palette;
-        let (card, pause, cancel) = Self::job_plan(ctx, plan);
-        let inner = kit::card(ctx, s, card);
-        let pad = ctx.px(20) as i32;
-        let percent = if job.total == 0 { 100 } else { job.done * 100 / job.total };
-        let x = card.x + pad;
-        let room = card.w - ctx.px(40);
-        let mut y = card.y + pad;
-        paint::text(inner, s, Role::Title, x, y, &format!("Копирование: {percent}%"), p.ink);
-        y += ctx.px(30) as i32;
-        let what = format!("Копирование {} элементов из «{}» в «{}»", job.items, job.from, job.to);
-        paint::text_clipped(inner, s, Role::Body, x, y, room, &what, p.ink2);
-        y += ctx.px(28) as i32;
-        let bar = Rect::new(x, y, room, ctx.px(10));
-        draw::rounded(s, bar, ctx.px(5), p.line.color, p.line.alpha);
-        let fill = (u64::from(bar.w) * percent.min(100) / 100) as u32;
-        if fill > 0 {
-            draw::rounded(s, Rect::new(bar.x, bar.y, fill, bar.h), ctx.px(5), p.acc, 255);
-        }
-        y += ctx.px(20) as i32;
-        let seconds = monotonic_ms().saturating_sub(job.started).max(1);
-        let speed = job.done * 1000 / seconds;
-        let left = if speed == 0 { String::from("—") } else { format!("{} с", job.total.saturating_sub(job.done) / speed.max(1)) };
-        let facts = match &job.error {
-            Some(error) => error.clone(),
-            None => format!("Осталось {left} · {}/с · {} из {}", human_size(speed), human_size(job.done), human_size(job.total)),
+        let now = monotonic_ms();
+        let job_plan = self.job_plan(ctx, plan);
+        let permille = if job.total == 0 { 1000 } else { (job.done.saturating_mul(1000) / job.total) as u32 };
+        let files_total = job.ops.iter().filter(|op| matches!(op, Op::File { .. })).count();
+        let files_done = job.ops.iter().take(job.next).filter(|op| matches!(op, Op::File { .. })).count();
+        let left = job.total.saturating_sub(job.done);
+        let what = format!("{} {} из «{}» в «{}»", job.items, items_word(job.items), job.from, job.to);
+        let current = if job.current.is_empty() { job.to.clone() } else { job.current.clone() };
+        let transfer = mini_ui::transfer::Transfer {
+            verb: if job.remove_after.is_empty() { "Копирование" } else { "Перемещение" },
+            what: &what,
+            permille,
+            speed: job.meter.speed(),
+            samples: &job.meter.samples,
+            left_ms: job.meter.left_ms(now, job.done, left),
+            items_left: Some((files_total.saturating_sub(files_done), files_total)),
+            bytes_left: Some(left),
+            current: &current,
+            paused: job.paused,
+            can_pause: true,
+            error: job.error.as_deref(),
+            expanded: self.job_expanded,
         };
-        paint::text_clipped(inner, s, Role::Caption, x, y, room, &facts, if job.error.is_some() { p.bad_ink } else { p.ink3 });
-        y += ctx.px(18) as i32;
-        paint::text_clipped(inner, s, Role::Caption, x, y, room, &format!("Сейчас: {}", job.current), p.ink4);
-        paint::button(inner, s, pause, Weight::Normal, if job.paused { "Продолжить" } else { "Пауза" }, false);
-        paint::button(inner, s, cancel, Weight::Normal, "Отмена", false);
+        mini_ui::transfer::draw(ctx, s, &job_plan, &transfer);
+        // The buttons — said for the bench (29.11).
+        let said = self.said_spots.get();
+        let centre = |r: Rect| (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
+        if (said.2, said.3) != centre(job_plan.toggle) {
+            self.said_spots.set((said.0, said.1, centre(job_plan.toggle).0, centre(job_plan.toggle).1));
+            for (name, rect) in [("toggle", job_plan.toggle), ("pause", job_plan.pause), ("cancel", job_plan.cancel)] {
+                let (x, y) = centre(rect);
+                println(&format!("files: progress {name} at {x},{y}"));
+            }
+        }
     }
 
     /// Окно свойств (макет 14): где карточка, вкладки и кнопка «ОК».
@@ -7318,7 +7330,9 @@ impl App for Files {
         } else {
             false
         };
-        options | self.net_step() | self.tip_step() | self.copy_step() | self.offer_step() | self.watch_drop() | self.item_offer_step() | self.watch_items() | self.watch_step()
+        // The progress window's speed graph (29.11): a sample every 0.4 s.
+        let sampled = self.job.as_mut().is_some_and(|job| job.meter.tick(monotonic_ms(), job.done, job.paused || job.error.is_some()));
+        options | sampled | self.net_step() | self.tip_step() | self.copy_step() | self.offer_step() | self.watch_drop() | self.item_offer_step() | self.watch_items() | self.watch_step()
     }
 
     fn click(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
@@ -8933,5 +8947,14 @@ impl Files {
             }
             _ => false,
         }
+    }
+}
+
+/// «элемент», «элемента», «элементов» for `n`.
+fn items_word(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (1, rem) if rem != 11 => "элемент",
+        (2..=4, rem) if !(12..=14).contains(&rem) => "элемента",
+        _ => "элементов",
     }
 }

@@ -396,6 +396,11 @@ struct Job {
     line: String,
     /// Архив этой задачи (`--extract-here` идёт по нескольким).
     archive: String,
+    /// Bytes the job goes through (the archive's size; 0 — not known: adding
+    /// to an archive) — the progress window's speed (29.11).
+    total: u64,
+    /// Speed history for the progress window's graph (29.11).
+    meter: mini_ui::transfer::Meter,
 }
 
 /// Кавычки вокруг слова строки запуска (ядро снимает их, `launch_words`).
@@ -451,7 +456,27 @@ impl Job {
             return Err(format!("{SEVENZIP} не запускается (код {task}) — нет 7-Zip в системе?"));
         }
         println(&format!("archiver: running '{base}'{} as #{task}", if password.is_some() { " with a password" } else { "" }));
-        Ok(Self { kind, task, out: out_read, output: Vec::new(), scanned: 0, percent: 0, current: String::new(), started: monotonic_ms(), line: base, archive: archive.to_string() })
+        let total = if matches!(kind, JobKind::Add { .. }) {
+            0
+        } else {
+            let mut info = Stat::default();
+            if stat(archive, &mut info) >= 0 { info.size } else { 0 }
+        };
+        let now = monotonic_ms();
+        Ok(Self {
+            kind,
+            task,
+            out: out_read,
+            output: Vec::new(),
+            scanned: 0,
+            percent: 0,
+            current: String::new(),
+            started: now,
+            line: base,
+            archive: archive.to_string(),
+            total,
+            meter: mini_ui::transfer::Meter::new(now),
+        })
     }
 
     /// Забрать вывод. `Some(код)` — 7zz закончил.
@@ -501,6 +526,12 @@ impl Job {
 
     fn text(&self) -> String {
         String::from_utf8_lossy(&self.output).into_owned()
+    }
+
+    /// How far it is, in bytes of the archive (or in thousandths of the
+    /// whole when its size is not known).
+    fn done(&self) -> u64 {
+        if self.total > 0 { self.total * u64::from(self.percent) / 100 } else { u64::from(self.percent) * 1000 }
     }
 
     fn cancel(&mut self) {
@@ -712,6 +743,8 @@ struct Archiver {
     scroll: Scroll,
     last_click: (u64, usize),
     job: Option<Job>,
+    /// «Подробнее» of the progress window opened (29.11).
+    progress_expanded: bool,
     overlay: Overlay,
     dialog: Option<(Dialog, Pick)>,
     note: Option<String>,
@@ -855,10 +888,6 @@ fn card_buttons(ctx: Ctx, card: Rect) -> [Rect; 2] {
     [ok, cancel]
 }
 
-fn progress_card(ctx: Ctx, area: Rect) -> Rect {
-    card_rect(ctx, area, ctx.px(190))
-}
-
 fn ask_card(ctx: Ctx, area: Rect) -> Rect {
     card_rect(ctx, area, ctx.px(200))
 }
@@ -938,6 +967,7 @@ impl Archiver {
             scroll: Scroll::new(),
             last_click: (0, usize::MAX),
             job: None,
+            progress_expanded: true,
             overlay: Overlay::None,
             dialog: None,
             note: None,
@@ -1751,6 +1781,9 @@ impl App for Archiver {
         }
         if let Some(job) = self.job.as_mut() {
             let before = (job.percent, job.current.len());
+            // The progress window's speed graph (29.11).
+            let done = job.done();
+            redraw |= job.meter.tick(monotonic_ms(), done, false);
             match job.poll() {
                 Some(code) => {
                     let job = self.job.take().unwrap();
@@ -1965,8 +1998,11 @@ impl App for Archiver {
             return false;
         }
         if self.job.is_some() {
-            let card = progress_card(ctx, area);
-            if card_buttons(ctx, card)[1].contains(x, y) {
+            let plan = mini_ui::transfer::plan(ctx, area, self.progress_expanded);
+            if plan.toggle.contains(x, y) {
+                self.progress_expanded = !self.progress_expanded;
+                println(&format!("archiver: progress window {}", if self.progress_expanded { "details shown" } else { "folded" }));
+            } else if plan.cancel.contains(x, y) {
                 if let Some(job) = self.job.as_mut() {
                     job.cancel();
                 }
@@ -2229,7 +2265,7 @@ impl App for Archiver {
         }
         if let Some(job) = &self.job {
             if !matches!(job.kind, JobKind::List) || !self.archive.is_empty() {
-                draw_progress(ctx, s, area, job);
+                draw_progress(ctx, s, area, job, self.progress_expanded);
             }
         }
         match &self.overlay {
@@ -2660,34 +2696,42 @@ fn draw_extract(ctx: Ctx, s: &mut Surface, area: Rect, form: &ExtractForm) {
     paint::button(ctx, s, plan.cancel, Weight::Normal, "Отмена", false);
 }
 
-fn draw_progress(ctx: Ctx, s: &mut Surface, area: Rect, job: &Job) {
-    let p = ctx.palette;
+/// The progress window as in Windows 11 (29.11, `mini_ui::transfer`): the
+/// percent, the speed graph, time left, «Подробнее/Меньше», «Отмена». 7zz
+/// cannot be paused (the system has no call that stops a task), so there is
+/// no «Пауза».
+fn draw_progress(ctx: Ctx, s: &mut Surface, area: Rect, job: &Job, expanded: bool) {
     draw::blend_rect(s, area, mini_ui::Color::rgb(0, 0, 0), 60);
-    let card = progress_card(ctx, area);
-    let inner = kit::card(ctx, s, card);
-    let pad = ctx.px(20) as i32;
-    let title = match &job.kind {
-        JobKind::List => String::from("Чтение архива…"),
-        JobKind::Extract { .. } => String::from("Извлечение…"),
-        JobKind::Test => String::from("Проверка архива…"),
-        JobKind::Add { .. } => String::from("Сжатие…"),
-        JobKind::Delete => String::from("Удаление из архива…"),
-        JobKind::Hash { .. } => String::from("Подсчёт контрольных сумм…"),
+    let plan = mini_ui::transfer::plan(ctx, area, expanded);
+    let name = file_name(&job.archive).to_string();
+    let (verb, what) = match &job.kind {
+        JobKind::List => ("Чтение архива", format!("«{name}»")),
+        JobKind::Extract { dest, .. } => ("Извлечение", format!("из «{name}» в «{}»", file_name(dest))),
+        JobKind::Test => ("Проверка архива", format!("«{name}»")),
+        JobKind::Add { archive } => ("Сжатие", format!("в «{}»", file_name(archive))),
+        JobKind::Delete => ("Удаление из архива", format!("«{name}»")),
+        JobKind::Hash { what, .. } => ("Контрольные суммы", format!("«{}»", file_name(what))),
     };
-    let room = card.w.saturating_sub(pad as u32 * 2);
-    let mut y = card.y + pad;
-    paint::text_clipped(inner, s, Role::Title, card.x + pad, y, room, &title, p.ink);
-    y += i32::from(ctx.face(Role::Title).line) + ctx.px(6) as i32;
-    let what = if job.current.is_empty() { file_name(&job.archive).to_string() } else { job.current.clone() };
-    paint::text_clipped(inner, s, Role::Caption, card.x + pad, y, room, &what, p.ink3);
-    y += i32::from(ctx.face(Role::Caption).line) + ctx.px(12) as i32;
-    let bar = Rect::new(card.x + pad, y, room, ctx.px(8));
-    paint::progress(inner, s, bar, job.percent, 100, Tone::Accent);
-    y = bar.bottom() + ctx.px(8) as i32;
-    let seconds = monotonic_ms().saturating_sub(job.started) / 1000;
-    paint::text(inner, s, Role::Caption, card.x + pad, y, &format!("{} %   ·   {}:{:02}", job.percent, seconds / 60, seconds % 60), p.ink4);
-    let [_, cancel] = card_buttons(ctx, card);
-    paint::button(inner, s, cancel, Weight::Normal, "Отмена", false);
+    let now = monotonic_ms();
+    let done = job.done();
+    let whole = if job.total > 0 { job.total } else { 100_000 };
+    let current = if job.current.is_empty() { name.clone() } else { job.current.clone() };
+    let transfer = mini_ui::transfer::Transfer {
+        verb,
+        what: &what,
+        permille: job.percent.min(100) * 10,
+        speed: if job.total > 0 { job.meter.speed() } else { None },
+        samples: &job.meter.samples,
+        left_ms: job.meter.left_ms(now, done, whole.saturating_sub(done)),
+        items_left: None,
+        bytes_left: (job.total > 0).then(|| job.total.saturating_sub(done)),
+        current: &current,
+        paused: false,
+        can_pause: false,
+        error: None,
+        expanded,
+    };
+    mini_ui::transfer::draw(ctx, s, &plan, &transfer);
 }
 
 fn password_field(ctx: Ctx, card: Rect) -> Rect {

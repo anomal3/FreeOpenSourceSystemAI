@@ -71,6 +71,8 @@ pub use scale::Scale;
 /// Подсветка синтаксиса Блокнота (02.11).
 pub mod syntax;
 pub mod text;
+/// The window of a long file operation (29.11): speed graph, time left.
+pub mod transfer;
 /// Палитра и размеры. См. [`paint`] — переехала оттуда же и по той же причине.
 pub mod theme;
 pub mod typeface;
