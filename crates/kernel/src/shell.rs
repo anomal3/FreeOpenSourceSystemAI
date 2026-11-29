@@ -1105,6 +1105,13 @@ fn run_builtin(line: &str) -> bool {
         // Версия и номер сборки (20.11): «Сведения о системе» спрашивают её
         // через SYS_KERNEL_COMMAND — эта команда разрешена и не root.
         "version" => sprintln!("FossAi {} {}", crate::version_text(), crate::arch::ARCH_NAME),
+        // Hardware profile for bug reports (29.11, `/bin/bugreport`): board,
+        // firmware, processor, memory modules, monitors - no serial numbers.
+        "hwprofile" => {
+            for line in crate::hwprofile::text().lines() {
+                sprintln!("{line}");
+            }
+        }
         "date" => date(),
         // `free` — привычное имя из Unix, и под ним команда стоит на быстрой
         // кнопке экранной клавиатуры телефона.

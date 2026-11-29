@@ -423,6 +423,12 @@ enum Deed {
     SystemSounds(bool),
     /// «Прослушать» звук системы (29.11).
     HearSound(super::sounds::Cue),
+    /// «Отправить отчёт сейчас» (29.11, `bugreport report` as root).
+    SendReport,
+    /// «Что уже отправлено»: `/var/log/bugreport.log` in Notepad.
+    ShowSent,
+    /// «Последний сбой системы» → «Подробнее»: `/var/crash/panic.txt`.
+    ShowDump,
     /// Плитка «Выберите тему» в «Персонализации» (24.11): номер в `pages::THEMES`.
     ThemeSet(u8),
     /// «Значки рабочего стола» (24.11): окно оболочки стола.
@@ -1465,6 +1471,22 @@ impl SettingsView {
             Deed::HearSound(cue) => {
                 kprintln!("  settings    : hear the {} sound", cue.name());
                 super::sounds::play(cue);
+            }
+            Deed::SendReport => {
+                self.report = Some(match crate::panicdump::spawn_bugreport("report") {
+                    Ok(_) => Report::ok(String::from("Отчёт отправляется: что ушло, видно в «Что уже отправлено»")),
+                    Err(err) => Report::bad(format!("bugreport не запустился: {err}")),
+                });
+            }
+            Deed::ShowSent => {
+                self.report = Some(if crate::panicdump::file_exists(crate::panicdump::SENT_LOG) {
+                    pages::run(&format!("/bin/notepad {}", crate::panicdump::SENT_LOG), "Блокнот")
+                } else {
+                    Report::ok(String::from("Пока ничего не отправлено"))
+                });
+            }
+            Deed::ShowDump => {
+                self.report = Some(pages::run(&format!("/bin/notepad {}", crate::panicdump::TEXT_PATH), "Блокнот"));
             }
             Deed::BootLog(on) => {
                 self.report = Some(match super::prefs::set_boot_verbose(on) {

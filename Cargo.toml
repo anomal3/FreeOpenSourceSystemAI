@@ -25,6 +25,7 @@ members = [
     "crates/mini-ui",
     "crates/nvgpu",
     "crates/osupdate",
+    "crates/qrcode",
     "crates/raster",
     "crates/rdp",
     "crates/rtl-nic",

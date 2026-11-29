@@ -56,7 +56,10 @@ mod input;
 mod io_events;
 mod irq;
 mod crashlog;
+mod hwprofile;
 mod klog;
+mod panicdump;
+mod panicscreen;
 mod lastlog;
 mod latency;
 #[cfg(target_arch = "x86_64")]
@@ -215,6 +218,7 @@ pub(crate) fn start(boot_info: *const BootInfo) -> ! {
     // поиске контроллера прерываний, и драйверам, а `BootInfo` до них не
     // доезжает.
     acpi::set_rsdp(info.acpi_rsdp);
+    hwprofile::set_smbios(info.smbios_entry());
 
     // С этого момента памятью распоряжается ядро, а не прошивка.
     take_over_memory(&info);
@@ -1221,6 +1225,9 @@ fn mount_disk_root(info: &BootInfo) {
     // Разметка запоминается целиком: подтверждение загрузки и `sysupdate`
     // спросят о ней позже и из другого места.
     slot::remember(&found, slot);
+    // The panic dump file on the ESP (29.11): the previous boot's dump goes
+    // to /var/crash, and this boot's panic has its place ready.
+    panicdump::prepare();
     verify_root();
 }
 
@@ -2010,9 +2017,8 @@ fn panic(info: &PanicInfo<'_>) -> ! {
     kprintln!("{}", info.message());
     if crashlog::save(info) {
         kprintln!("this log is kept in memory: after a reset (not a power-off) `lastpanic` shows it");
-        // SAFETY: остальные процессоры остановлены выше; RSDP пришёл от
-        // загрузчика (ноль — таблиц нет, и сброс пойдёт запасным путём).
-        unsafe { arch::reboot_on_key(acpi::rsdp()) };
     }
-    arch::halt();
+    // 29.11: the panic screen, the dump on the disk, a countdown and the
+    // restart (a key restarts at once).
+    panicdump::finish(info)
 }

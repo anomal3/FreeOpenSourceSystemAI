@@ -26,6 +26,8 @@ pub enum Hit {
     Open,
     Close,
     Inside,
+    /// The second button (29.11, [`Toast::with_more`]).
+    More,
 }
 
 /// Уведомление о поставленной программе.
@@ -41,6 +43,8 @@ pub struct Toast {
     cross: Rect,
     /// A Linux program's notification (29.11, `appnote`): clicks go back to it.
     pub note: Option<u32>,
+    /// The second button, if any (29.11, [`Toast::with_more`]).
+    more: Option<Rect>,
 }
 
 /// Уведомление в истории (колокол трея, 02.11): заголовок, текст и когда.
@@ -166,6 +170,7 @@ impl Toast {
             close: at(close),
             cross: at(cross),
             note: None,
+            more: None,
         })
     }
 
@@ -242,7 +247,32 @@ impl Toast {
             close: at(close),
             cross: at(cross),
             note: None,
+            more: None,
         })
+    }
+
+    /// A second button in place of «Закрыть» (29.11, «Подробнее» of «Система
+    /// перезапустилась после ошибки»); the cross in the header still closes.
+    /// What it does is the caller's: [`Hit::More`].
+    #[must_use]
+    pub fn with_more(mut self, label: &str, scale: mini_ui::Scale) -> Self {
+        let ctx = Ctx::scaled(scale);
+        let p = ctx.palette;
+        let px = |value: u32| value * scale;
+        let fill = p.tb1.over(p.tb2.color);
+        let ctx = ctx.on(fill);
+        let face = ctx.face(Role::Body);
+        let (ox, oy) = (self.rect.x, self.rect.y);
+        let old = self.close.translate(-ox, -oy);
+        self.surface.fill(old, fill);
+        let more = Rect::new(old.x, old.y, face.width(label) + px(32), px(32));
+        let s = &mut self.surface;
+        draw::rounded(s, more, px(theme::R_ROW), p.btn.over(fill), 255);
+        draw::rounded_stroke(s, more, px(theme::R_ROW), p.btnline.color, p.btnline.alpha);
+        paint::text_centered(ctx.on(p.btn.over(fill)), s, Role::Body, more, label, p.ink);
+        self.more = Some(more.translate(ox, oy));
+        self.close = Rect::new(0, 0, 0, 0);
+        self
     }
 
     /// The card of a program's notification `id` (29.11, `appnote`).
@@ -259,6 +289,7 @@ impl Toast {
         self.open = self.open.translate(dx, dy);
         self.close = self.close.translate(dx, dy);
         self.cross = self.cross.translate(dx, dy);
+        self.more = self.more.map(|more| more.translate(dx, dy));
     }
 
     #[must_use]
@@ -270,6 +301,8 @@ impl Toast {
     pub fn hit(&self, x: i32, y: i32) -> Option<Hit> {
         if self.open.contains(x, y) {
             Some(Hit::Open)
+        } else if self.more.is_some_and(|more| more.contains(x, y)) {
+            Some(Hit::More)
         } else if self.close.contains(x, y) || self.cross.contains(x, y) {
             Some(Hit::Close)
         } else if self.rect.contains(x, y) {

@@ -3484,6 +3484,12 @@ pub fn cpu_ms(id: TaskId) -> Option<u64> {
 /// Запущено ли планирование.
 #[must_use]
 pub fn is_running() -> bool {
+    // The panic dump (29.11) drives the disk with nobody left to schedule:
+    // drivers asking this must poll, and the scheduler lock may be held by
+    // the very code that panicked.
+    if crate::panicdump::active() {
+        return false;
+    }
     sched_lock().running
 }
 

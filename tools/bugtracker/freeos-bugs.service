@@ -1,0 +1,26 @@
+# FreeOS bug tracker (tools/bugtracker/server.py), proxied by nginx as
+# https://game.blueboxproduction.ru/bugs/ . Installed by tools/bugtracker/install.sh.
+[Unit]
+Description=FreeOS bug tracker
+After=network.target
+
+[Service]
+User=freeos-bugs
+Group=freeos-bugs
+# GITHUB_TOKEN / GITHUB_REPO for opening issues; the file is optional and lives
+# only on the server (mode 600).
+EnvironmentFile=-/etc/freeos-bugs.env
+ExecStart=/usr/bin/python3 -I /opt/freeos-bugs/server.py --host 127.0.0.1 --port 5290 --data /var/lib/freeos-bugs
+Restart=on-failure
+RestartSec=3
+StateDirectory=freeos-bugs
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ReadWritePaths=/var/lib/freeos-bugs
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

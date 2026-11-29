@@ -2549,6 +2549,22 @@ pub fn tick() {
             }
             kprintln!("  desktop     : notification 'Изменения не сохранены' ({text})");
         }
+        // The previous boot ended in a kernel panic (29.11, `panicdump`): said
+        // once the person is at the desktop, not behind the lock screen.
+        if !desktop.locked() {
+            if let Some((code, _reason)) = crate::panicdump::take_notice() {
+                let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
+                let (area, panel_top) = desktop.toast_place();
+                let text = alloc::format!("Код остановки: {code}. Отчёт можно отправить разработчикам.");
+                let send = String::from(crate::panicdump::SEND_COMMAND);
+                if let Some(mut card) = toast::Toast::notice("Система", "Система перезапустилась после ошибки", &text, "Отправить отчёт", &art, send, fpk::Rights::ALL, area, panel_top, desktop.scale()) {
+                    card.until_ms = crate::time::uptime_ms() + 120_000;
+                    let scale = desktop.scale();
+                    desktop.show_toast(card.with_more("Подробнее", scale));
+                }
+                kprintln!("  desktop     : notification 'Система перезапустилась после ошибки' ({code})");
+            }
+        }
         desktop.refresh_lock_clock();
         framegap::step(&"watch hung", || watch_hung(desktop));
         // Wi-Fi включается отдельной задачей: сменилось состояние —
@@ -4302,7 +4318,22 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         match hit {
             toast::Hit::Open => {
                 if let Some((start, rights)) = desktop.close_toast() {
-                    run_choice(desktop, panel::Choice::Command(start, rights));
+                    if start == crate::panicdump::SEND_COMMAND {
+                        // «Отправить отчёт» (29.11): bugreport runs as root.
+                        kprintln!("  desktop     : panic report asked for");
+                        let _ = crate::panicdump::spawn_bugreport("panic");
+                    } else {
+                        run_choice(desktop, panel::Choice::Command(start, rights));
+                    }
+                }
+            }
+            toast::Hit::More => {
+                if let Some((start, _)) = desktop.close_toast() {
+                    if start == crate::panicdump::SEND_COMMAND {
+                        kprintln!("  desktop     : panic details asked for");
+                        let line = alloc::format!("/bin/notepad {}", crate::panicdump::TEXT_PATH);
+                        run_choice(desktop, panel::Choice::Command(line, fpk::Rights::ALL));
+                    }
                 }
             }
             toast::Hit::Close => {

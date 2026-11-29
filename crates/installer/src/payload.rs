@@ -323,7 +323,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 87] = [
+const PROGRAMS: [(&CStr16, &str); 88] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -408,6 +408,8 @@ const PROGRAMS: [(&CStr16, &str); 87] = [
     (cstr16!("\\FREEOS\\BIN\\MICCHECK"), "miccheck"),
     // Remote desktop service, RDP (29.11).
     (cstr16!("\\FREEOS\\BIN\\RDPD"), "rdpd"),
+    // Bug tracker client (29.11): `BUGREPT` on the medium, 8.3.
+    (cstr16!("\\FREEOS\\BIN\\BUGREPT"), "bugreport"),
     // Окно «Открыть» / «Сохранить как» / «Выбор папки» для всех программ (20.11).
     (cstr16!("\\FREEOS\\BIN\\FILEDLG"), "filedlg"),
     // Системные инструменты (фаза П1/П2, 20.11) и «Администрирование» (П3):
@@ -481,7 +483,7 @@ const PROGRAMS: [(&CStr16, &str); 87] = [
 /// же комплект, разложенный по носителю. Расхождение видно не сразу: система
 /// установится и заработает, а обнаружится пропажа тем, что нужная настройка не
 /// имеет умолчания — то есть службой, которая не запустилась.
-const DEFAULTS: [(&CStr16, &str); 4] = [
+const DEFAULTS: [(&CStr16, &str); 5] = [
     (
         cstr16!("\\FREEOS\\DEF\\SERVICES"),
         "usr/share/defaults/etc/services",
@@ -502,6 +504,12 @@ const DEFAULTS: [(&CStr16, &str); 4] = [
     (
         cstr16!("\\FREEOS\\DEF\\HTTPD.CFG"),
         "usr/share/defaults/etc/httpd.cfg",
+    ),
+    // The bug tracker's address for `/bin/bugreport` (29.11). Without it the
+    // program falls back to the same address compiled in.
+    (
+        cstr16!("\\FREEOS\\DEF\\BUGREP.CFG"),
+        "usr/share/defaults/etc/bugreport.cfg",
     ),
 ];
 

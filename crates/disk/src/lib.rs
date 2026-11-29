@@ -184,6 +184,13 @@ pub trait ParallelRead: Send + Sync {
     /// Прочитать `buf.len() / sector_size` секторов с `lba` — как
     /// [`BlockDevice::read`], но по общей ссылке.
     fn read_parallel(&self, lba: u64, buf: &mut [u8]) -> Result<()>;
+
+    /// No command of this reader is in flight (29.11): the kernel's panic
+    /// dump writes only to an idle disk - a command of a stopped processor
+    /// would never complete, and waiting for its slot would hang the panic.
+    fn idle(&self) -> bool {
+        true
+    }
 }
 
 /// Проверяет, что с носителем вообще можно работать.

@@ -238,6 +238,20 @@ impl Shared {
     pub fn requests(&self) -> u64 {
         self.inner.lock().requests()
     }
+
+    /// Use the device without waiting for anybody (29.11, the panic dump):
+    /// `None` - it is busy (its lock is held, or a parallel read is in
+    /// flight) and `body` did not run. The lock stays taken on purpose: the
+    /// machine reboots next, and releasing it could call the scheduler.
+    pub fn try_use_now<R>(&self, body: impl FnOnce(&mut dyn disk::BlockDevice) -> R) -> Option<R> {
+        if self.parallel.as_ref().is_some_and(|parallel| !parallel.idle()) {
+            return None;
+        }
+        let mut guard = self.inner.try_lock()?;
+        let result = body(&mut *guard);
+        core::mem::forget(guard);
+        Some(result)
+    }
 }
 
 impl Clone for Shared {

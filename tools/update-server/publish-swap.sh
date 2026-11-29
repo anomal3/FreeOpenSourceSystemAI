@@ -1,0 +1,63 @@
+#!/bin/bash
+# Server half of tools/update-server/publish.cmd: put the uploaded repository
+# (in /var/www/freeos-incoming) live in /var/www/html/freeos, which nginx serves
+# as https://game.blueboxproduction.ru/freeos/ and, for old machines, as
+# http://<server address>/freeos/.
+#
+# Order matters for a machine asking in the middle: images first, the signed
+# catalogues and index last, index.sig and index renamed back to back. Every
+# file= of the new index must be present with its size and sha256 before the
+# index goes live; otherwise nothing changes.
+set -euo pipefail
+IN=/var/www/freeos-incoming
+LIVE=/var/www/html/freeos
+cd "$IN"
+
+if [ -f drivers ] && [ ! -f drivers.sig ]; then
+    echo "publish: drivers without drivers.sig" >&2; exit 1
+fi
+if [ -f index ]; then
+    [ -f index.sig ] || { echo "publish: index without index.sig" >&2; exit 1; }
+    # Check every [image] record: file, size, sha256.
+    awk -F= '/^file=/{f=$2} /^size=/{s=$2} /^sha256=/{print f, s, $2}' index | while read -r file size sha; do
+        [ -f "$file" ] || { echo "publish: $file named by the index was not uploaded" >&2; exit 1; }
+        real_size=$(stat -c %s "$file")
+        [ "$real_size" = "$size" ] || { echo "publish: $file is $real_size bytes, the index says $size" >&2; exit 1; }
+        real_sha=$(sha256sum "$file" | cut -d' ' -f1)
+        [ "$real_sha" = "$sha" ] || { echo "publish: sha256 of $file differs from the index" >&2; exit 1; }
+        echo "publish: $file ok ($size bytes)"
+    done
+fi
+
+install -d -m 755 "$LIVE"
+# Packages and images first.
+for f in *.fpk; do
+    [ -e "$f" ] || continue
+    install -m 644 "$f" "$LIVE/.$f.part" && mv -f "$LIVE/.$f.part" "$LIVE/$f"
+done
+# The driver catalogue: drivers.sig, then drivers (a client reads drivers first).
+if [ -f drivers ]; then
+    install -m 644 drivers.sig "$LIVE/.drivers.sig.part"
+    install -m 644 drivers "$LIVE/.drivers.part"
+    mv -f "$LIVE/.drivers.sig.part" "$LIVE/drivers.sig"
+    mv -f "$LIVE/.drivers.part" "$LIVE/drivers"
+    echo "publish: drivers catalogue updated"
+fi
+# The index last; the previous one is kept as index.prev for a quick rollback.
+if [ -f index ]; then
+    [ -f "$LIVE/index" ] && cp -f "$LIVE/index" "$LIVE/index.prev" && cp -f "$LIVE/index.sig" "$LIVE/index.sig.prev" || true
+    install -m 644 index.sig "$LIVE/.index.sig.part"
+    install -m 644 index "$LIVE/.index.part"
+    mv -f "$LIVE/.index.sig.part" "$LIVE/index.sig"
+    mv -f "$LIVE/.index.part" "$LIVE/index"
+    echo "publish: index updated:"
+    grep -E '^(version|arch|file)=' "$LIVE/index" | paste -sd' ' -
+    # Images no index (current or previous) names any more go away.
+    keep=$(cat "$LIVE/index" "$LIVE/index.prev" 2>/dev/null | sed -n 's/^file=//p' | sort -u)
+    for f in "$LIVE"/freeos-*.fpk; do
+        [ -e "$f" ] || continue
+        echo "$keep" | grep -qxF "$(basename "$f")" || { rm -f "$f"; echo "publish: removed old $(basename "$f")"; }
+    done
+fi
+rm -rf "${IN:?}"/*
+ls -la "$LIVE"

@@ -478,6 +478,18 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Take the lock only if it is free right now, never sleeping (29.11):
+    /// the panic dump reaches the disk through the shared device lock, and
+    /// in the panic handler there is nobody to wake a sleeper.
+    #[track_caller]
+    pub fn try_lock(&self) -> Option<MutexGuard<'_, T>> {
+        let site = core::panic::Location::caller() as *const core::panic::Location<'static> as usize;
+        self.locked.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).ok()?;
+        self.owner.store(crate::sched::running_slot() + 1, Ordering::Relaxed);
+        self.site.store(site, Ordering::Relaxed);
+        Some(MutexGuard { lock: self })
+    }
+
     /// Подождать в цикле до [`MUTEX_SPIN_NS`], пока лок освободится, и
     /// занять его. `false` — не дождались (или процессор один: держатель не
     /// отпустит, пока мы крутимся).

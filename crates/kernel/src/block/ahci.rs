@@ -1306,6 +1306,10 @@ impl disk::ParallelRead for Port {
             disk::Error::Io
         })
     }
+
+    fn idle(&self) -> bool {
+        self.busy.load(Ordering::Acquire) == 0
+    }
 }
 
 /// Остановить порт: контроллер не должен работать со списком команд, пока мы

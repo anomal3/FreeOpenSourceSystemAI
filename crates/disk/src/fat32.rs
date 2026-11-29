@@ -560,6 +560,38 @@ impl Volume {
         dev.flush()
     }
 
+    /// Where an existing file lies, if it lies in one run (29.11, the kernel's
+    /// panic dump): `(first sector, sectors, size in bytes)`. `None` - the
+    /// file is empty or its chain is not contiguous; the caller that needs
+    /// raw sectors recreates it with [`Volume::reserve_file`], which always
+    /// allocates one run.
+    pub fn file_span(&mut self, dev: &mut dyn BlockDevice, path: &str) -> Result<Option<(u64, u64, u32)>> {
+        let (parent, name) = self.walk(dev, path)?;
+        let (short, _) = short_name(name)?;
+        let found = self.dir_find(dev, parent, &short)?.ok_or(Error::NotFound)?;
+        if found.attributes & ATTR_DIRECTORY != 0 {
+            return Err(Error::NotADirectory);
+        }
+        if found.size == 0 || found.cluster < ROOT_CLUSTER || found.cluster > self.geometry.max_cluster() {
+            return Ok(None);
+        }
+        let cluster_bytes = u64::from(self.geometry.cluster_bytes().max(1));
+        let clusters = u64::from(found.size).div_ceil(cluster_bytes);
+        let mut cluster = found.cluster;
+        for _ in 1..clusters {
+            let next = self.fat_get(dev, cluster)?;
+            if next != cluster + 1 {
+                return Ok(None);
+            }
+            cluster = next;
+        }
+        Ok(Some((
+            self.geometry.cluster_lba(found.cluster),
+            clusters * u64::from(self.geometry.sectors_per_cluster),
+            found.size,
+        )))
+    }
+
     /// Заменить файл целиком: другое содержимое, другая длина.
     ///
     /// Существует ради обновления системы: ядро и образ RAM-диска нового слота

@@ -78,6 +78,13 @@ pub fn booted() -> Option<Slot> {
     LAYOUT.lock().as_ref().and_then(|layout| layout.booted)
 }
 
+/// The ESP of the installed system: its device and first sector (29.11,
+/// `panicdump` keeps the panic dump file there). `None` - a live system.
+#[must_use]
+pub fn esp() -> Option<(Shared, u64)> {
+    LAYOUT.lock().as_ref()?.esp.as_ref().map(|(device, lba)| (device.clone(), *lba))
+}
+
 /// Прочитать запись о слотах с ESP.
 ///
 /// `None` означает, что читать неоткуда или не из чего: ESP не найден, запись

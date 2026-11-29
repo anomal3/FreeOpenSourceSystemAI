@@ -563,6 +563,8 @@ fn medium_name(name: &str) -> String {
         "sftp-server" => String::from("SFTPSRV"),
         // Девять знаков (22.11, «Запись экрана»).
         "screenrec" => String::from("SCRNREC"),
+        // Nine letters too (29.11, the bug tracker client).
+        "bugreport" => String::from("BUGREPT"),
         other => other.to_uppercase(),
     }
 }

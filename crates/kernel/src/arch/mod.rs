@@ -32,6 +32,29 @@ pub use x86_64::{
     wait_for_interrupt_unless,
 };
 
+/// The panic screen's countdown (29.11): a key restarts at once, after
+/// `seconds` the machine restarts by itself; `tick` gets the seconds left.
+///
+/// # Safety
+///
+/// Only from the panic handler, the other processors stopped.
+#[cfg(target_arch = "x86_64")]
+pub unsafe fn reboot_after(rsdp: u64, seconds: u64, tick: &mut dyn FnMut(u64)) {
+    // SAFETY: the caller's contract.
+    let _ = unsafe { x86_64::reboot_on_key_or_after(rsdp, seconds, true, tick) };
+}
+
+/// AArch64: no keyboard to poll in the panic handler; the old way.
+///
+/// # Safety
+///
+/// Only from the panic handler.
+#[cfg(target_arch = "aarch64")]
+pub unsafe fn reboot_after(rsdp: u64, _seconds: u64, _tick: &mut dyn FnMut(u64)) {
+    // SAFETY: the caller's contract.
+    let _ = unsafe { reboot_on_key(rsdp) };
+}
+
 /// Fire this CPU's timer in `ns` instead of at its next tick (hrsleep);
 /// `false` - not armed (no one-shot, or the tick comes first). Interrupts
 /// off.

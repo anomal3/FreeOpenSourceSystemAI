@@ -722,6 +722,7 @@ dependencies = [
  "mini-ui",
  "nvgpu",
  "osupdate",
+ "qrcode",
  "rtl-nic",
  "slots",
  "smb",
@@ -944,6 +945,10 @@ dependencies = [
  "quote",
  "syn 3.0.3",
 ]
+
+[[package]]
+name = "qrcode"
+version = "0.9.0"
 
 [[package]]
 name = "quote"

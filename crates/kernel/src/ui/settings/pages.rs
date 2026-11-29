@@ -1502,9 +1502,36 @@ fn time(pass: &mut Pass, x: i32, y: i32, w: u32) {
     row(pass, x, y, w, Some(Fi::Keyboard), "Раскладка", "", Ctl::NavValue(crate::input::keymap::layout().name()), Some(Deed::Open(Section::Keyboard)));
 }
 
+/// «Отчёты об ошибках» в «Конфиденциальности» (29.11, `/bin/bugreport`):
+/// what went, send one now, the last crash of the system. Returns the y
+/// under the group.
+pub(super) fn bug_reports(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
+    let ctx = pass.ctx;
+    let mut y = pass.group(x, y, w, "Отчёты об ошибках");
+    y = row(pass, x, y, w, Some(Fi::FileText), "Что уже отправлено", "Каждый отчёт целиком, как он ушёл: /var/log/bugreport.log", Ctl::Button("Открыть", Weight::Normal), Some(Deed::ShowSent));
+    y = row(
+        pass,
+        x,
+        y,
+        w,
+        Some(Fi::Globe),
+        "Отправить отчёт сейчас",
+        "Оборудование, версия и недавние сбои программ — даже при выключенной отправке",
+        Ctl::Button("Отправить", Weight::Primary),
+        Some(Deed::SendReport),
+    );
+    if crate::panicdump::file_exists(crate::panicdump::TEXT_PATH) {
+        let code = crate::panicdump::last_code().unwrap_or_default();
+        let desc = format!("Система перезапускалась после ошибки ядра · {code}");
+        y = row(pass, x, y, w, Some(Fi::Warning), "Последний сбой системы", &desc, Ctl::Button("Подробнее", Weight::Normal), Some(Deed::ShowDump));
+    }
+    pass.note(x, y + ctx.px(4) as i32, w, "Отчёты открыты всем: game.blueboxproduction.ru/bugs/. Серийных номеров, имён и файлов в них нет.")
+}
+
 /// Нижняя часть «Конфиденциальности»: права доступа (выбор диагностики —
 /// в `signin::privacy`).
 pub(super) fn privacy_rights(pass: &mut Pass, x: i32, y: i32, w: u32) {
+    let y = bug_reports(pass, x, y, w);
     let mut y = pass.group(x, y, w, "Права доступа");
     y = row(pass, x, y, w, Some(Fi::Lock), "Проверка прав на системных вызовах", "mode, uid и gid на диске решают, что может прочитать программа", Ctl::Value("Включена"), None);
     y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Проверка каждого каталога пути", "Нельзя прочитать файл 0644 внутри каталога 0700", Ctl::Value("Включена"), None);
