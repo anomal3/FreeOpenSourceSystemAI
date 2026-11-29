@@ -20155,6 +20155,125 @@ Chromium не работает на GPU (NVIDIA/NVK); тогда — кольц�
 для имени программы; metadata-указатель (4); выбор нескольких источников
 (`multiple`).
 
+## Chromium и стол: папка, файлы, уведомления, user-agent, ярлыки PWA, падения рендерера (29.11, Роман на 0.9.1154, hw-log21) — **сделано в коде, проверить на железе**
+
+Звонок и показ экрана у Романа работают; замечания — по пунктам.
+
+**6. «Ой, на странице возникла ошибка» (падения рендерера).** В hw-log21
+пять падений `FATAL:…/disk_data_allocator.cc:213 Check failed: . Likely file
+corruption.: Resource temporarily unavailable (11)` (раз — `Invalid argument`)
+и одно `Crashing because hung`. Причина — ядро: браузер делает рендереру файл
+подкачки (`ParkableStrings`/`ParkableImages`) как `open` + `unlink` в
+`$TMPDIR` (у нас `$HOME`) и отдаёт дескриптор через `SCM_RIGHTS`; ext2/btrfs
+освобождали удалённый файл сразу, и `pread` уже записанного возвращал 0
+(errno в строке — залежалый). Теперь **как в Unix**: `crates/kernel/src/fs/orphan.rs`
+считает открытые файлы по `file_id` (том + inode; `Open` в `user/files.rs`
+берёт счёт при создании и отдаёт в `Drop`), `unlink` слоя Linux открытого файла
+не удаляет, а переносит в `/var/tmp/.orphans/<том>-<inode>` (раздел
+состояния) или в скрытое `.fossai-deleted-…` рядом (другой том), последнее
+закрытие удаляет. `/var/tmp/.orphans` чистится при загрузке. Журнал:
+`fs : … deleted while open - kept as …`, `… closed for the last time - removed`.
+Не покрыто (TODO): `rename` поверх открытого файла (старая цель освобождается
+как раньше), отображение в память, пережившее дескриптор. `posix_spawn
+chrome_crashpad_handler: No such file` в логе — не падение браузера, а
+дочерний fork crashpad (обработчика в пакете нет); безвреден.
+
+**1. «Показать в папке» → «Файлы».** `xdg-open` корня Debian — это сам
+Chromium, отсюда было «своё окошко». `fossai-portal` теперь владеет
+`org.freedesktop.FileManager1` (`ShowItems`/`ShowFolders`/`ShowItemProperties`
+→ `/bin/files ПУТЬ` — папка с выделенным файлом, `/bin/files --properties`),
+портал `org.freedesktop.portal.OpenURI` (v4: `OpenURI`, `OpenFile`,
+`OpenDirectory`) и в пакете свой `/opt/chromium/bin/xdg-open` (первым в
+`PATH` лаунчера): адреса — браузеру, файлы — `/bin/files --open ПУТЬ` (новый
+режим «Файлов» без окна: .NET/Windows-программы, выбор человека
+`filetypes/.ext/default` из реестра, текст — «Блокнот», остальное — «Файлы» с
+выделенным файлом), папки — «Файлам». Пути переводятся из вида Linux в
+системный (`/tmp` → `/var/tmp`, то, что есть в корне Debian → `/opt/debian/…`)
+и обратно.
+
+**2. Прикрепить файлы (`<input type=file>`, «скрепка» Rupor).** Без GTK
+Chromium ищет портал `org.freedesktop.portal.FileChooser` (свойство `version`
+≥ 3) — его не было, окно не открывалось. Теперь `OpenFile`/`SaveFile`
+(v3) открывают системное окно `/bin/filedlg` (запрос строками в stdin, ответ
+`\x1efiledlg-answer` в stdout; портал ждёт его в главном цикле, шину не
+держит): заголовок, `current_folder`/`current_file`/`current_name`, фильтры —
+и маски `*.png`, и MIME (`image/*`, `video/*`, `audio/*`, `application/pdf`…
+→ расширения), `current_filter` первым, `directory` → «Выбор папки», «Сохранить
+как» с именем. Ответ — `uris` в виде Linux. `Request.Close` закрывает окно.
+**TODO:** мультивыбор — портал передаёт `multiple\t1` и принимает несколько
+путей через табуляцию, но `/bin/filedlg` (mini-ui) пока выбирает один файл.
+
+**3. Уведомления — карточкой стола снизу справа.** Без службы уведомлений
+Chromium рисовал свои всплывающие окна Wayland, и стол ставил их как окна —
+по центру. Теперь портал владеет `org.freedesktop.Notifications` (`Notify`,
+`CloseNotification`, `GetCapabilities` = body, actions, icon-static,
+persistence; сигналы `NotificationClosed`, `ActionInvoked`) и передаёт
+уведомление ядру через новое устройство `/dev/fossai-notify`
+(`crates/kernel/src/linux/fossainote.rs`, ioctl `N`: POST / POLL / CLOSE):
+имя программы, заголовок, текст (разметка снимается), картинка — подсказка
+`image-data` или PNG (`image-path`, `app_icon`; libpng пакета через `dlopen`),
+уменьшенная до 128 и переданная FIMG, подпись кнопки действия. Стол
+(`ui/appnote.rs`) показывает `Toast` над треем; щелчок по карточке или кнопке
+— `ActionInvoked default` (Chromium переключается на вкладку сайта) и
+закрытие с причиной 2, крестик/«Закрыть» — 2, истёк срок или накрыла другая
+карточка — 1, `CloseNotification` — 3. Уведомление попадает и в историю
+колокола трея.
+
+**4. Сайты видят Windows.** По умолчанию лаунчер даёт
+`--user-agent` Chrome 150 на Windows 10 x64 (`…(Windows NT 10.0; Win64; x64)
+… Chrome/150.0.0.0 …`, как сокращённый UA настоящего Chrome) и встроенное
+расширение `/opt/chromium/share/fossai-ua` (`--load-extension`): `--user-agent`
+меняет только строку, а Client Hints оставляют platform "Linux" и
+`navigator.platform` — "Linux x86_64"; скрипт расширения в мире страницы
+отвечает `Win32`/`Windows` (и `getHighEntropyValues`: 10.0.0, x86, 64), правило
+declarativeNetRequest переписывает заголовки `Sec-CH-UA-Platform(-Version)`.
+Выключить: ключ реестра `chromium/user_agent=linux` (`reg set user
+chromium/user_agent linux` или файл `~/.config/registry/chromium.reg`), либо
+`FOSSAI_CHROMIUM_UA=linux`. Не покрыто: `navigator.platform` в воркерах.
+
+**.deb двойным щелчком (оценка).** Пакет Debian — `ar` с `control.tar.*` и
+`data.tar.*`; распаковщик уже есть (`xtask/src/debian.rs` для сборки,
+`/bin/pkg` ставит `.fpk`). Ставить `.deb` «как есть» в корень Debian можно
+без dpkg: распаковать `data.tar` в `/opt/debian`, записать список файлов для
+удаления, а `Depends` — проверить по списку того, что в корне (или по
+`Packages` снимка, если сеть есть). Сложности: maintainer-скрипты
+(`postinst` с `update-alternatives`, `ldconfig`, systemd — их нет), пакеты,
+ждущие `/usr/bin` вне корня Debian, и конфликт с файлами нашего корня. Объём —
+день: `pkg install file.deb` → разбор `ar`/`tar.xz|zst` в ядре или в `/bin/pkg`,
+диалог «Установить пакет Debian?» с именем/версией/размером, ярлык из
+`/usr/share/applications/*.desktop` пакета (п. 5 уже читает такие файлы),
+удаление по списку.
+
+**5. Значок PWA на столе.** Chromium кладёт на стол `chrome-<id>-Default.desktop`
+(и в `~/.local/share/applications`), картинку — в
+`~/.local/share/icons/hicolor/<N>x<N>/apps/`. Стол показывал его как документ.
+Теперь `ui/xdgentry.rs`: файл `.desktop` на столе — ярлык: подпись `Name=`
+(`Name[ru]=` первой), картинка `Icon=` (путь или имя в hicolor человека и
+системы, самый крупный до 256; PNG декодирует `ui/png.rs`), двойной щелчок —
+`Exec=` без `%U/%f…`, сценарий — через bash корня Debian. Лаунчер ставит
+`CHROME_WRAPPER=/opt/chromium/bin/chromium`, и `Exec=` ярлыков PWA — наш
+лаунчер (с `LD_LIBRARY_PATH`, шиной и порталом), а не голый бинарник.
+
+**Проверка:** `FOSSAI_WITH_CHROMIUM=1 cargo xtask thirdparty -a x86_64 --only
+chromium`, затем `cargo xtask test -r -a x86_64 -s install,chromium-desktop`
+(через замок). Сценарий: файл подкачки (`fossai-portal --test orphan /root`:
+open + unlink + `SCM_RIGHTS`, 3 МиБ записано и прочитано), страница
+`/desk.html` (UA, `Win32`, `Windows`, `10.0.0 x86 64`), `--test notify`
+(карточка с картинкой, `NotificationClosed` по сроку), `--test show`
+(«Файлы» с выделенным файлом), `--test open` (`files --open` → «Блокнот»),
+`--test choose` (окно `/bin/filedlg`, имя набрано → `uri file:///root/pick.txt`),
+`--test entry` (ярлык PWA на столе с картинкой). Снимки
+`photos/tests/chromium-desktop-*.png`. Тестовый клиент — режим `--test`
+самого `fossai-portal` (настоящая сессионная шина, как у программы).
+
+**На железе:** Chromium → загрузки → «Показать в папке» (откроются «Файлы» с
+файлом); Rupor → скрепка (окно FossAi «Открыть», можно и картинки фильтром);
+уведомление Rupor/сайта — карточка у трея, щелчок открывает вкладку;
+`https://www.whatismybrowser.com` — Windows 10; установить Rupor как
+приложение с ярлыком на столе — значок Rupor, двойной щелчок открывает окно
+приложения; страницы больше не падают с «Ой…» (в журнале нет
+`disk_data_allocator`, есть `deleted while open - kept as`).
+
 ## Регрессия 26.11: smp, chromium, рост кучи — **сделано**
 
 - **smp** падал не на старте процессоров (все 4 онлайн), а на снимке `tasks`:

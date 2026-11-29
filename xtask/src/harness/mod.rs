@@ -2882,6 +2882,23 @@ fn start_host_site() -> Result<(HostServer, u16)> {
             // tells whether the stream shows the browser's own screen
             // (`look own-screen`, the monitor Chromium is on) or another one
             // (`look other-screen`, `chromium-screenshare-pick`: monitor 2).
+            // What sites see (29.11, `chromium-desktop`): the user agent,
+            // navigator.platform, userAgentData and its high entropy values
+            // (`fossai-desk: ...` lines through console.log).
+            "/desk.html" => {
+                let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FossAi desk</title></head>\
+                    <body style=\"font:20px sans-serif\"><p id=\"out\"></p><script>\
+                    function t(s){console.log('fossai-desk: '+s);document.getElementById('out').textContent+=s+' | ';}\
+                    t('ua '+navigator.userAgent);t('platform '+navigator.platform);\
+                    var d=navigator.userAgentData;if(!d){t('ch none');}else{t('ch '+d.platform+' mobile '+d.mobile);\
+                    d.getHighEntropyValues(['platformVersion','architecture','bitness']).then(function(v){t('high '+v.platform+' '+v.platformVersion+' '+v.architecture+' '+v.bitness);});}\
+                    </script></body></html>\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            }
             "/screen.html" => {
                 let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FossAi screen</title>\
                     <style>body{margin:0;padding:16px;background:#20262e;color:#fff;font:20px sans-serif}\
