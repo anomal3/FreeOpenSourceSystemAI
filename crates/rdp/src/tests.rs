@@ -43,12 +43,20 @@ fn host() -> HostKey {
 }
 
 fn talk(suite: rustls::SupportedCipherSuite, groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>) {
+    talk_version(suite, groups, &rustls::version::TLS13);
+}
+
+fn talk_version(
+    suite: rustls::SupportedCipherSuite,
+    groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
+    version: &'static rustls::SupportedProtocolVersion,
+) {
     let mut provider = rustls::crypto::ring::default_provider();
     provider.cipher_suites = vec![suite];
     provider.kx_groups = groups;
     let provider = Arc::new(provider);
     let config = rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_protocol_versions(&[&rustls::version::TLS13])
+        .with_protocol_versions(&[version])
         .unwrap()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(Accept(provider)))
@@ -122,4 +130,22 @@ fn certificate_parses_with_our_x509() {
     let host = host();
     assert_eq!(host.public_key.len(), 65);
     assert_eq!(host.cert[0], 0x30);
+}
+
+#[test]
+fn tls12_aes_x25519() {
+    talk_version(
+        rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
+        vec![rustls::crypto::ring::kx_group::X25519],
+        &rustls::version::TLS12,
+    );
+}
+
+#[test]
+fn tls12_chacha_p256() {
+    talk_version(
+        rustls::crypto::ring::cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
+        vec![rustls::crypto::ring::kx_group::SECP256R1],
+        &rustls::version::TLS12,
+    );
 }

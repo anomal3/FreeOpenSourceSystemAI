@@ -47,6 +47,7 @@ pub mod crypto;
 pub mod der;
 pub mod ntlm;
 pub mod pdu;
+pub mod rdpsnd;
 pub mod server;
 pub mod tls13;
 

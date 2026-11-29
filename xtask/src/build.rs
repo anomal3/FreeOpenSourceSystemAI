@@ -355,7 +355,7 @@ fn user_triple(arch: Arch) -> &'static str {
 }
 
 /// Имена пользовательских программ. Они же — имена файлов в `/bin`.
-pub const USER_PROGRAMS: [&str; 68] = [
+pub const USER_PROGRAMS: [&str; 69] = [
     "hello", "crash", "peek", "perms", "count", "spin", "forever", "nap", "save", "wc", "ls",
     "ask", "vec", "mc", "pkg", "init", "svclog", "svcbad", "dhcp", "echod", "echoc", "sockfd", "sshd",
     "cat", "sysupdate", "fetch", "memtest", "filemap", "posix", "winshow", "sysmon", "files",
@@ -383,6 +383,8 @@ pub const USER_PROGRAMS: [&str; 68] = [
     "photos",
     // Microphone check for native programs, SOUND_MIC_* (28.11).
     "miccheck",
+    // Remote desktop service: RDP for mstsc/FreeRDP (29.11).
+    "rdpd",
 ];
 
 /// Программы, которые в `/bin` **не** едут.

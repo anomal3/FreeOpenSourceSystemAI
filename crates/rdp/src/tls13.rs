@@ -1,4 +1,7 @@
 //! TLS 1.3 server (RFC 8446): what the "Enhanced RDP Security" of RDP needs.
+//! Plus TLS 1.2 (RFC 5246, 29.11) for clients without 1.3 — `mstsc` of
+//! Windows 10: ECDHE-ECDSA with AES-128-GCM or ChaCha20-Poly1305 (RFC 7905),
+//! Extended Master Secret (RFC 7627), no resumption, no renegotiation.
 //!
 //! * TLS 1.3 only; suites `TLS_AES_128_GCM_SHA256` and
 //!   `TLS_CHACHA20_POLY1305_SHA256` (both on SHA-256, the key schedule of our
@@ -29,6 +32,10 @@ const CHACHA20: u16 = 0x1303;
 const X25519: u16 = 0x001D;
 const SECP256R1: u16 = 0x0017;
 const ECDSA_P256_SHA256: u16 = 0x0403;
+/// TLS 1.2: TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256.
+const ECDHE_ECDSA_AES128_GCM: u16 = 0xC02B;
+/// TLS 1.2: TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256.
+const ECDHE_ECDSA_CHACHA20: u16 = 0xCCA9;
 
 const HELLO_RETRY_RANDOM: [u8; 32] = [
     0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91, 0xC2, 0xA2, 0x11,
@@ -123,9 +130,129 @@ impl RecordKeys {
     }
 }
 
+/// TLS 1.2 record protection: AES-GCM with an explicit nonce (salt 4 +
+/// sequence 8 on the wire) or ChaCha20-Poly1305 (iv XOR sequence).
+struct Keys12 {
+    aead: Aead,
+    iv: [u8; 12],
+    seq: u64,
+}
+
+impl Keys12 {
+    fn new(suite: u16, key: &[u8], iv: &[u8]) -> Self {
+        let mut full = [0u8; 12];
+        full[..iv.len()].copy_from_slice(iv);
+        let aead = if suite == ECDHE_ECDSA_AES128_GCM {
+            Aead::Aes(Aes128Gcm::new(key.into()))
+        } else {
+            Aead::ChaCha(ChaCha20Poly1305::new(key.into()))
+        };
+        Self { aead, iv: full, seq: 0 }
+    }
+
+    fn explicit(&self) -> bool {
+        matches!(self.aead, Aead::Aes(_))
+    }
+
+    fn nonce(&self) -> [u8; 12] {
+        let mut nonce = self.iv;
+        if self.explicit() {
+            nonce[4..].copy_from_slice(&self.seq.to_be_bytes());
+        } else {
+            for (i, b) in self.seq.to_be_bytes().iter().enumerate() {
+                nonce[4 + i] ^= b;
+            }
+        }
+        nonce
+    }
+
+    fn aad(&self, kind: u8, len: usize) -> [u8; 13] {
+        let mut aad = [0u8; 13];
+        aad[..8].copy_from_slice(&self.seq.to_be_bytes());
+        aad[8] = kind;
+        aad[9] = 3;
+        aad[10] = 3;
+        aad[11..].copy_from_slice(&(len as u16).to_be_bytes());
+        aad
+    }
+
+    fn seal(&mut self, kind: u8, data: &[u8], out: &mut Vec<u8>) {
+        let nonce = self.nonce();
+        let aad = self.aad(kind, data.len());
+        let mut body = data.to_vec();
+        let tag = match &self.aead {
+            Aead::Aes(c) => c.encrypt_in_place_detached((&nonce).into(), &aad, &mut body),
+            Aead::ChaCha(c) => c.encrypt_in_place_detached((&nonce).into(), &aad, &mut body),
+        };
+        let Ok(tag) = tag else { return };
+        let explicit = if self.explicit() { 8 } else { 0 };
+        let len = explicit + body.len() + 16;
+        out.extend_from_slice(&[kind, 3, 3, (len >> 8) as u8, len as u8]);
+        if explicit > 0 {
+            out.extend_from_slice(&nonce[4..]);
+        }
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&tag);
+        self.seq += 1;
+    }
+
+    /// Decrypt a record body; the plaintext.
+    fn open(&mut self, kind: u8, body: &[u8]) -> Option<Vec<u8>> {
+        let explicit = if self.explicit() { 8 } else { 0 };
+        if body.len() < explicit + 16 {
+            return None;
+        }
+        let mut nonce = self.nonce();
+        if explicit > 0 {
+            nonce[4..].copy_from_slice(&body[..8]);
+        }
+        let (data, tag) = body[explicit..].split_at(body.len() - explicit - 16);
+        let aad = self.aad(kind, data.len());
+        let mut plain = data.to_vec();
+        let ok = match &self.aead {
+            Aead::Aes(c) => c.decrypt_in_place_detached((&nonce).into(), &aad, &mut plain, tag.into()),
+            Aead::ChaCha(c) => c.decrypt_in_place_detached((&nonce).into(), &aad, &mut plain, tag.into()),
+        };
+        ok.ok()?;
+        self.seq += 1;
+        Some(plain)
+    }
+}
+
+/// The TLS 1.2 PRF with SHA-256 (RFC 5246, 5).
+fn prf(secret: &[u8], label: &[u8], seed: &[u8], out: &mut [u8]) {
+    let mut a = hmac(secret, &[label, seed]);
+    let mut at = 0;
+    while at < out.len() {
+        let block = hmac(secret, &[&a, label, seed]);
+        let take = (out.len() - at).min(block.len());
+        out[at..at + take].copy_from_slice(&block[..take]);
+        at += take;
+        a = hmac(secret, &[&a]);
+    }
+}
+
+/// Handshake state of a TLS 1.2 connection.
+struct Tls12 {
+    client_random: [u8; 32],
+    server_random: [u8; 32],
+    group: u16,
+    secret: [u8; 32],
+    ems: bool,
+    master: [u8; 48],
+    pending_read: Option<Keys12>,
+    pending_write: Option<Keys12>,
+    read: Option<Keys12>,
+    write: Option<Keys12>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum State {
     ClientHello,
+    /// TLS 1.2: waiting for ClientKeyExchange.
+    KeyExchange12,
+    /// TLS 1.2: waiting for the client's ChangeCipherSpec and Finished.
+    Finished12,
     /// After a HelloRetryRequest: the second ClientHello.
     ClientHelloAgain,
     ClientFinished,
@@ -150,9 +277,15 @@ pub struct TlsServer {
     server_ap: [u8; HASH_LEN],
     /// The group asked for in a HelloRetryRequest.
     retry_group: u16,
+    /// A TLS 1.2 connection (the client has no 1.3).
+    v12: Option<Tls12>,
 }
 
 struct Hello<'a> {
+    random: &'a [u8],
+    ems: bool,
+    renegotiation: bool,
+    point_formats: bool,
     session_id: &'a [u8],
     suites: Vec<u16>,
     tls13: bool,
@@ -195,11 +328,24 @@ impl<'a> Cursor<'a> {
 
 fn parse_hello(body: &[u8]) -> Option<Hello<'_>> {
     let mut c = Cursor(body);
-    c.take(2 + 32)?;
+    c.take(2)?;
+    let random = c.take(32)?;
     let session_id = c.vec8()?;
     let suites = u16_list(c.vec16()?);
     c.vec8()?;
-    let mut hello = Hello { session_id, suites, tls13: false, shares: Vec::new(), groups: Vec::new(), schemes: Vec::new() };
+    let renegotiation = suites.contains(&0x00FF);
+    let mut hello = Hello {
+        random,
+        ems: false,
+        renegotiation,
+        point_formats: false,
+        session_id,
+        suites,
+        tls13: false,
+        shares: Vec::new(),
+        groups: Vec::new(),
+        schemes: Vec::new(),
+    };
     if c.0.is_empty() {
         return Some(hello);
     }
@@ -220,6 +366,9 @@ fn parse_hello(body: &[u8]) -> Option<Hello<'_>> {
             }
             10 => hello.groups = u16_list(d.vec16()?),
             13 => hello.schemes = u16_list(d.vec16()?),
+            23 => hello.ems = true,
+            0xFF01 => hello.renegotiation = true,
+            11 => hello.point_formats = true,
             _ => {}
         }
     }
@@ -267,6 +416,7 @@ impl TlsServer {
             client_ap: [0; HASH_LEN],
             server_ap: [0; HASH_LEN],
             retry_group: 0,
+            v12: None,
         }
     }
 
@@ -280,8 +430,10 @@ impl TlsServer {
     #[must_use]
     pub fn suite_name(&self) -> &'static str {
         match self.suite {
-            AES_128_GCM => "TLS_AES_128_GCM_SHA256",
-            CHACHA20 => "TLS_CHACHA20_POLY1305_SHA256",
+            AES_128_GCM => "TLS 1.3, TLS_AES_128_GCM_SHA256",
+            CHACHA20 => "TLS 1.3, TLS_CHACHA20_POLY1305_SHA256",
+            ECDHE_ECDSA_AES128_GCM => "TLS 1.2, ECDHE_ECDSA_WITH_AES_128_GCM_SHA256",
+            ECDHE_ECDSA_CHACHA20 => "TLS 1.2, ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256",
             _ => "-",
         }
     }
@@ -301,6 +453,12 @@ impl TlsServer {
 
     /// Encrypt application data (any length).
     pub fn send(&mut self, data: &[u8]) {
+        if let Some(keys) = self.v12.as_mut().and_then(|v| v.write.as_mut()).filter(|_| self.state == State::Ready) {
+            for chunk in data.chunks(MAX_RECORD) {
+                keys.seal(23, chunk, &mut self.outbox);
+            }
+            return;
+        }
         if let Some(keys) = self.write.as_mut().filter(|_| self.state == State::Ready) {
             for chunk in data.chunks(MAX_RECORD) {
                 keys.seal(23, chunk, &mut self.outbox);
@@ -310,7 +468,9 @@ impl TlsServer {
 
     /// Send close_notify.
     pub fn close(&mut self) {
-        if let Some(keys) = self.write.as_mut() {
+        if let Some(keys) = self.v12.as_mut().and_then(|v| v.write.as_mut()) {
+            keys.seal(21, &[1, 0], &mut self.outbox);
+        } else if let Some(keys) = self.write.as_mut() {
             keys.seal(21, &[1, 0], &mut self.outbox);
         }
         self.state = State::Closed;
@@ -332,6 +492,10 @@ impl TlsServer {
                 return Ok(());
             }
             let mut record: Vec<u8> = self.inbox.drain(..5 + len).collect();
+            if self.v12.is_some() {
+                self.record12(kind, &record[5..])?;
+                continue;
+            }
             let (header, body) = record.split_at_mut(5);
             match kind {
                 20 => {} // ChangeCipherSpec of middlebox compatibility.
@@ -416,7 +580,7 @@ impl TlsServer {
     fn client_hello(&mut self, message: &[u8], body: &[u8]) -> Result<(), TlsError> {
         let hello = parse_hello(body).ok_or(TlsError::Garbage)?;
         if !hello.tls13 {
-            return Err(TlsError::NoTls13);
+            return self.client_hello12(message, &hello);
         }
         let suite = [AES_128_GCM, CHACHA20].into_iter().find(|s| hello.suites.contains(s)).ok_or(TlsError::NoCommonParameters)?;
         if !hello.schemes.contains(&ECDSA_P256_SHA256) {
@@ -532,6 +696,198 @@ impl TlsServer {
         self.server_ap = derive_secret(&master, "s ap traffic", &finished_hash);
         self.state = State::ClientFinished;
         Ok(())
+    }
+}
+
+impl TlsServer {
+    /// A record of a TLS 1.2 connection.
+    fn record12(&mut self, kind: u8, body: &[u8]) -> Result<(), TlsError> {
+        let Some(v12) = self.v12.as_mut() else { return Err(TlsError::Garbage) };
+        if kind == 20 {
+            // ChangeCipherSpec: the client's records are protected from now.
+            if self.state != State::Finished12 || v12.pending_read.is_none() {
+                return Err(TlsError::Garbage);
+            }
+            v12.read = v12.pending_read.take();
+            return Ok(());
+        }
+        let plain = match v12.read.as_mut() {
+            Some(keys) => keys.open(kind, body).ok_or(TlsError::BadRecord)?,
+            None => body.to_vec(),
+        };
+        match kind {
+            21 => {
+                self.state = State::Closed;
+                Err(TlsError::Alert(plain.get(1).copied().unwrap_or(0)))
+            }
+            22 => {
+                self.handshake.extend_from_slice(&plain);
+                while self.handshake.len() >= 4 {
+                    let len = (usize::from(self.handshake[1]) << 16) | (usize::from(self.handshake[2]) << 8) | usize::from(self.handshake[3]);
+                    if self.handshake.len() < 4 + len {
+                        break;
+                    }
+                    let message: Vec<u8> = self.handshake.drain(..4 + len).collect();
+                    self.handshake12(&message)?;
+                }
+                Ok(())
+            }
+            23 if self.state == State::Ready => {
+                self.plain.extend_from_slice(&plain);
+                Ok(())
+            }
+            _ => Err(TlsError::Garbage),
+        }
+    }
+
+    fn client_hello12(&mut self, message: &[u8], hello: &Hello<'_>) -> Result<(), TlsError> {
+        let Some(suite) = [ECDHE_ECDSA_AES128_GCM, ECDHE_ECDSA_CHACHA20].into_iter().find(|s| hello.suites.contains(s)) else {
+            return Err(TlsError::NoTls13);
+        };
+        // A client without the extension means SHA-1 pairs; the RDP clients
+        // that come here (Windows 10, FreeRDP) send it.
+        if !hello.schemes.is_empty() && !hello.schemes.contains(&ECDSA_P256_SHA256) {
+            return Err(TlsError::NoCommonParameters);
+        }
+        let group = if hello.groups.is_empty() || hello.groups.contains(&X25519) {
+            X25519
+        } else if hello.groups.contains(&SECP256R1) {
+            SECP256R1
+        } else {
+            return Err(TlsError::NoCommonParameters);
+        };
+        self.suite = suite;
+        let mut client_random = [0u8; 32];
+        client_random.copy_from_slice(hello.random);
+        let mut server_random = [0u8; 32];
+        server_random.copy_from_slice(&self.entropy[..32]);
+        // RFC 8446 4.1.3: a 1.3 server that settles on 1.2 says so.
+        server_random[24..].copy_from_slice(b"DOWNGRD\x01");
+        let mut secret = [0u8; 32];
+        secret.copy_from_slice(&self.entropy[32..]);
+        let public = if group == X25519 {
+            let ours = x25519_dalek::StaticSecret::from(secret);
+            x25519_dalek::PublicKey::from(&ours).as_bytes().to_vec()
+        } else {
+            let ours = p256::SecretKey::from_bytes((&secret).into()).map_err(|_| TlsError::Garbage)?;
+            ours.public_key().to_encoded_point(false).as_bytes().to_vec()
+        };
+        self.transcript = Sha256::new();
+        self.transcript.update(message);
+
+        let mut ext = Vec::new();
+        if hello.renegotiation {
+            ext.extend_from_slice(&[0xFF, 0x01, 0, 1, 0]);
+        }
+        if hello.ems {
+            ext.extend_from_slice(&[0, 23, 0, 0]);
+        }
+        if hello.point_formats {
+            ext.extend_from_slice(&[0, 11, 0, 2, 1, 0]);
+        }
+        let server_hello = server_hello(&server_random, &[], suite, &ext);
+        let mut cert_body = Vec::new();
+        let entry = 3 + self.host.cert.len();
+        cert_body.extend_from_slice(&(entry as u32).to_be_bytes()[1..]);
+        cert_body.extend_from_slice(&(self.host.cert.len() as u32).to_be_bytes()[1..]);
+        cert_body.extend_from_slice(&self.host.cert);
+        let certificate = handshake_message(11, &cert_body);
+        let mut params = alloc::vec![3u8];
+        params.extend_from_slice(&group.to_be_bytes());
+        params.push(public.len() as u8);
+        params.extend_from_slice(&public);
+        let mut signed = Vec::with_capacity(64 + params.len());
+        signed.extend_from_slice(&client_random);
+        signed.extend_from_slice(&server_random);
+        signed.extend_from_slice(&params);
+        let signature = self.host.sign(&signed);
+        let mut ske = params;
+        ske.extend_from_slice(&ECDSA_P256_SHA256.to_be_bytes());
+        put_vec16(&mut ske, &signature);
+        let key_exchange = handshake_message(12, &ske);
+        let done = handshake_message(14, &[]);
+        let mut flight = Vec::new();
+        for msg in [&server_hello, &certificate, &key_exchange, &done] {
+            self.transcript.update(msg);
+            flight.extend_from_slice(msg);
+        }
+        plain_record(22, &flight, &mut self.outbox);
+        self.v12 = Some(Tls12 {
+            client_random,
+            server_random,
+            group,
+            secret,
+            ems: hello.ems,
+            master: [0; 48],
+            pending_read: None,
+            pending_write: None,
+            read: None,
+            write: None,
+        });
+        self.state = State::KeyExchange12;
+        Ok(())
+    }
+
+    fn handshake12(&mut self, message: &[u8]) -> Result<(), TlsError> {
+        let kind = message[0];
+        let body = &message[4..];
+        let suite = self.suite;
+        let Some(v12) = self.v12.as_mut() else { return Err(TlsError::Garbage) };
+        match (self.state, kind) {
+            (State::KeyExchange12, 16) => {
+                let point = Cursor(body).vec8().ok_or(TlsError::Garbage)?;
+                let shared: [u8; 32] = if v12.group == X25519 {
+                    let key: [u8; 32] = point.try_into().map_err(|_| TlsError::Garbage)?;
+                    let ours = x25519_dalek::StaticSecret::from(v12.secret);
+                    *ours.diffie_hellman(&x25519_dalek::PublicKey::from(key)).as_bytes()
+                } else {
+                    let theirs = p256::PublicKey::from_sec1_bytes(point).map_err(|_| TlsError::Garbage)?;
+                    let ours = p256::SecretKey::from_bytes((&v12.secret).into()).map_err(|_| TlsError::Garbage)?;
+                    let shared = p256::ecdh::diffie_hellman(ours.to_nonzero_scalar(), theirs.as_affine());
+                    let mut bytes = [0u8; 32];
+                    bytes.copy_from_slice(shared.raw_secret_bytes());
+                    bytes
+                };
+                self.transcript.update(message);
+                if v12.ems {
+                    let session_hash = self.transcript.clone().finalize();
+                    prf(&shared, b"extended master secret", &session_hash, &mut v12.master);
+                } else {
+                    let mut seed = v12.client_random.to_vec();
+                    seed.extend_from_slice(&v12.server_random);
+                    prf(&shared, b"master secret", &seed, &mut v12.master);
+                }
+                let (key_len, iv_len) = if suite == ECDHE_ECDSA_AES128_GCM { (16, 4) } else { (32, 12) };
+                let mut block = alloc::vec![0u8; 2 * (key_len + iv_len)];
+                let mut seed = v12.server_random.to_vec();
+                seed.extend_from_slice(&v12.client_random);
+                prf(&v12.master, b"key expansion", &seed, &mut block);
+                let (client_key, rest) = block.split_at(key_len);
+                let (server_key, rest) = rest.split_at(key_len);
+                let (client_iv, server_iv) = rest.split_at(iv_len);
+                v12.pending_read = Some(Keys12::new(suite, client_key, client_iv));
+                v12.pending_write = Some(Keys12::new(suite, server_key, server_iv));
+                self.state = State::Finished12;
+                Ok(())
+            }
+            (State::Finished12, 20) if v12.read.is_some() => {
+                let mut expected = [0u8; 12];
+                prf(&v12.master, b"client finished", &self.transcript.clone().finalize(), &mut expected);
+                if body != expected {
+                    return Err(TlsError::BadFinished);
+                }
+                self.transcript.update(message);
+                let mut verify = [0u8; 12];
+                prf(&v12.master, b"server finished", &self.transcript.clone().finalize(), &mut verify);
+                plain_record(20, &[1], &mut self.outbox);
+                let mut write = v12.pending_write.take().ok_or(TlsError::Garbage)?;
+                write.seal(22, &handshake_message(20, &verify), &mut self.outbox);
+                v12.write = Some(write);
+                self.state = State::Ready;
+                Ok(())
+            }
+            _ => Err(TlsError::Garbage),
+        }
     }
 }
 

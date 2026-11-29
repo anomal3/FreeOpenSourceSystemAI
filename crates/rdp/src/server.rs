@@ -252,7 +252,7 @@ impl Server {
         if let Err(err) = tls.feed(data) {
             let why = match err {
                 TlsError::Alert(0) => Closed::ByClient,
-                TlsError::NoTls13 => Closed::Protocol(String::from("the client has no TLS 1.3 (old Windows 10 mstsc?)")),
+                TlsError::NoTls13 => Closed::Protocol(String::from("the client offers neither TLS 1.3 nor TLS 1.2 with ECDHE-ECDSA")),
                 other => Closed::Protocol(format!("TLS: {other:?}")),
             };
             self.fail(why);
@@ -260,7 +260,7 @@ impl Server {
         }
         if !was_ready && tls.is_ready() {
             let suite = tls.suite_name();
-            self.log(format!("TLS 1.3 up, {suite}"));
+            self.log(format!("TLS up: {suite}"));
             self.state = if self.selected & (pdu::PROTOCOL_HYBRID | pdu::PROTOCOL_HYBRID_EX) != 0 {
                 let mut challenge = [0u8; 8];
                 host.random(&mut challenge);

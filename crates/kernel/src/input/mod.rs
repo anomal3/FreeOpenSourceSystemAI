@@ -46,6 +46,8 @@
 pub mod ascii;
 pub mod keymap;
 pub mod line;
+// 29.11: keys and pointer of a remote desktop session (`/bin/rdpd`).
+pub mod remote;
 
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 

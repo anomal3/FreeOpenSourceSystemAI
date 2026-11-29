@@ -233,6 +233,8 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         user_abi::SYS_UTIMES => utimes(a0, a1, a2),
         // 22.11: screen capture for the recorder (`/bin/screenrec`).
         user_abi::SYS_SCREENCAP => crate::ui::capture::syscall(a0, a1, a2),
+        // 29.11: remote desktop input (`/bin/rdpd`).
+        user_abi::SYS_REMOTE => crate::input::remote::syscall(a0, a1, a2),
         // 05.11.2026: время из сети (SNTP службы `dhcp`).
         user_abi::SYS_SETCLOCK => setclock(a0, a1, a2),
         user_abi::SYS_MODEM => modem(a0, a1, a2),

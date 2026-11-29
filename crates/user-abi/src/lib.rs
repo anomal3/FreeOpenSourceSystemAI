@@ -1928,6 +1928,29 @@ pub const SYS_STATX: usize = 99;
 /// system without stored times answers [`ERR_UNSUPPORTED`].
 pub const SYS_UTIMES: usize = 100;
 
+/// Remote desktop input (29.11, `/bin/rdpd`): `(action, a1, a2) -> 0`, root
+/// only ([`ERR_PERMISSION`]). The events go into the same queues as those of
+/// a real keyboard and mouse.
+///
+/// * [`REMOTE_KEY`] — `a1` = set-1 scancode (RDP sends them) | flags
+///   [`REMOTE_KEY_EXTENDED`] (`E0` prefix), [`REMOTE_KEY_RELEASED`];
+///   [`ERR_NOT_FOUND`] — a code without a key.
+/// * [`REMOTE_UNICODE`] — `a1` = a character, `a2` = 1 released (ignored: the
+///   press types the whole key); typed through the current layout,
+///   [`ERR_UNSUPPORTED`] — the layout has no key for it.
+/// * [`REMOTE_POINTER`] — `a1` = `x | y << 16`, fractions 0..65535 of the
+///   primary monitor; `a2` = buttons (bit 0 left, 1 right, 2 middle) |
+///   wheel notches (`i16`, positive away from the user) `<< 16`.
+/// * [`REMOTE_SYNC`] — `a1` = lock keys of the client (bit 0 Scroll, 1 Num,
+///   2 Caps).
+pub const SYS_REMOTE: usize = 102;
+pub const REMOTE_KEY: usize = 0;
+pub const REMOTE_UNICODE: usize = 1;
+pub const REMOTE_POINTER: usize = 2;
+pub const REMOTE_SYNC: usize = 3;
+pub const REMOTE_KEY_EXTENDED: usize = 0x100;
+pub const REMOTE_KEY_RELEASED: usize = 0x200;
+
 /// Priority of a task (25.11, Task Manager «Задать приоритет»):
 /// `(op, task id, value) -> answer`. A task id of 0 is the caller.
 ///
@@ -2180,6 +2203,18 @@ pub const CAP_IDENTIFY: usize = 7;
 /// caller's [`CapCursor::have_serial`] is old). `/dev/fossai-capture` answers
 /// the same for the capture of the open (`FOSSAI_CAP_CURSOR`, `F`, 10).
 pub const CAP_CURSOR: usize = 8;
+/// [`SYS_SCREENCAP`] (29.11, remote desktop `/bin/rdpd`, root only): a second
+/// native consumer next to the recorder, on the shared sessions.
+/// `CAP_REMOTE_START` — `a1` = [`CapSpec`] ([`ERR_EXISTS`] — a remote capture
+/// runs); `CAP_REMOTE_GRAB` — as [`CAP_GRAB`]; `CAP_REMOTE_STOP`;
+/// `CAP_REMOTE_CURSOR` — as [`CAP_CURSOR`]; `CAP_REMOTE_STATE` — `a1`/`a2` =
+/// UTF-8 text «who from where» of the connected client (empty — the session
+/// ended): the desktop shows that the screen is watched.
+pub const CAP_REMOTE_START: usize = 9;
+pub const CAP_REMOTE_GRAB: usize = 10;
+pub const CAP_REMOTE_STOP: usize = 11;
+pub const CAP_REMOTE_CURSOR: usize = 12;
+pub const CAP_REMOTE_STATE: usize = 13;
 
 /// [`CapSpec::flags`]: draw the pointer into the frames.
 pub const CAP_POINTER: u32 = 1;

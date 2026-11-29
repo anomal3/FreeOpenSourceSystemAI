@@ -2081,6 +2081,13 @@ pub unsafe fn screencap(action: usize, a1: usize, a2: usize) -> i64 {
     unsafe { syscall(user_abi::SYS_SCREENCAP, action, a1, a2) }
 }
 
+/// Remote desktop input (29.11, [`user_abi::SYS_REMOTE`], root only):
+/// keys and pointer of an RDP client into the desktop's input queues.
+pub fn remote_input(action: usize, a1: usize, a2: usize) -> i64 {
+    // SAFETY: plain numbers, no memory is passed.
+    unsafe { syscall(user_abi::SYS_REMOTE, action, a1, a2) }
+}
+
 /// System sound loopback (23.11, [`user_abi::SOUND_LOOP_READ`]): frames from
 /// `request.from` (or from now, `u64::MAX`) into `out`, 4 bytes a frame.
 /// Answer — frames read (`request` says from which frame and what is now),

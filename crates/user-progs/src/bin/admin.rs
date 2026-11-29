@@ -970,6 +970,14 @@ fn winx_icon(go: Go) -> Fi {
 pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // SAFETY: значения пришли от ядра в `_start`.
     let args = unsafe { Args::new(argc, argv) };
+    // 29.11: `admin --settings <страница>` — straight to a page of
+    // «Параметры» (the button of the remote desktop notification).
+    if args.get(1) == Some("--settings") {
+        let mut buffer = vec![0u8; user_abi::KERNEL_COMMAND_OUT];
+        let request = format!("ui open settings {}", args.get(2).unwrap_or("home"));
+        kernel_command(&request, &mut buffer);
+        user_progs::exit(0);
+    }
     let winx = (1..args.len()).any(|index| args.get(index) == Some("--winx"));
     if winx {
         let info = app::start(&WINX_SPEC);

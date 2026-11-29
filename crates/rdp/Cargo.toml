@@ -12,6 +12,9 @@ publish = false
 # both directions of the system (fetch talks to servers, rdpd is one).
 tls = { path = "../tls" }
 sha2 = { version = "0.10", default-features = false }
+# SHA-1 only for the certificate thumbprint in the log: the certificate
+# dialog of mstsc shows exactly that.
+sha1 = { version = "0.10", default-features = false }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
 chacha20poly1305 = { version = "0.10", default-features = false }
 # AES-GCM is here (and not in the TLS client) because of Windows: Schannel of

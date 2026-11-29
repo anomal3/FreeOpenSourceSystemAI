@@ -349,6 +349,7 @@ pub fn tick(desktop: &mut Compositor) {
             end_recorder();
         }
     }
+    remote_tick(desktop);
     let saved = SAVED.lock().take();
     if let Some(path) = saved {
         show_saved(desktop, &path);
@@ -569,7 +570,121 @@ pub fn syscall(action: usize, a1: usize, a2: usize) -> i64 {
             Some(recorder) => cursor_at(recorder.session, a1),
             None => ERR_NOT_FOUND,
         },
+        user_abi::CAP_REMOTE_START..=user_abi::CAP_REMOTE_STATE => remote(action, a1, a2),
         _ => ERR_UNSUPPORTED,
+    }
+}
+
+/// The remote desktop's capture (29.11, `/bin/rdpd`): the second native
+/// consumer, next to the recorder, on the same shared sessions.
+static REMOTE: SpinLock<Option<Recorder>> = SpinLock::new(None);
+
+/// «who from where» of a remote client that came or left, for [`tick`]:
+/// `Some("")` — the session ended.
+static REMOTE_NOTE: SpinLock<Option<String>> = SpinLock::new(None);
+
+/// «who from where» of the client connected now (Параметры show it).
+static REMOTE_WHO: SpinLock<Option<String>> = SpinLock::new(None);
+
+/// Who is connected to the remote desktop now.
+#[must_use]
+pub fn remote_client() -> Option<String> {
+    REMOTE_WHO.lock().clone()
+}
+
+
+fn remote(action: usize, a1: usize, a2: usize) -> i64 {
+    if crate::user::credentials().uid != 0 {
+        return user_abi::ERR_PERMISSION;
+    }
+    let current = *REMOTE.lock();
+    match action {
+        user_abi::CAP_REMOTE_START => {
+            let spec = match read_in::<CapSpec>(a1) {
+                Ok(spec) => spec,
+                Err(err) => return err,
+            };
+            if current.is_some() {
+                return ERR_EXISTS;
+            }
+            let session = match open_session(&spec) {
+                Ok(session) => session,
+                Err(err) => return err,
+            };
+            let pointer = spec.flags & user_abi::CAP_POINTER != 0;
+            *REMOTE.lock() = Some(Recorder { session, pointer });
+            0
+        }
+        user_abi::CAP_REMOTE_GRAB => match current {
+            Some(remote) => grab(remote.session, a1, a2 as u64, remote.pointer),
+            None => ERR_NOT_FOUND,
+        },
+        user_abi::CAP_REMOTE_STOP => {
+            end_remote();
+            0
+        }
+        user_abi::CAP_REMOTE_CURSOR => match current {
+            Some(remote) => cursor_at(remote.session, a1),
+            None => ERR_NOT_FOUND,
+        },
+        _ => {
+            if a2 > 256 || (a2 > 0 && !space::user_can(a1, a2, PageFlags::READ)) {
+                return ERR_BAD_ADDRESS;
+            }
+            // SAFETY: readable range of the program, checked above.
+            let bytes = if a2 == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(a1 as *const u8, a2) } };
+            let text = String::from_utf8_lossy(bytes).into_owned();
+            crate::kprintln!("  remote      : {}", if text.is_empty() { "session ended" } else { text.as_str() });
+            *REMOTE_WHO.lock() = (!text.is_empty()).then(|| text.clone());
+            *REMOTE_NOTE.lock() = Some(text);
+            0
+        }
+    }
+}
+
+fn end_remote() {
+    if let Some(remote) = REMOTE.lock().take() {
+        close_session(remote.session, remote.pointer, false);
+    }
+}
+
+/// The desktop tick part of the remote capture: forget a dead `rdpd`, tell
+/// the person at the machine that the screen is shown remotely.
+fn remote_tick(desktop: &mut Compositor) {
+    let remote = *REMOTE.lock();
+    if let Some(remote) = remote {
+        let stale = SESSIONS
+            .lock()
+            .iter()
+            .find(|session| session.id == remote.session)
+            .is_none_or(|session| crate::time::uptime_ms().saturating_sub(session.last_grab_ms) > ORPHAN_MS);
+        if stale {
+            crate::kprintln!("  capture     : the remote desktop stopped grabbing, capture ended");
+            end_remote();
+        }
+    }
+    let note = REMOTE_NOTE.lock().take();
+    let Some(text) = note else { return };
+    let art = super::appicon::Art::Glyph(mini_ui::glyphicon::Icon::Display, mini_ui::paint::Tone::Accent, true);
+    let (area, panel_top) = desktop.toast_place();
+    let (heading, body) = if text.is_empty() {
+        ("Удалённый сеанс завершён", String::from("Экран больше не показывается по сети"))
+    } else {
+        ("К компьютеру подключились", alloc::format!("{text} видит экран и управляет им"))
+    };
+    if let Some(toast) = super::toast::Toast::notice(
+        "Удалённый рабочий стол",
+        heading,
+        &body,
+        "Параметры",
+        &art,
+        String::from("/bin/admin --settings remote"),
+        fpk::Rights::ALL,
+        area,
+        panel_top,
+        desktop.scale(),
+    ) {
+        desktop.show_toast(toast);
     }
 }
 

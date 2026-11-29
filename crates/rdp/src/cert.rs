@@ -78,10 +78,16 @@ impl HostKey {
         der::seq(&[&der::int_bytes(&bytes[..32]), &der::int_bytes(&bytes[32..])])
     }
 
-    /// SHA-256 of the certificate (the log shows it, to compare with what
-    /// the client's certificate dialog says).
+    /// SHA-1 thumbprint of the certificate, as the certificate dialog of
+    /// mstsc shows it («Отпечаток»): the log prints it, to compare.
     #[must_use]
-    pub fn thumbprint_sha256(&self) -> [u8; 32] {
-        Sha256::digest(&self.cert).into()
+    pub fn thumbprint(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let digest = <sha1::Sha1 as sha1::Digest>::digest(&self.cert);
+        let mut out = alloc::string::String::new();
+        for byte in digest {
+            let _ = write!(out, "{byte:02x}");
+        }
+        out
     }
 }

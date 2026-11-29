@@ -336,6 +336,9 @@ pub enum Step {
     /// деталям формата, и всё, в чём мы ошиблись, он назовёт вслух и оборвёт
     /// соединение. Никакой наш код в этой проверке не участвует.
     Ssh(SshRun),
+    /// A real RDP client (FreeRDP 3 in Docker, 29.11) against the forwarded
+    /// port: logon, frames, input (see `rdpclient.rs`).
+    Rdp(RdpRun),
     /// Позвать **настоящий** `sftp` или `scp` с хоста (фаза 38c).
     ///
     /// Как и [`Step::Ssh`], в проверке не участвует ни строчки нашего кода на
@@ -533,6 +536,25 @@ pub struct SshRun {
     /// Проверка отказа состоит из двух половин, и вторая здесь: мало увидеть
     /// слово «отказано» — надо убедиться, что содержимого файла в ответе нет.
     pub absent: &'static [&'static str],
+    pub timeout_ms: u64,
+}
+
+/// One run of the RDP client (29.11, [`Step::Rdp`]).
+pub struct RdpRun {
+    pub user: &'static str,
+    pub password: &'static str,
+    /// Lines for the client: `sleep S`, `shot NAME`, `click X Y`, `move X Y`,
+    /// `type TEXT`, `key KEYSYM`, `wheel up|down` (coordinates — of the
+    /// remote desktop: the window sits at 0,0 without decorations).
+    pub actions: &'static str,
+    /// Must be / must not be in the client's log.
+    pub expect: &'static [&'static str],
+    pub absent: &'static [&'static str],
+    /// A client shot that must show a desktop (many colors); empty — none.
+    pub shot: &'static str,
+    /// A guest shot (a [`Step::Shot`] name) the client shot must match pixel
+    /// by pixel (90 % within ±12 per channel); empty — no comparison.
+    pub same_as: &'static str,
     pub timeout_ms: u64,
 }
 
@@ -3153,6 +3175,114 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("12-taskmgr-column"),
             Step::Release,
             Step::Await("taskmgr: column widths ", 15_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "rdp",
+        about: "Удалённый рабочий стол (29.11): /bin/rdpd на 3389, настоящий FreeRDP 3 из Docker — неверный пароль отвергнут; первый вход по TLS с паролем из Client Info (кадр клиента совпадает с экраном гостя по точкам), NT-хеш сохранён; второй вход через NLA (CredSSP/NTLMv2), набор текста в «Блокнот» с клавиатуры клиента и Ctrl+S.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 3389,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("rdpd: started", 30_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            // An account with a password (the live image has none): `test`,
+            // password `Passw0rd` (salt 0x1234, 64 rounds of the system's FNV).
+            Step::Line("echo test:1001:1001:0750:/tmp:fnv1a64-64:0000000000001234:403a413ab4857b55 > /etc/passwd"),
+            Step::Wait(800),
+            Step::Line("echo enabled=1 > /etc/rdp.cfg"),
+            Step::AwaitAny("rdpd: listening on port 3389", 30_000),
+            Step::Wait(1_500),
+            Step::Shot("01-guest"),
+            // No NT hash yet: TLS without NLA, the password of Client Info is
+            // checked against /etc/passwd. A wrong one is refused.
+            // A console line: the unattended guest ends its session after 20 s
+            // without input, and a client that is still connecting is no input.
+            Step::Line("echo rdp: next client"),
+            Step::Rdp(RdpRun {
+                user: "test",
+                password: "nope",
+                actions: "sleep 8\n",
+                expect: &[],
+                absent: &[],
+                shot: "",
+                same_as: "",
+                timeout_ms: 120_000,
+            }),
+            Step::AwaitAny("rdpd: logon failed", 30_000),
+            // A console line: the unattended guest ends its session after 20 s
+            // without input, and a client that is still connecting is no input.
+            Step::Line("echo rdp: next client"),
+            Step::Rdp(RdpRun {
+                user: "test",
+                password: "Passw0rd",
+                actions: "sleep 12\nshot tls\nsleep 1\n",
+                expect: &["gdi_init_ex"],
+                absent: &["LOGON_FAILURE"],
+                shot: "tls",
+                same_as: "01-guest",
+                timeout_ms: 120_000,
+            }),
+            Step::Expect("rdpd: 'test' logged on (TLS, password)"),
+            Step::Expect("rdpd: NT hash for NLA saved for 'test'"),
+            Step::Expect("rdpd: frame 1: "),
+            // rdpsnd: formats and training with FreeRDP's sound (its «fake»
+            // output in the container).
+            Step::Expect("rdpd: sound: the client plays PCM 48 kHz stereo"),
+            Step::AwaitAny("remote      : session ended", 30_000),
+            // With the hash the service offers NLA, and FreeRDP takes it.
+            Step::Line("rm /tmp/rdp.txt"),
+            Step::Wait(800),
+            Step::Line("run -b /bin/notepad /tmp/rdp.txt"),
+            Step::Await("notepad: new file /tmp/rdp.txt", 30_000),
+            Step::Wait(1_500),
+            // A console line: the unattended guest ends its session after 20 s
+            // without input, and a client that is still connecting is no input.
+            Step::Line("echo rdp: next client"),
+            Step::Rdp(RdpRun {
+                user: "test",
+                password: "Passw0rd",
+                // Typing, Ctrl+S, then the clipboard both ways: Ctrl+A,
+                // Ctrl+C in «Блокнот» reaches the client's X clipboard; the
+                // client's own text reaches FossAi (`clip` below).
+                actions: "sleep 10\nmove 300 200\nsleep 1\ntype hello from rdp\nsleep 1\nkey ctrl+s\nsleep 3\nshot nla\nkey ctrl+a\nkey ctrl+c\nsleep 3\nclip-get\nclip-set copied on the client\nsleep 4\n",
+                expect: &["gdi_init_ex", "CLIPBOARD=[hello from rdp]"],
+                absent: &["LOGON_FAILURE"],
+                shot: "nla",
+                same_as: "",
+                timeout_ms: 150_000,
+            }),
+            Step::Expect("rdpd: NLA: 'test' (domain '') authenticated with NTLMv2"),
+            Step::Expect("rdpd: input Mouse"),
+            Step::AwaitAny("notepad: saved /tmp/rdp.txt", 20_000),
+            Step::Line("cat /tmp/rdp.txt"),
+            Step::Await("hello from rdp", 15_000),
+            Step::Expect("rdpd: clipboard: 14 char(s) to the client"),
+            Step::Line("clip"),
+            Step::Await("clip text: copied on the client", 15_000),
+            Step::Shot("02-guest-after"),
+            // Параметры → Система → «Удалённый рабочий стол».
+            Step::Line("ui open settings remote"),
+            Step::Wait(3_000),
+            Step::Shot("03-settings-remote"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -23294,9 +23424,9 @@ pub const ALL: &[Scenario] = &[
             // С фазы 69c разделы слева по макету: «Службы» шестые.
             Step::Key("6"),
             Step::Await("taskmgr: tab services", 15_000),
-            // Пять: logger, dhcp, sshd, `drvd` (веха «драйверы», Д3) и
-            // `autostart` (автозагрузка, фаза П3).
-            Step::Await("taskmgr: services: 5 described, ", 15_000),
+            // Шесть: logger, dhcp, sshd, `drvd` (веха «драйверы», Д3),
+            // `autostart` (автозагрузка, фаза П3) и `rdpd` (RDP, 29.11).
+            Step::Await("taskmgr: services: 6 described, ", 15_000),
             Step::Wait(800),
             Step::Shot("06-services"),
             Step::Key("alt-f4"),

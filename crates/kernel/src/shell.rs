@@ -563,7 +563,9 @@ fn run(primary: bool) {
         // Метку ставит загрузчик по файлу на разделе, который собирает стенд
         // (см. `boot_info::BOOT_UNATTENDED`).
         let last_input = idle_since.max(LAST_KEY_MS.load(core::sync::atomic::Ordering::Relaxed));
-        if primary && crate::unattended() && time::uptime_ms().saturating_sub(last_input) >= IDLE_TIMEOUT_SECONDS * 1000 {
+        // 29.11: a remote desktop client is a person at the machine too.
+        let remote = crate::ui::capture::remote_client().is_some();
+        if primary && crate::unattended() && !remote && time::uptime_ms().saturating_sub(last_input) >= IDLE_TIMEOUT_SECONDS * 1000 {
             sprintln!();
             sprintln!("  no input for {IDLE_TIMEOUT_SECONDS} s, finishing the session");
             ui::set_cursor(false);

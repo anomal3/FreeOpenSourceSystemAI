@@ -34,6 +34,7 @@ mod datavol;
 mod keys;
 mod monitor;
 mod qmp;
+mod rdpclient;
 mod scenarios;
 mod serial;
 mod shot;
@@ -714,6 +715,10 @@ fn execute(
     // номер уезжает в командную строку QEMU. Окно между закрытием и запуском
     // теоретически даёт гонку с чужим процессом, но выбирать номер заранее — это
     // гонка гарантированная, а не теоретическая.
+    // 29.11: the RDP client image, before the guest is up (see `rdpclient`).
+    if scenario.steps.iter().any(|step| matches!(step, Step::Rdp(_))) {
+        rdpclient::prepare().context("образ клиента RDP")?;
+    }
     let hostfwd = match scenario.guest_port {
         0 => None,
         guest => {
@@ -1675,6 +1680,46 @@ fn play(
                         bail!("шаг {index}: в выводе ssh есть \"{needle}\", а его быть не должно");
                     }
                 }
+            }
+            Step::Rdp(run) => {
+                let Some(port) = hostfwd else {
+                    bail!("шаг {index}: сценарий не пробрасывает порт, стучаться некуда");
+                };
+                say!("  [{at:>6} мс] шаг {index}: xfreerdp3 на 127.0.0.1:{port} как '{}'", run.user);
+                let outcome = rdpclient::run(port, run.user, run.password, run.actions, prefix, index, patience(run.timeout_ms))
+                    .with_context(|| format!("шаг {index}"))?;
+                for line in outcome.log.lines().filter(|line| line.contains("ERROR") || line.contains("gdi_init_ex") || line.contains("LOGON")) {
+                    say!("             {}", line.trim());
+                }
+                for needle in run.expect {
+                    if !outcome.log.contains(needle) {
+                        bail!("шаг {index}: в журнале клиента нет \"{needle}\"");
+                    }
+                }
+                for needle in run.absent {
+                    if outcome.log.contains(needle) {
+                        bail!("шаг {index}: в журнале клиента есть \"{needle}\", а его быть не должно");
+                    }
+                }
+                if !run.shot.is_empty() {
+                    let Some(png) = outcome.shots.iter().find(|p| p.to_string_lossy().ends_with(&format!("-rdp-{}.png", run.shot))) else {
+                        bail!("шаг {index}: клиент не снял '{}'", run.shot);
+                    };
+                    let colors = rdpclient::colors(png)?;
+                    say!("             снимок клиента {} — {colors} цвет(ов)", png.display());
+                    if colors < 64 {
+                        bail!("шаг {index}: в окне клиента {colors} цвет(ов) — стол не пришёл");
+                    }
+                    if !run.same_as.is_empty() {
+                        let guest = paths::shot_png(&paths::test_dir().join(format!("{prefix}-{}.ppm", run.same_as)));
+                        let (same, total) = rdpclient::compare(png, &guest)?;
+                        say!("             совпало {same} из {total} точек со снимком гостя '{}'", run.same_as);
+                        if same * 10 < total * 9 {
+                            bail!("шаг {index}: картинка клиента не совпадает с экраном гостя ({same} из {total})");
+                        }
+                    }
+                }
+                shots.extend(outcome.shots);
             }
             Step::Sftp(run) => {
                 let Some(port) = hostfwd else {
