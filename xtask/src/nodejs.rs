@@ -217,9 +217,13 @@ for (const [cmd, { pkg, target }] of want) {
   // A script for node (or without #!) runs under our node; anything else
   // (ELF, sh) runs as it is.
   const viaNode = !head.subarray(0, 4).equals(Buffer.from([0x7f, 0x45, 0x4c, 0x46])) && (!first.startsWith('#!') || /node/.test(first));
-  // Native programs (Bun, Rust) through fossai-jit-exec: the package's
-  // `jit` right passes to them as to children of node.
-  const run = viaNode ? `exec "$NODE" "${target}" "$@"` : `exec "$N/libexec/fossai-jit-exec" "${target}" "$@"`;
+  // Native programs (Bun, Rust) run as they are; with FOSSAI_AGENT_JIT=1
+  // through fossai-jit-exec, which passes them the package's `jit` right
+  // (QEMU 29.11: Bun's JavaScriptCore with the JIT hung `claude --version`,
+  // without it the agents answer - the JIT path of Bun is a TODO).
+  const run = viaNode
+    ? `exec "$NODE" "${target}" "$@"`
+    : `[ "$FOSSAI_AGENT_JIT" = 1 ] && exec "$N/libexec/fossai-jit-exec" "${target}" "$@"\nexec "${target}" "$@"`;
   const text = `#!/bin/bash\n${MARK} ${pkg}\n. /opt/nodejs/share/fossai/env.sh\n${run}\n`;
   const file = path.join(out, cmd);
   let old = '';
