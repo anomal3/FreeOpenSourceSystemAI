@@ -195,7 +195,7 @@ fn directory(path: &str) -> Option<Vec<(String, NodeKind)>> {
     let file = |name: &str| (String::from(name), NodeKind::File);
     let dir = |name: &str| (String::from(name), NodeKind::Directory);
     match path {
-        "/proc" => Some(alloc::vec![dir("self"), dir("net"), file("cpuinfo"), file("meminfo"), file("mounts"), file("version")]),
+        "/proc" => Some(alloc::vec![dir("self"), dir("net"), file("cpuinfo"), file("meminfo"), file("mounts"), file("version"), file("stat")]),
         "/proc/self" | "/proc/thread-self" => Some(alloc::vec![
             file("maps"),
             file("status"),
@@ -317,6 +317,28 @@ fn text(path: &str) -> Option<String> {
                 ));
             }
             Some(out)
+        }
+        // `/proc/stat` (29.11): libuv's `uv_cpu_info` (Node `os.cpus()`) counts
+        // the processors by its `cpuN` lines - without the file Node saw 0
+        // CPUs, and agents sizing their worker pools by it got none. Times in
+        // USER_HZ (1/100 s): idle from the scheduler's idle ticks, the rest
+        // of the uptime as `user`.
+        "/proc/stat" => {
+            let uptime_cs = crate::time::uptime_ms() / 10;
+            let mut lines = String::new();
+            let (mut all_user, mut all_idle) = (0u64, 0u64);
+            for cpu in 0..cpus {
+                let idle = (crate::sched::idle_ms(cpu) / 10).min(uptime_cs);
+                let user = uptime_cs - idle;
+                all_user += user;
+                all_idle += idle;
+                lines.push_str(&format!("cpu{cpu} {user} 0 0 {idle} 0 0 0 0 0 0\n"));
+            }
+            let boot = crate::time::now_unix().map_or(0, |now| now.saturating_sub(uptime_cs / 100));
+            Some(format!(
+                "cpu  {all_user} 0 0 {all_idle} 0 0 0 0 0 0\n{lines}intr 0\nctxt 0\nbtime {boot}\nprocesses 0\n\
+                 procs_running 1\nprocs_blocked 0\nsoftirq 0 0 0 0 0 0 0 0 0 0 0\n"
+            ))
         }
         "/proc/meminfo" => {
             let frames = crate::mm::frame::stats();

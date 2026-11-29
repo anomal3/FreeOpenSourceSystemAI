@@ -2476,6 +2476,13 @@ pub fn idle_ticks_total() -> u64 {
     IDLE_TICKS.iter().map(|ticks| ticks.load(Ordering::Relaxed)).sum()
 }
 
+/// Время простоя одного процессора в миллисекундах — для `/proc/stat` слоя
+/// Linux (29.11: `os.cpus()` Node, `uv_cpu_info`).
+#[must_use]
+pub fn idle_ms(cpu: usize) -> u64 {
+    IDLE_TICKS.get(cpu).map_or(0, |ticks| ticks.load(Ordering::Relaxed)) * 1000 / u64::from(crate::irq::TIMER_HZ)
+}
+
 /// Отложенные пробуждения: сколько было и сколько не нашло ячейки (тогда
 /// будятся все спящие — см. [`defer_wake`]).
 #[must_use]
