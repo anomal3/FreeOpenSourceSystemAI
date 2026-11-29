@@ -31,6 +31,10 @@ pub struct Display {
     screen: Screen,
     surface: Surface,
     metrics: Metrics,
+    /// Where the mouse arrow is drawn, if it is shown (29.11): drawn straight
+    /// onto the screen over the composed surface, so moving it costs two
+    /// small blits instead of a whole frame.
+    cursor: Option<(i32, i32)>,
 }
 
 impl Display {
@@ -56,7 +60,7 @@ impl Display {
             screen.height(),
             metrics.scale
         );
-        Some(Self { screen, surface, metrics })
+        Some(Self { screen, surface, metrics, cursor: None })
     }
 
     #[must_use]
@@ -73,6 +77,37 @@ impl Display {
     pub fn present(&self) {
         let bounds = Rect::new(0, 0, self.surface.width(), self.surface.height());
         self.screen.blit(&self.surface, (0, 0), bounds);
+        if let Some(at) = self.cursor {
+            self.draw_arrow(at);
+        }
+    }
+
+    /// Screen size in points.
+    #[must_use]
+    pub fn size(&self) -> (u32, u32) {
+        (self.screen.width(), self.screen.height())
+    }
+
+    /// Show the arrow at `at` (or hide it with `None`), restoring what was
+    /// under its old place from the composed surface.
+    pub fn set_cursor(&mut self, at: Option<(i32, i32)>) {
+        if self.cursor == at {
+            return;
+        }
+        if let Some((x, y)) = self.cursor {
+            let under = Rect::new(x, y, crate::pointer::ARROW_W + 1, crate::pointer::ARROW_H + 1);
+            self.screen.blit(&self.surface, (x, y), under);
+        }
+        self.cursor = at;
+        if let Some(at) = at {
+            self.draw_arrow(at);
+        }
+    }
+
+    fn draw_arrow(&self, at: (i32, i32)) {
+        use mini_ui::Color;
+        self.screen.draw_bitmap(at, &crate::pointer::ARROW_FILL, 16, Color::rgb(0xFF, 0xFF, 0xFF));
+        self.screen.draw_bitmap(at, &crate::pointer::ARROW_OUTLINE, 16, Color::rgb(0x10, 0x12, 0x18));
     }
 }
 

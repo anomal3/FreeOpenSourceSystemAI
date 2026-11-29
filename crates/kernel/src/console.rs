@@ -1538,6 +1538,110 @@ pub fn reclaim_screen() {
     paint();
 }
 
+// ── The panic screen's canvas (29.11, `panicscreen`) ─────────────────────────
+
+/// The console's screen for the panic screen: its painter copied out without
+/// waiting for the console lock, and its pixel format.
+#[derive(Clone, Copy)]
+pub struct Canvas {
+    painter: Painter,
+    format: PixelFormat,
+}
+
+/// Take the screen for the panic screen. `None` - no screen, or the console
+/// lock is held (the panic came from inside the console): the text stays.
+///
+/// Printing stops drawing on the screen from here on (`READY` is cleared):
+/// the log still goes to serial, and the panic screen is not overwritten by
+/// the lines that follow it.
+#[must_use]
+pub fn canvas() -> Option<Canvas> {
+    let guard = CONSOLE.try_lock()?;
+    let canvas = guard.as_ref().map(|console| Canvas { painter: console.fb, format: console.format })?;
+    drop(guard);
+    READY.store(false, Ordering::Release);
+    Some(canvas)
+}
+
+impl Canvas {
+    #[must_use]
+    pub const fn size(&self) -> (u32, u32) {
+        (self.painter.width, self.painter.height)
+    }
+
+    /// A colour packed for this screen.
+    #[must_use]
+    pub const fn color(&self, rgb: (u8, u8, u8)) -> u32 {
+        encode(self.format, rgb)
+    }
+
+    /// `level` of 255 of `ink` over `bg` (both packed).
+    #[must_use]
+    pub fn mix(bg: u32, ink: u32, level: u32) -> u32 {
+        blend(bg, ink, level) | OPAQUE
+    }
+
+    pub fn fill(&self, x: u32, y: u32, w: u32, h: u32, color: u32) {
+        let w = w.min(self.painter.width.saturating_sub(x));
+        let bottom = y.saturating_add(h).min(self.painter.height);
+        for row in y..bottom {
+            self.painter.fill_row(x, row, w, color);
+        }
+    }
+
+    /// One row of ready pixels.
+    pub fn row(&self, x: u32, y: u32, pixels: &[u32]) {
+        self.painter.blit_row(x, y, pixels);
+    }
+
+    /// Width of `text` in `face` drawn at `zoom`/256 of its size.
+    #[must_use]
+    pub fn text_width(face: &Face, zoom: u32, text: &str) -> u32 {
+        face.width(text) * zoom.max(64) / 256
+    }
+
+    /// Text whose line top is at `(x, y)`, `face` at `zoom`/256 of its own
+    /// size (256 - as rasterized; above it the coverage is sampled
+    /// bilinearly, so 1440p gets smooth letters from the 34 px faces).
+    /// `bg` is the known background: nothing is read from the screen.
+    /// Returns the width drawn.
+    pub fn text(&self, x: u32, y: u32, face: &Face, zoom: u32, text: &str, ink: u32, bg: u32) -> u32 {
+        let zoom = zoom.max(64);
+        let height = u32::from(face.line) * zoom / 256;
+        let mut pen = 0u32;
+        let mut line = [0u32; 256];
+        for ch in text.chars() {
+            let Some(glyph) = face.glyph(ch) else { continue };
+            let from = pen * zoom / 256;
+            pen += u32::from(glyph.adv);
+            let span = ((pen * zoom / 256).saturating_sub(from) as usize).min(line.len());
+            if span == 0 {
+                continue;
+            }
+            for ty in 0..height {
+                for (tx, slot) in line[..span].iter_mut().enumerate() {
+                    let level = if zoom == 256 {
+                        coverage_of(face.coverage, glyph, tx as i32, ty as i32)
+                    } else {
+                        // Centre of the screen pixel in glyph pixels, 1/256.
+                        let fx = ((tx as i64 * 2 + 1) * 128 * 256 / i64::from(zoom)) - 128;
+                        let fy = ((i64::from(ty) * 2 + 1) * 128 * 256 / i64::from(zoom)) - 128;
+                        let (x0, y0) = (fx.div_euclid(256) as i32, fy.div_euclid(256) as i32);
+                        let (wx, wy) = (fx.rem_euclid(256) as u32, fy.rem_euclid(256) as u32);
+                        let at = |x: i32, y: i32| coverage_of(face.coverage, glyph, x, y);
+                        let top = at(x0, y0) * (256 - wx) + at(x0 + 1, y0) * wx;
+                        let bottom = at(x0, y0 + 1) * (256 - wx) + at(x0 + 1, y0 + 1) * wx;
+                        (top * (256 - wy) + bottom * wy) / (256 * 256)
+                    };
+                    *slot = if level == 0 { bg } else { Self::mix(bg, ink, level) };
+                }
+                self.painter.blit_row(x + from, y + ty, &line[..span]);
+            }
+        }
+        pen * zoom / 256
+    }
+}
+
 /// Показывать или не показывать курсор.
 ///
 /// Вызывается, когда ядро начинает ждать ввод, и снимается, когда перестаёт: до

@@ -122,6 +122,7 @@ fn main() -> Status {
     };
     info.framebuffer = graphics::probe_framebuffer(policy);
     info.acpi_rsdp = find_acpi_rsdp();
+    info.set_smbios_entry(find_smbios());
     // Ключи SSH для живой системы — с любой флешки, какую видит прошивка.
     live_keys::find(&mut info);
     info.build = graphics::build_number();
@@ -337,6 +338,24 @@ fn find_acpi_rsdp() -> u64 {
                 return entry.address as usize as u64;
             }
             if entry.guid == ConfigTableEntry::ACPI_GUID {
+                legacy = entry.address as usize as u64;
+            }
+        }
+        legacy
+    })
+}
+
+/// Physical address of the SMBIOS entry point, or `0` (29.11: the board in
+/// the hardware profile of bug reports). The 64-bit `_SM3_` is preferred; the
+/// 32-bit `_SM_` is the fallback, as with the two RSDPs above.
+fn find_smbios() -> u64 {
+    system::with_config_table(|entries| {
+        let mut legacy = 0u64;
+        for entry in entries {
+            if entry.guid == ConfigTableEntry::SMBIOS3_GUID {
+                return entry.address as usize as u64;
+            }
+            if entry.guid == ConfigTableEntry::SMBIOS_GUID {
                 legacy = entry.address as usize as u64;
             }
         }

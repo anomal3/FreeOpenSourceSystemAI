@@ -323,7 +323,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 87] = [
+const PROGRAMS: [(&CStr16, &str); 88] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -408,6 +408,8 @@ const PROGRAMS: [(&CStr16, &str); 87] = [
     (cstr16!("\\FREEOS\\BIN\\MICCHECK"), "miccheck"),
     // Remote desktop service, RDP (29.11).
     (cstr16!("\\FREEOS\\BIN\\RDPD"), "rdpd"),
+    // Bug tracker client (29.11): `BUGREPT` on the medium, 8.3.
+    (cstr16!("\\FREEOS\\BIN\\BUGREPT"), "bugreport"),
     // Окно «Открыть» / «Сохранить как» / «Выбор папки» для всех программ (20.11).
     (cstr16!("\\FREEOS\\BIN\\FILEDLG"), "filedlg"),
     // Системные инструменты (фаза П1/П2, 20.11) и «Администрирование» (П3):
@@ -481,7 +483,7 @@ const PROGRAMS: [(&CStr16, &str); 87] = [
 /// же комплект, разложенный по носителю. Расхождение видно не сразу: система
 /// установится и заработает, а обнаружится пропажа тем, что нужная настройка не
 /// имеет умолчания — то есть службой, которая не запустилась.
-const DEFAULTS: [(&CStr16, &str); 4] = [
+const DEFAULTS: [(&CStr16, &str); 5] = [
     (
         cstr16!("\\FREEOS\\DEF\\SERVICES"),
         "usr/share/defaults/etc/services",
@@ -502,6 +504,12 @@ const DEFAULTS: [(&CStr16, &str); 4] = [
     (
         cstr16!("\\FREEOS\\DEF\\HTTPD.CFG"),
         "usr/share/defaults/etc/httpd.cfg",
+    ),
+    // The bug tracker's address for `/bin/bugreport` (29.11). Without it the
+    // program falls back to the same address compiled in.
+    (
+        cstr16!("\\FREEOS\\DEF\\BUGREP.CFG"),
+        "usr/share/defaults/etc/bugreport.cfg",
     ),
 ];
 
@@ -680,7 +688,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 21] = [
+const PACKAGES: [(&CStr16, &str); 26] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Программа WinForms пакетом (фаза N8).
@@ -724,6 +732,14 @@ const PACKAGES: [(&CStr16, &str); 21] = [
     // Node.js 24 with npm, git and ripgrep for AI coding agents (29.11.2026)
     // - only if built and `FOSSAI_WITH_NODE=1`.
     (cstr16!("\\FREEOS\\PKG\\NODEJS.FPK"), "nodejs-24.fpk"),
+    // Craft apps (29.11, the wizard's components): `xtask image` puts them on
+    // the medium under `craft::esp_name`; the file name in `/media` is the
+    // package name, which `pkg install pdfcraft` finds.
+    (cstr16!("\\FREEOS\\PKG\\PDFCRAFT.FPK"), "pdfcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\WORDCRAF.FPK"), "wordcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\GRIDCRAF.FPK"), "gridcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\MAILCRAF.FPK"), "mailcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\CRAFTUPD.FPK"), "craftupd.fpk"),
 ];
 
 /// Размер файла по данным файловой системы.
@@ -770,9 +786,20 @@ impl Payload {
         self.items.iter().filter(|item| !item.what.on_root()).map(|item| item.size).sum()
     }
 
-    /// Длины файлов, которые ложатся на корневой раздел.
-    pub fn root_sizes(&self) -> impl Iterator<Item = u64> + '_ {
-        self.items.iter().filter(|item| item.what.on_root()).map(|item| item.size)
+    /// Длины файлов, которые ложатся на корневой раздел. `keep` — выбор
+    /// компонентов (29.11): по флагу на пункт описи, нет флага — едет.
+    pub fn root_sizes<'a>(&'a self, keep: &'a [bool]) -> impl Iterator<Item = u64> + 'a {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| item.what.on_root() && keep.get(*index).copied().unwrap_or(true))
+            .map(|(_, item)| item.size)
+    }
+
+    /// Пункт описи пакета с таким именем в `/media` (`obsos-0.1.fpk`).
+    #[must_use]
+    pub fn package(&self, name: &str) -> Option<usize> {
+        self.items.iter().position(|item| item.what == What::Package && item.target == name)
     }
 
     /// Прочитать файл целиком.

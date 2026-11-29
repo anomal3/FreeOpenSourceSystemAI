@@ -79,6 +79,14 @@ osupdate = { path = "../osupdate" }
 # который ездит наискось в эмуляторе.
 usb-hid = { path = "../usb-hid" }
 edid = { path = "../edid" }
+# QR code of the bug tracker on the panic screen (29.11): no heap.
+qrcode = { path = "../qrcode" }
+# Realtek r8169 family: chip table, ring descriptors, PHY sequences (host tests).
+rtl-nic = { path = "../rtl-nic" }
+# Realtek HD-audio: codec names, EAPD coefficients, board fix-ups, auto-mute (host tests).
+hda-quirks = { path = "../hda-quirks" }
+# Intel display Gen9+: platforms, VBT, GMBUS/AUX encoding, port maps (host tests).
+intel-disp = { path = "../intel-disp" }
 # NVK поверх GSP-RM: договор GpuBackend, раскладки uAPI nouveau, таблицы GMMU,
 # GPFIFO и программный GPU для QEMU. Чистая логика без ядра — проверяется на
 # хосте (`cargo test -p nvgpu`); реальный бэкенд — `display/nvidia_rm_*.rs`.

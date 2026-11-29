@@ -385,7 +385,16 @@ pub fn set_mode(current: &Framebuffer, width: u32, height: u32) -> Result<Frameb
 /// разбора на чужом железе (`intel peek 70180`, `intel poke 68080 0`).
 pub fn command(current: &Framebuffer, argument: &str) -> Vec<String> {
     let mut out = Vec::new();
+    // Gen9+ (30.11): ports, VBT, monitors, hotplug — `intel outputs`, and
+    // plain `intel` where this file's driver does not apply.
+    let gen9 = || super::intel_gen9::report().map(|lines| lines.into_iter().map(|l| format!("intel: {l}")).collect::<Vec<_>>());
+    if argument.trim() == "outputs" {
+        return gen9().unwrap_or_else(|| alloc::vec![String::from("intel: no Gen9+ Intel graphics on this machine")]);
+    }
     if let Err(err) = adapter(current) {
+        if let Some(lines) = gen9() {
+            return lines;
+        }
         out.push(format!("intel: {err}"));
         return out;
     }

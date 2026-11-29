@@ -54,9 +54,6 @@ const PT_NOTE: u32 = 4;
 const PT_PHDR: u32 = 6;
 /// Шаблон хранилища потока: `.tdata` и `.tbss` (фаза 57).
 const PT_TLS: u32 = 7;
-/// The table of unwind frames (`.eh_frame_hdr`): every toolchain for Linux
-/// leaves it, FossAi's own `user.ld` throws it away.
-const PT_GNU_EH_FRAME: u32 = 0x6474_e550;
 /// Тип заметки `NT_GNU_ABI_TAG` с именем `GNU`: «программа для Linux».
 const NT_GNU_ABI_TAG: u32 = 1;
 
@@ -272,12 +269,23 @@ impl<'a> Image<'a> {
                 // (`user.ld`). Ядро в верхней половине — нижние адреса ей
                 // доступны (31.10.2026).
                 // A static PIE of Linux (29.11: Codex, Rust with musl) has no
-                // interpreter and no ABI note, but it maps its program headers
-                // (`PT_PHDR`) and keeps the unwind table - FossAi's own PIEs
-                // (`user.ld`) have neither. Without this the kernel took Codex
-                // for a native program: no `auxv`, and musl's self-relocation
-                // read address 0x2b8.
-                PT_PHDR | PT_GNU_EH_FRAME if cfg!(target_arch = "x86_64") && kind == TYPE_DYN => linux = true,
+                // interpreter and no ABI note, but its first segment maps the
+                // ELF header itself (file offset 0), usually with `PT_PHDR`
+                // (codex, bwrap; ripgrep has no `PT_PHDR`). FossAi's own PIEs
+                // (`user.ld`, and the OBSOS Servo build) start their first
+                // segment at file offset 0x1000 and have no `PT_PHDR`. The
+                // unwind table (`PT_GNU_EH_FRAME`) is NOT a sign: OBSOS keeps
+                // it (30.11: taking it for Linux broke OBSOS). Without this
+                // the kernel took Codex for a native program: no `auxv`, and
+                // musl's self-relocation read address 0x2b8.
+                PT_PHDR if cfg!(target_arch = "x86_64") && kind == TYPE_DYN => linux = true,
+                PT_LOAD if cfg!(target_arch = "x86_64")
+                    && kind == TYPE_DYN
+                    && u64(bytes, at + 8) == 0
+                    && u64(bytes, at + 32) != 0 =>
+                {
+                    linux = true;
+                }
                 PT_LOAD if cfg!(target_arch = "x86_64")
                     && kind == TYPE_EXEC
                     && (u64(bytes, at + 16) as usize) < super::WINDOW_BASE =>

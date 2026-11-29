@@ -1,0 +1,13 @@
+[package]
+name = "qrcode"
+description = "A small QR code encoder without a heap: byte mode, versions 1-10, ECC L and M. Draws the link on the kernel's panic screen."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

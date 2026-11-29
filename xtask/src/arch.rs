@@ -282,11 +282,13 @@ pub const PAYLOAD_DEFAULTS_DIR: &str = "FREEOS/DEF";
 /// носителе: том там пишется без длинных имён (см. заголовок `disk::fat32`), то
 /// есть 8.3. Список обязан совпадать с `DEFAULTS` в
 /// `crates/installer/src/payload.rs` — установщик открывает ровно эти пути.
-pub const PAYLOAD_DEFAULTS: [(&str, &str); 4] = [
+pub const PAYLOAD_DEFAULTS: [(&str, &str); 5] = [
     ("services", "SERVICES"),
     ("update.cfg", "UPDATE.CFG"),
     ("ca.pem", "CA.PEM"),
     ("httpd.cfg", "HTTPD.CFG"),
+    // The bug tracker's address for `/bin/bugreport` (29.11).
+    ("bugreport.cfg", "BUGREP.CFG"),
 ];
 
 /// Каталог образцов Lua на установочном носителе.

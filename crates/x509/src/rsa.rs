@@ -159,19 +159,23 @@ pub fn verify_pss(key: PublicKey<'_>, hash: Hash, message: &[&[u8]], signature: 
     let (masked_db, h) = em.split_at(db_len);
     let h = &h[..hash_len];
 
+    // The bits above `emBits` (RFC 8017 §9.1.2, step 6): zero in maskedDB,
+    // checked BEFORE the mask comes off - EM < 2^emBits. After the mask they
+    // are whatever MGF1 put there, and step 9 just clears them. (Until 30.11
+    // they were checked after unmasking: every signature whose mask began
+    // with a one was refused - half of the RSA-PSS handshakes, Let's Encrypt
+    // RSA on game.blueboxproduction.ru.)
+    let spare = 8 * em_len - em_bits;
+    if spare > 0 && masked_db[0] >> (8 - spare) != 0 {
+        return false;
+    }
     let mut db = [0u8; MAX_SIGNATURE];
     let db = &mut db[..db_len];
     mgf1(hash, h, db);
     for (byte, masked) in db.iter_mut().zip(masked_db) {
         *byte ^= masked;
     }
-    // Старшие биты, которых нет в `emBits`, обязаны быть нулями. Проверять их
-    // после снятия маски, а не до: до маски там что угодно.
-    let spare = 8 * em_len - em_bits;
     if spare > 0 {
-        if db[0] >> (8 - spare) != 0 {
-            return false;
-        }
         db[0] &= 0xFF >> spare;
     }
 
@@ -254,6 +258,43 @@ mod tests {
         let modulus = hex::decode(N).expect("вектор записан шестнадцатеричным");
         let key = PublicKey { modulus: &modulus, exponent: &[0x01, 0x00, 0x01] };
         assert!(!verify_pkcs1(key, Hash::Sha256, &[b"message"], &[0u8; 256]));
+    }
+
+    /// A real RSASSA-PSS signature (30.11): OpenSSL, a fresh 2048-bit key,
+    /// SHA-256, MGF1-SHA-256, salt as long as the hash - what a TLS 1.3 server
+    /// with an RSA certificate sends in CertificateVerify (Let's Encrypt RSA,
+    /// game.blueboxproduction.ru). Before this no PSS signature from another
+    /// implementation was ever checked here.
+    #[test]
+    fn a_pss_signature_from_openssl_is_accepted() {
+        const MODULUS: &str = "D2B0927D5DF47DC86BF80B0661D9985459ECF1FD5707F94A10849FC85265ECDF07A5FD1453BACBE59453976DF350453F0765C32E62F325F371108191CE2A7FE0EE503877585B5C10CA6013B607A1AF8A76F80A31C9BAAC4F90573EE2894DE8FC4131FD2FDD185EA4522E54DB8F97BF19F55F090C5A5E5C0C78274048737651002FDF1966A1B6B2BCB52FACF5A7EA33F2C6B2581E6860270DF29DC83FC485725D0AD7E39B8F16E50F6E1CEC1950BD89B42401A96E8CBEF6F2B0A6FE2F5560E0A9E80B161F29104450F1B300275398FB0915FA00E65AB012002CA54390B2CFFCCBC9A9743481D153237CC5D21BEFDE62F63808C6D17B270BD587CA480DF4E5E71D";
+        const SIGNATURE: &str = "64cef3942bf6edb6701eb38ef7411bac9d22f796974257729111c172dc0f1096efefd0b99fb51c47c219746b3a230185559c6d0d60520f4172bcebbba1c670b8bf623695be18e80f7f963d0064ff6453580b63e1fa9223c5dccd44d1d6b9621271d578115eb6af2334d35a6a5ce08d0c5cbaff34f561be9ee8a4510f6ee0785199ebe26af53459c5e87bec9e4d1f3f86a42c02cc1531c78622e0bf78057887f92f16e3a4c2b181acd78261ba0fb61fe417111a4e5c2f8b2220c6cf3f3586af8dbd21734a7098daa283edc45eb9e56cf2775016ecd3b38c7b451c60cd61771762d6762c04f649bef0665ff81be4c9c02f7a8092d79344f3220a868919788a9df3";
+        let modulus = hex::decode(MODULUS).expect("hex");
+        let signature = hex::decode(SIGNATURE).expect("hex");
+        let key = PublicKey { modulus: &modulus, exponent: &[0x01, 0x00, 0x01] };
+        assert!(verify_pss(key, Hash::Sha256, &[b"FossAi PSS vector"], &signature));
+        // The message in two parts, as TLS passes it.
+        assert!(verify_pss(key, Hash::Sha256, &[b"FossAi ", b"PSS vector"], &signature));
+        assert!(!verify_pss(key, Hash::Sha256, &[b"FossAi PSS vectoR"], &signature));
+    }
+
+    /// Two OpenSSL PSS signatures of one message by one key (random salts).
+    /// The first was refused before 30.11: its MGF1 mask starts with a one,
+    /// and the spare bit was checked after unmasking (9 of 20 such signatures
+    /// were refused, half of the TLS handshakes with an RSA certificate).
+    #[test]
+    fn pss_signatures_whose_mask_starts_with_a_one_are_accepted() {
+        const MODULUS: &str = "D2085DB6FCDA0D0AC3E20CC9C85BA2FE24188579C0438845FB7FBB3736A0FAB2DB07A2E85054E3E6D6B24D69B02AEBB46151F2892B5874B87CCFC5D014B2A5475887678738D2797A22F91BD5EE8A54E1D5F3208B83C71F5A5E99A43DE2D13E6BA64169525AEFFEDA268F0E901773EA52DBB6F942971FAE593A445F11C466AAEE11200FCF9F376A9B23CC31E1638209BC85B0AB7B1C4E807EFDA8F01365EBD5B24D71D4DAD4519C87535889C3792D494549A671BE78E9ECC4D22436BD009FA0C265B69EC0B6F4DF108D738B811C95B015EBEFEC7F4D9BCE32F8677034FC47C5DD40FCF64E064BC8F0D08DE525FE140C7D1C8E4EC19934528CF42265D417FF3237";
+        const SIGNATURES: [&str; 2] = [
+            "41cb83dc0f6543f414f77aa36b2a5a2bcbfba3b10d4d044d22a03c72e938b6f9d2e1535c317450ff8c19057b02304d75054564d69949581387202acbddc71c294190c0ba2c35e643127816f24893688b4c05acded80fcb5943c9fc3331a1e2cc3b943d9c2d11fb79061a6b0673ab4648c13e6ba8e4a39e62bbe5e069913bf76c8851469dc769e15e90d3a22ef6bf7a50832e92ff364fe99a04d4d392b2891e7fac440def6058d793b1e4664d8e1e2570021dd2f2876eebc8383dcdaa9e436a487a9434ca07d257d4ae3d13dc6c9525acb54253b7d5788975a8efb0740d2200d14a3a77325c5a323a3311abd1e4b7673a2990044cd52c3e69cff2f087c48599d3",
+            "7f3e9bfbb65f5330586f0f0173997f54cb3fab3242505ad1c4cd97ebe554200e914f80678713d7d8a98ea05754bb4e8ed0683ecf5b2ff94fc3d7cabd0f56bc74b688328c0d212537a1fb5f161e2f8376644bc7dccc8f1e2282e23c918995a1c3dfe653eb963210c4b45ca2f67c18e7f1cbf1189057838634bf49c3da626b96d07369a8dfac502acaf87d89361dabff9144bb92fdd1a19515dd714b406d5ed3d861aa0f3d68e0b7e77d4d91ab933b96cd82495f7c40b7437125720ab36d99c4a593d610cdd3069ee4bfc9051650de6ca765da453f83a148d86eddd8381c5887ae832fd365e0bab1767b78919d52dc6bbab51fdf42906b67e153f6558d3a6f7650",
+        ];
+        let modulus = hex::decode(MODULUS).expect("hex");
+        let key = PublicKey { modulus: &modulus, exponent: &[0x01, 0x00, 0x01] };
+        for signature in SIGNATURES {
+            let signature = hex::decode(signature).expect("hex");
+            assert!(verify_pss(key, Hash::Sha256, &[b"FossAi PSS vector"], &signature));
+        }
     }
 
     /// Настоящие подписи проверяются в `tests/chains.rs` — там, где лежат

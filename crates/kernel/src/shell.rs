@@ -1105,6 +1105,13 @@ fn run_builtin(line: &str) -> bool {
         // Версия и номер сборки (20.11): «Сведения о системе» спрашивают её
         // через SYS_KERNEL_COMMAND — эта команда разрешена и не root.
         "version" => sprintln!("FossAi {} {}", crate::version_text(), crate::arch::ARCH_NAME),
+        // Hardware profile for bug reports (29.11, `/bin/bugreport`): board,
+        // firmware, processor, memory modules, monitors - no serial numbers.
+        "hwprofile" => {
+            for line in crate::hwprofile::text().lines() {
+                sprintln!("{line}");
+            }
+        }
         "date" => date(),
         // `free` — привычное имя из Unix, и под ним команда стоит на быстрой
         // кнопке экранной клавиатуры телефона.
@@ -2758,6 +2765,31 @@ fn ui_status(argument: &str) {
         match ui::open_command(words) {
             Ok(what) => sprintln!("  ui open: {what}"),
             Err(why) => sprintln!("  ui open: FAILED {why}"),
+        }
+        return;
+    }
+    // First-run setup (29.11): `ui oobe [all]`.
+    if let Some(words) = argument.trim().strip_prefix("oobe") {
+        match ui::oobe_command(words) {
+            Ok(()) => sprintln!("  ui oobe: ok"),
+            Err(why) => sprintln!("  ui oobe: FAILED {why}"),
+        }
+        return;
+    }
+    // Keyboard layout now and in /etc/system.cfg (29.11): `ui keyboard us|ru`.
+    if let Some(word) = argument.trim().strip_prefix("keyboard") {
+        let layout = match word.trim() {
+            "us" | "en" => crate::input::keymap::Layout::Us,
+            "ru" => crate::input::keymap::Layout::Ru,
+            _ => {
+                sprintln!("  usage: ui keyboard us|ru (now {})", crate::input::keymap::layout().tag());
+                return;
+            }
+        };
+        crate::input::keymap::set_layout(layout);
+        match crate::input::keymap::store_layout(layout) {
+            Ok(()) => sprintln!("  ui keyboard: {} stored", layout.tag()),
+            Err(err) => sprintln!("  ui keyboard: {} now, not stored: {err:?}", layout.tag()),
         }
         return;
     }

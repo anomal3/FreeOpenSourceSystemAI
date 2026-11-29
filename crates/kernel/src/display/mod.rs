@@ -31,6 +31,9 @@ mod bochs;
 #[cfg(target_arch = "x86_64")]
 pub mod intel;
 pub mod amd;
+/// Intel Gen9+ (Skylake … Raptor Lake): ports, VBT, EDID, hotplug — read-only (30.11).
+#[cfg(target_arch = "x86_64")]
+pub mod intel_gen9;
 pub mod nvidia;
 pub mod nvidia_disp;
 // `gpu gametest` (20.11): утренняя проверка игры на видеокарте одной командой.
@@ -123,6 +126,9 @@ pub fn driver() -> &'static str {
 pub fn claim_adapters() {
     #[cfg(target_arch = "x86_64")]
     vmsvga::claim();
+    // Intel Gen9+: what is connected, into the log (30.11).
+    #[cfg(target_arch = "x86_64")]
+    intel_gen9::log_at_boot();
 }
 
 /// Показать изменившийся прямоугольник (фаза 67a).

@@ -169,8 +169,17 @@ pub fn verify_password(password: &str) -> Option<bool> {
     None
 }
 
+/// Сменить имя сеанса (29.11, OOBE: учётную запись переименовали). Права
+/// (uid, gid) не меняются — переименование их не касается.
+pub fn rename(name: &str) {
+    let mut guard = NAME.lock();
+    let (bytes, len) = &mut *guard;
+    *len = name.len().min(MAX_NAME);
+    bytes[..*len].copy_from_slice(&name.as_bytes()[..*len]);
+}
+
 /// Многократный прогон хеша — тот же, что у установщика.
-fn derive(password: &str, salt: u64, rounds: u32) -> u64 {
+pub(crate) fn derive(password: &str, salt: u64, rounds: u32) -> u64 {
     let mut state = salt;
     for round in 0..rounds {
         state = mix(state ^ hash_bytes(password.as_bytes()));

@@ -928,13 +928,13 @@ pub fn special_file(linux: &str) -> Option<Vec<u8>> {
             text.push_str("options attempts:2 timeout:3\n");
             Some(text.into_bytes())
         }
-        // Имя машины (`uname`, [`HOSTNAME`]) — на `127.0.1.1`, как в Debian
+        // Имя машины (`uname`, [`hostname`]) — на `127.0.1.1`, как в Debian
         // (22.11, hw-log15): иначе `getaddrinfo(gethostname())` уходил в DNS и
         // ждал до 6 с отказа, а Wine писал «Failed to resolve your host name IP».
         "/etc/hosts" => Some(
-            alloc::format!("127.0.0.1\tlocalhost\n127.0.1.1\t{HOSTNAME}\n::1\tlocalhost ip6-localhost ip6-loopback\n").into_bytes(),
+            alloc::format!("127.0.0.1\tlocalhost\n127.0.1.1\t{}\n::1\tlocalhost ip6-localhost ip6-loopback\n", hostname()).into_bytes(),
         ),
-        "/etc/hostname" => Some(alloc::format!("{HOSTNAME}\n").into_bytes()),
+        "/etc/hostname" => Some(alloc::format!("{}\n", hostname()).into_bytes()),
         "/etc/nsswitch.conf" => Some(b"hosts: files dns\n".to_vec()),
         // Корневые сертификаты для программ Linux (22.11, hw-log15: Uot
         // «сервер не отвечает» под Proton). Пути, где их ищут crypt32 Wine
@@ -946,7 +946,11 @@ pub fn special_file(linux: &str) -> Option<Vec<u8>> {
 }
 
 /// Имя машины для программ Linux — то же, что отдаёт `uname` (`linux/mod.rs`).
-pub const HOSTNAME: &str = "fossai";
+/// С 29.11 — имя компьютера из первой настройки (`/etc/hostname`,
+/// `user::signin::hostname`), по умолчанию `fossai`.
+pub fn hostname() -> String {
+    crate::user::signin::hostname()
+}
 
 /// Где программы Linux ищут общий файл корней.
 const CA_BUNDLE_PATHS: [&str; 6] = [

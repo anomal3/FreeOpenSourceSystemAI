@@ -64,9 +64,9 @@ impl SettingsView {
             Section::Packages => self.packages_page(pass, x, y, w),
             Section::Services => services(pass, x, y, w),
             Section::DefaultApps => default_apps(pass, x, y, w),
-            Section::Accounts => accounts_page(pass, x, y, w),
+            Section::Accounts => self.accounts(pass, x, y, w),
             Section::Time => time(pass, x, y, w),
-            Section::Privacy => privacy(pass, x, y, w),
+            Section::Privacy => self.privacy(pass, x, y, w),
             Section::Update => self.update(pass, x, y, w),
             Section::Recovery => self.recovery(pass, x, y, w),
         }
@@ -284,6 +284,8 @@ impl SettingsView {
     }
 
     fn about(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
+        // Имя компьютера, редакция и компоненты установщика (29.11, `signin`).
+        let y = self.identity(pass, x, y, w);
         let mut y = pass.group(x, y, w, "Устройство");
         let cpus = crate::smp::online();
         let cpu = format!("{} · ядер: {cpus}", arch::ARCH_NAME);
@@ -510,7 +512,7 @@ impl SettingsView {
     }
 
     /// Строка с полем ввода справа.
-    fn field_row(&self, pass: &mut Pass, x: i32, y: i32, w: u32, field: Field, label: &str, note: &str) -> i32 {
+    pub(super) fn field_row(&self, pass: &mut Pass, x: i32, y: i32, w: u32, field: Field, label: &str, note: &str) -> i32 {
         let ctx = pass.ctx;
         let p = ctx.palette;
         let h = ctx.px(60);
@@ -530,7 +532,7 @@ impl SettingsView {
         pass.text(Role::Caption, tx, ty + line_h(ctx, Role::Body) + ctx.px(3) as i32, room, note, p.ink4);
         // Пароль — звёздочками, по одной на знак (знака «•» в шрифте нет).
         let dots;
-        let shown = if field == Field::WifiPassword {
+        let shown = if field.secret() {
             dots = "*".repeat(self.net.text(field).chars().count());
             dots.as_str()
         } else {
@@ -1433,22 +1435,26 @@ fn services(pass: &mut Pass, x: i32, y: i32, w: u32) {
     pass.note(x, y + ctx.px(4) as i32, w, "Что работает сейчас — в «Диспетчере задач», вкладка «Службы».");
 }
 
-fn accounts_page(pass: &mut Pass, x: i32, y: i32, w: u32) {
+/// Шапка «Учётных записей» и список пользователей. Возвращает `y` под ними
+/// («Параметры входа» — в `signin`, 29.11).
+pub(super) fn accounts_head(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
     let ctx = pass.ctx;
     let p = ctx.palette;
     let card = Rect::new(x, y, w, ctx.px(92));
     let name = session_name();
+    let full = crate::user::signin::full_name();
     let cred = crate::user::session::credentials();
     if kit::hero_card(pass, card) {
         let d = ctx.px(60);
         let avatar = Rect::new(card.x + ctx.px(18) as i32, card.y + (card.h - d) as i32 / 2, d, d);
-        self::avatar(pass, avatar, &name);
+        self::avatar(pass, avatar, if full.is_empty() { &name } else { &full });
         let tx = avatar.right() + ctx.px(18) as i32;
         let room = (card.right() - tx - ctx.px(14) as i32).max(0) as u32;
         let both = line_h(ctx, Role::Title) + ctx.px(4) as i32 + line_h(ctx, Role::Caption);
         let ty = card.y + (card.h as i32 - both) / 2;
-        pass.text(Role::Title, tx, ty, room, &name, p.ink);
-        let sub = format!("uid {} · gid {} · {}", cred.uid, cred.gid, if cred.uid == 0 { "администратор" } else { "локальная учётная запись" });
+        pass.text(Role::Title, tx, ty, room, if full.is_empty() { &name } else { &full }, p.ink);
+        let kind = if cred.uid == 0 { "администратор" } else { "локальная учётная запись" };
+        let sub = if full.is_empty() { format!("uid {} · gid {} · {kind}", cred.uid, cred.gid) } else { format!("{name} · uid {} · {kind}", cred.uid) };
         pass.text(Role::Caption, tx, ty + line_h(ctx, Role::Title) + ctx.px(4) as i32, room, &sub, p.ink4);
     }
     let mut y = card.bottom() + ctx.px(6) as i32;
@@ -1468,7 +1474,7 @@ fn accounts_page(pass: &mut Pass, x: i32, y: i32, w: u32) {
         };
         y = row(pass, x, y, w, Some(Fi::User), &user, &desc, ctl, None);
     }
-    pass.note(x, y + ctx.px(4) as i32, w, "Учётные записи заводит установщик: хешировать пароль умеет только он.");
+    y
 }
 
 fn time(pass: &mut Pass, x: i32, y: i32, w: u32) {
@@ -1496,11 +1502,37 @@ fn time(pass: &mut Pass, x: i32, y: i32, w: u32) {
     row(pass, x, y, w, Some(Fi::Keyboard), "Раскладка", "", Ctl::NavValue(crate::input::keymap::layout().name()), Some(Deed::Open(Section::Keyboard)));
 }
 
-fn privacy(pass: &mut Pass, x: i32, y: i32, w: u32) {
-    let mut y = pass.group(x, y, w, "Данные");
-    y = row(pass, x, y, w, Some(Fi::EyeOff), "Телеметрия", "В системе нет кода, отправляющего данные о вас", Ctl::Value("Отсутствует"), None);
-    y = row(pass, x, y, w, Some(Fi::Globe), "Обращения в сеть без вашей команды", "dhcp берёт адрес, drvd ищет драйверы для неизвестных устройств", Ctl::Value("dhcp, drvd"), None);
-    y = pass.group(x, y, w, "Права доступа");
+/// «Отчёты об ошибках» в «Конфиденциальности» (29.11, `/bin/bugreport`):
+/// what went, send one now, the last crash of the system. Returns the y
+/// under the group.
+pub(super) fn bug_reports(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
+    let ctx = pass.ctx;
+    let mut y = pass.group(x, y, w, "Отчёты об ошибках");
+    y = row(pass, x, y, w, Some(Fi::FileText), "Что уже отправлено", "Каждый отчёт целиком, как он ушёл: /var/log/bugreport.log", Ctl::Button("Открыть", Weight::Normal), Some(Deed::ShowSent));
+    y = row(
+        pass,
+        x,
+        y,
+        w,
+        Some(Fi::Globe),
+        "Отправить отчёт сейчас",
+        "Оборудование, версия и недавние сбои программ — даже при выключенной отправке",
+        Ctl::Button("Отправить", Weight::Primary),
+        Some(Deed::SendReport),
+    );
+    if crate::panicdump::file_exists(crate::panicdump::TEXT_PATH) {
+        let code = crate::panicdump::last_code().unwrap_or_default();
+        let desc = format!("Система перезапускалась после ошибки ядра · {code}");
+        y = row(pass, x, y, w, Some(Fi::Warning), "Последний сбой системы", &desc, Ctl::Button("Подробнее", Weight::Normal), Some(Deed::ShowDump));
+    }
+    pass.note(x, y + ctx.px(4) as i32, w, "Отчёты открыты всем: game.blueboxproduction.ru/bugs/. Серийных номеров, имён и файлов в них нет.")
+}
+
+/// Нижняя часть «Конфиденциальности»: права доступа (выбор диагностики —
+/// в `signin::privacy`).
+pub(super) fn privacy_rights(pass: &mut Pass, x: i32, y: i32, w: u32) {
+    let y = bug_reports(pass, x, y, w);
+    let mut y = pass.group(x, y, w, "Права доступа");
     y = row(pass, x, y, w, Some(Fi::Lock), "Проверка прав на системных вызовах", "mode, uid и gid на диске решают, что может прочитать программа", Ctl::Value("Включена"), None);
     y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Проверка каждого каталога пути", "Нельзя прочитать файл 0644 внутри каталога 0700", Ctl::Value("Включена"), None);
     y = row(pass, x, y, w, Some(Fi::Shield), "W^X для программ", "Страница не бывает одновременно записываемой и исполняемой", Ctl::Value("Всегда"), None);
@@ -1684,7 +1716,7 @@ fn minutes_text(count: u32) -> String {
 }
 
 /// Учётные записи из `/etc/passwd`: имя, uid, gid. Хеш пароля не читается.
-fn accounts() -> Vec<(String, u32, u32)> {
+pub(super) fn accounts() -> Vec<(String, u32, u32)> {
     let Some((bytes, _)) = config::read("passwd", 8 * 1024) else {
         return Vec::new();
     };

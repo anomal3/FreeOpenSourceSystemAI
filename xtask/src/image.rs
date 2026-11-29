@@ -568,11 +568,13 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     .collect::<String>()
                     .to_uppercase();
                 if short.len() > 8 {
-                    // Приложения Craft (19.11): установщик их не знает
-                    // (`payload.rs` PACKAGES), ставятся они живой флешкой и
-                    // `craftupd` — на установочный носитель не кладутся.
-                    if crate::craft::apps()?.iter().any(|app| package.file_name.starts_with(&format!("{}-", app.name))) {
-                        say!("{}: приложение Craft, на установочный носитель не кладётся", package.file_name);
+                    // Приложения Craft: с 29.11 — компоненты установщика
+                    // (шаг «Компоненты»), на носитель под 8.3-именем
+                    // `craft::esp_name` (PDFCRAFT.FPK, WORDCRAF.FPK…), как на
+                    // живой флешке; `payload.rs` PACKAGES знает эти имена.
+                    if let Some(app) = crate::craft::apps()?.iter().find(|app| package.file_name.starts_with(&format!("{}-", app.name))) {
+                        let target = format!("{}/{}", arch::PAYLOAD_PKG_DIR, crate::craft::esp_name(&app.name));
+                        payload.push(read_payload(&target, &package.path)?);
                         continue;
                     }
                     bail!("имя пакета {} не помещается в 8.3 на FAT: {short}", package.file_name);
@@ -607,6 +609,8 @@ fn medium_name(name: &str) -> String {
         "sftp-server" => String::from("SFTPSRV"),
         // Девять знаков (22.11, «Запись экрана»).
         "screenrec" => String::from("SCRNREC"),
+        // Nine letters too (29.11, the bug tracker client).
+        "bugreport" => String::from("BUGREPT"),
         other => other.to_uppercase(),
     }
 }

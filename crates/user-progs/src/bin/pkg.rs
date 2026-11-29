@@ -916,8 +916,32 @@ fn exists(path: &str) -> bool {
     stat(path, &mut info) == 0
 }
 
+/// Installed = the registry entry AND the package's /opt/<name> tree. A
+/// `pkg remove` cut short (QEMU killed before the cache reached the disk,
+/// reg30 30.11: debian) can leave the entry without the files; such a stale
+/// entry would block every package that requires this one, so it is dropped
+/// here, with a line saying so.
 fn is_installed(name: &str) -> bool {
-    exists(registry_of(name).as_str())
+    let registry = registry_of(name);
+    if !exists(registry.as_str()) {
+        return false;
+    }
+    if exists(root_of(name).as_str()) {
+        return true;
+    }
+    let dropped = remove(registry.as_str()) >= 0;
+    Line::new()
+        .str("pkg: ")
+        .str(name)
+        .str(if dropped {
+            ": stale registry entry removed (/opt/"
+        } else {
+            ": stale registry entry (cannot remove it; /opt/"
+        })
+        .str(name)
+        .str(" is gone)")
+        .end();
+    false
 }
 
 fn root_of(name: &str) -> Path {

@@ -805,6 +805,145 @@ const fn is_redirect(status: u16) -> bool {
     matches!(status, 301 | 302 | 303 | 307 | 308)
 }
 
+/// Send `body` with `POST` and read the answer (29.11, `/bin/bugreport`).
+///
+/// No redirects: a report that the server sends elsewhere is not followed (a
+/// POST repeated to an address the server chose is not what was agreed to),
+/// and `https` without `trust` is refused as in [`get`]. Any status comes back
+/// as `Ok` - `201`, `429` and `413` mean different things to the caller. The
+/// answer body is copied into `answer` up to its length; `Response::length` is
+/// how much was copied.
+pub fn post(
+    url: &str,
+    content_type: &str,
+    body: &[u8],
+    trust: Option<&mut Trust<'_>>,
+    io: &mut Buffers<'_>,
+    answer: &mut [u8],
+) -> Result<Response, Error> {
+    let parsed = parse_url(url).ok_or(Error::BadUrl)?;
+    let address = match parse_ip(parsed.host) {
+        Some(address) => address,
+        None => resolve(parsed.host).ok_or(Error::NoAddress)?,
+    };
+    let trust = match (parsed.secure, trust) {
+        (true, None) => return Err(Error::NoTrust),
+        (true, trust) => trust,
+        (false, _) => None,
+    };
+    let socket = Socket::open()?;
+    let result = post_exchange(&socket, parsed, address, trust, content_type, body, io, answer);
+    socket.close();
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn post_exchange(
+    socket: &Socket,
+    url: Url<'_>,
+    address: u32,
+    trust: Option<&mut Trust<'_>>,
+    content_type: &str,
+    body: &[u8],
+    io: &mut Buffers<'_>,
+    answer: &mut [u8],
+) -> Result<Response, Error> {
+    socket.connect(address, url.port)?;
+    let mut session = match trust {
+        Some(trust) => {
+            let mut seed = [0u8; 96];
+            if !random(&mut seed) {
+                return Err(Error::NoRandom);
+            }
+            Some(
+                tls::Session::new(&mut *trust.buffers, trust.roots, url.host, trust.now, &seed)
+                    .map_err(Error::Tls)?,
+            )
+        }
+        None => None,
+    };
+    let mut wire = Wire { socket, session: session.as_mut() };
+    wire.handshake(io.wire)?;
+
+    let mut digits = [0u8; 20];
+    let mut at = digits.len();
+    let mut length = body.len();
+    loop {
+        at -= 1;
+        digits[at] = b'0' + (length % 10) as u8;
+        length /= 10;
+        if length == 0 {
+            break;
+        }
+    }
+    // SAFETY: only ASCII digits were written.
+    let length_text = unsafe { core::str::from_utf8_unchecked(&digits[at..]) };
+    let parts = [
+        "POST ",
+        url.path,
+        " HTTP/1.1\r\nHost: ",
+        url.host,
+        "\r\nUser-Agent: FossAi-bugreport/1\r\nAccept: application/json\r\nConnection: close\r\nContent-Type: ",
+        content_type,
+        "\r\nContent-Length: ",
+        length_text,
+        "\r\n\r\n",
+    ];
+    wire.request(&parts, io.wire)?;
+    // The body in pieces: by TLS each piece is one record, which must fit
+    // the session's outgoing buffer; plain HTTP takes it whole.
+    match wire.session.as_mut() {
+        None => wire.write_socket(body)?,
+        Some(_) => {
+            for piece in body.chunks(4096) {
+                let session = wire.session.as_mut().expect("checked above");
+                session.send(piece).map_err(Error::Tls)?;
+                wire.flush()?;
+            }
+        }
+    }
+
+    let mut header = [0u8; MAX_HEADER];
+    let (body_start, filled) = read_header(&mut wire, io, &mut header)?;
+    let parsed = http::Response::parse(&header[..body_start]).map_err(|_| Error::NotHttp)?;
+    let status = parsed.status;
+    let want = match parsed.body(http::Method::Other) {
+        Ok(http::Body::Length(length)) => Some(length),
+        _ => None,
+    };
+    let mut copied = 0usize;
+    let cap = answer.len();
+    let mut take = |chunk: &[u8], copied: &mut usize| {
+        let room = cap - *copied;
+        let n = chunk.len().min(room);
+        answer[*copied..*copied + n].copy_from_slice(&chunk[..n]);
+        *copied += n;
+    };
+    let mut done = (filled - body_start) as u64;
+    take(&header[body_start..filled], &mut copied);
+    let mut quiet_since = uptime_ms();
+    while want.is_none_or(|want| done < want) && copied < cap {
+        let read = wire.read(io.wire, io.body)?;
+        if read > 0 {
+            take(&io.body[..read], &mut copied);
+            done += read as u64;
+            quiet_since = uptime_ms();
+            continue;
+        }
+        if wire.finished() {
+            break;
+        }
+        let quiet = uptime_ms().saturating_sub(quiet_since);
+        if quiet > BODY_STALL_MS {
+            break;
+        }
+        socket.wait(POLL_IN, BODY_STALL_MS - quiet);
+    }
+    wire.close();
+    socket.shutdown();
+    Ok(Response { status, length: copied as u64 })
+}
+
 /// Сложить строку из кусков; `false`, если не поместилось.
 fn push_all(out: &mut Location, parts: &[&str]) -> bool {
     let total: usize = parts.iter().map(|part| part.len()).sum();

@@ -304,7 +304,15 @@ pub struct BootInfo {
     /// rewritten, and "we are on slot A" no longer distinguishes an ordinary
     /// boot from a rollback.
     pub rolled_back: u8,
-    _reserved: [u8; 5],
+    /// Physical address of the SMBIOS entry point divided by 16, little
+    /// endian, or zeros (29.11, hardware profile for bug reports).
+    ///
+    /// These five bytes were padding, and a loader older than this field
+    /// leaves them zero: the field costs no revision bump, so a new kernel
+    /// started by an old loader (or the other way round) still boots and only
+    /// knows nothing of the board. Entry points are 16-byte aligned, so 40
+    /// bits of `address >> 4` reach 16 TiB. See [`BootInfo::smbios_entry`].
+    smbios: [u8; 5],
     /// The screen mode asked for in Settings (`FREEOS/DISPLAY.CFG`), or zeros.
     ///
     /// The bootloader can only pick from the firmware's list, so a mode that
@@ -488,7 +496,7 @@ impl BootInfo {
             boot_slot: 0,
             slot_tries: 0,
             rolled_back: 0,
-            _reserved: [0; 5],
+            smbios: [0; 5],
             requested_width: 0,
             requested_height: 0,
             live_keys: [0; LIVE_KEYS_MAX],
@@ -504,6 +512,26 @@ impl BootInfo {
     #[must_use]
     pub const fn has_slot(&self) -> bool {
         self.boot_slot != 0
+    }
+
+    /// Physical address of the SMBIOS entry point (`_SM_` or `_SM3_`), or 0.
+    #[must_use]
+    pub const fn smbios_entry(&self) -> u64 {
+        let b = self.smbios;
+        let packed = (b[0] as u64) | (b[1] as u64) << 8 | (b[2] as u64) << 16 | (b[3] as u64) << 24 | (b[4] as u64) << 32;
+        packed << 4
+    }
+
+    /// Remember the SMBIOS entry point. An address that is not 16-byte
+    /// aligned or does not fit is dropped: the kernel then reports no board.
+    pub fn set_smbios_entry(&mut self, address: u64) {
+        let packed = address >> 4;
+        if address & 0xf != 0 || packed >> 40 != 0 {
+            self.smbios = [0; 5];
+            return;
+        }
+        let bytes = packed.to_le_bytes();
+        self.smbios.copy_from_slice(&bytes[..5]);
     }
 
     /// Whether the bootloader fell back to the previous slot before this boot.

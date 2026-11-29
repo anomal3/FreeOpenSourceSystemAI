@@ -35,14 +35,19 @@ extern crate alloc;
 
 mod account;
 mod bootentry;
+mod components;
 mod disks;
+mod gui;
 mod install;
 mod keys;
 mod lang;
 mod log;
+mod parts;
 mod payload;
+mod pointer;
 mod screen;
 mod ui;
+mod wizard;
 
 use alloc::format;
 use alloc::string::String;
@@ -205,13 +210,23 @@ fn main() -> Status {
     };
 
     let disks = disks::enumerate();
+
+    // The windowed setup (29.11) first; it comes back only when the person
+    // asks for the text mode (F2), with the payload and the drives.
+    let (payload, disks) = match wizard::run(&mut display, payload, disks) {
+        Some(back) => back,
+        None => reboot(),
+    };
+
+    // The text mode installs everything the medium carries, as it always did.
+    let everything = components::keep_flags(&payload, &components::everything(&payload));
     let plans: Vec<Result<Plan, install::Error>> = disks
         .iter()
         .map(|disk| {
             if !disk.is_usable() {
                 return Err(install::Error::Disk);
             }
-            Plan::for_disk(disk, &payload)
+            Plan::for_disk(disk, &payload, &everything)
         })
         .collect();
 
@@ -482,6 +497,11 @@ fn perform(display: &mut Display, app: &mut App, payload: &mut Payload) {
     let account = core::mem::take(&mut app.account);
     let language = app.language;
     let timezone = ui::timezone_text(ui::TIMEZONE_MIN + app.timezone as i32);
+    // Everything the medium has, and the same `/etc/install.cfg` as the
+    // windowed setup writes (edition standard, every component).
+    let choice = components::everything(payload);
+    let keep = components::keep_flags(payload, &choice);
+    let extra = [("etc/install.cfg", components::install_cfg("standard", &choice, payload))];
     let settings = install::Settings {
         language,
         keyboard: ui::KEYBOARDS[app.keyboard.min(ui::KEYBOARDS.len() - 1)].0,
@@ -489,6 +509,8 @@ fn perform(display: &mut Display, app: &mut App, payload: &mut Payload) {
         entropy: entropy(&target),
         unix_time: install::unix_now(),
         state_ext2: payload.has(uefi::cstr16!("\\FREEOS\\STATEEXT.CFG")),
+        keep: &keep,
+        extra_state: &extra,
     };
 
     let result = install::run(
@@ -497,7 +519,7 @@ fn perform(display: &mut Display, app: &mut App, payload: &mut Payload) {
         payload,
         &account,
         &settings,
-        |done, step| ui::draw_progress(display, language, done, step),
+        |done, step, _| ui::draw_progress(display, language, done, step),
     );
 
     app.account = account;

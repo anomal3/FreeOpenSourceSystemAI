@@ -36,8 +36,12 @@ use super::ipv4::Ipv4;
 use crate::sched::TaskId;
 use crate::sync::SpinLock;
 
-/// Our NetBIOS/LLMNR name.
-pub const NAME: &str = "FOSSAI";
+/// Our NetBIOS/LLMNR name: the computer name of the first-run setup
+/// (29.11, `/etc/hostname`) in capitals, `FOSSAI` by default.
+#[must_use]
+pub fn name() -> alloc::string::String {
+    crate::user::signin::hostname().to_uppercase()
+}
 /// Workgroup we claim in node status answers.
 pub const WORKGROUP: &str = "WORKGROUP";
 
@@ -378,7 +382,8 @@ fn open_sockets(owner: TaskId) -> Option<Sockets> {
     let nbns = bound(names::NBNS_PORT);
     let llmnr = bound(names::LLMNR_PORT);
     crate::kprintln!(
-        "lan: discovery on, answering for {NAME} (NetBIOS {}, LLMNR {})",
+        "lan: discovery on, answering for {} (NetBIOS {}, LLMNR {})",
+        name(),
         if nbns.is_some() { "yes" } else { "port busy" },
         if llmnr.is_some() { "yes" } else { "port busy" }
     );
@@ -455,10 +460,11 @@ fn answer_netbios(owner: TaskId, index: usize) {
         let Some((address, mac)) = our_address() else {
             return;
         };
+        let ours = self::name();
         let reply = if node_status {
-            names::nb_node_status_response(id, &[(NAME, 0x00, false), (WORKGROUP, 0x00, true)], mac)
-        } else if name.eq_ignore_ascii_case(NAME) && suffix == 0x00 {
-            names::nb_name_response(id, NAME, 0x00, address.to_bytes())
+            names::nb_node_status_response(id, &[(ours.as_str(), 0x00, false), (WORKGROUP, 0x00, true)], mac)
+        } else if name.eq_ignore_ascii_case(&ours) && suffix == 0x00 {
+            names::nb_name_response(id, &ours, 0x00, address.to_bytes())
         } else {
             continue;
         };
@@ -480,7 +486,7 @@ fn answer_llmnr(owner: TaskId, index: usize) {
         let Some((name, qtype)) = message.questions.first() else {
             continue;
         };
-        if *qtype != names::TYPE_A || !name.eq_ignore_ascii_case(NAME) {
+        if *qtype != names::TYPE_A || !name.eq_ignore_ascii_case(&self::name()) {
             continue;
         }
         let Some((address, _)) = our_address() else {

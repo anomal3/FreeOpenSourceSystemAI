@@ -33,6 +33,8 @@ mod kit;
 mod pages;
 // 29.11: «Удалённый рабочий стол» (RDP, `/bin/rdpd`).
 pub mod remote;
+// 29.11: «Параметры входа» (ПИН, пароль), имя компьютера, диагностика.
+mod signin;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -421,6 +423,12 @@ enum Deed {
     SystemSounds(bool),
     /// «Прослушать» звук системы (29.11).
     HearSound(super::sounds::Cue),
+    /// «Отправить отчёт сейчас» (29.11, `bugreport report` as root).
+    SendReport,
+    /// «Что уже отправлено»: `/var/log/bugreport.log` in Notepad.
+    ShowSent,
+    /// «Последний сбой системы» → «Подробнее»: `/var/crash/panic.txt`.
+    ShowDump,
     /// Плитка «Выберите тему» в «Персонализации» (24.11): номер в `pages::THEMES`.
     ThemeSet(u8),
     /// «Значки рабочего стола» (24.11): окно оболочки стола.
@@ -496,6 +504,8 @@ enum Deed {
     DisplaysRevert,
     /// «Определить» (24.11): number plates on the monitors.
     DisplaysIdentify,
+    /// «Параметры входа», имя компьютера, диагностика (29.11, `signin`).
+    Sign(signin::SignDeed),
 }
 
 /// Что меняют на странице «Оформление» и в «Глубине цвета».
@@ -513,6 +523,25 @@ enum Field {
     Gateway,
     /// Пароль выбранной сети Wi-Fi (03.11) — любые знаки, показ точками.
     WifiPassword,
+    /// «Параметры входа» (29.11, `signin`): текущий пароль, новый ПИН или
+    /// пароль, повтор, подсказка; имя компьютера в «О системе».
+    SignCurrent,
+    SignNew,
+    SignRepeat,
+    SignHint,
+    Host,
+}
+
+impl Field {
+    /// Показывать звёздочками.
+    const fn secret(self) -> bool {
+        matches!(self, Field::WifiPassword | Field::SignCurrent | Field::SignNew | Field::SignRepeat)
+    }
+
+    /// Поле «Параметров входа» (свой разбор клавиш).
+    const fn sign(self) -> bool {
+        matches!(self, Field::SignCurrent | Field::SignNew | Field::SignRepeat | Field::SignHint | Field::Host)
+    }
 }
 
 /// Поля ввода раздела «Сеть».
@@ -528,6 +557,13 @@ struct NetDraft {
     /// Выбранная сеть Wi-Fi и набираемый к ней пароль.
     wifi_ssid: Option<String>,
     wifi_password: String,
+    /// «Параметры входа» (29.11): открытая форма и её поля.
+    sign: Option<signin::Form>,
+    sign_current: String,
+    sign_new: String,
+    sign_repeat: String,
+    sign_hint: String,
+    host: String,
 }
 
 impl NetDraft {
@@ -540,7 +576,19 @@ impl NetDraft {
             ),
             _ => (String::new(), String::new()),
         };
-        Self { address, gateway, editing: None, wifi_ssid: None, wifi_password: String::new() }
+        Self {
+            address,
+            gateway,
+            editing: None,
+            wifi_ssid: None,
+            wifi_password: String::new(),
+            sign: None,
+            sign_current: String::new(),
+            sign_new: String::new(),
+            sign_repeat: String::new(),
+            sign_hint: String::new(),
+            host: String::new(),
+        }
     }
 
     fn text(&self, field: Field) -> &str {
@@ -548,6 +596,11 @@ impl NetDraft {
             Field::Address => &self.address,
             Field::Gateway => &self.gateway,
             Field::WifiPassword => &self.wifi_password,
+            Field::SignCurrent => &self.sign_current,
+            Field::SignNew => &self.sign_new,
+            Field::SignRepeat => &self.sign_repeat,
+            Field::SignHint => &self.sign_hint,
+            Field::Host => &self.host,
         }
     }
 
@@ -556,6 +609,11 @@ impl NetDraft {
             Field::Address => &mut self.address,
             Field::Gateway => &mut self.gateway,
             Field::WifiPassword => &mut self.wifi_password,
+            Field::SignCurrent => &mut self.sign_current,
+            Field::SignNew => &mut self.sign_new,
+            Field::SignRepeat => &mut self.sign_repeat,
+            Field::SignHint => &mut self.sign_hint,
+            Field::Host => &mut self.host,
         }
     }
 }
@@ -740,6 +798,8 @@ impl SettingsView {
         self.report = None;
         self.programs = Programs::List;
         self.net.editing = None;
+        // A sign-in form (29.11) does not follow to another page.
+        self.net.sign = None;
         self.refresh();
     }
 
@@ -839,6 +899,9 @@ impl SettingsView {
     pub fn handle(&mut self, code: KeyCode, ch: Option<char>, ctrl: bool) -> bool {
         if self.net.editing == Some(Field::WifiPassword) {
             return self.type_password(code, ch);
+        }
+        if let Some(field) = self.net.editing.filter(|field| field.sign()) {
+            return self.type_sign(field, code, ch);
         }
         if let Some(field) = self.net.editing {
             if self.type_into(field, code) {
@@ -1257,6 +1320,7 @@ impl SettingsView {
 
     fn perform(&mut self, deed: Deed) {
         match deed {
+            Deed::Sign(deed) => self.sign(deed),
             Deed::Open(section) => {
                 kprintln!("  settings    : opened '{}'", section.title());
                 self.search.clear();
@@ -1407,6 +1471,22 @@ impl SettingsView {
             Deed::HearSound(cue) => {
                 kprintln!("  settings    : hear the {} sound", cue.name());
                 super::sounds::play(cue);
+            }
+            Deed::SendReport => {
+                self.report = Some(match crate::panicdump::spawn_bugreport("report") {
+                    Ok(_) => Report::ok(String::from("Отчёт отправляется: что ушло, видно в «Что уже отправлено»")),
+                    Err(err) => Report::bad(format!("bugreport не запустился: {err}")),
+                });
+            }
+            Deed::ShowSent => {
+                self.report = Some(if crate::panicdump::file_exists(crate::panicdump::SENT_LOG) {
+                    pages::run(&format!("/bin/notepad {}", crate::panicdump::SENT_LOG), "Блокнот")
+                } else {
+                    Report::ok(String::from("Пока ничего не отправлено"))
+                });
+            }
+            Deed::ShowDump => {
+                self.report = Some(pages::run(&format!("/bin/notepad {}", crate::panicdump::TEXT_PATH), "Блокнот"));
             }
             Deed::BootLog(on) => {
                 self.report = Some(match super::prefs::set_boot_verbose(on) {

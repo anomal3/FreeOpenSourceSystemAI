@@ -2638,7 +2638,8 @@ fn uname(out: usize) -> i64 {
     }
     // Версия ядра — такая, какую glibc примет за достаточно новую: она
     // сверяет её со своим минимумом и иначе отказывается работать.
-    let fields: [&[u8]; 6] = [b"Linux", net::HOSTNAME.as_bytes(), b"6.1.0-fossai", b"#1 FossAi", b"x86_64", b"(none)"];
+    let host = net::hostname();
+    let fields: [&[u8]; 6] = [b"Linux", host.as_bytes(), b"6.1.0-fossai", b"#1 FossAi", b"x86_64", b"(none)"];
     for (index, field) in fields.iter().enumerate() {
         let at = out + index * FIELD;
         // SAFETY: весь буфер проверен на запись выше.

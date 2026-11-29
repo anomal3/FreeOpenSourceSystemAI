@@ -217,9 +217,21 @@ fn settle_ms(ms: u64) {
 /// Только из обработчика паники: остальные процессоры остановлены, а драйвер
 /// клавиатуры больше не работает — байты контроллера забираем мы.
 pub unsafe fn reboot_on_key(rsdp: u64) -> bool {
+    // SAFETY: the contract of this function.
+    unsafe { reboot_on_key_or_after(rsdp, 600, false, &mut |_| {}) }
+}
+
+/// The panic screen's countdown (29.11): a key press reboots at once; after
+/// `seconds` the machine reboots by itself when `reboot_at_end`, otherwise
+/// the function returns. `tick` gets the whole seconds left, once a second.
+///
+/// # Safety
+///
+/// See [`reboot_on_key`].
+pub unsafe fn reboot_on_key_or_after(rsdp: u64, seconds: u64, reboot_at_end: bool, tick: &mut dyn FnMut(u64)) -> bool {
     const STATUS_OUTPUT_FULL: u8 = 1 << 0;
     const STATUS_FROM_MOUSE: u8 = 1 << 5;
-    const PATIENCE_S: u64 = 600;
+    let patience_s = seconds;
 
     // Прерывания — прочь первым делом. Паника из задачи приходит с ними
     // разрешёнными, и байт нажатия раньше нас забрал бы обработчик клавиатуры:
@@ -228,13 +240,15 @@ pub unsafe fn reboot_on_key(rsdp: u64) -> bool {
     unsafe { core::arch::asm!("cli", options(nomem, nostack, preserves_flags)) };
 
     // SAFETY: порты i8042; отсутствующий контроллер читается как `0xFF`.
+    let controller = unsafe { inb(0x64) } != 0xFF;
+    // SAFETY: см. выше.
     unsafe {
-        if inb(0x64) == 0xFF {
+        if !controller && !reboot_at_end {
             return false;
         }
         // То, что уже лежит в буфере, нажато до паники.
         for _ in 0..64 {
-            if inb(0x64) & STATUS_OUTPUT_FULL == 0 {
+            if !controller || inb(0x64) & STATUS_OUTPUT_FULL == 0 {
                 break;
             }
             let _ = inb(0x60);
@@ -244,7 +258,28 @@ pub unsafe fn reboot_on_key(rsdp: u64) -> bool {
 
     let hz = super::tsc::frequency();
     let start = super::tsc::counter();
+    let mut told = u64::MAX;
     loop {
+        if hz != 0 {
+            let elapsed = super::tsc::counter().wrapping_sub(start) / hz;
+            let left = patience_s.saturating_sub(elapsed);
+            if left != told {
+                told = left;
+                tick(left);
+            }
+            if left == 0 {
+                if reboot_at_end {
+                    kprintln!("restarting after the countdown");
+                    // SAFETY: контракт функции.
+                    unsafe { reboot(rsdp) };
+                }
+                return false;
+            }
+        }
+        if !controller {
+            core::hint::spin_loop();
+            continue;
+        }
         // SAFETY: см. выше.
         let status = unsafe { inb(0x64) };
         if status & STATUS_OUTPUT_FULL != 0 {
@@ -256,7 +291,7 @@ pub unsafe fn reboot_on_key(rsdp: u64) -> bool {
                 return false;
             }
         }
-        if hz != 0 && super::tsc::counter().wrapping_sub(start) > hz * PATIENCE_S {
+        if hz != 0 && super::tsc::counter().wrapping_sub(start) > hz * patience_s {
             return false;
         }
         core::hint::spin_loop();

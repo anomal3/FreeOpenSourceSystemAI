@@ -33,7 +33,7 @@ pub mod atl1c;
 pub mod card;
 pub mod dns;
 pub mod e1000;
-pub mod rtl8125;
+pub mod r8169;
 pub mod eth;
 pub mod icmp;
 pub mod ipv4;
@@ -395,22 +395,25 @@ unsafe fn probe(rsdp: u64) {
                     }
                     alloc::boxed::Box::new(card)
                 }
-                // Atheros тоже нет — спрашиваем Realtek RTL8125 (15.11:
-                // встроенная сеть плат на AM5).
+                // Atheros тоже нет — спрашиваем Realtek: одно семейство r8169
+                // (30.11) — RTL8125 2.5G (15.11: встроенная сеть плат на AM5),
+                // RTL8168/8111, RTL8101/8105/8106, RTL8126, RTL8169.
                 //
                 // SAFETY: см. выше.
-                Err(atl1c::Atl1cError::NoCard) => match unsafe { rtl8125::Rtl8125::probe(&root) } {
+                Err(atl1c::Atl1cError::NoCard) => match unsafe { r8169::R8169::probe(&root) } {
                     Ok(card) => {
-                        crate::devices::claim(card.address(), "rtl8125");
+                        crate::devices::claim(card.address(), card.driver_name());
                         if !card.link_up() {
                             crate::kprintln!(
-                                "  network     : rtl8125 10ec:{:04x}: no link on the wire yet",
+                                "  network     : {} {:04x}:{:04x}: no link on the wire yet",
+                                card.driver_name(),
+                                card.vendor_id(),
                                 card.device_id()
                             );
                         }
                         alloc::boxed::Box::new(card)
                     }
-                    Err(rtl8125::Rtl8125Error::NoCard) => {
+                    Err(r8169::R8169Error::NoCard) => {
                     // Ни одной карты, которую мы умеем. Машина без сети — это
                     // законное состояние, а вот машина с картой, к которой нет
                     // драйвера, — повод назвать её идентификаторы вслух: по ним
@@ -427,13 +430,13 @@ unsafe fn probe(rsdp: u64) {
                             );
                         }
                         crate::kprintln!(
-                            "  network     : drivers in this kernel: virtio-net, e1000, atl1c, rtl8125, and USB RNDIS/CDC ECM"
+                            "  network     : drivers in this kernel: virtio-net, e1000, atl1c, Realtek r8169 (RTL8101/8168/8125/8126), and USB RNDIS/CDC ECM"
                         );
                     }
                     return;
                 }
                     Err(err) => {
-                        crate::kprintln!("  network     : the RTL8125 did not come up: {err}");
+                        crate::kprintln!("  network     : the Realtek card did not come up: {err}");
                         return;
                     }
                 },

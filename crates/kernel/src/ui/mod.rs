@@ -55,6 +55,8 @@ pub mod dragdrop;
 pub mod ending;
 pub mod icons;
 pub mod lock;
+/// First-run setup after the installation (29.11).
+pub mod oobe;
 pub mod look;
 pub mod panel;
 pub mod powersheet;
@@ -824,6 +826,15 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
         desktop.push(terminal);
     } else {
         kprintln!("  desktop     : no console window at boot (Start -> Terminal opens the shell)");
+    }
+    // First-run setup after the installation (29.11, `oobe`): it covers the
+    // desktop like the lock screen until «Начать».
+    // Then the programs chosen in the installer are installed in the
+    // background; a boot after an interrupted install resumes them.
+    if oobe::wanted(boot_flags) {
+        desktop.setup_screen(false, true);
+    } else {
+        oobe::resume_packages(boot_flags);
     }
 
     desktop.refresh_panel(&status_now());
@@ -2552,6 +2563,33 @@ pub fn tick() {
             }
             kprintln!("  desktop     : notification 'Изменения не сохранены' ({text})");
         }
+        // The previous boot ended in a kernel panic (29.11, `panicdump`): said
+        // once the person is at the desktop, not behind the lock screen.
+        if !desktop.locked() {
+            if let Some((code, _reason)) = crate::panicdump::take_notice() {
+                let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
+                let (area, panel_top) = desktop.toast_place();
+                let text = alloc::format!("Код остановки: {code}. Отчёт можно отправить разработчикам.");
+                let send = String::from(crate::panicdump::SEND_COMMAND);
+                if let Some(mut card) = toast::Toast::notice("Система", "Система перезапустилась после ошибки", &text, "Отправить отчёт", &art, send, fpk::Rights::ALL, area, panel_top, desktop.scale()) {
+                    card.until_ms = crate::time::uptime_ms() + 120_000;
+                    let scale = desktop.scale();
+                    desktop.show_toast(card.with_more("Подробнее", scale));
+                }
+                kprintln!("  desktop     : notification 'Система перезапустилась после ошибки' ({code})");
+            }
+        }
+        // Programs chosen in the installer being installed (30.11, `oobe`).
+        if !desktop.locked() {
+            if let Some((title, text)) = oobe::take_notice() {
+                let art = appicon::tool_art("settings").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Accent, true));
+                let (area, panel_top) = desktop.toast_place();
+                if let Some(toast) = toast::Toast::notice("FossAi", &title, &text, "Понятно", &art, String::new(), fpk::Rights::NONE, area, panel_top, desktop.scale()) {
+                    desktop.show_toast(toast);
+                }
+                kprintln!("  desktop     : notification '{title}' ({text})");
+            }
+        }
         desktop.refresh_lock_clock();
         framegap::step(&"watch hung", || watch_hung(desktop));
         // Wi-Fi включается отдельной задачей: сменилось состояние —
@@ -2776,16 +2814,12 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
     // Экран блокировки (72h-4) забирает все клавиши.
     if desktop.locked() {
         if event.pressed {
-            let outcome = desktop.lock_key(
-                keymap::char_for(event),
-                event.code == KeyCode::Enter,
-                event.code == KeyCode::Backspace,
-                event.code == KeyCode::Escape,
-            );
+            let setup = desktop.in_setup();
+            let outcome = desktop.lock_key(event.code, keymap::char_for(event));
             if outcome == lock::Outcome::Unlock {
-                kprintln!("  desktop     : unlocked");
+                kprintln!("  desktop     : {}", if setup { "first-run setup done" } else { "unlocked" });
                 desktop.refresh_panel(status);
-            } else if desktop.locked() && event.code == KeyCode::Enter {
+            } else if desktop.locked() && !setup && event.code == KeyCode::Enter {
                 kprintln!("  desktop     : wrong password");
             }
         }
@@ -3214,7 +3248,11 @@ fn hover(desktop: &mut Compositor, x: i32, y: i32, buttons: Buttons, status: &St
     }
     // Форма курсора (72c): растяжка у уголка и пока тянут, текст над
     // терминалом, иначе стрелка.
-    let shape = if desktop.resizing() {
+    // 29.11: the lock screen and the first-run setup cover the windows - an
+    // arrow, and the windows under them get no pointer moves.
+    let shape = if desktop.locked() {
+        pointer::Shape::Arrow
+    } else if desktop.resizing() {
         resize_shape(desktop.resize_edges())
     } else if desktop.dragging().is_some() || desktop.menu_open() || desktop.context_open() {
         pointer::Shape::Arrow
@@ -3232,7 +3270,7 @@ fn hover(desktop: &mut Compositor, x: i32, y: i32, buttons: Buttons, status: &St
         }
     };
     desktop.set_pointer_shape(shape);
-    let busy = desktop.dragging().is_some() || desktop.menu_open() || desktop.context_open();
+    let busy = desktop.locked() || desktop.dragging().is_some() || desktop.menu_open() || desktop.context_open();
     let under = if busy { None } else { desktop.program_under(x, y) };
     let now = under.map(|(app, _, _)| app);
     if let Some(was) = desktop.hovered().filter(|was| Some(*was) != now) {
@@ -4274,9 +4312,17 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
     if desktop.locked() {
         // Кнопка питания на экране блокировки выключает сразу, как в
         // Windows: выключить машину вправе и тот, кто пароля не знает.
-        if desktop.lock_click(x, y) == lock::Outcome::Power {
-            kprintln!("  desktop     : shutdown from the lock screen");
-            crate::power::request(false, crate::power::Source::Desktop);
+        let setup = desktop.in_setup();
+        match desktop.lock_click(x, y) {
+            lock::Outcome::Power => {
+                kprintln!("  desktop     : shutdown from the lock screen");
+                crate::power::request(false, crate::power::Source::Desktop);
+            }
+            // «Начать» of the first-run setup (29.11), the phone's tap.
+            lock::Outcome::Unlock => {
+                kprintln!("  desktop     : {}", if setup { "first-run setup done" } else { "unlocked" });
+            }
+            _ => {}
         }
         return;
     }
@@ -4309,7 +4355,22 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         match hit {
             toast::Hit::Open => {
                 if let Some((start, rights)) = desktop.close_toast() {
-                    run_choice(desktop, panel::Choice::Command(start, rights));
+                    if start == crate::panicdump::SEND_COMMAND {
+                        // «Отправить отчёт» (29.11): bugreport runs as root.
+                        kprintln!("  desktop     : panic report asked for");
+                        let _ = crate::panicdump::spawn_bugreport("panic");
+                    } else {
+                        run_choice(desktop, panel::Choice::Command(start, rights));
+                    }
+                }
+            }
+            toast::Hit::More => {
+                if let Some((start, _)) = desktop.close_toast() {
+                    if start == crate::panicdump::SEND_COMMAND {
+                        kprintln!("  desktop     : panic details asked for");
+                        let line = alloc::format!("/bin/notepad {}", crate::panicdump::TEXT_PATH);
+                        run_choice(desktop, panel::Choice::Command(line, fpk::Rights::ALL));
+                    }
                 }
             }
             toast::Hit::Close => {
@@ -8121,6 +8182,27 @@ static IDENTIFY_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU6
 /// Show the number of every monitor on it for `ms` (0 — 3 s), like
 /// «Определить» in Windows: «Параметры → Дисплей», OBS through
 /// `/dev/fossai-capture` and `user_abi::CAP_IDENTIFY`.
+/// `ui oobe [all] [packages]` (29.11): open the first-run setup now (test
+/// harness, or to go through it again). `all` also shows the region step,
+/// `packages` installs the installer's `packages=` after «Начать».
+/// `ui oobe install` (30.11) only starts installing those packages.
+pub fn oobe_command(words: &str) -> Result<(), String> {
+    let words: alloc::vec::Vec<&str> = words.split_whitespace().collect();
+    if words.contains(&"install") {
+        return oobe::start_packages().map(|count| kprintln!("  oobe        : {count} package(s) queued"));
+    }
+    // The harness after a real installation (no `\FREEOS\CONSOLE`): mark the
+    // setup done and uncover the desktop, packages untouched.
+    if words.contains(&"skip") {
+        crate::user::signin::mark_oobe_done()?;
+        let closed = with_desktop_waiting(|desktop| desktop.close_setup()).unwrap_or(false);
+        kprintln!("  oobe        : skipped ({})", if closed { "setup closed" } else { "was not shown" });
+        return Ok(());
+    }
+    let (all, packages) = (words.contains(&"all"), words.contains(&"packages"));
+    with_desktop_waiting(|desktop| desktop.setup_screen(all, packages)).ok_or_else(|| String::from("no desktop"))
+}
+
 pub fn identify_monitors(ms: u64) {
     let ms = if ms == 0 { 3_000 } else { ms.clamp(500, 15_000) };
     IDENTIFY_MS.store(ms, Ordering::Relaxed);

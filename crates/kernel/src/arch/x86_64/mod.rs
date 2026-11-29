@@ -951,4 +951,4 @@ pub fn halt() -> ! {
     }
 }
 
-pub use power::{power_off, reboot, reboot_on_key};
+pub use power::{power_off, reboot, reboot_on_key, reboot_on_key_or_after};

@@ -635,6 +635,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hda-quirks"
+version = "0.9.0"
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -692,6 +696,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "intel-disp"
+version = "0.9.0"
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -713,10 +721,14 @@ dependencies = [
  "filelocks",
  "font8x8",
  "fpk",
+ "hda-quirks",
+ "intel-disp",
  "linked_list_allocator",
  "mini-ui",
  "nvgpu",
  "osupdate",
+ "qrcode",
+ "rtl-nic",
  "slots",
  "smb",
  "swipe",
@@ -940,6 +952,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "qrcode"
+version = "0.9.0"
+
+[[package]]
 name = "quote"
 version = "1.0.47"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1011,6 +1027,10 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rtl-nic"
+version = "0.9.0"
 
 [[package]]
 name = "rustc_version"
