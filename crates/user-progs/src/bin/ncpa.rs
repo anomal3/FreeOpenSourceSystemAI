@@ -423,7 +423,64 @@ struct Ncpa {
     /// (remembered when drawn).
     anchor: core::cell::Cell<(i32, i32)>,
     done: bool,
+    /// The window is one dialog (`--window <kind>`, 29.11): the desktop draws
+    /// its title and cross, the dialog fills the window; closing it ends the
+    /// program.
+    solo: bool,
+    /// While `new` builds a solo window, `push` keeps the dialog here instead
+    /// of opening a window for it.
+    building: bool,
 }
+
+/// How a dialog window was asked for: `--window <kind> [--owner N] [--modal]
+/// [--then <kind>]`.
+struct SoloArgs {
+    kind: String,
+    owner: i64,
+    modal: bool,
+    then: Option<String>,
+}
+
+impl SoloArgs {
+    fn parse(args: &Args) -> Option<Self> {
+        if args.get(1) != Some("--window") {
+            return None;
+        }
+        let mut solo = Self { kind: String::from(args.get(2)?), owner: 0, modal: false, then: None };
+        let mut n = 3;
+        while let Some(arg) = args.get(n) {
+            match arg {
+                "--owner" => {
+                    solo.owner = args.get(n + 1).and_then(|v| v.parse().ok()).unwrap_or(0);
+                    n += 1;
+                }
+                "--modal" => solo.modal = true,
+                "--then" => {
+                    solo.then = args.get(n + 1).map(String::from);
+                    n += 1;
+                }
+                _ => {}
+            }
+            n += 1;
+        }
+        Some(solo)
+    }
+}
+
+/// Latin window name of a dialog (the bench aims by it) and its caption.
+fn solo_spec(kind: &str) -> Spec {
+    let title = match kind {
+        "status" => "Connection Status",
+        "details" => "Connection Details",
+        "props" => "Connection Properties",
+        "ipv4" => "IPv4 Properties",
+        _ => "Network Diagnostics",
+    };
+    Spec { name: "ncpa", title, period_ms: 1_000 }
+}
+
+/// Height of the in-window title bar the solo window does without.
+const SOLO_CUT: u32 = 34;
 
 /// Window parts.
 struct Plan {
@@ -436,6 +493,40 @@ struct Plan {
 }
 
 impl Ncpa {
+    /// A window that is one dialog (`--window <kind>`), owned by the window
+    /// that asked for it.
+    fn solo(args: &SoloArgs) -> Self {
+        let mut app = Self::new(None);
+        app.solo = true;
+        app.building = true;
+        let flags = user_abi::WIN_OWNER_CENTER | if args.modal { user_abi::WIN_OWNER_MODAL } else { 0 };
+        if args.owner > 0 {
+            let _ = user_progs::set_window_owner(app::window_id(), args.owner, flags);
+        }
+        match args.kind.as_str() {
+            "status" => app.push(Dialog::Status),
+            "details" => app.push(Dialog::Details),
+            "props" => app.open_props(),
+            "ipv4" => app.open_ipv4(),
+            _ => app.start_diag(),
+        }
+        app.building = false;
+        if let Some(then) = args.then.as_deref() {
+            app.open_window(then, true);
+        }
+        app
+    }
+
+    /// Open a dialog as a window of its own (29.11, Roman: the dialogs were
+    /// panels painted into the window — they could not be moved). The child
+    /// of a dialog (details, IPv4) is modal to it, as in Windows.
+    fn open_window(&mut self, kind: &str, modal: bool) {
+        let me = app::window_id();
+        let line = format!("/bin/ncpa --window {kind} --owner {me}{}", if modal { " --modal" } else { "" });
+        let pid = user_progs::spawn(&line);
+        println(&format!("ncpa: asked for the {kind} window (task {pid})"));
+    }
+
     fn new(open: Option<&str>) -> Self {
         let mut app = Self {
             info: netcfg("").ok().and_then(|text| Info::parse(&text)),
@@ -449,6 +540,8 @@ impl Ncpa {
             last_click: (0, usize::MAX),
             anchor: core::cell::Cell::new((140, 160)),
             done: false,
+            solo: false,
+            building: false,
         };
         if app.info.is_some() || !app.cards.is_empty() {
             app.selected = Some(0);
@@ -471,13 +564,15 @@ impl Ncpa {
         match open {
             Some("--status") => app.open_status(),
             Some("--details") => {
-                app.open_status();
-                app.push(Dialog::Details);
+                if app.info.is_some() {
+                    app.open_window("status --then details", false);
+                }
             }
             Some("--props") => app.open_props(),
             Some("--ipv4") => {
-                app.open_props();
-                app.open_ipv4();
+                if app.info.is_some() {
+                    app.open_window("props --then ipv4", false);
+                }
             }
             Some("--diag") => app.start_diag(),
             Some("--rename") => app.start_rename(),
@@ -507,6 +602,18 @@ impl Ncpa {
             Dialog::Ipv4(_) => "ipv4",
             Dialog::Diag(_) => "diagnostics",
         };
+        if !self.building {
+            // Every dialog is a window of its own (29.11).
+            let (kind, modal) = match &dialog {
+                Dialog::Status => ("status", false),
+                Dialog::Details => ("details", true),
+                Dialog::Props { .. } => ("props", false),
+                Dialog::Ipv4(_) => ("ipv4", true),
+                Dialog::Diag(_) => ("diag", false),
+            };
+            self.open_window(kind, modal && self.solo);
+            return;
+        }
         println(&format!("ncpa: dialog {name} opened"));
         self.dialogs.push(dialog);
     }
@@ -674,6 +781,9 @@ impl Ncpa {
     // ── Dialog geometry ─────────────────────────────────────────────────────
 
     fn dialog_rect(&self, ctx: Ctx, area: Rect, depth: usize) -> Rect {
+        if self.solo {
+            return area;
+        }
         let (w, h) = self.dialogs[depth].size();
         let (w, h) = (ctx.px(w).min(area.w.saturating_sub(ctx.px(8))), ctx.px(h).min(area.h.saturating_sub(ctx.px(8))));
         let shift = ctx.px(22) as i32 * depth as i32;
@@ -853,10 +963,21 @@ impl Ncpa {
         self.dialogs.pop();
     }
 
+    /// Title bar, cross and body of a dialog; a solo window has no title bar
+    /// of its own (the desktop's frame is it).
+    fn frame(&self, ctx: Ctx, rect: Rect) -> Frame {
+        if !self.solo {
+            return frame_layout(ctx, rect);
+        }
+        let px = |v: u32| ctx.px(v);
+        let body = Rect::new(rect.x + px(16) as i32, rect.y + px(12) as i32, rect.w.saturating_sub(px(32)), rect.h.saturating_sub(px(12 + 14)));
+        Frame { title: Rect::new(rect.x, rect.y, 0, 0), close: Rect::new(rect.x, rect.y, 0, 0), body }
+    }
+
     fn dialog_click(&mut self, ctx: Ctx, area: Rect, x: i32, y: i32) -> bool {
         let depth = self.dialogs.len() - 1;
         let rect = self.dialog_rect(ctx, area, depth);
-        let frame = frame_layout(ctx, rect);
+        let frame = self.frame(ctx, rect);
         if frame.close.contains(x, y) {
             self.close_top();
             return true;
@@ -1437,18 +1558,43 @@ impl App for Ncpa {
     }
 
     fn wants_quit(&self) -> bool {
-        self.done
+        self.done || (self.solo && self.dialogs.is_empty())
     }
 
     fn quits_on_q(&self) -> bool {
         self.dialogs.is_empty() && self.rename.is_none() && self.menu.is_none()
     }
 
+    fn resizable(&self) -> bool {
+        !self.solo
+    }
+
+    fn window_style(&self) -> u32 {
+        if self.solo { user_abi::WIN_STYLE_DIALOG } else { 0 }
+    }
+
     fn size_limits(&self) -> SizeLimits {
-        SizeLimits::min(560, 560)
+        match self.dialogs.first() {
+            Some(dialog) if self.solo => {
+                let (w, h) = dialog.size();
+                SizeLimits::fixed(w, h - SOLO_CUT)
+            }
+            _ => SizeLimits::min(560, 560),
+        }
     }
 
     fn title(&self) -> Option<String> {
+        if self.solo {
+            let name = self.adapter_name();
+            let (latin, caption) = match self.dialogs.first() {
+                Some(Dialog::Status) => ("Connection Status", format!("Состояние — {name}")),
+                Some(Dialog::Details) => ("Connection Details", String::from("Сведения о сетевом подключении")),
+                Some(Dialog::Props { .. }) => ("Connection Properties", format!("{name}: свойства")),
+                Some(Dialog::Ipv4(_)) => ("IPv4 Properties", String::from("Свойства: IP версии 4 (TCP/IPv4)")),
+                _ => ("Network Diagnostics", String::from("Диагностика сетей")),
+            };
+            return Some(format!("{latin}\x1f{caption}"));
+        }
         Some(String::from("Network Connections\x1fСетевые подключения"))
     }
 
@@ -1457,6 +1603,12 @@ impl App for Ncpa {
         let px = |v: u32| ctx.px(v);
         let bg = theme::window_bg();
         s.fill(area, bg);
+        if self.solo {
+            if !self.dialogs.is_empty() {
+                self.draw_dialog(ctx, s, area, 0);
+            }
+            return;
+        }
         let plan = self.plan(ctx, area);
 
         // Address bar: where we are, as in Explorer.
@@ -1577,10 +1729,10 @@ impl App for Ncpa {
 
 impl Ncpa {
     fn draw_dialog(&self, ctx: Ctx, s: &mut Surface, rect: Rect, depth: usize) {
-        let inner = kit::card(ctx, s, rect);
+        let inner = if self.solo { ctx.on(theme::window_bg()) } else { kit::card(ctx, s, rect) };
         let p = inner.palette;
         let bg = inner.under;
-        let frame = frame_layout(ctx, rect);
+        let frame = self.frame(ctx, rect);
         let name = self.adapter_name();
         let title = match &self.dialogs[depth] {
             Dialog::Status => format!("Состояние — {name}"),
@@ -1590,10 +1742,12 @@ impl Ncpa {
             Dialog::Diag(_) => String::from("Диагностика сетей"),
         };
         let g = ctx.px(16);
-        iconset::draw(s, Fi::NetworkWired, frame.title.x + ctx.px(14) as i32, frame.title.y + (frame.title.h as i32 - g as i32) / 2, g, p.acc, 255);
-        paint::text_clipped(inner, s, Role::Strong, frame.title.x + ctx.px(38) as i32, paint::baseline(inner, Role::Strong, frame.title), frame.title.w.saturating_sub(ctx.px(84)), &title, p.ink);
-        iconset::draw(s, Fi::X, frame.close.x + (frame.close.w as i32 - g as i32) / 2, frame.close.y + (frame.close.h as i32 - g as i32) / 2, g, p.ink3, 255);
-        draw::hline(s, rect.x, frame.title.bottom(), rect.w, p.line.color, p.line.alpha);
+        if !self.solo {
+            iconset::draw(s, Fi::NetworkWired, frame.title.x + ctx.px(14) as i32, frame.title.y + (frame.title.h as i32 - g as i32) / 2, g, p.acc, 255);
+            paint::text_clipped(inner, s, Role::Strong, frame.title.x + ctx.px(38) as i32, paint::baseline(inner, Role::Strong, frame.title), frame.title.w.saturating_sub(ctx.px(84)), &title, p.ink);
+            iconset::draw(s, Fi::X, frame.close.x + (frame.close.w as i32 - g as i32) / 2, frame.close.y + (frame.close.h as i32 - g as i32) / 2, g, p.ink3, 255);
+            draw::hline(s, rect.x, frame.title.bottom(), rect.w, p.line.color, p.line.alpha);
+        }
         let info = self.info.clone().unwrap_or_default();
         let body = frame.body;
         let line_h = i32::from(ctx.face(Role::Body).line) + ctx.px(6) as i32;
@@ -1809,6 +1963,22 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // SAFETY: the kernel lays `argc` pointers to strings living as long as
     // the program.
     let args = unsafe { Args::new(argc, argv) };
+    // A dialog as a window of its own (29.11): `--window <kind> --owner N`.
+    if let Some(solo) = SoloArgs::parse(&args) {
+        let spec = solo_spec(&solo.kind);
+        let info = app::start(&spec);
+        let (w, h) = match solo.kind.as_str() {
+            "status" => Dialog::Status.size(),
+            "details" => Dialog::Details.size(),
+            "props" => (400, 520),
+            "ipv4" => (450, 520),
+            _ => (450, 330),
+        };
+        let scale = app::ui_scale(&info);
+        let size = (scale.px(w), scale.px(h - SOLO_CUT));
+        app::open_style(user_abi::WIN_STYLE_DIALOG);
+        app::run(&spec, &info, size, move |_, _| Ncpa::solo(&solo))
+    }
     let open = args.get(1).map(String::from);
     let info = app::start(&SPEC);
     let size = app::window_size(&info, (900, 600));
