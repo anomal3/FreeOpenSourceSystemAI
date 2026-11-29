@@ -11954,6 +11954,16 @@ d3d12, без VSync (776 к/с), TMNF 97,3 к/с (макс 111; было 89), VL
 недобора программы и опустошения кольца HDA - портится не по пути от игры. В 0.9.43 у контроллера
 Intel снимается No Snoop (`DEVC` 0x78, как в Linux) и периоды выгоняются из кэша; ждёт проверки.
 
+**Перед слиянием в `main` (29.11).** Уборка: `amd.rs` разложен на модули (`amd/{polaris,smc,auto,
+autotest,ucode,ring,gart,gfx,hw,shots}.rs`), команды `amd cs`/`amd shader` убраны (есть `amd hw`),
+`SHOTS.BIN` и строки `amdgpu perf` - только в тестовом образе. Влит `main` af7063b8. Прогон x86-64
+debug без сценариев со сторонними программами: 107 из 122; из 15 падений 12 повторяются на
+af7063b8 без наших изменений (mobile, saver, winapps, lag, lag-gpu, tablet, clock, iso, libc, sdk,
+filemap-big, power; `pkg` - тот же шаг при `-j 1`), `linux` и `screenrec-mp4` проходят по одному.
+`radv-soft-vk` (release, с Proton) - ок. **Не гонялись:** AArch64, release-набор, сценарии Proton,
+OBS, VLC, Chromium, OBSOS, Mono и игр (`cargo xtask test --full` на этом ПК не доходит до конца:
+не собраны сторонние программы). Образ 0.9.49 ждёт проверки на RX 590.
+
 **A4, подготовка (17.11):** `docs/AMD_A4_CALLS.md` — точный список обращений
 libdrm/RADV (Debian 13: Mesa 25.0.7, libdrm 2.4.124) к ядру: файлы sysfs для
 `drmGetDevices2`, ioctl для `vulkaninfo` и для рендера, поля
