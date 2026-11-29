@@ -187,7 +187,7 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         SYS_POLL => poll(a0, a1, a2 as i64),
         SYS_TIMES => times(a0),
         // Фаза 47a: окно у программы.
-        SYS_WINOPEN => winopen(a0),
+        SYS_WINOPEN => winopen(a0, a1),
         SYS_WINCOMMIT => wincommit(a0 as i64, a1, a2),
         SYS_WINEVENT => winevent(a0 as i64, a1),
         SYS_WINCLOSE => winclose(a0 as i64),
@@ -1074,6 +1074,11 @@ fn sockctl(fd: usize, op: usize, arg: usize) -> i64 {
             socket.set_nonblock(arg != 0);
             0
         }
+        user_abi::SOCKCTL_RCVTIMEO | user_abi::SOCKCTL_SNDTIMEO => {
+            socket.set_timeout(op == user_abi::SOCKCTL_SNDTIMEO, arg as u64);
+            0
+        }
+        user_abi::SOCKCTL_TIMEOUT => socket.timeout(arg != 0).min(i64::MAX as u64) as i64,
         user_abi::SOCKCTL_INFO => {
             if arg % align_of::<user_abi::SockInfo>() != 0
                 || !space::user_can(arg, size_of::<user_abi::SockInfo>(), PageFlags::WRITE)
@@ -1457,6 +1462,65 @@ fn clipboard(action: usize, ptr: usize, len: usize) -> i64 {
             0
         }
         user_abi::CLIP_SEQ => i64::from(crate::ui::clipboard::seq()),
+        // 28.11: the picture of a snip (a PNG).
+        user_abi::CLIP_GET_IMAGE => {
+            let Some(png) = crate::ui::clipboard::image_png() else {
+                return 0;
+            };
+            let count = png.len().min(len);
+            if count > 0 {
+                if !space::user_can(ptr, count, PageFlags::WRITE) {
+                    return ERR_BAD_ADDRESS;
+                }
+                // SAFETY: диапазон проверен по таблицам программы на запись.
+                unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, count) }.copy_from_slice(&png[..count]);
+            }
+            png.len() as i64
+        }
+        // 27.11: drag and drop with the desktop (`ui::dragdrop`).
+        // 27.11: desktop icons dropped on a program window (`ui::dragdrop`).
+        user_abi::CLIP_TAKE => {
+            if len == 0 || !space::user_can(ptr, len, PageFlags::WRITE) {
+                return ERR_BAD_ADDRESS;
+            }
+            let Some(wire) = crate::ui::dragdrop::take_handoff() else {
+                return 0;
+            };
+            if wire.len() > len {
+                return ERR_BAD_ADDRESS;
+            }
+            // SAFETY: диапазон проверен по таблицам программы на запись.
+            unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, wire.len()) }.copy_from_slice(wire.as_bytes());
+            wire.len() as i64
+        }
+        user_abi::CLIP_DRAG | user_abi::CLIP_DROP => {
+            if len > 64 * 1024 || (len > 0 && !space::user_can(ptr, len, PageFlags::READ)) {
+                return ERR_BAD_ADDRESS;
+            }
+            // Копия — до замка: страница программы может прийти по касанию.
+            let bytes = if len == 0 { alloc::vec::Vec::new() } else {
+                // SAFETY: диапазон проверен по таблицам программы на чтение.
+                unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }.to_vec()
+            };
+            let end = bytes.iter().position(|byte| *byte == 0).unwrap_or(bytes.len());
+            let Ok(text) = core::str::from_utf8(&bytes[..end]) else {
+                return ERR_BAD_PATH;
+            };
+            if action == user_abi::CLIP_DRAG {
+                return if crate::ui::dragdrop::request_ghost(text) { 0 } else { ERR_BAD_PATH };
+            }
+            let paths: alloc::vec::Vec<alloc::string::String> = text.split('\n').filter(|line| !line.is_empty()).map(alloc::string::String::from).collect();
+            let Some(dir) = crate::ui::dragdrop::take_drop(&paths) else {
+                return 0;
+            };
+            let count = dir.len();
+            if count > len || !space::user_can(ptr, count, PageFlags::WRITE) {
+                return ERR_BAD_ADDRESS;
+            }
+            // SAFETY: диапазон проверен по таблицам программы на запись.
+            unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, count) }.copy_from_slice(dir.as_bytes());
+            count as i64
+        }
         user_abi::CLIP_GET | user_abi::CLIP_GET_FILES => {
             let text = if action == user_abi::CLIP_GET { crate::ui::clipboard() } else { crate::ui::clipboard::files_wire() };
             let count = text.len().min(len);
@@ -2248,8 +2312,22 @@ fn window_errno(err: super::WindowError) -> i64 {
 /// дописывает адрес поверхности и номер окна. Поэтому проверка прав — на
 /// запись, а не на чтение: страница, доступная только на чтение, сделала бы
 /// ответ невозможным уже после того, как окно заведено.
-fn winopen(ptr: usize) -> i64 {
-    open_spec(ptr, None)
+///
+/// `flags` (27.11): `WIN_STYLE_*` applied before the window is first shown
+/// (zero - none; older programs pass zero), the same as [`winstyle`] right
+/// after - but without a frame in the middle of the screen first.
+fn winopen(ptr: usize, flags: usize) -> i64 {
+    if flags == 0 {
+        return open_spec(ptr, None);
+    }
+    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN;
+    if flags & !(known as usize) != 0 {
+        return ERR_UNSUPPORTED;
+    }
+    crate::ui::set_open_style(sched::current().as_u32(), Some(flags as u32));
+    let answer = open_spec(ptr, None);
+    crate::ui::set_open_style(0, None);
+    answer
 }
 
 /// `winpopup(ptr на WindowSpec, owner, (x << 32) | y) -> 0` (фаза 62e).
@@ -3290,6 +3368,22 @@ fn fdctl(fd: usize, op: usize, arg: usize) -> i64 {
     if op == user_abi::FDCTL_TRUNCATE {
         return fd_truncate(fd, arg as u64);
     }
+    // 27.11: `sync`/`fsync` of native programs. Every volume either way,
+    // outside the program lock (disk I/O): the volumes keep no per-file
+    // dirty list, the same as `sync`/`fsync` in the Linux layer.
+    if op == user_abi::FDCTL_SYNC {
+        if arg == 0 {
+            match super::with_current(|program| program.files.node(fd).map(|_| ())) {
+                Some(Ok(())) => {}
+                Some(Err(err)) => return errno(err),
+                None => return ERR_NO_PROGRAM,
+            }
+        } else if arg != 1 {
+            return ERR_UNSUPPORTED;
+        }
+        crate::fs::fsync_all();
+        return 0;
+    }
     let result = super::with_current(|program| match op {
         user_abi::FDCTL_NONBLOCK => program.files.set_nonblock(fd, arg != 0).map(|()| 0),
         user_abi::FDCTL_FLAGS => program
@@ -3502,6 +3596,9 @@ fn sound(op: usize, ptr: usize, len: usize) -> i64 {
     if op == user_abi::SOUND_LOOP_READ {
         return sound_loop_read(ptr);
     }
+    if matches!(op, user_abi::SOUND_MIC_OPEN | user_abi::SOUND_MIC_READ | user_abi::SOUND_MIC_CLOSE | user_abi::SOUND_MIC_INFO) {
+        return sound_mic(op, ptr, len);
+    }
     if !crate::sound::present() {
         return ERR_UNSUPPORTED;
     }
@@ -3533,6 +3630,102 @@ fn sound(op: usize, ptr: usize, len: usize) -> i64 {
         },
         _ => ERR_UNSUPPORTED,
     }
+}
+
+/// `SOUND_MIC_*` (28.11): the HDA input for native programs - each open is a
+/// consumer of the recording with its own cursor (as each Linux `hw:0,1`
+/// reader has: two tabs of one browser do not take frames from each other),
+/// held by the program and dropped with it.
+fn sound_mic(op: usize, a1: usize, a2: usize) -> i64 {
+    match op {
+        user_abi::SOUND_MIC_INFO => {
+            if !crate::sound::hda::capture_present() {
+                return ERR_UNSUPPORTED;
+            }
+            let name = crate::sound::hda::capture_name();
+            let take = name.len().min(a2);
+            if take > 0 {
+                if !space::user_can(a1, take, PageFlags::WRITE) {
+                    return ERR_BAD_ADDRESS;
+                }
+                // SAFETY: the range was just checked for writing.
+                unsafe { core::ptr::copy_nonoverlapping(name.as_ptr(), a1 as *mut u8, take) };
+            }
+            name.len() as i64
+        }
+        user_abi::SOUND_MIC_OPEN => {
+            let guard = match crate::sound::hda::CaptureGuard::start() {
+                Ok(guard) => guard,
+                Err(crate::sound::hda::HdaError::Busy) => return ERR_LIMIT,
+                Err(err) => {
+                    crate::kprintln!("  sound       : microphone did not start for {}: {err}", crate::sched::current());
+                    return ERR_UNSUPPORTED;
+                }
+            };
+            let handle = guard.slot();
+            let path = super::with_current(move |program| {
+                program.mic.push(guard);
+                program.path.clone()
+            });
+            let Some(path) = path else { return ERR_UNSUPPORTED };
+            crate::kprintln!(
+                "  sound       : {} ({path}) records from the microphone, S16_LE 2 ch 48000 Hz (native, handle {handle})",
+                crate::sched::current()
+            );
+            handle as i64
+        }
+        user_abi::SOUND_MIC_CLOSE => {
+            // Stopped outside the program lock (the guard takes the capture lock).
+            let held = super::with_current(|program| {
+                let at = program.mic.iter().position(|guard| guard.slot() == a1)?;
+                Some(program.mic.swap_remove(at))
+            })
+            .flatten();
+            let Some(held) = held else { return ERR_BAD_FD };
+            drop(held);
+            crate::kprintln!("  sound       : {} stopped recording from the microphone (handle {a1})", crate::sched::current());
+            0
+        }
+        _ => sound_mic_read(a1),
+    }
+}
+
+/// `SOUND_MIC_READ`: what the cursor of an open of this program has (waits
+/// up to ~20 ms for the first frame).
+fn sound_mic_read(arg: usize) -> i64 {
+    let size = core::mem::size_of::<user_abi::SoundMic>();
+    if !space::user_can(arg, size, PageFlags::READ) {
+        return ERR_BAD_ADDRESS;
+    }
+    // SAFETY: the range was just checked for reading.
+    let request = unsafe { core::ptr::read_unaligned(arg as *const user_abi::SoundMic) };
+    let slot = request.handle as usize;
+    let mine = super::with_current(|program| program.mic.iter().any(|guard| guard.slot() == slot)).unwrap_or(false);
+    if !mine {
+        return ERR_BAD_FD;
+    }
+    let want = (request.len as usize / 4 * 4).min(64 * 1024);
+    if want == 0 {
+        return 0;
+    }
+    let ptr = request.buf as usize;
+    let mut copy = alloc::vec![0u8; want];
+    let deadline = crate::time::uptime_ms() + 20;
+    let got = loop {
+        let got = crate::sound::hda::capture_read(slot, &mut copy);
+        if got > 0 || super::kill_pending() || crate::time::uptime_ms() >= deadline {
+            break got;
+        }
+        crate::sched::sleep_ms(5);
+    };
+    if got > 0 {
+        if !space::user_can(ptr, got, PageFlags::WRITE) {
+            return ERR_BAD_ADDRESS;
+        }
+        // SAFETY: the range was just checked for writing.
+        unsafe { core::ptr::copy_nonoverlapping(copy.as_ptr(), ptr as *mut u8, got) };
+    }
+    got as i64
 }
 
 /// `SOUND_LOOP_READ` (23.11): the system sound loopback for the recorder.

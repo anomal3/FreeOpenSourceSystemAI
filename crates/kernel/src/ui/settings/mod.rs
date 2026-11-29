@@ -620,6 +620,10 @@ pub struct SettingsView {
     displays: displays::Displays,
     /// Ползунок размера значков Dock держат (20.11): его место в окне.
     dock_slider: Option<Rect>,
+    /// Пакет, поставленный из этого окна (28.11): его строка в «Установлено»
+    /// получает фокус, когда в список заходят снова, - а не первая по
+    /// алфавиту (чужой пакет под «Удалить»).
+    fresh_package: Option<String>,
 }
 
 /// Что вернул проход.
@@ -656,6 +660,7 @@ impl SettingsView {
             seen: Cell::new(None),
             displays: displays::Displays::load(),
             dock_slider: None,
+            fresh_package: None,
         };
         view.refresh();
         view
@@ -954,6 +959,7 @@ impl SettingsView {
                 if count > 0 {
                     self.on_sections = false;
                     self.action = self.action.min(count - 1);
+                    self.focus_fresh_package();
                 }
                 true
             }
@@ -966,6 +972,7 @@ impl SettingsView {
                     if !self.deeds().is_empty() {
                         self.on_sections = false;
                         self.action = 0;
+                        self.focus_fresh_package();
                     }
                 } else {
                     self.activate();
@@ -973,6 +980,25 @@ impl SettingsView {
                 true
             }
             _ => false,
+        }
+    }
+
+    /// The list of packages shows the one just installed from this window:
+    /// focus its row (once).
+    fn focus_fresh_package(&mut self) {
+        let Some(name) = self.fresh_package.take() else {
+            return;
+        };
+        let wanted = Deed::AskRemove(name);
+        match self.deeds().iter().position(|deed| *deed == wanted) {
+            Some(index) => self.action = index,
+            // Not installed yet (pkg still runs): try on the next visit.
+            None if self.page == Section::Packages => {
+                if let Deed::AskRemove(name) = wanted {
+                    self.fresh_package = Some(name);
+                }
+            }
+            None => {}
         }
     }
 
@@ -1573,11 +1599,13 @@ impl SettingsView {
                     Some(name) => format!("/bin/pkg install {name}"),
                     None => format!("/bin/pkg install {path}"),
                 };
+                self.fresh_package = by_name.map(String::from);
                 self.report = Some(pages::run(&line, "pkg install"));
                 self.programs = Programs::List;
                 self.action = 0;
             }
             Deed::AskRemove(name) => {
+                kprintln!("  settings    : asks to remove '{name}'");
                 self.programs = Programs::Confirm(name);
                 self.action = 0;
                 self.report = None;

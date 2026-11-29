@@ -181,6 +181,13 @@ impl Window {
     /// только если он не освободился за две секунды, и это уже не «попробуйте
     /// ещё», а «что-то не так».
     pub fn open(title: &str, width: u32, height: u32) -> Result<Self, i64> {
+        Self::open_styled(title, width, height, 0)
+    }
+
+    /// [`Window::open`] with `WIN_STYLE_*` flags applied before the window is
+    /// first shown (27.11, third argument of `SYS_WINOPEN`): a dialog at the
+    /// Start button does not flash in the middle of the screen first.
+    pub fn open_styled(title: &str, width: u32, height: u32, flags: u32) -> Result<Self, i64> {
         let mut spec = WindowSpec {
             title: title.as_ptr() as u64,
             title_len: title.len() as u64,
@@ -192,7 +199,7 @@ impl Window {
         let result = insist(|| {
             // SAFETY: структура живёт в памяти программы и доступна ей на
             // запись; заголовок — живой срез, переживающий вызов.
-            unsafe { syscall(SYS_WINOPEN, core::ptr::from_mut(&mut spec) as usize, 0, 0) }
+            unsafe { syscall(SYS_WINOPEN, core::ptr::from_mut(&mut spec) as usize, flags as usize, 0) }
         });
         if result < 0 {
             return Err(result);
@@ -1302,6 +1309,19 @@ pub fn seek(fd: i64, offset: i64, whence: usize) -> i64 {
     unsafe { syscall(SYS_SEEK, fd as usize, offset as usize, whence) }
 }
 
+/// Bring everything written to the disks (27.11, `FDCTL_SYNC` 1): call it
+/// after writing a record that must survive a pulled plug (`pkg`'s registry).
+pub fn sync() -> bool {
+    // SAFETY: аргументы — числа.
+    unsafe { syscall(user_abi::SYS_FDCTL, 0, user_abi::FDCTL_SYNC, 1) == 0 }
+}
+
+/// `fsync` of an open file (27.11, `FDCTL_SYNC` 0).
+pub fn fsync(fd: usize) -> bool {
+    // SAFETY: аргументы — числа.
+    unsafe { syscall(user_abi::SYS_FDCTL, fd, user_abi::FDCTL_SYNC, 0) == 0 }
+}
+
 /// Размер открытого файла в байтах.
 ///
 /// Написано через `seek`, а не через `stat`: `stat` спрашивает про имя, а имя
@@ -1814,6 +1834,83 @@ pub fn clipboard_get_files() -> Option<(alloc::vec::Vec<alloc::string::String>, 
     (!paths.is_empty()).then_some((paths, cut))
 }
 
+/// The desktop shows a half-transparent copy of dragged things under the
+/// pointer (27.11, `CLIP_DRAG`): `items` - up to three `(is a folder, name)`,
+/// the first in front; `count` - how many in all. Empty `items` - take it
+/// away.
+pub fn drag_ghost(items: &[(bool, &str)], count: usize) -> bool {
+    let mut wire = alloc::string::String::new();
+    if !items.is_empty() {
+        wire.push_str(&alloc::format!("{count}"));
+        for (folder, name) in items.iter().take(3) {
+            wire.push('\n');
+            wire.push_str(if *folder { "d " } else { "f " });
+            wire.push_str(&name.replace('\n', " "));
+        }
+    }
+    // SAFETY: строка живёт в памяти программы, длина — её собственная.
+    let result = unsafe { syscall(user_abi::SYS_CLIPBOARD, user_abi::CLIP_DRAG, wire.as_ptr() as usize, wire.len()) };
+    result == 0
+}
+
+/// Was the drag of `paths` released on the desktop (27.11, `CLIP_DROP`)?
+/// The folder to put them in (the desktop folder or a folder icon there);
+/// `None` - somewhere else.
+#[must_use]
+pub fn drop_target(paths: &[alloc::string::String]) -> Option<alloc::string::String> {
+    let wire = paths.join("\n");
+    let mut buffer = alloc::vec![0u8; wire.len().max(4096) + 1];
+    buffer[..wire.len()].copy_from_slice(wire.as_bytes());
+    // SAFETY: буфер живёт в памяти программы, длина — его собственная.
+    let result = unsafe { syscall(user_abi::SYS_CLIPBOARD, user_abi::CLIP_DROP, buffer.as_mut_ptr() as usize, buffer.len()) };
+    if result <= 0 {
+        return None;
+    }
+    let count = (result as usize).min(buffer.len());
+    core::str::from_utf8(&buffer[..count]).ok().map(alloc::string::String::from)
+}
+
+/// Desktop icons dropped on this program's window (27.11, `CLIP_TAKE`):
+/// `(mode, paths)` - `'c'` copy (Ctrl), `'M'` move (Shift), `'m'` the
+/// program's rule (the same volume moves, another copies). Asked when the
+/// window hears the pointer; taken once.
+#[must_use]
+pub fn desktop_drop_take() -> Option<(char, alloc::vec::Vec<alloc::string::String>)> {
+    let mut buffer = alloc::vec![0u8; 64 * 1024];
+    // SAFETY: буфер живёт в памяти программы, длина — его собственная.
+    let result = unsafe { syscall(user_abi::SYS_CLIPBOARD, user_abi::CLIP_TAKE, buffer.as_mut_ptr() as usize, buffer.len()) };
+    if result <= 0 {
+        return None;
+    }
+    let text = core::str::from_utf8(&buffer[..(result as usize).min(buffer.len())]).ok()?;
+    let mut lines = text.split('\n');
+    let mode = lines.next()?.chars().next()?;
+    let paths: alloc::vec::Vec<alloc::string::String> = lines.filter(|line| !line.is_empty()).map(alloc::string::String::from).collect();
+    (!paths.is_empty()).then_some((mode, paths))
+}
+
+/// The picture on the clipboard as a PNG (28.11, `CLIP_GET_IMAGE`); `None` -
+/// no picture.
+#[must_use]
+pub fn clipboard_get_image() -> Option<alloc::vec::Vec<u8>> {
+    // SAFETY: без памяти программы - спрашивается только длина.
+    let total = unsafe { syscall(user_abi::SYS_CLIPBOARD, user_abi::CLIP_GET_IMAGE, 0, 0) };
+    if total <= 0 {
+        return None;
+    }
+    let mut buffer = alloc::vec::Vec::new();
+    buffer.try_reserve_exact(total as usize).ok()?;
+    buffer.resize(total as usize, 0);
+    // SAFETY: буфер живёт в памяти программы, длина — его собственная.
+    let got = unsafe { syscall(user_abi::SYS_CLIPBOARD, user_abi::CLIP_GET_IMAGE, buffer.as_mut_ptr() as usize, buffer.len()) };
+    // The picture changed in between: take the shorter.
+    if got <= 0 {
+        return None;
+    }
+    buffer.truncate((got as usize).min(buffer.len()));
+    Some(buffer)
+}
+
 /// Номер изменения буфера обмена (растёт при каждом, 24.11).
 #[must_use]
 pub fn clipboard_seq() -> u32 {
@@ -1985,6 +2082,42 @@ pub fn sound_loop_read(request: &mut user_abi::SoundLoop, out: &mut [u8]) -> i64
     // writes at most `cap` frames.
     let r = unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_LOOP_READ, core::ptr::from_mut(request) as usize, 0) };
     if r < 0 { r } else { i64::from(request.got) }
+}
+
+/// Microphone (28.11, [`user_abi::SOUND_MIC_OPEN`]): open the HDA input with
+/// a cursor of its own. Answer - a handle, negative - error
+/// (`ERR_UNSUPPORTED`: no input, `ERR_LIMIT`: too many recordings).
+pub fn mic_open() -> i64 {
+    // SAFETY: no program memory.
+    unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_MIC_OPEN, 0, 0) }
+}
+
+/// Whole S16 LE stereo 48 kHz frames of the open `handle` into `out`
+/// ([`user_abi::SOUND_MIC_READ`]). Answer - bytes read, zero - nothing
+/// within ~20 ms, negative - error.
+pub fn mic_read(handle: i64, out: &mut [u8]) -> i64 {
+    let request = user_abi::SoundMic {
+        buf: out.as_mut_ptr() as u64,
+        len: out.len().min(u32::MAX as usize) as u32,
+        handle: handle as u32,
+    };
+    // SAFETY: the structure and the buffer live in this program; the kernel
+    // writes at most `len` bytes.
+    unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_MIC_READ, core::ptr::from_ref(&request) as usize, 0) }
+}
+
+/// Close the open `handle` ([`user_abi::SOUND_MIC_CLOSE`]); the end of the
+/// program closes its opens too.
+pub fn mic_close(handle: i64) -> i64 {
+    // SAFETY: no program memory.
+    unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_MIC_CLOSE, handle as usize, 0) }
+}
+
+/// Name of the microphone input ([`user_abi::SOUND_MIC_INFO`]) into `out`;
+/// answer - its whole length, negative - no input.
+pub fn mic_info(out: &mut [u8]) -> i64 {
+    // SAFETY: the buffer lives in this program; the kernel writes at most its length.
+    unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_MIC_INFO, out.as_mut_ptr() as usize, out.len()) }
 }
 
 /// Исполнить команду оболочки ядра (фаза 68o). `out` — не короче

@@ -79,6 +79,14 @@ pub enum What {
     Package,
 }
 
+impl What {
+    /// Едет ли файл на корневой раздел (а не на ESP).
+    #[must_use]
+    pub const fn on_root(self) -> bool {
+        matches!(self, What::Program | What::Keys | What::Defaults | What::Package)
+    }
+}
+
 /// Открытый установочный носитель вместе с описью.
 pub struct Payload {
     root: Directory,
@@ -315,7 +323,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 85] = [
+const PROGRAMS: [(&CStr16, &str); 86] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -396,6 +404,8 @@ const PROGRAMS: [(&CStr16, &str); 85] = [
     (cstr16!("\\FREEOS\\BIN\\PHOTOS"), "photos"),
     // Network Connections (ncpa.cpl, 25.11).
     (cstr16!("\\FREEOS\\BIN\\NCPA"), "ncpa"),
+    // Microphone check for native programs, SOUND_MIC_* (28.11).
+    (cstr16!("\\FREEOS\\BIN\\MICCHECK"), "miccheck"),
     // Окно «Открыть» / «Сохранить как» / «Выбор папки» для всех программ (20.11).
     (cstr16!("\\FREEOS\\BIN\\FILEDLG"), "filedlg"),
     // Системные инструменты (фаза П1/П2, 20.11) и «Администрирование» (П3):
@@ -745,10 +755,19 @@ impl Payload {
         self.root.open(path, FileMode::Read, FileAttribute::empty()).is_ok()
     }
 
-    /// Суммарный объём переносимого.
+    /// Объём того, что ложится на ESP (загрузчик, ядро, образ RAM-диска).
+    ///
+    /// До 27.11 ESP размечался от всего комплекта, пакеты `.fpk` включая, —
+    /// хотя они едут на корень: с Proton, TMNF и OBS на носителе ESP съедал
+    /// гигабайты, а корень, которому они нужны, сжимался до переполнения.
     #[must_use]
-    pub fn total_bytes(&self) -> u64 {
-        self.items.iter().map(|item| item.size).sum()
+    pub fn esp_bytes(&self) -> u64 {
+        self.items.iter().filter(|item| !item.what.on_root()).map(|item| item.size).sum()
+    }
+
+    /// Длины файлов, которые ложатся на корневой раздел.
+    pub fn root_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.items.iter().filter(|item| item.what.on_root()).map(|item| item.size)
     }
 
     /// Прочитать файл целиком.

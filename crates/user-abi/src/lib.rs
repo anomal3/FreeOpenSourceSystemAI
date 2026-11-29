@@ -1531,6 +1531,13 @@ pub const FD_NONBLOCK: i64 = 1;
 /// argument (`ftruncate`; SQLite's journal in OBSOS). Not a file open for
 /// writing — [`ERR_BAD_FD`]; a file system without it — its error.
 pub const FDCTL_TRUNCATE: usize = 3;
+/// [`SYS_FDCTL`] (27.11): bring what was written to the disks - `fsync` of
+/// native programs. The argument: 0 - the volumes of this open file
+/// (`fsync`), 1 - every volume (`sync`; the descriptor is not looked at). An
+/// answer of zero means the data is on the media (as far as the volume
+/// knows); a write lost to a pulled plug after it is not the program's.
+/// `pkg` calls it after its registry (ROADMAP 27.11).
+pub const FDCTL_SYNC: usize = 4;
 
 /// Звук: `(действие, адрес, длина) -> ответ` (фаза 67f).
 ///
@@ -1572,6 +1579,39 @@ pub struct SoundLoop {
     /// Out: the frame playing now.
     pub now: u64,
 }
+
+/// [`SYS_SOUND`] (28.11): open the microphone (the HDA input - the same one
+/// the Linux layer gives as `hw:0,1`). Answer - a handle for
+/// [`SOUND_MIC_READ`]/[`SOUND_MIC_CLOSE`]. Every open is a consumer with its
+/// own cursor: other opens, programs and the Linux layer read the same input
+/// without taking frames from each other. The end of the program closes its
+/// opens. [`ERR_UNSUPPORTED`] - no microphone or line input, [`ERR_LIMIT`] -
+/// too many recordings at once (8 in the system).
+pub const SOUND_MIC_OPEN: usize = 4;
+/// [`SYS_SOUND`] (28.11): read an open microphone. `a1` = [`SoundMic`].
+/// Frames as everywhere in `SYS_SOUND` (S16 LE stereo, [`SOUND_RATE`]).
+/// Answer - bytes read (whole frames); waits up to ~20 ms for the first
+/// frame, zero - nothing yet. Frames not read in time (~0.3 s, the input
+/// ring) are lost. [`ERR_BAD_FD`] - not an open of this program.
+pub const SOUND_MIC_READ: usize = 5;
+/// [`SYS_SOUND`] (28.11): close an open (`a1` = handle). Answer zero.
+pub const SOUND_MIC_CLOSE: usize = 6;
+/// [`SYS_SOUND`] (28.11): the name of the input that is (or will be)
+/// recorded - "Mic in, rear pink jack" - into `a1`/`a2` (UTF-8). Answer - the
+/// whole length (buffer shorter - cut); [`ERR_UNSUPPORTED`] - no input.
+pub const SOUND_MIC_INFO: usize = 7;
+
+/// Argument of [`SOUND_MIC_READ`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SoundMic {
+    /// Buffer address.
+    pub buf: u64,
+    /// Its length in bytes.
+    pub len: u32,
+    /// What [`SOUND_MIC_OPEN`] answered.
+    pub handle: u32,
+}
 /// Ключи SSH живой системы: `(адрес, длина) -> сколько байт` (фаза 68o).
 ///
 /// `authorized_keys`, который загрузчик нашёл в `\FREEOS\authorized_keys` на
@@ -1608,6 +1648,30 @@ pub const CLIP_GET_FILES: usize = 4;
 /// [`SYS_CLIPBOARD`] (24.11): номер изменения буфера (растёт при каждом) —
 /// без копирования содержимого.
 pub const CLIP_SEQ: usize = 5;
+/// [`SYS_CLIPBOARD`] (27.11): the program drags things - the desktop shows a
+/// half-transparent copy of their icons under the pointer over all windows
+/// until the left button is released. Text: the count, a line feed, then up
+/// to three `d <name>` (folder) / `f <name>` (file) lines, the first in
+/// front. Empty text - take the copy away. Ignored unless the program's
+/// window holds the left button.
+pub const CLIP_DRAG: usize = 6;
+/// [`SYS_CLIPBOARD`] (27.11): where did the drag end? In: the dragged paths,
+/// one per line, ended by a zero byte or the length; the buffer is reused
+/// for the answer. Answer: the length of the folder written to the buffer
+/// (the desktop folder, or a folder icon on the desktop) - the program puts
+/// the things there itself; zero - not dropped on the desktop.
+pub const CLIP_DROP: usize = 7;
+/// [`SYS_CLIPBOARD`] (27.11): did the desktop drop its icons on a program
+/// window? The answer (written to the buffer, its length returned; zero -
+/// nothing): `c` (Ctrl - copy), `M` (Shift - move) or `m` (as the program's
+/// own drag: the same volume moves, another copies), then the paths, a line
+/// each. Taken once and only fresh: the window under the pointer asks when
+/// it hears the pointer after the release.
+pub const CLIP_TAKE: usize = 8;
+/// [`SYS_CLIPBOARD`] (28.11, «Ножницы»): the image on the clipboard as a PNG
+/// into the buffer; the answer is the length of the **whole** PNG (a short
+/// buffer - ask again with a bigger one), zero - no image.
+pub const CLIP_GET_IMAGE: usize = 9;
 /// Самый длинный текст буфера обмена.
 pub const CLIP_MAX: usize = 4 * 1024 * 1024;
 
@@ -2695,6 +2759,14 @@ pub const SOCKCTL_SHUTDOWN: usize = 5;
 pub const SOCKCTL_NONBLOCK: usize = 6;
 /// [`SYS_SOCKCTL`]: что известно о сокете. Аргумент — адрес [`SockInfo`].
 pub const SOCKCTL_INFO: usize = 7;
+/// [`SYS_SOCKCTL`] (28.11): wait limit of reading and accepting
+/// (`SO_RCVTIMEO`), ms; zero - wait without limit (as before). A blocking
+/// read that gets nothing within the limit answers [`ERR_AGAIN`].
+pub const SOCKCTL_RCVTIMEO: usize = 8;
+/// [`SYS_SOCKCTL`] (28.11): the same for writing and connecting (`SO_SNDTIMEO`).
+pub const SOCKCTL_SNDTIMEO: usize = 9;
+/// [`SYS_SOCKCTL`] (28.11): the limit now, ms. Argument 0 - reading, 1 - writing.
+pub const SOCKCTL_TIMEOUT: usize = 10;
 
 /// Что известно о сокете-дескрипторе — ответ [`SOCKCTL_INFO`].
 #[repr(C)]

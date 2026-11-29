@@ -123,6 +123,10 @@
 #define FREEOS_SOCKCTL_SHUTDOWN 5
 #define FREEOS_SOCKCTL_NONBLOCK 6
 #define FREEOS_SOCKCTL_INFO 7
+/* SO_RCVTIMEO / SO_SNDTIMEO in ms, and the limit now (28.11). */
+#define FREEOS_SOCKCTL_RCVTIMEO 8
+#define FREEOS_SOCKCTL_SNDTIMEO 9
+#define FREEOS_SOCKCTL_TIMEOUT 10
 
 /* Действия `SYS_FDCTL` и бит его ответа (фаза 66b). */
 #define FREEOS_FDCTL_NONBLOCK 1
@@ -153,6 +157,11 @@
 /* Действия `SYS_SOUND` и его формат (фаза 67f). */
 #define FREEOS_SOUND_WRITE 1
 #define FREEOS_SOUND_DRAIN 2
+/* Microphone (28.11): the HDA input, a cursor per open. */
+#define FREEOS_SOUND_MIC_OPEN 4
+#define FREEOS_SOUND_MIC_READ 5
+#define FREEOS_SOUND_MIC_CLOSE 6
+#define FREEOS_SOUND_MIC_INFO 7
 #define FREEOS_SOUND_RATE 48000
 #define FREEOS_SOUND_CHANNELS 2
 

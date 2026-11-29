@@ -4203,6 +4203,11 @@ pub const ALL: &[Scenario] = &[
             Step::Expect("window      : 'Terminal'"),
             // ── «Выполнить»: calc
             Step::Line("run -b /bin/run"),
+            // The style comes with SYS_WINOPEN (27.11): the window is placed
+            // at the Start button inside the opening, before the first frame -
+            // it no longer opens in the middle and jumps.
+            Step::Await("desktop     : 'Run' styled at its opening", 30_000),
+            Step::Await("desktop     : 'Run' placed at the Start button", 15_000),
             Step::Await("window      : 'Run' at", 30_000),
             Step::Await("run: ready", 15_000),
             // Маленький диалог у кнопки «Пуск», только крестик (20.11).
@@ -4471,6 +4476,18 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/screenrec --probe /root/rec-test.mp4"),
             Step::Await("screenrec: probe OK mp4 h264 640x360", 120_000),
             Step::Expect("Opus "),
+            Step::Expect("moov at the end"),
+            // 28.11: «Для сайтов: Быстрый старт» - `moov` written into the
+            // room kept after `ftyp` (no copy of the file at the end). At most
+            // eight words of a command line: no `--size` here.
+            Step::Line("run -b /bin/screenrec --record --seconds 6 --faststart on --out /root/fast.mp4"),
+            Step::Await("screenrec: recording ", 30_000),
+            Step::Await("screenrec: faststart: moov (", 90_000),
+            Step::Expect("in front of the data"),
+            Step::Await("screenrec: saved /root/fast.mp4", 30_000),
+            Step::Line("run /bin/screenrec --probe /root/fast.mp4"),
+            Step::Await("screenrec: probe OK mp4 h264 ", 120_000),
+            Step::Expect("moov in front (faststart)"),
             Step::Absent("screenrec: probe FAILED"),
             Step::Absent("screenrec: FAILED"),
             Step::Absent("KERNEL PANIC"),
@@ -4507,6 +4524,15 @@ pub const ALL: &[Scenario] = &[
             Step::Expect("photos: probe 02-alpha.png PNG 800x600 frames 1 centre "),
             Step::Expect("photos: probe 03-palette.gif GIF 480x320 frames 1 centre "),
             Step::Expect("photos: probe 04-rings.bmp BMP 1024x768 frames 1 centre "),
+            // 27.11: EXIF orientation 6 (phone held upright) — shown turned;
+            // an animated GIF keeps its three frames (0,4 s each).
+            Step::Expect("photos: probe 05-exif-6.jpg exif orientation 6 shown "),
+            Step::Expect("photos: probe 06-anim.gif GIF 240x160 frames 3 centre "),
+            Step::Expect("photos: probe 06-anim.gif animation 3 frame(s) 1200 ms"),
+            // WebP (crates/webp): lossy, and an animation of 100 + 200 ms.
+            Step::Expect("photos: probe 07-lossy.webp WebP 32x24 frames 1 centre "),
+            Step::Expect("photos: probe 08-anim.webp WebP 8x8 frames 2 centre "),
+            Step::Expect("photos: probe 08-anim.webp animation 2 frame(s) 300 ms"),
             Step::Absent("photos: probe done, 0 ok"),
             Step::Absent("FAILED: "),
             // Pictures open with «Фотографии» by default (built-in store keys).
@@ -4565,8 +4591,33 @@ pub const ALL: &[Scenario] = &[
             Step::Key("esc"),
             Step::Await("desktop     : 'Photos' left fullscreen at its request", 15_000),
             Step::Wait(1_500),
-            // ── «Сделать фоном рабочего стола» (Ctrl+B) on the BMP.
+            // ── 27.11: the animated GIF plays (a full round of its frames),
+            // the EXIF-turned phone photo stands upright, «Сведения» say so.
             Step::Key("end"),
+            Step::Await("photos: shown 08-anim.webp 8x8 WebP", 60_000),
+            Step::Await("photos: 08-anim.webp: animation of 2 frame(s) playing", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("13-webp-anim"),
+            Step::Key("left"),
+            Step::Await("photos: shown 07-lossy.webp 32x24 WebP", 60_000),
+            Step::Wait(1_000),
+            Step::Shot("14-webp-lossy"),
+            Step::Key("left"),
+            Step::Await("photos: shown 06-anim.gif 240x160 GIF", 60_000),
+            Step::Await("photos: 06-anim.gif: animation of 3 frame(s) playing", 15_000),
+            Step::Await("photos: animation went round (3 frame(s))", 15_000),
+            Step::Wait(300),
+            Step::Shot("11-gif-anim"),
+            Step::Key("left"),
+            Step::Await("photos: shown 05-exif-6.jpg ", 120_000),
+            Step::Await("photos: 05-exif-6.jpg: EXIF orientation 6 applied", 15_000),
+            Step::Key("i"),
+            Step::Await("photos: info shown", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("12-exif-upright-info"),
+            Step::Key("i"),
+            // ── «Сделать фоном рабочего стола» (Ctrl+B) on the BMP.
+            Step::Key("left"),
             Step::Await("photos: shown 04-rings.bmp", 60_000),
             Step::Key("ctrl-b"),
             Step::Await("photos: background requested /root/Pictures/photos-test/04-rings.bmp", 15_000),
@@ -5134,6 +5185,70 @@ pub const ALL: &[Scenario] = &[
             Step::AtLeast("  beep     played 523 Hz for 2000 ms in ", 1_800, 30_000),
             Step::Wait(1_000),
             Step::Tone(523),
+            Step::Absent("beep     failed"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Microphone (28.11, Roman: "Rupor started, but there is no microphone"):
+    // the HDA input. QEMU's `wav` backend has no input, so the microphone
+    // codec (`hda-micro`, codec 1) records from `none` - silence, but the
+    // stream runs at 48 kHz and the ring fills; the speakers stay on codec 0
+    // (`hda-output` into the WAV) and must still play.
+    Scenario {
+        name: "hda-mic",
+        about: "Микрофон на Intel HDA (28.11): вход кодека (разъём Mic -> АЦП), входной поток контроллера - `mic 2` записывает две секунды (96000 кадров), вывод на соседнем кодеке звучит.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[
+            "-audiodev", "wav,id=snd0,path={wav}", "-audiodev", "none,id=mic0",
+            "-device", "intel-hda", "-device", "hda-output,audiodev=snd0", "-device", "hda-micro,audiodev=mic0",
+        ],
+        steps: &[
+            Step::AwaitAny(", 48000 Hz 16-bit stereo", BOOT),
+            Step::Await("hda         : input: codec 1 ", BOOT),
+            Step::Await(PROMPT, BOOT),
+            Step::Wait(2_000),
+            Step::Line("mic 2"),
+            Step::Await("hda         : capture started: ", 10_000),
+            Step::Await("hda         : capture stopped (", 20_000),
+            // All of it, in about real time (not faster than the device).
+            Step::Await("  mic      recorded 96000 frames (2.0 s) in ", 5_000),
+            // Native programs (28.11, SYS_SOUND SOUND_MIC_READ): two copies of
+            // /bin/miccheck at once, each with its own cursor in the input -
+            // both must get (nearly) every frame of their two seconds.
+            Step::Line("run -b /bin/miccheck 2"),
+            Step::Wait(300),
+            Step::Line("run /bin/miccheck 2"),
+            Step::AwaitAny("records from the microphone, S16_LE 2 ch 48000 Hz (native, handle ", 10_000),
+            Step::AwaitAny("miccheck: input ", 10_000),
+            Step::Await("miccheck: OK", 20_000),
+            Step::Await("miccheck: OK", 20_000),
+            // The last close stops the stream - its line may come before the
+            // second OK (the kernel prints it inside SOUND_MIC_CLOSE).
+            Step::AwaitAny("hda         : capture stopped (", 10_000),
+            Step::Absent("miccheck: FAILED"),
+            Step::Absent("miccheck: no microphone"),
+            Step::Line("beep 523 1000"),
+            Step::AtLeast("  beep     played 523 Hz for 1000 ms in ", 800, 30_000),
+            Step::Wait(1_000),
+            Step::Tone(523),
+            Step::Absent("mic      cannot start"),
             Step::Absent("beep     failed"),
             Step::Absent("KERNEL PANIC"),
         ],
@@ -8676,6 +8791,11 @@ pub const ALL: &[Scenario] = &[
         steps: &[
             Step::Await("FossAi installer", BOOT),
             Step::Await("[disk]", 30_000),
+            // Место на корне сверяется с комплектом при перечислении дисков,
+            // до стирания (27.11): переполнение - честный отказ «нужно X,
+            // есть Y», а не зависание посреди копирования пакетов.
+            Step::Await("[install] root room on", 30_000),
+            Step::Absent("not enough room on the root slot"),
             // Список дисков отсортирован так, что установочный носитель уходит
             // вниз: под курсором по умолчанию — цель установки.
             Step::Wait(1_500),
@@ -8926,6 +9046,10 @@ pub const ALL: &[Scenario] = &[
             Step::Aim(Aim::ContextLabel("Открыть с помощью")),
             Step::Click,
             Step::Await("desktop     : submenu at", 15_000),
+            // Along the row into the submenu first, then down inside it: a
+            // diagonal path crossed «7-Zip ›» under it and opened its submenu
+            // (27.11).
+            Step::Aim(Aim::SubItem(0, 0)),
             Step::Aim(Aim::SubItem(1, 1)),
             Step::Click,
             Step::Await("desktop     : opened 'Open with' for '/home/roman/Desktop/note.txt'", 15_000),
@@ -8941,8 +9065,22 @@ pub const ALL: &[Scenario] = &[
             Step::Await("for button", 15_000),
             Step::Wait(1_000),
             Step::Shot("06b-recent"),
-            Step::Key("esc"),
-            Step::Await("desktop     : context menu closed", 15_000),
+            // «Закрепить на панели задач» from the button menu (ROADMAP: the
+            // item was said to be grey) and back - the disk is shared, the
+            // next scenarios count buttons.
+            Step::Aim(Aim::ContextLabel("Закрепить на панели задач")),
+            Step::Click,
+            Step::Await("desktop     : taskbar pinned 'notepad'", 15_000),
+            // Pinned buttons stand first: Notepad moves to the first button.
+            Step::Wait(700),
+            Step::Shot("06c-pinned"),
+            Step::Aim(Aim::TaskButton(0)),
+            Step::RightClick,
+            Step::Await("for button", 15_000),
+            Step::Aim(Aim::ContextLabel("Открепить от панели задач")),
+            Step::Click,
+            Step::Await("desktop     : taskbar unpinned 'notepad'", 15_000),
+            Step::Wait(700),
             Step::Key("alt-f4"),
             Step::Await("notepad: closing on request", 15_000),
             Step::Await("desktop     : closed the window of ", 15_000),
@@ -9652,6 +9790,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("linuxcheck: ok pipe and poll", 30_000),
             Step::Await("linuxcheck: ok readdir, openat and fstatat from a directory descriptor", 30_000),
             Step::Await("linuxcheck: ok chdir, getcwd and a relative path", 30_000),
+            // 27.11: file times through the Linux layer (fstat, futimens,
+            // utimensat with UTIME_OMIT and NULL).
+            Step::Await("linuxcheck: ok fstat of a new file says now in st_mtime", 30_000),
+            Step::Await("linuxcheck: ok futimens sets both times, fstat sees them", 30_000),
+            Step::Await("linuxcheck: ok utimensat with UTIME_OMIT keeps the access time", 30_000),
+            Step::Await("linuxcheck: ok utimensat(NULL) sets now", 30_000),
             Step::Await("linuxcheck: ok malloc of 64 MiB", 30_000),
             // Фаза 71d: процессы — fork, execve, wait4, posix_spawn, kill.
             Step::Await("linuxcheck: ok fork, getppid, _exit and waitpid; memory is a copy", 60_000),
@@ -9859,6 +10003,22 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(800),
             Step::Shot("wayland-cursor"),
             Step::Await("waylandcheck: ok wl_pointer.set_cursor with a surface is taken", 30_000),
+            // 28.11: a scale-2 cursor buffer 48x48 shown as 24x24, our text
+            // cursor by name (wp_cursor_shape_v1), the pointer put by the
+            // program (wp_pointer_warp_v1) and heard back as motion.
+            Step::Await("shows its own cursor image 24x24 (hotspot 6,6)", 30_000),
+            Step::Await("waylandcheck: scaled cursor shown", 30_000),
+            Step::Wait(800),
+            Step::Shot("wayland-cursor-scale2"),
+            Step::Await("waylandcheck: ok a scale-2 cursor surface is taken", 30_000),
+            Step::Await("waylandcheck: ok registry lists wp_cursor_shape_manager_v1 and wp_pointer_warp_v1", 30_000),
+            Step::Await("cursor shape 9 over its window", 30_000),
+            Step::Await("waylandcheck: cursor shape text shown", 30_000),
+            Step::Wait(800),
+            Step::Shot("wayland-cursor-shape"),
+            Step::Await("waylandcheck: ok wp_cursor_shape_device_v1.set_shape(text) is taken", 30_000),
+            Step::Await("pointer warp to 100,80 of surface", 30_000),
+            Step::Await("waylandcheck: ok wp_pointer_warp_v1 puts the pointer at 100,80 of the window", 30_000),
             Step::Await("waylandcheck: ok lock_pointer gets locked while the window has the focus and the pointer", 30_000),
             Step::Await("waylandcheck: waiting for relative motion", 30_000),
             Step::Wait(500),
@@ -10191,6 +10351,184 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_000),
             Step::Line("clip"),
             Step::Await("clip files: /etc/hostname /bin/hello (2)", 15_000),
+            Step::Absent("waylandcheck: FAILED"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "snip",
+        about: "«Ножницы» (28.11, Roman: like Win+Shift+S in Windows 11) on two 1280x800 monitors: Win+Shift+S freezes both monitors under a veil with the modes bar at the top of the primary one (shots of both heads); a rectangle dragged with the mouse lands on the clipboard as a PNG of its size and `clip check` finds the same pixels on the desktop; «Окно» takes the Terminal window by a click (its exact place), «Весь экран» takes the second monitor, «Произвольная форма» takes the box of a drawn shape with white outside it; Esc cancels; PrtScr - the whole desktop 2560x800, Alt+PrtScr - the active window, Win+PrtScr - the desktop; every snip is saved to ~/Pictures/Screenshots and shows «Снимок скопирован в буфер обмена» with a miniature.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &["-device", "virtio-gpu-pci,id=gpu0,max_outputs=2,edid=on,xres=1280,yres=800"],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("desktop     : 2 outputs, desktop 2560x800", 30_000),
+            Step::Line("mkdir /root/Pictures"),
+            Step::Wait(1_000),
+            // The pointer parked on the second monitor's wallpaper.
+            Step::Aim(Aim::Point(1900, 400)),
+            Step::Key("meta_l-shift-s"),
+            Step::Await("snip        : overlay up, mode rect, desktop 2560x800 frozen", 15_000),
+            Step::Wait(800),
+            Step::Shot("snip-overlay"),
+            Step::ShotHead("snip-overlay-head1", 1),
+            // A rectangle right of the Terminal (wallpaper only).
+            Step::Aim(Aim::Point(1105, 120)),
+            Step::Press,
+            Step::Aim(Aim::Point(1190, 200)),
+            Step::Wait(600),
+            Step::Shot("snip-rect-drag"),
+            Step::Aim(Aim::Point(1264, 279)),
+            Step::Release,
+            Step::Await("snip        : rect 160x160 at 1105,120 -> clipboard", 15_000),
+            Step::AwaitOneOf(&["snip        : saved /root/Pictures/Screenshots/", "snip        : not saved"], 15_000),
+            Step::Await("desktop     : notification 'Снимок скопирован в буфер обмена'", 15_000),
+            Step::Wait(800),
+            Step::Shot("snip-toast"),
+            Step::Line("clip"),
+            Step::Await("clip image: 160x160, ", 15_000),
+            Step::Line("clip check"),
+            Step::AtLeast("same-percent ", 98, 30_000),
+            // A native program pastes it: «Фото», Ctrl+V (its own PNG decoder).
+            Step::Line("run -b /bin/photos"),
+            Step::Await("window      : 'Photos' at", 30_000),
+            Step::Wait(1_500),
+            Step::Key("ctrl-v"),
+            Step::Await("photos: pasted ", 15_000),
+            Step::Await(".png 160x160 PNG", 30_000),
+            Step::Wait(800),
+            Step::Shot("snip-photos-paste"),
+            Step::Key("alt-f4"),
+            Step::Wait(1_500),
+            // «Окно»: the Terminal by a click on it.
+            Step::Aim(Aim::Point(1900, 400)),
+            Step::Key("meta_l-shift-s"),
+            Step::Await("snip        : overlay up, mode rect", 15_000),
+            Step::Aim(Aim::Spot("snip:window")),
+            Step::Click,
+            Step::Await("snip        : mode window", 15_000),
+            Step::Aim(Aim::Point(600, 400)),
+            Step::Wait(600),
+            Step::Shot("snip-window-hover"),
+            Step::Click,
+            Step::Await("snip        : window 'Терминал'", 15_000),
+            Step::Await("snip        : window 900x560 at 190,96 -> clipboard", 15_000),
+            Step::Line("clip"),
+            Step::Await("clip image: 900x560, ", 15_000),
+            // «Весь экран»: the second monitor (the mode is remembered).
+            Step::Aim(Aim::Point(1900, 400)),
+            Step::Key("meta_l-shift-s"),
+            Step::Await("snip        : overlay up, mode window", 15_000),
+            Step::Aim(Aim::Spot("snip:screen")),
+            Step::Click,
+            Step::Await("snip        : mode screen", 15_000),
+            Step::Aim(Aim::Point(1900, 400)),
+            Step::Wait(600),
+            Step::ShotHead("snip-screen-hover-head1", 1),
+            Step::Click,
+            Step::Await("snip        : screen 1280x800 at 1280,0 -> clipboard", 15_000),
+            Step::Line("clip check"),
+            Step::AtLeast("same-percent ", 97, 30_000),
+            // «Произвольная форма» on the second monitor.
+            Step::Key("meta_l-shift-s"),
+            Step::Await("snip        : overlay up, mode screen", 15_000),
+            Step::Aim(Aim::Spot("snip:free")),
+            Step::Click,
+            Step::Await("snip        : mode free", 15_000),
+            Step::Stroke(&[(1500, 200), (1620, 160), (1760, 190), (1820, 300), (1760, 420), (1600, 440), (1490, 360), (1500, 210)]),
+            Step::Wait(400),
+            Step::ShotHead("snip-free-drawn-head1", 1),
+            Step::Release,
+            Step::Await("snip        : free ", 15_000),
+            Step::Line("clip check"),
+            Step::AtLeast("masked white ", 1_000, 30_000),
+            // Esc cancels, nothing on the clipboard changes.
+            Step::Key("meta_l-shift-s"),
+            Step::Await("snip        : overlay up, mode free", 15_000),
+            Step::Key("esc"),
+            Step::Await("snip        : cancelled", 15_000),
+            // PrtScr, Alt+PrtScr, Win+PrtScr.
+            Step::Key("print"),
+            Step::Await("snip        : prtscr 2560x800 at 0,0 -> clipboard", 30_000),
+            Step::Line("clip"),
+            Step::Await("clip image: 2560x800, ", 15_000),
+            Step::Key("alt-print"),
+            Step::Await("snip        : alt-prtscr 900x560 at 190,96 -> clipboard", 30_000),
+            Step::Key("meta_l-print"),
+            Step::Await("snip        : win-prtscr 2560x800 at 0,0 -> clipboard", 30_000),
+            Step::Wait(800),
+            Step::Shot("snip-end"),
+            Step::Absent("snip        : no memory"),
+            Step::Absent("snip        : cannot encode"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "snip-wayland",
+        about: "«Ножницы» for Linux programs (28.11): PrtScr (`snip prtscr` from the console) puts the desktop on the clipboard as a PNG; `waylandcheck clipimg` gets it through ext_data_control (no window, no focus) offered as image/png and image/bmp, reads the PNG (signature, IHDR of the desktop's size) and the BMP Wine makes CF_DIB of (header of that size, all pixels).",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            // A fresh Debian brings this build's waylandcheck.
+            Step::Line("run /bin/pkg remove debian"),
+            Step::Await("/bin/pkg: exited with code", 180_000),
+            Step::Line("run /bin/pkg install /media/debian-12.fpk"),
+            Step::Await("pkg: installed debian 12, ", 300_000),
+            // The desktop rereads the packages right after the install and
+            // prints over the line being typed: let it settle first.
+            Step::AwaitAny("desktop     : packages changed", 30_000),
+            Step::Wait(3_000),
+            Step::Line("snip prtscr"),
+            Step::Await("snip        : prtscr 1280x720 at 0,0 -> clipboard", 30_000),
+            Step::Line("clip"),
+            Step::Await("clip image: 1280x720, ", 15_000),
+            Step::Wait(1_000),
+            Step::Line("run -b /opt/debian/usr/libexec/fossai/waylandcheck clipimg 1280 720"),
+            Step::Await("waylandcheck: ok connect to the compositor", 60_000),
+            Step::Await("waylandcheck: ok a snip is offered as image/png", 30_000),
+            Step::Await("waylandcheck: ok a snip is offered as image/bmp", 30_000),
+            Step::Await("waylandcheck: ok image/png carries a PNG", 30_000),
+            Step::Await("waylandcheck: ok the PNG has the snip's size", 30_000),
+            Step::Await("waylandcheck: ok the BMP has the snip's size and all its pixels", 60_000),
+            Step::Await("waylandcheck: 0 failed", 30_000),
+            Step::Expect("wayland     : clipboard to client"),
             Step::Absent("waylandcheck: FAILED"),
             Step::Absent("KERNEL PANIC"),
         ],
@@ -10906,6 +11244,132 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // 27.11 (hw-log20, «цвет капец при записи»): known colours through every
+    // recorder. `screenrec --bars-show` puts eight bars (white, grey 128,
+    // black, red, green, blue, yellow, the desktop's blue) over the monitor;
+    // each recording is decoded by ffprobe of the OBS package
+    // (`fossai-obs --check-colors`: lavfi signalstats in the middle of every
+    // bar against BT.709 limited for H.264 - and the file must say so - or
+    // BT.601 full for MJPEG, ±6). OBS goes the way of Roman's PC: llvmpipe
+    // importing the kernel's dma-buf ring (`nvk soft on`).
+    Scenario {
+        name: "rec-colors",
+        about: "Цвета записи (27.11): полосы известных цветов на весь экран (`screenrec --bars-show`), запись «Записью экрана» в MP4 (H.264) и AVI (MJPEG) и OBS (llvmpipe, кадры dma-buf, `nvk soft on`), декодирование ffprobe пакета OBS и сверка Y/U/V середины каждой полосы с BT.709 limited (H.264, метки файла) / BT.601 full (MJPEG).",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "8G",
+        extra: &["-cpu", "max", "-smp", "4", "-device", "virtio-gpu-pci,id=gpu0,max_outputs=1,edid=on,xres=1280,yres=800"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Move(5, 5),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("pkg install obs"),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::Wait(10_000),
+            // The bars as a file too (for players on another PC).
+            Step::Line("run /bin/screenrec --bars /home/roman/bars.bmp 1280 800"),
+            Step::Await("screenrec: bars 1280x800 written to /home/roman/bars.bmp", 30_000),
+            // ── «Запись экрана», MP4: the recording first, the bars over it
+            // (serial lines reach the shell whatever has the focus).
+            Step::Line("run -b /bin/screenrec --record --seconds 14 --sound off --size 360"),
+            Step::Await("screenrec: recording ", 60_000),
+            Step::Line("run -b /bin/screenrec --bars-show"),
+            Step::Await("screenrec: bars shown full screen", 30_000),
+            Step::AwaitAny("is fullscreen at its request", 30_000),
+            Step::Move(3000, 3000),
+            Step::Wait(3_000),
+            Step::Shot("bars"),
+            Step::Await("screenrec: saved ", 180_000),
+            Step::Key("esc"),
+            Step::Await("screenrec: bars closed", 15_000),
+            Step::Line("fossai-obs --check-colors last 10"),
+            Step::AwaitOneOf(&["fossai-obs: colors OK", "fossai-obs: colors FAILED"], 600_000),
+            // ── «Запись экрана», AVI (MJPEG, JFIF: BT.601 full range).
+            Step::Line("run -b /bin/screenrec --record --seconds 14 --format avi --size 360"),
+            Step::Await("screenrec: recording ", 60_000),
+            Step::Line("run -b /bin/screenrec --bars-show"),
+            Step::Await("screenrec: bars shown full screen", 30_000),
+            Step::Await("screenrec: saved ", 180_000),
+            Step::Key("esc"),
+            Step::Await("screenrec: bars closed", 15_000),
+            Step::Line("fossai-obs --check-colors last 10"),
+            Step::AwaitOneOf(&["fossai-obs: colors OK", "fossai-obs: colors FAILED"], 600_000),
+            // ── OBS on llvmpipe with the dma-buf ring (Roman's «--cpu» start).
+            Step::Line("nvk soft on"),
+            Step::AwaitAny("nvgpu: drm backend soft", 30_000),
+            Step::Wait(3_000),
+            Step::Line("run -b fossai-obs --cpu --env=FOSSAI_OBS_DMABUF=1 --collection FossAi"),
+            Step::AwaitAny("fossai-obs: OpenGL on the CPU as asked", 120_000),
+            Step::Await("wayland     : client #", 600_000),
+            Step::AwaitOneOf(&["[fossai-capture] loaded", "/opt/debian/bin/bash: killed by the kernel"], 600_000),
+            Step::Absent("/opt/debian/bin/bash: killed by the kernel"),
+            Step::AwaitOneOf(&["window 'OBS", "/opt/debian/bin/bash: killed by the kernel"], 900_000),
+            Step::AwaitAny("[fossai-capture] capturing 1280x800 at 0,0", 300_000),
+            Step::AwaitAny("[fossai-capture] frames: dma-buf ring", 300_000),
+            // The first ring frame read back from the «GPU» (27.11).
+            Step::AwaitAny("[fossai-capture] dma-buf readback ", 300_000),
+            Step::AwaitAny("[fossai-capture] colours: ", 300_000),
+            Step::Wait(30_000),
+            Step::Aim(aim::Aim::Title("OBS 30.2.3.1-3 - Профиль: FossAi - Сцены: FossAi")),
+            Step::Click,
+            Step::Wait(3_000),
+            Step::Key("f9"),
+            // A second click and F9: the first click sometimes only raises the
+            // window (F9 never reached OBS); F9 while recording does nothing.
+            Step::Wait(10_000),
+            Step::Aim(aim::Aim::Title("OBS 30.2.3.1-3 - Профиль: FossAi - Сцены: FossAi")),
+            Step::Click,
+            Step::Wait(3_000),
+            Step::Key("f9"),
+            Step::AwaitAny("==== Recording Start", 120_000),
+            Step::Line("run -b /bin/screenrec --bars-show"),
+            Step::Await("screenrec: bars shown full screen", 30_000),
+            Step::Move(3000, 3000),
+            Step::Wait(20_000),
+            Step::Shot("obs-bars"),
+            Step::Key("esc"),
+            Step::Await("screenrec: bars closed", 15_000),
+            Step::Wait(3_000),
+            Step::Aim(aim::Aim::Title("OBS 30.2.3.1-3 - Профиль: FossAi - Сцены: FossAi")),
+            Step::Click,
+            Step::Wait(3_000),
+            Step::Shot("obs-preview"),
+            Step::Key("f10"),
+            Step::AwaitAny("==== Recording Stop", 120_000),
+            Step::Wait(5_000),
+            Step::Key("ctrl-q"),
+            Step::AwaitAny("==== Shutting down", 300_000),
+            Step::AwaitAny("capture     : stopped after", 120_000),
+            Step::Wait(20_000),
+            // The bars come ~17 s after the first F9 (second click) and stay 20 s.
+            Step::Line("fossai-obs --check-colors last 28"),
+            Step::AwaitOneOf(&["fossai-obs: colors OK", "fossai-obs: colors FAILED"], 600_000),
+            Step::Expect("fossai-obs: colors OK (8 bars, h264 bt709 tv)"),
+            Step::Expect("fossai-obs: colors OK (8 bars, mjpeg"),
+            Step::Expect("[fossai-capture] dma-buf readback matches the memory"),
+            Step::Absent("fossai-obs: colors FAILED"),
+            Step::Absent("/opt/debian/bin/bash: killed by the kernel"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
     Scenario {
         name: "vlc",
         about: "VLC (24.11): vlc 3.0 Debian 13 через слой Linux (`install` с FOSSAI_WITH_VLC=1) - видео по умолчанию у VLC (реестр), запись экрана в MP4 (H.264 + Opus, гудок 660 Гц), «Файлы» открывают её (путь с пробелами) в VLC: окно Qt5 на Wayland по-русски, видео - подповерхность wl_shm, звук - ALSA ядра (тон 660 Гц в звуке гостя), пауза, полный экран, хранитель экрана ждёт, пока идёт видео (zwp_idle_inhibitor_v1), выход.",
@@ -10975,6 +11439,12 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("inhibits the screensaver", 60_000),
             Step::Absent("cannot create buffers"),
             Step::Wait(3_000),
+            // 27.11: FFmpeg's VA-API/VDPAU formats are taken out of its offer
+            // (fossai-vlc.c), so VLC makes one video output, not three - the
+            // window no longer jumps at the start.
+            Step::Expect("hardware pixel format(s) of FFmpeg dropped"),
+            Step::Expect("fossai-vlc: video buffers #1"),
+            Step::Absent("fossai-vlc: video buffers #2"),
             Step::Move(1, 0),
             Step::Wait(1_000),
             Step::Painted("vlc-playing"),
@@ -11043,7 +11513,8 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
-            Step::Await("pkg: installed proton 11, ", 2_400_000),
+            // Already there after proton-mouse & co. on the shared disk (28.11).
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --run=es2gears_wayland"),
@@ -11086,6 +11557,96 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --run=vkcube --wsi wayland"),
             Step::Wait(60_000),
             Step::Painted("vkcube"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // 28.11 (ROADMAP: on the live stick the prefix registry and programs in
+    // C: were lost - exFAT holds no `dosdevices` links): the prefix stays in
+    // RAM, its registry and the folders of C: go to the persistent place
+    // (`fossai-proton` keep_restore/keep_save). The store is forced onto an
+    // external exFAT disk (as /usb1 on the stick); "reboot" = the RAM prefix
+    // removed. A registry value and C:\Games\Kept must come back.
+    Scenario {
+        name: "proton-keep",
+        about: "Proton на живой флешке (28.11): префикс в RAM, реестр и папки корня C: - на постоянном месте (внешний диск exFAT): после удаления префикса (как перезагрузка) значение реестра и C:\\Games\\Kept возвращаются.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "8G",
+        extra: &[
+            "-cpu", "max", "-smp", "4",
+            "-drive", "if=none,id=ssd,format=raw,file={exfat}",
+            "-device", "usb-storage,bus=xhci.0,drive=ssd,id=ssddev",
+        ],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::AwaitAny("exFAT volume 'Z7S' (GPT, LBA 2048) mounted read-write at /usb", 60_000),
+            Step::Line("pkg install proton"),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::Wait(10_000),
+            // A prefix left by an earlier run on the shared installed disk
+            // would skip "registry restored (0 files)" (the exFAT disk is new
+            // every run). With the kernel of 28.11 this also drops the layer's
+            // links inside it (Program Files -> the stick, dosdevices).
+            Step::Line("run /opt/debian/bin/rm -rf /tmp/keep"),
+            Step::Wait(5_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            // First run: a fresh prefix from the template, nothing kept yet.
+            Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=WINEPREFIX=/tmp/keep reg add HKCU\\Software\\FossAiKeep /v Kept /d yes /f"),
+            Step::Await("fossai-proton: live system - game saves and shader caches kept in /usb/FossAi/proton", 120_000),
+            Step::Await("fossai-proton: live system - prefix /tmp/keep kept in /usb/FossAi/proton/prefixes/keep: registry restored (0 files)", 300_000),
+            Step::Await("fossai-proton: live system - registry (", 900_000),
+            // The rest of that line may still be on its way (28.11: `Expect` missed it).
+            Step::Await("new C: folder(s) of /tmp/keep kept in /usb/FossAi/proton/prefixes/keep", 30_000),
+            // Something installed into the root of C:.
+            // The prompt first: typed earlier, the line was mangled by the redraw.
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=WINEPREFIX=/tmp/keep cmd /c mkdir C:\\Games\\Kept"),
+            // Every line comes twice (stdout and the kernel log): the exact one.
+            Step::Await("and 1 new C: folder(s) of /tmp/keep kept in", 900_000),
+            // "Reboot": the RAM prefix is gone.
+            // The prompt first: typed earlier, the line was mangled by the redraw.
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            Step::Line("run /opt/debian/bin/rm -rf /tmp/keep"),
+            Step::Wait(5_000),
+            // The prompt first: typed earlier, the line was mangled by the redraw.
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=WINEPREFIX=/tmp/keep reg query HKCU\\Software\\FossAiKeep /v Kept"),
+            Step::Await("fossai-proton: prefix from template", 300_000),
+            Step::Await("kept in /usb/FossAi/proton/prefixes/keep: registry restored (", 120_000),
+            Step::Await("REG_SZ", 600_000),
+            Step::Await("yes", 30_000),
+            Step::Await("of /tmp/keep kept in", 900_000),
+            // The prompt first: typed earlier, the line was mangled by the redraw.
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            Step::Line("run /opt/debian/bin/bash /opt/proton/bin/fossai-proton --env=FOSSAI_PROTON_STORE=/usb/FossAi/proton --env=WINEPREFIX=/tmp/keep cmd /c if exist C:\\Games\\Kept echo games-kept-ok"),
+            Step::Await("games-kept-ok", 600_000),
+            Step::Await("of /tmp/keep kept in", 900_000),
+            // The template copied into the prefix made again at the same path
+            // (28.11: stale links of the removed prefix sent `mkdir` to the
+            // stick - "cannot create directory ...: File exists").
+            Step::Absent("File exists"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -12679,6 +13240,322 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
             Step::Absent("protocol error on object"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Chromium media and crashes (27.11, Roman on 0.9.1121: "Chromium falls
+    // all the time - restore tabs and it falls, tooltips and it falls; icons
+    // black; no microphone"). The host page `media.html` has emoji buttons
+    // with tooltips, plays a 440 Hz tone and asks for the microphone; the
+    // console lines `fossai-media: …` say what the page got. Then a real
+    // browser crash (`chrome://inducebrowsercrashforrealz`) must end as a
+    // signal with the kernel's crash line (crashpad re-raises through
+    // `rt_tgsigqueueinfo`, which was missing), and the next start's
+    // "Restore pages?" bubble is clicked.
+    Scenario {
+        name: "chromium-media",
+        about: "Chromium: эмодзи и подсказки, звук страницы через ALSA ядра, getUserMedia, падение браузера и «Restore pages?».",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "2G",
+        extra: &[
+            "-cpu", "max", "-smp", "2",
+            // Speakers into the WAV (codec 0); a microphone codec (28.11) on
+            // `none` - QEMU's `wav` has no input - silence at 48 kHz.
+            "-audiodev", "wav,id=snd0,path={wav}", "-audiodev", "none,id=mic0", "-device", "intel-hda",
+            "-device", "hda-output,audiodev=snd0", "-device", "hda-micro,audiodev=mic0",
+        ],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("run /bin/pkg remove chromium"),
+            Step::Await("/bin/pkg: exited with code", 180_000),
+            Step::Line("run /bin/pkg remove debian"),
+            Step::Await("/bin/pkg: exited with code", 180_000),
+            Step::Line("pkg install chromium"),
+            Step::Await("pkg: installed debian 12, ", 300_000),
+            Step::Await("pkg: installed chromium 150, ", 1_800_000),
+            // No icon count: the shared disk may carry another package.
+            Step::Await("desktop     : packages changed, ", 30_000),
+            // The shell line holds 256 characters: no `--log-level` (INFO is
+            // the default) and no autoplay flag - the page plays on a click.
+            Step::Line("run -b /opt/debian/bin/bash /opt/chromium/bin/chromium --enable-logging=stderr --use-fake-ui-for-media-stream --unsafely-treat-insecure-origin-as-secure=http://10.0.2.2:{site} http://10.0.2.2:{site}/media.html"),
+            Step::Capture("started as #", 15_000),
+            Step::Await("'FossAi media - Chromium'", 300_000),
+            // Microphone (28.11): getUserMedia opens `default` capture - the
+            // HDA input (`hw:0,1`), not the Stereo mix - and the page keeps
+            // the track, so the recording runs until the browser goes.
+            Step::AwaitAny("fossai-media: mic ok", 240_000),
+            Step::AwaitAny("hda         : capture started: Mic in", 60_000),
+            Step::AwaitAny("records from the microphone", 10_000),
+            Step::Await("fossai-media: devices", 240_000),
+            Step::Wait(10_000),
+            Step::Aim(Aim::Program("FossAi media - Chromium", 600, 450)),
+            Step::Click,
+            Step::Await("fossai-media: play ok", 120_000),
+            Step::Wait(20_000),
+            Step::Heard(500),
+            Step::Move(1, 0),
+            Step::Wait(2_000),
+            Step::Painted("chromium-media"),
+            // Tooltip of the first button (a `title`): Chromium shows it as
+            // its own surface after a second of hovering.
+            Step::Aim(Aim::Program("FossAi media - Chromium", 160, 150)),
+            Step::Wait(1_000),
+            Step::Move(2, 0),
+            Step::Wait(15_000),
+            Step::Shot("chromium-tooltip"),
+            Step::Move(0, 3),
+            Step::Wait(10_000),
+            // Context menu (xdg_popup) and closing it by a click beside.
+            Step::Aim(Aim::Program("FossAi media - Chromium", 500, 420)),
+            Step::RightClick,
+            Step::Await("popup ", 120_000),
+            Step::Wait(15_000),
+            Step::Shot("chromium-media-menu"),
+            Step::Aim(Aim::Program("FossAi media - Chromium", 200, 520)),
+            Step::Click,
+            Step::Await("popup closed", 60_000),
+            Step::Wait(5_000),
+            // An unclean end of the browser (the next start offers "Restore
+            // pages?"): killed by the shell. (`chrome://inducebrowsercrashforrealz`
+            // typed into the omnibox crashed it once - "crashed: its handler
+            // re-raises signal 11" - but typing reaches the omnibox unreliably
+            // under TCG.)
+            Step::Line("kill {}"),
+            Step::Await(" gone", 120_000),
+            // The browser's end closed the microphone (frames read - in the log).
+            Step::AwaitAny("hda         : capture stopped (", 60_000),
+            Step::Absent("microphone did not start"),
+            Step::Wait(20_000),
+            // Next start: "Restore pages?" under the app menu; Restore.
+            Step::Line("run -b /opt/debian/bin/bash /opt/chromium/bin/chromium --enable-logging=stderr --use-fake-ui-for-media-stream --unsafely-treat-insecure-origin-as-secure=http://10.0.2.2:{site} http://10.0.2.2:{site}/media.html"),
+            Step::Await("'FossAi media - Chromium'", 300_000),
+            Step::Wait(60_000),
+            Step::Move(1, 0),
+            Step::Shot("chromium-restore-bubble"),
+            Step::Aim(Aim::ProgramTopRight("FossAi media - Chromium", 51, 185)),
+            Step::Click,
+            Step::Wait(60_000),
+            Step::Move(1, 0),
+            Step::Shot("chromium-restored"),
+            // Quit (restored pages may be a second window): Ctrl+Shift+Q.
+            Step::Key("ctrl-shift-q"),
+            Step::Await("/opt/debian/bin/bash: exited with code 0", 120_000),
+            // The crash after "Restore" (hw-log20): `wl_pointer.leave` with
+            // the destroyed bubble surface - a protocol error for libwayland.
+            Step::Absent("libwayland: unknown object"),
+            Step::Line("run /bin/pkg remove chromium"),
+            Step::Await("pkg: removed chromium", 300_000),
+            Step::Line("run /bin/pkg remove debian"),
+            Step::Await("pkg: removed debian", 120_000),
+            Step::Absent("protocol error on object"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Screen sharing (28.11, Roman: "the screen share is empty" - only tabs
+    // in "Choose what to share"). Chromium's WebRTC takes the screen through
+    // the ScreenCast portal on the D-Bus session bus and a PipeWire stream:
+    // the package starts dbus-daemon, pipewire and fossai-portal before the
+    // browser (`screencast:` lines), the host page `screen.html` calls
+    // getDisplayMedia (the fake UI picks the screen), the portal makes a
+    // stream from the kernel capture of the primary monitor and links it to
+    // Chromium's, the page counts the frames its <video> shows.
+    Scenario {
+        name: "chromium-screenshare",
+        about: "Chromium: демонстрация экрана - getDisplayMedia через портал ScreenCast (D-Bus) и поток PipeWire из захвата монитора ядра.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "2G",
+        extra: &["-cpu", "max", "-smp", "2"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("run /bin/pkg remove chromium"),
+            Step::Await("/bin/pkg: exited with code", 180_000),
+            Step::Line("run /bin/pkg remove debian"),
+            Step::Await("/bin/pkg: exited with code", 180_000),
+            Step::Line("pkg install chromium"),
+            Step::Await("pkg: installed debian 12, ", 300_000),
+            Step::Await("pkg: installed chromium 150, ", 1_800_000),
+            Step::Await("desktop     : packages changed, ", 30_000),
+            Step::Line("run -b /opt/debian/bin/bash /opt/chromium/bin/chromium --enable-logging=stderr --use-fake-ui-for-media-stream --unsafely-treat-insecure-origin-as-secure=http://10.0.2.2:{site} http://10.0.2.2:{site}/screen.html"),
+            Step::Capture("started as #", 15_000),
+            // The services, then the browser.
+            Step::AwaitAny("screencast: dbus started", 120_000),
+            Step::AwaitAny("screencast: pipewire started", 120_000),
+            Step::AwaitAny("fossai-portal: ready", 120_000),
+            Step::AwaitAny("screencast: portal started", 30_000),
+            Step::Await("'FossAi screen - Chromium'", 300_000),
+            // The portal calls, the stream and the link to Chromium's stream.
+            Step::AwaitAny("fossai-portal: CreateSession from ", 240_000),
+            // 28.11: Start opens the desktop's picker «Демонстрация экрана»
+            // (one monitor here): «Поделиться».
+            Step::AwaitAny("share spot share at ", 120_000),
+            Step::Wait(1_000),
+            Step::Shot("chromium-screenshare-picker"),
+            Step::Aim(Aim::Spot("share:share")),
+            Step::Click,
+            Step::AwaitAny("share       : chosen monitor ", 30_000),
+            Step::AwaitAny("fossai-portal: Start ", 120_000),
+            Step::AwaitAny("fossai-portal: OpenPipeWireRemote ", 120_000),
+            Step::AwaitAny("fossai-portal: link node ", 120_000),
+            Step::AwaitAny("fossai-screen: ok ", 120_000),
+            Step::AwaitAny("fossai-screen: frames 30 ", 240_000),
+            // The frame shows the browser's own monitor (its pink plate).
+            Step::AwaitAny("fossai-screen: look own-screen", 240_000),
+            Step::Wait(10_000),
+            Step::Move(1, 0),
+            Step::Shot("chromium-screenshare"),
+            // The browser's end closes the session and the kernel capture.
+            Step::Line("kill {}"),
+            Step::Await(" gone", 120_000),
+            Step::AwaitAny("fossai-portal: session ", 60_000),
+            Step::Absent("screencast: dbus did not start"),
+            Step::Absent("libwayland: unknown object"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Screen sharing the way a person does it (28.11): no fake UI - the page
+    // asks getDisplayMedia, Chromium shows its «Choose what to share», the
+    // screen goes through the portal and the desktop's own picker
+    // «Демонстрация экрана» (ui/sharepick.rs) with both monitors of the
+    // machine; the second one is chosen by a click, and the page checks by
+    // pixels that the stream is not its own monitor.
+    Scenario {
+        name: "chromium-screenshare-pick",
+        about: "Chromium: демонстрация экрана как у человека - окно выбора Chromium, затем окно выбора FossAi с двумя мониторами, щелчок по второму; кадр проверяется по пикселям.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "2G",
+        extra: &["-cpu", "max", "-smp", "2", "-device", "virtio-gpu-pci,id=gpu0,max_outputs=2,edid=on,xres=1280,yres=800"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("run /bin/pkg remove chromium"),
+            Step::Await("/bin/pkg: exited with code", 180_000),
+            Step::Line("run /bin/pkg remove debian"),
+            Step::Await("/bin/pkg: exited with code", 180_000),
+            Step::Line("pkg install chromium"),
+            Step::Await("pkg: installed debian 12, ", 300_000),
+            Step::Await("pkg: installed chromium 150, ", 1_800_000),
+            Step::Await("desktop     : packages changed, ", 30_000),
+            Step::Line("run -b /opt/debian/bin/bash /opt/chromium/bin/chromium --enable-logging=stderr --hide-crash-restore-bubble --unsafely-treat-insecure-origin-as-secure=http://10.0.2.2:{site} http://10.0.2.2:{site}/screen.html"),
+            Step::Capture("started as #", 15_000),
+            Step::AwaitAny("fossai-portal: ready", 120_000),
+            Step::Await("'FossAi screen - Chromium'", 300_000),
+            // Chromium's «Choose what to share» (its own dialog over the
+            // browser window; `Aim::Content` counts from under a desktop title
+            // band of 32 that the frameless browser has not - the window's
+            // top-left corner + (694, 178) is the «Entire Screen» tab, + (754,
+            // 579) Chromium's «Share»): the tab asks the portal at once.
+            Step::Wait(15_000),
+            Step::Shot("chromium-screenshare-pick-01-chrome"),
+            Step::Aim(Aim::Content("FossAi screen - Chromium", 694, 146)),
+            Step::Click,
+            Step::Wait(5_000),
+            Step::Shot("chromium-screenshare-pick-01a-tab"),
+            Step::AwaitAny("fossai-portal: CreateSession from ", 60_000),
+            // «Отмена» in the desktop's picker: Start answers 1, Chromium
+            // stays with its dialog; the tab asks again.
+            Step::AwaitAny("share spot cancel at ", 120_000),
+            Step::Wait(1_000),
+            Step::Aim(Aim::Spot("share:cancel")),
+            Step::Click,
+            Step::AwaitAny("share       : cancelled", 30_000),
+            Step::AwaitAny("cancelled in the picker", 30_000),
+            Step::Wait(3_000),
+            Step::Shot("chromium-screenshare-pick-01b-cancelled"),
+            Step::Aim(Aim::Content("FossAi screen - Chromium", 694, 146)),
+            Step::Click,
+            // The desktop's picker with both monitors: «Экран 2», «Поделиться».
+            Step::AwaitAny("share       : picker for 'Chromium' shown with 2 monitor(s)", 120_000),
+            Step::AwaitAny("share spot monitor-2 at ", 120_000),
+            Step::Wait(1_000),
+            Step::Shot("chromium-screenshare-pick-02-picker"),
+            Step::Aim(Aim::Spot("share:monitor-2")),
+            Step::Click,
+            Step::Wait(700),
+            Step::Shot("chromium-screenshare-pick-03-picked"),
+            Step::Aim(Aim::Spot("share:share")),
+            Step::Click,
+            Step::AwaitAny("share       : chosen monitor 'Экран 2' 1280x800 at 1280,0", 30_000),
+            Step::AwaitAny("capture     : started 1280x800 at 1280,0", 60_000),
+            Step::AwaitAny("fossai-portal: link node ", 120_000),
+            // Chromium's «Share» when its dialog still waits (a click on the
+            // page when it accepted by itself).
+            Step::Wait(8_000),
+            Step::Shot("chromium-screenshare-pick-04-chrome-share"),
+            Step::Aim(Aim::Content("FossAi screen - Chromium", 754, 547)),
+            Step::Click,
+            // «Share» closes the preview session and opens a new one with
+            // its restore_token: the same monitor, no second picker.
+            Step::AwaitAny("restore token fossai-", 60_000),
+            Step::AwaitAny(" - Экран 2", 30_000),
+            Step::AwaitAny("fossai-screen: ok 1280x800", 120_000),
+            Step::AwaitAny("fossai-screen: frames 30 1280x800", 240_000),
+            // By pixels: the frame is not the browser's own monitor.
+            Step::AwaitAny("fossai-screen: look other-screen", 240_000),
+            Step::Wait(5_000),
+            Step::Move(1, 0),
+            Step::Shot("chromium-screenshare-pick-05-shared"),
+            Step::ShotHead("chromium-screenshare-pick-05-head1", 1),
+            Step::Line("kill {}"),
+            Step::Await(" gone", 120_000),
+            Step::AwaitAny("fossai-portal: session ", 60_000),
+            Step::Absent("gone, asking again"),
+            Step::Absent("libwayland: unknown object"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -14614,6 +15491,89 @@ pub const ALL: &[Scenario] = &[
             Step::Await("browser: closed", 60_000),
         ],
     },
+    // OBSOS calls without GStreamer (28.11, OBSOS branch feat/freeos-webrtc,
+    // obsos-media: str0m + Opus + H.264): the OBSOS build comes from
+    // FOSSAI_OBSOS_DIR (package.rs), e.g.
+    //   set "FOSSAI_OBSOS_DIR=E:\BlueGit\FreeOpenSourseSystemAI\build\obsos-webrtc-out"
+    // The page calls itself: the microphone both ways (28.11: SYS_SOUND
+    // SOUND_MIC_* - the HDA input of an `hda-micro` codec on `-audiodev none`,
+    // silence, but the stream runs and frames are read), the screen
+    // (SYS_SCREENCAP) A -> B, a data channel; speakers stay on virtio-sound.
+    // The kernel has no environment for programs, so the test variables come
+    // as `--env`.
+    Scenario {
+        name: "obsos-webrtc",
+        about: "OBSOS calls on FossAi (28.11, obsos-media: str0m, Opus, H.264, no GStreamer; OBSOS from FOSSAI_OBSOS_DIR): a host page makes a loopback call - ICE and DTLS connect, Opus packets flow both ways (the microphone through SYS_SOUND SOUND_MIC_* - silence from QEMU, but the input runs), the screen from getDisplayMedia arrives as decoded H.264 frames in a <video>, the data channel answers.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[
+            "-smp", "4", "-cpu", "max", "-audiodev", "wav,id=snd0,path={wav}", "-device", "virtio-sound-pci,audiodev=snd0",
+            "-audiodev", "none,id=mic0", "-device", "intel-hda", "-device", "hda-micro,audiodev=mic0",
+        ],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::AwaitAny("dhcp: lease ", 60_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("run /bin/pkg remove obsos"),
+            Step::Wait(3_000),
+            Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
+            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            // MediaDevices is [SecureContext] in Servo and http://10.0.2.2 is not a
+            // secure context (127.0.0.1 and https are): the page goes in as a file.
+            Step::Line("run /bin/fetch http://10.0.2.2:{site}/webrtc.html /home/roman/webrtc.html"),
+            Step::AwaitAny("/bin/fetch: exited with code 0", 60_000),
+            Step::Line("run /opt/obsos/bin/obsos --env OBSOS_MEDIA_AUTOALLOW=null --env OBSOS_MEDIA_STATS=1 file:///home/roman/webrtc.html"),
+            Step::Await("desktop     : opened 'OBSOS (BETA) — Браузер' for ", 120_000),
+            Step::AwaitAny("browser: env OBSOS_MEDIA_STATS", 60_000),
+            Step::AwaitAny("browser: native media backend (obsos-media)", 60_000),
+            // Both peers open the microphone: two opens of the HDA input.
+            Step::AwaitAny("hda         : capture started: ", 180_000),
+            Step::AwaitAny("records from the microphone, S16_LE 2 ch 48000 Hz (native, handle ", 60_000),
+            Step::AwaitAny("browser: microphone: first ", 60_000),
+            Step::AwaitAny("obsos-webrtc: screen 1", 180_000),
+            Step::AwaitAny("obsos-webrtc: negotiated", 60_000),
+            // ICE: the controlling side (the offerer) reports Completed in str0m.
+            Step::AwaitAny("obsos-media: ice Completed", 60_000),
+            Step::AwaitAny("obsos-media: connected (DTLS and SRTP up)", 60_000),
+            Step::AwaitAny("obsos-media: first Audio packet received", 60_000),
+            Step::AwaitAny("obsos-media: first video frame decoded ", 120_000),
+            Step::AwaitAny("obsos-webrtc: dc pong", 60_000),
+            Step::AwaitAny("obsos-webrtc: RESULT OK", 120_000),
+            // Stats every 5 s: at 50 Opus packets a second both counters grow.
+            Step::Wait(12_000),
+            Step::AtLeast("received audio ", 200, 30_000),
+            Step::AwaitAny("obsos-media: microphone peak ", 30_000),
+            Step::Move(1, 0),
+            Step::Painted("obsos-webrtc-call"),
+            Step::Absent("browser: microphone read: "),
+            Step::Absent("RESULT FAIL"),
+            Step::Absent("obsos-webrtc: ERROR"),
+            Step::Absent("panicked at"),
+            Step::Absent("user        : killed by"),
+            Step::Absent("KERNEL PANIC"),
+            Step::Key("ctrl-shift-q"),
+            Step::Await("browser: closed", 60_000),
+        ],
+    },
     Scenario {
         name: "servo-window",
         about: "Браузер на Servo в окне стола FreeOS (N7, первая видимая версия): /opt/obsos/bin/obsos, встроенная стартовая страница (JavaScript, кнопка, поле, ссылки), снимок экрана, прокрутка колесом, закрытие крестиком.",
@@ -16472,7 +17432,12 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg install /media/extra-1.0.fpk"),
             Step::Await("pkg: installed extra 1.0", 60_000),
             Step::Line("run /bin/pkg list"),
-            Step::Await("pkg: 2 package(s) installed", 30_000),
+            // Both are listed; the total is not counted - on the shared
+            // installed disk of a whole run Proton, Debian, OBS... are there
+            // too (28.11: "8 package(s)").
+            Step::Await("  hello  1.0", 30_000),
+            Step::Await("  extra  1.0", 15_000),
+            Step::Await(" package(s) installed", 15_000),
 
             // Порча файла обязана быть замечена. Меняется именно программа:
             // подменённый исполняемый файл — то, ради чего проверка и нужна.
@@ -16532,7 +17497,11 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_000),
             Step::Key("f1"),
             Step::Await("desktop     : menu opened", 15_000),
-            Step::Await("desktop     : start menu offers packages: winforms", 15_000),
+            // Other packages of a shared installed disk may stand before it
+            // ("proton, winforms", 28.11); winforms is the last one (installed
+            // last, last by name), so three steps up still reach it.
+            Step::Await("desktop     : start menu offers packages: ", 15_000),
+            Step::Await("winforms", 5_000),
             Step::Repeat("up", 3),
             Step::Wait(1_500),
             Step::Shot("winforms-menu"),
@@ -16587,9 +17556,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("settings    : opened 'Пакеты'", 15_000),
             Step::Wait(1_500),
             Step::Shot("01-programs"),
-            // Единственный пункт пустого списка — «поставить пакет». За ним
-            // список файлов: контейнеры обновления системы в него не попадают,
-            // хотя лежат в том же `/media` и с тем же расширением.
+            // «Установить пакет из файла» - последний пункт страницы (28.11: на
+            // общем диске прогона выше него строки других пакетов, и первый
+            // пункт - «Удалить» у debian): вниз до упора. За ним список
+            // файлов: контейнеры обновления системы в него не попадают, хотя
+            // лежат в том же `/media` и с тем же расширением.
+            Step::Repeat("down", 30),
             Step::Key("ret"),
             Step::Wait(1_500),
             Step::Shot("02-choose"),
@@ -16606,6 +17578,8 @@ pub const ALL: &[Scenario] = &[
             // тянет его зависимости (24.10).
             Step::Await("settings    : started '/bin/pkg install hello'", 15_000),
             Step::Await("pkg: installed hello 1.0, 2 file(s)", 60_000),
+            // The registry and /opt reach the disk before pkg exits (27.11).
+            Step::Await("pkg: synced to disk", 30_000),
             // Перечитать список: окно рисует то, что видит, а увидеть новое
             // оно может только заново пройдясь по реестру.
             Step::Key("left"),
@@ -16613,13 +17587,17 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_500),
             Step::Shot("03-installed"),
             // Теперь удаление — оно спрашивает подтверждения, и это отдельное
-            // нажатие: снести пакет промахом мимо строки нельзя.
+            // нажатие: снести пакет промахом мимо строки нельзя. Фокус - на
+            // только что поставленном hello (28.11), сколько бы пакетов ни
+            // стояло выше по алфавиту; не он - стенд дальше не жмёт.
             Step::Key("ret"),
+            Step::Await("settings    : asks to remove 'hello'", 15_000),
             Step::Wait(1_500),
             Step::Shot("04-remove-confirm"),
             Step::Key("ret"),
             Step::Await("settings    : started '/bin/pkg remove hello'", 15_000),
             Step::Await("pkg: removed hello, 2 file(s)", 60_000),
+            Step::Await("pkg: synced to disk", 30_000),
 
             // Окно закрывается **до** команды оболочке, и это не уборка: ввод
             // достаётся активному окну, а активно сейчас окно «Параметры».
@@ -18559,6 +19537,10 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_000),
             Step::Line("rm /home/roman/copy.txt"),
             Step::Wait(1_000),
+            // Настройки прошлого прогона (шрифт, перенос) — прочь: меню и окно
+            // «Шрифт» ниже идут от встроенного шрифта и выключенного переноса.
+            Step::Line("rm /home/roman/.config/notepad.cfg"),
+            Step::Wait(1_000),
             Step::Line("run -b /bin/notepad /home/roman/note.txt"),
             Step::Await("window      : 'Notepad' at", 30_000),
             Step::Await("notepad: new file /home/roman/note.txt", 15_000),
@@ -18659,15 +19641,47 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("05a-replace"),
             Step::Key("ret"),
             Step::Await("notepad: replaced 1", 15_000),
+            // С учётом регистра (27.11, «Aa», Alt+C): «MAIN» в «fn main() {»
+            // не находится, без учёта — 1:4.
+            Step::Key("ctrl-f"),
+            Step::Repeat("backspace", 3),
+            Step::Type("MAIN"),
+            Step::Key("alt-c"),
+            Step::Await("notepad: match case on", 15_000),
+            Step::Key("ret"),
+            Step::Await("notepad: 'MAIN' not found", 15_000),
+            Step::Wait(800),
+            Step::Shot("05b-case"),
+            Step::Key("alt-c"),
+            Step::Await("notepad: match case off", 15_000),
+            Step::Key("ret"),
+            Step::Await("notepad: found 'MAIN' at 1:4", 15_000),
+            // F3 — далее, Shift+F3 — ранее, оба по кругу: «(» в строках 1 и 3.
+            Step::Repeat("backspace", 4),
+            Step::Type("("),
+            Step::Key("ret"),
+            Step::Await("notepad: found '(' at 1:8", 15_000),
+            Step::Key("f3"),
+            Step::Await("notepad: found '(' at 3:9", 15_000),
+            Step::Key("shift-f3"),
+            Step::Await("notepad: found '(' at 1:8 (up)", 15_000),
+            Step::Key("shift-f3"),
+            Step::Await("notepad: found '(' at 3:9 (up)", 15_000),
             Step::Key("esc"),
-            // Перенос по словам: «Вид», второй пункт.
+            // Длинная строка — для переноса.
+            Step::Key("end"),
+            Step::Key("ret"),
+            Step::Type("// word wrap: this long comment line does not fit into the notepad window and with word wrap on it breaks into several screen rows at the spaces, like Windows Notepad does."),
+            // Перенос по словам (27.11: меню «Формат», как в Блокноте Windows),
+            // первый пункт.
             Step::Key("f10"),
             Step::Key("right"),
             Step::Key("right"),
-            Step::Key("down"),
             Step::Key("ret"),
             Step::Await("notepad: wrap on", 15_000),
-            // «Шрифт…» — третий пункт «Вида».
+            Step::Wait(1_000),
+            Step::Shot("05c-wrap"),
+            // «Шрифт…» — второй пункт «Формата».
             Step::Key("f10"),
             Step::Key("right"),
             Step::Key("right"),
@@ -18691,6 +19705,16 @@ pub const ALL: &[Scenario] = &[
             Step::Await("desktop     : closed the window of ", 15_000),
             Step::Line("cat /home/roman/.config/notepad.cfg"),
             Step::Await("size=16", 15_000),
+            Step::Await("wrap=1", 15_000),
+            Step::Wait(1_000),
+            // Перенос помнится между запусками, как в Windows.
+            Step::Line("run -b /bin/notepad /home/roman/main.rs"),
+            Step::Await("notepad: wrap on (remembered)", 30_000),
+            Step::Await("notepad: opened /home/roman/main.rs", 15_000),
+            Step::Wait(1_000),
+            Step::Key("alt-f4"),
+            Step::Await("notepad: closing on request", 15_000),
+            Step::Await("desktop     : closed the window of ", 15_000),
             Step::Wait(1_000),
 
             // ── Калькулятор ──────────────────────────────────────────────────
@@ -19169,6 +20193,8 @@ pub const ALL: &[Scenario] = &[
             Step::Await("sockfd: end of stream reads as zero", 30_000),
             Step::Await("sockfd: fstat says socket", 15_000),
             Step::Await("sockfd: nonblocking connect finished", 30_000),
+            // SO_RCVTIMEO of native sockets (28.11).
+            Step::Await("sockfd: udp read timed out after ", 15_000),
             Step::Await("sockfd: client done", 15_000),
             // Сервер: блокирующий `accept`, эхо до конца потока клиента.
             Step::Line("run -b /bin/sockfd serve 2000"),
@@ -21387,6 +22413,154 @@ pub const ALL: &[Scenario] = &[
             Step::Key("esc"),
             Step::Line("ui look modern"),
             Step::Wait(1_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Roman 27.11 on 0.9.1121 (hw-log20, two 2560x1440 monitors): a file
+    // dragged from «Файлы» onto the desktop was not copied, nothing showed
+    // what was dragged, an icon renamed on the second monitor jumped to the
+    // primary.
+    Scenario {
+        name: "desk-dnd",
+        about: "27.11 (hw-log20): drag and drop with the desktop on two 1280x800 monitors - two files dragged from «Файлы» show a half-transparent stack with a counter under the pointer over the window and over the desktop of the second monitor, are moved into ~/Desktop and take the cells they were dropped on; Ctrl copies; a desktop icon carried shows the same ghost and stays in place until dropped; an icon renamed on the second monitor keeps its cell.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &["-device", "virtio-gpu-pci,id=gpu0,max_outputs=2,edid=on,xres=1280,yres=800"],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("desktop     : 2 outputs, desktop 2560x800", 30_000),
+            // `/root/Desktop` is a volume in memory on the live system; the
+            // files come from a folder on it (the same volume - a move).
+            Step::Line("mkdir /root/Desktop"),
+            Step::Line("mkdir /root/Desktop/docs"),
+            Step::Line("echo a > /root/Desktop/docs/a.txt"),
+            Step::Line("echo b > /root/Desktop/docs/b.txt"),
+            Step::Line("echo c > /root/Desktop/docs/c.txt"),
+            Step::Line("echo r > /root/Desktop/report.txt"),
+            Step::Wait(1_000),
+            Step::Aim(Aim::Minimize("Terminal")),
+            Step::Click,
+            Step::Await("desktop     : minimized 'Terminal'", 15_000),
+            Step::Line("run -b /bin/files /root/Desktop/docs"),
+            Step::Await("window      : 'Files' at", 30_000),
+            Step::Await("files: /root/Desktop/docs has 3 entries", 15_000),
+            Step::Wait(1_500),
+            // b.txt and c.txt marked, carried out of the window.
+            Step::Aim(Aim::FilesRow(1)),
+            Step::Click,
+            Step::Aim(Aim::FilesRow(2)),
+            Step::ClickWith("shift"),
+            Step::Await("files: 2 item(s) marked", 15_000),
+            Step::Wait(700),
+            Step::Aim(Aim::FilesRow(1)),
+            Step::Press,
+            Step::Move(0, 8),
+            Step::Move(0, 10),
+            Step::Await("files: dragging 2 item(s)", 15_000),
+            Step::Move(40, 30),
+            Step::Await("desktop     : drag ghost of 2 item(s) from a program", 15_000),
+            Step::Wait(700),
+            Step::Shot("01-ghost-over-files"),
+            // To the second monitor: the cell at 1700,300 (column 13, row 2
+            // of the grid that starts on the primary).
+            Step::Aim(Aim::Point(1500, 320)),
+            Step::Aim(Aim::Point(1700, 300)),
+            Step::Wait(800),
+            Step::ShotHead("02-ghost-over-desktop-head1", 1),
+            Step::Release,
+            // The program asks the desktop before it prints its line.
+            Step::Await("desktop     : drag released over the desktop at 1700,300 (/root/Desktop, cell 80)", 15_000),
+            Step::Await("desktop     : 2 item(s) dropped on the desktop into /root/Desktop at cell 80", 15_000),
+            Step::Await("files: dropped 2 item(s) on the desktop into /root/Desktop", 15_000),
+            Step::Await("files: pasted 2 item(s) into /root/Desktop", 15_000),
+            Step::Await("desktop     : icon places updated, saved", 15_000),
+            Step::Await("desktop     : desktop folder changed, icons", 15_000),
+            Step::Wait(1_500),
+            Step::ShotHead("03-dropped-head1", 1),
+            Step::Line("ls /root/Desktop"),
+            Step::Await("c.txt", 15_000),
+            // Ctrl - a copy: a.txt stays in docs.
+            Step::Aim(Aim::FilesRow(0)),
+            Step::Click,
+            Step::Wait(700),
+            Step::PressWith("ctrl", 6_000),
+            Step::Move(0, 8),
+            Step::Move(0, 10),
+            Step::Await("files: dragging 1 item(s)", 15_000),
+            Step::Aim(Aim::Point(1500, 520)),
+            Step::Aim(Aim::Point(1700, 530)),
+            Step::Wait(500),
+            Step::Release,
+            Step::Await("files: dropped 1 item(s) on the desktop into /root/Desktop (copy)", 15_000),
+            Step::Await("files: pasted 1 item(s) into /root/Desktop", 15_000),
+            Step::Wait(4_500),
+            Step::Line("ls /root/Desktop/docs"),
+            Step::Await("a.txt", 15_000),
+            // The icon dropped first (b.txt at 1700,300), renamed on the
+            // second monitor: it keeps its cell.
+            Step::Aim(Aim::Point(1700, 300)),
+            Step::RightClick,
+            Step::Await("desktop     : context menu at", 15_000),
+            Step::Aim(Aim::ContextLabel("Переименовать")),
+            Step::Click,
+            Step::Await("desktop     : naming 'b.txt'", 15_000),
+            Step::Type("renamed"),
+            Step::Key("ret"),
+            Step::Await("desktop     : renamed '/root/Desktop/b.txt' to 'renamed.txt'", 15_000),
+            Step::Await("desktop     : renamed icon keeps its cell", 15_000),
+            Step::Absent("desktop     : renamed icon moved from"),
+            Step::Wait(1_500),
+            Step::ShotHead("04-renamed-head1", 1),
+            // A desktop icon dropped into the «Файлы» window (ROADMAP 27.11:
+            // only Files -> desktop worked): the same volume - a move into
+            // the open folder; the icon goes from the desktop.
+            Step::Aim(Aim::Point(1700, 300)),
+            Step::Press,
+            Step::Move(10, 10),
+            Step::Move(30, 40),
+            Step::Await("desktop     : drag ghost of 1 icon(s)", 15_000),
+            Step::Aim(Aim::Point(1100, 400)),
+            Step::Aim(Aim::FilesBody),
+            Step::Wait(800),
+            Step::Shot("05a-icon-over-files"),
+            Step::Release,
+            Step::Await("desktop     : 1 icon(s) dropped on a program window (mode m)", 15_000),
+            Step::Await("files: took 1 item(s) from the desktop into /root/Desktop/docs", 15_000),
+            Step::Await("files: pasted 1 item(s) into /root/Desktop/docs", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("05b-icon-in-files"),
+            Step::Line("ls /root/Desktop/docs"),
+            Step::Await("renamed.txt", 15_000),
+            // A desktop icon carried: the same ghost, the icon stays in its
+            // cell until dropped (the copy of a.txt dropped at 1700,530).
+            Step::Aim(Aim::Point(1700, 530)),
+            Step::Press,
+            Step::Move(10, 10),
+            Step::Move(30, 40),
+            Step::Await("desktop     : drag ghost of 1 icon(s)", 15_000),
+            Step::Move(60, 40),
+            Step::Wait(800),
+            Step::ShotHead("05-icon-ghost-head1", 1),
+            Step::Release,
+            Step::Await("desktop     : icons moved, places saved", 15_000),
+            Step::Wait(1_000),
+            Step::ShotHead("06-icon-dropped-head1", 1),
             Step::Absent("KERNEL PANIC"),
         ],
     },

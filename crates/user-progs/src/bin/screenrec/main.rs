@@ -8,7 +8,7 @@
 //!   sound, folder; «Начать запись» / «Остановить».
 //! * `screenrec --record [--seconds N] [--dir D] [--fps F] [--size H]
 //!   [--format mp4|avi] [--quality high|medium|low] [--sound on|off]
-//!   [--out FILE]` — the recording itself, without a window (Win+Alt+R
+//!   [--faststart on|off] [--out FILE]` — the recording itself, without a window (Win+Alt+R
 //!   starts it; the window too). Stops when asked through the kernel
 //!   (`CAP_REQUEST_STOP`: Win+Alt+R, the red tray indicator, the window) or
 //!   after N seconds.
@@ -113,6 +113,10 @@ struct Settings {
     preset: usize,
     /// Record the system sound (MP4 only).
     sound: bool,
+    /// 28.11: MP4 with `moov` in front («для браузера»: room kept at the
+    /// start, `screencast::mp4::Mp4::with_room`). Off by default: the room
+    /// is a few megabytes of `free` in every file.
+    faststart: bool,
 }
 
 impl Settings {
@@ -127,6 +131,7 @@ impl Settings {
             mp4: MEDIA,
             preset: 1,
             sound: true,
+            faststart: false,
         }
     }
 
@@ -153,6 +158,7 @@ impl Settings {
                 "format" => settings.mp4 = MEDIA && value != "avi",
                 "preset" => settings.preset = PRESET_KEYS.iter().position(|k| *k == value).unwrap_or(1),
                 "sound" => settings.sound = value != "0",
+                "faststart" => settings.faststart = value == "1",
                 "area" => {
                     settings.area = if value == "desktop" {
                         Area::Desktop
@@ -178,7 +184,7 @@ impl Settings {
             Area::Rect(x, y, w, h) => format!("rect:{x},{y},{w},{h}"),
         };
         let text = format!(
-            "# Запись экрана (screenrec)\ndir={}\nfps={}\nsize={}\narea={area}\npointer={}\nquality={}\nformat={}\npreset={}\nsound={}\n",
+            "# Запись экрана (screenrec)\ndir={}\nfps={}\nsize={}\narea={area}\npointer={}\nquality={}\nformat={}\npreset={}\nsound={}\nfaststart={}\n",
             self.dir,
             self.fps,
             self.size,
@@ -186,7 +192,8 @@ impl Settings {
             self.quality,
             if self.mp4 { "mp4" } else { "avi" },
             PRESET_KEYS[self.preset.min(2)],
-            u8::from(self.sound)
+            u8::from(self.sound),
+            u8::from(self.faststart)
         );
         let config = format!("{}/.config", user_progs::filedlg::home_dir());
         let _ = mkdir(&config, 0o755);
@@ -231,6 +238,80 @@ fn write_all(fd: i64, mut data: &[u8]) -> bool {
         data = &data[n as usize..];
     }
     true
+}
+
+/// 27.11 (hw-log20, «цвет капец при записи»): the colour bars of the
+/// recording check, left to right. `fossai-obs --check-colors` keeps the same
+/// table: white and black (range), mid grey (the transfer curve: an sRGB
+/// value taken as linear and encoded again comes out ~188), the primaries
+/// (matrix), yellow and the desktop's blue.
+const BARS: [(u8, u8, u8); 8] = [(255, 255, 255), (128, 128, 128), (0, 0, 0), (255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 0), (40, 90, 170)];
+
+/// `--bars FILE [W H]`: the bars as a 24-bit BMP (shown full screen by
+/// «Фотографии» while a recording runs).
+fn write_bars(path: &str, w: u32, h: u32) -> i64 {
+    let (w, h) = (w.clamp(64, 8192), h.clamp(64, 8192));
+    let row = (w as usize * 3).next_multiple_of(4);
+    let size = 54 + row * h as usize;
+    let mut out = Vec::with_capacity(size);
+    let le32 = |out: &mut Vec<u8>, v: u32| out.extend_from_slice(&v.to_le_bytes());
+    out.extend_from_slice(b"BM");
+    le32(&mut out, size as u32);
+    le32(&mut out, 0);
+    le32(&mut out, 54);
+    le32(&mut out, 40);
+    le32(&mut out, w);
+    le32(&mut out, h);
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&24u16.to_le_bytes());
+    for v in [0, (row * h as usize) as u32, 2835, 2835, 0, 0] {
+        le32(&mut out, v);
+    }
+    let mut line = Vec::with_capacity(row);
+    for x in 0..w {
+        let (r, g, b) = BARS[(x as usize * BARS.len()) / w as usize];
+        line.extend_from_slice(&[b, g, r]);
+    }
+    line.resize(row, 0);
+    // Bottom-up rows, all the same.
+    for _ in 0..h {
+        out.extend_from_slice(&line);
+    }
+    let fd = open_write(path, true, true);
+    let ok = fd >= 0 && write_all(fd, &out);
+    if fd >= 0 {
+        close(fd);
+    }
+    let table: Vec<String> = BARS.iter().map(|(r, g, b)| format!("{r},{g},{b}")).collect();
+    println(&format!("screenrec: bars {w}x{h} {} {path}: {}", if ok { "written to" } else { "FAILED to write" }, table.join(" ")));
+    i64::from(!ok)
+}
+
+/// `--bars-show`: [`BARS`] over the whole monitor (Esc closes).
+struct BarsWindow;
+
+impl App for BarsWindow {
+    fn draw(&self, s: &mut Surface, area: Rect, _ctx: Ctx) {
+        let n = BARS.len() as u32;
+        for (i, &(r, g, b)) in BARS.iter().enumerate() {
+            let x0 = area.x + (area.w * i as u32 / n) as i32;
+            let x1 = area.x + (area.w * (i as u32 + 1) / n) as i32;
+            s.fill(Rect::new(x0, area.y, (x1 - x0) as u32, area.h), mini_ui::Color::rgb(r, g, b));
+        }
+    }
+    fn key(&mut self, code: u32) -> bool {
+        if code == 0x1B {
+            println("screenrec: bars closed");
+            exit(0);
+        }
+        false
+    }
+    fn fullscreen(&self) -> bool {
+        true
+    }
+    fn title(&self) -> Option<String> {
+        Some(String::from("Полосы цвета — Запись экрана"))
+    }
 }
 
 /// Where the last recording went (the window shows it and opens its folder).
@@ -944,6 +1025,8 @@ enum Action {
     Format(bool),
     Preset(usize),
     Sound(bool),
+    /// 28.11: MP4 `moov` in front.
+    Faststart(bool),
     Folder,
     Start,
     Stop,
@@ -1109,6 +1192,16 @@ impl Recorder {
                 &mut controls,
                 &mut labels,
             );
+            // 28.11: `moov` in front - a site or a browser starts the file
+            // before it is all downloaded.
+            let fast = self.settings.faststart;
+            row(
+                "Для сайтов",
+                alloc::vec![(Action::Faststart(true), String::from("Быстрый старт"), fast), (Action::Faststart(false), String::from("Обычный файл"), !fast)],
+                &mut y,
+                &mut controls,
+                &mut labels,
+            );
         }
         row("Папка", alloc::vec![(Action::Folder, String::from("Изменить…"), false)], &mut y, &mut controls, &mut labels);
         // The folder path goes on the row of «Папка» after the button.
@@ -1161,6 +1254,7 @@ impl Recorder {
             }
             Action::Preset(preset) => self.settings.preset = preset,
             Action::Sound(on) => self.settings.sound = on,
+            Action::Faststart(on) => self.settings.faststart = on,
             Action::Folder => {
                 let options = Options::folder().title("Папка для записей").dir(&self.settings.dir);
                 match Dialog::start_owned(&options, app::window_id(), "screenrec") {
@@ -1356,6 +1450,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     let flag = |name: &str| (1..args.len()).any(|i| args.get(i) == Some(name));
     let value = |name: &str| (1..args.len()).find(|&i| args.get(i) == Some(name)).and_then(|i| args.get(i + 1)).map(String::from);
     user_progs::heap_size(16 * 1024 * 1024);
+    if let Some(path) = value("--bars") {
+        let at = (1..args.len()).find(|&i| args.get(i) == Some("--bars")).unwrap_or(0);
+        let num = |i: usize| args.get(i).and_then(|v| v.parse::<u32>().ok());
+        exit(write_bars(&path, num(at + 2).unwrap_or(1280), num(at + 3).unwrap_or(800)));
+    }
     if let Some(path) = value("--probe") {
         // `last` — the file of the last recording.
         let path = if path == "last" { read_text(&last_path_file(), 4096).map(|t| t.trim().to_string()).unwrap_or(path) } else { path };
@@ -1410,6 +1509,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         if let Some(sound) = value("--sound") {
             settings.sound = sound != "off" && sound != "0";
         }
+        if let Some(faststart) = value("--faststart") {
+            settings.faststart = faststart != "off" && faststart != "0";
+        }
         let seconds = value("--seconds").and_then(|v| v.parse().ok());
         let out = value("--out");
         if settings.mp4 {
@@ -1431,6 +1533,11 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         }
     }
     let info = app::start(&SPEC);
+    if flag("--bars-show") {
+        // 27.11: the bars full screen, for the colour check of recordings.
+        println("screenrec: bars shown full screen");
+        app::run(&SPEC, &info, (640, 400), |_, _| BarsWindow)
+    }
     let scale = app::ui_scale(&info);
     // A screen that leaves less than 640 points under the window title
     // (720p) gets the closer rows; the window is then as high as they are.

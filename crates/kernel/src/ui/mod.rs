@@ -50,6 +50,7 @@ pub mod context;
 pub mod deskcfg;
 pub mod deskicons;
 pub mod dialog;
+pub mod dragdrop;
 pub mod ending;
 pub mod icons;
 pub mod lock;
@@ -57,9 +58,12 @@ pub mod look;
 pub mod panel;
 pub mod powersheet;
 pub mod pointer;
+pub mod png;
 pub mod prefs;
 pub mod saver;
 pub mod settings;
+pub mod sharepick;
+pub mod snip;
 pub mod flight;
 pub mod framegap;
 pub mod gesture;
@@ -397,6 +401,17 @@ fn pin_key_of_group(group: &str) -> Option<String> {
     }
     let name = group.strip_prefix("/opt/")?.split('/').next()?;
     Some(alloc::format!("pkg:{name}"))
+}
+
+/// Ключ закрепления ярлыка программы на столе (27.11) по его команде:
+/// пакет с этой строкой запуска (`pkg:<имя>`), иначе программа манифеста
+/// «Пуска» или пакет из `/opt` по первому слову команды.
+fn pin_key_of_command(command: &str) -> Option<String> {
+    let command = command.trim();
+    if let Some(launcher) = panel::list_packages().into_iter().find(|launcher| launcher.start.trim() == command) {
+        return Some(alloc::format!("pkg:{}", launcher.name));
+    }
+    pin_key_of_group(command.split_whitespace().next()?)
 }
 
 /// Ключ программы, для которой открыто меню кнопки панели.
@@ -1269,7 +1284,7 @@ fn layout_local(desktop: &Compositor, app: App, area: Rect) -> Rect {
         // с двумя кнопками, и окно размером с терминал выглядело бы как ещё одна
         // программа, а не как «система ждёт от вас ответа».
         // «Программа не отвечает» и «Удаление файла» — по макету 18.
-        App::Hung | App::DeleteAsk => {
+        App::Hung | App::DeleteAsk | App::SharePick => {
             let scale = desktop.scale();
             let w = (480u32 * scale).min(width);
             let h = (230u32 * scale).min(work);
@@ -1330,7 +1345,8 @@ fn build(desktop: &Compositor, app: App) -> Option<Window> {
             Window::dialog(app, rect, scale, Dialog::Power { restart: app == App::Restart })
         }
         // Окну выбора программы нужен файл — его строит [`choose_program`].
-        App::OpenWith | App::Hung | App::DeleteAsk => None,
+        // «Демонстрация экрана» строит [`sharepick`] по просьбе портала.
+        App::OpenWith | App::Hung | App::DeleteAsk | App::SharePick => None,
         // Окно программы строится не здесь, и построить его столу нечем: ему
         // нужны кадры, которые выдаёт [`crate::user`]. Сюда приходят с меню и с
         // панели задач, а там окно программы к этому времени уже существует —
@@ -2466,6 +2482,10 @@ pub fn tick() {
                 desktop.show_toast(toast);
             }
         }
+        // «Демонстрация экрана» (28.11): the picker the ScreenCast portal asked for.
+        framegap::step(&"share picker", || sharepick::tick(desktop));
+        // «Ножницы» (28.11): a snip encoded in the background - its notification.
+        framegap::step(&"snip", || snip::tick(desktop));
         // A btrfs commit failed (24.11): the batch of changes is lost - say so.
         if let Some(text) = crate::fs::btrfsfs::take_commit_failure() {
             let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
@@ -2714,6 +2734,15 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         }
         return None;
     }
+    // «Ножницы» (28.11): while the overlay is up every key is its own (Esc
+    // cancels), the logo key's release opens no menu.
+    if desktop.snipping() {
+        if event.pressed {
+            snip::key(desktop, event.code);
+        }
+        META_ARMED.store(false, Ordering::Relaxed);
+        return None;
+    }
 
     // Alt+Shift — раскладка, и раньше всего остального: сочетание из двух
     // модификаторов не значит ничего ни для меню, ни для окна, а трей обязан
@@ -2742,6 +2771,19 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         return route(desktop, event, status);
     }
     META_ARMED.store(false, Ordering::Relaxed);
+
+    // «Ножницы» (28.11), as in Windows: Win+Shift+S - the overlay (rectangle,
+    // window, screen, free form); PrtScr - the whole desktop, Alt+PrtScr -
+    // the active window, Win+PrtScr - the whole desktop to a file. Before
+    // menus and windows: a snip of an open menu is a snip of the menu.
+    if event.code == KeyCode::S && event.mods.contains(Modifiers::META) && event.mods.contains(Modifiers::SHIFT) {
+        snip::begin(desktop);
+        return None;
+    }
+    if event.code == KeyCode::PrintScreen {
+        snip::print_screen(desktop, event.mods.contains(Modifiers::ALT), event.mods.contains(Modifiers::META));
+        return None;
+    }
 
     // Имя значка правят на месте: пока поле открыто, клавиатура — его.
     if desktop.icon_editing().is_some() {
@@ -3029,6 +3071,11 @@ fn press_middle(desktop: &mut Compositor, x: i32, y: i32) {
 /// захватившему, если указатель ушёл, что ушёл: пока держали кнопку, ни того,
 /// ни другого оно не слышало.
 fn release_pointer(desktop: &mut Compositor, x: i32, y: i32, button: u32, status: &Status) {
+    // A program's drag ends (27.11): its ghost goes, a release on the
+    // desktop is remembered for `CLIP_DROP` - before the window hears it.
+    if button == 1 && desktop.captured().is_some() {
+        dragdrop::released(desktop, x, y);
+    }
     let Some(app) = desktop.release_capture(button) else {
         return;
     };
@@ -3227,10 +3274,12 @@ fn icon_gesture_to(desktop: &mut Compositor, x: i32, y: i32) {
 }
 
 /// Левую кнопку отпустили: положить значки по сетке или убрать рамку.
-fn icon_gesture_end(desktop: &mut Compositor) {
+fn icon_gesture_end(desktop: &mut Compositor, x: i32, y: i32) {
     if let Some(state) = ICON_HOLD.lock().take() {
         if state.lifted {
-            desktop.drop_icons();
+            if !icons_to_window(desktop, x, y) {
+                desktop.drop_icons();
+            }
         } else {
             open_icon(desktop, state.index);
         }
@@ -3241,7 +3290,9 @@ fn icon_gesture_end(desktop: &mut Compositor) {
     };
     match gesture {
         IconGesture::Carry { moved: true, .. } => {
-            desktop.drop_icons();
+            if !icons_to_window(desktop, x, y) {
+                desktop.drop_icons();
+            }
             // Перенос — не щелчок: следующий щелчок не должен стать вторым
             // щелчком двойного.
             LAST_ICON.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
@@ -3255,6 +3306,48 @@ fn icon_gesture_end(desktop: &mut Compositor) {
             }
         }
     }
+}
+
+/// Carried desktop icons released over a program window (27.11, ROADMAP:
+/// "desktop icons cannot be dropped into Files"): they stay in their cells,
+/// and the window under the pointer takes their files (`CLIP_TAKE`) - Files
+/// moves or copies them into the folder under the pointer by the Windows
+/// rule (the same volume moves, Ctrl copies, Shift moves). `false` - not
+/// over a program window: lay them on the grid.
+fn icons_to_window(desktop: &mut Compositor, x: i32, y: i32) -> bool {
+    let Some((app, local_x, local_y)) = desktop.program_under(x, y) else {
+        return false;
+    };
+    // Files and folders of the desktop only: a program shortcut keeps its
+    // command in the same `path` field.
+    let paths: alloc::vec::Vec<alloc::string::String> = desktop
+        .marked_icons()
+        .into_iter()
+        .filter(|index| matches!(desktop.icon_kind(*index), Some(icons::Kind::File | icons::Kind::Folder)))
+        .filter_map(|index| desktop.icon_path(index))
+        .collect();
+    desktop.cancel_icon_lift();
+    if paths.is_empty() {
+        kprintln!("  desktop     : icons released over a window, nothing to hand (no files)");
+        return true;
+    }
+    let mods = crate::input::modifiers();
+    let mode = if mods.contains(Modifiers::CTRL) {
+        'c'
+    } else if mods.contains(Modifiers::SHIFT) {
+        'M'
+    } else {
+        'm'
+    };
+    dragdrop::hand_off(&paths, mode);
+    kprintln!("  desktop     : {} icon(s) dropped on a program window (mode {mode})", paths.len());
+    // The window hears the pointer at once (it may not move after the
+    // release) and asks for the things.
+    if let Some(window) = desktop.find(app) {
+        window.push_move(WinEvent { kind: WIN_MOVE, code: 0, x: local_x, y: local_y });
+    }
+    desktop.set_hovered(Some(app));
+    true
 }
 
 /// Касание, разбудившее экран: до отпускания пальца оно только будит — как на
@@ -3272,6 +3365,8 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
     if desktop.ending() {
         return;
     }
+    // A program asked for (or took away) its drag ghost (27.11).
+    dragdrop::apply(desktop);
     // The screensaver (22.11) ends on the first motion or click, which goes
     // no further.
     let saver_up = desktop.saver_showing();
@@ -3320,6 +3415,12 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
         }
         None => (0, 0),
     };
+    // «Ножницы» (28.11): the overlay takes the pointer.
+    if desktop.snipping() {
+        let (x, y) = desktop.pointer_position();
+        snip::pointer(desktop, x, y, event.buttons.contains(Buttons::LEFT));
+        return;
+    }
     if relative != (0, 0) {
         send_relative(desktop, relative);
     }
@@ -3546,6 +3647,17 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
             })
         };
         if let Some((items, what)) = target {
+            // «Закрепить/Открепить на панели задач» у ярлыка программы (27.11;
+            // до того серым): ключ — тот же, что у кнопки окна этой программы.
+            let shortcut_pin = if items.contains(&context::Action::PinTaskbar) {
+                let key = desktop.icon_selection().and_then(|index| desktop.icon_path(index)).and_then(|command| pin_key_of_command(&command));
+                context::UNPIN_TASKBAR.store(key.as_deref().is_some_and(deskcfg::task_pinned), Ordering::Relaxed);
+                let known = key.is_some();
+                *PIN_KEY.lock() = key;
+                known
+            } else {
+                true
+            };
             // Открытое меню запуска закрывается: два меню разом — это два
             // ответа на один щелчок.
             if desktop.menu_open() {
@@ -3571,9 +3683,8 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
                     desktop.context_set_off(alloc::vec![context::Action::Submenu(context::Sub::SevenZip)]);
                 }
             }
-            // Ярлык программы на столе на панель пока не закрепляется — из
-            // «Пуска» (20.11).
-            if items.contains(&context::Action::PinTaskbar) {
+            // Ярлык программы, чей ключ закрепления неизвестен, — серым.
+            if !shortcut_pin {
                 desktop.context_set_off(alloc::vec![context::Action::PinTaskbar]);
             }
             // «Вставить» — серым, пока в буфере обмена нет файлов (24.11).
@@ -3645,7 +3756,7 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
         if let Some((app, y0)) = card {
             card_end(desktop, app, y0, y, status);
         }
-        icon_gesture_end(desktop);
+        icon_gesture_end(desktop, x, y);
         SHADE_PULL.store(0, Ordering::Relaxed);
         *CONTENT_DRAG.lock() = None;
         if let Some(window) = desktop.find(App::Settings).filter(|w| w.settings_dragging()) {
@@ -4545,6 +4656,11 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
 /// этом состоянии не будет. Поэтому здесь поднимается просьба, а гасит систему
 /// задача (см. [`crate::power`]).
 fn answer_dialog(desktop: &mut Compositor, app: App, answer: Answer) {
+    // «Демонстрация экрана» (28.11): ответ ждёт портал ScreenCast.
+    if app == App::SharePick {
+        sharepick::answer(desktop, answer == Answer::Confirm);
+        return;
+    }
     if app == App::DeleteAsk {
         if desktop.close(app) {
             kprintln!("  desktop     : closed '{}'", app.title());
@@ -4644,6 +4760,7 @@ fn choose_program(desktop: &mut Compositor, path: &str) {
     }
     let name = path.rsplit('/').next().unwrap_or(path);
     let ext = sysconf::filetypes::extension(name);
+    let spare = dialog::open_with_spare(choices.len()) * desktop.scale();
     let dialog = Dialog::OpenWith(dialog::OpenWith {
         path: String::from(path),
         ext,
@@ -4652,7 +4769,11 @@ fn choose_program(desktop: &mut Compositor, path: &str) {
         selected: 0,
         always: true,
     });
-    let rect = layout(desktop, App::OpenWith);
+    // Высота по числу программ (27.11), по центру той же рабочей области.
+    let mut rect = layout(desktop, App::OpenWith);
+    let spare = spare.min(rect.h / 2);
+    rect.h -= spare;
+    rect.y += (spare / 2) as i32;
     if let Some(window) = Window::dialog(App::OpenWith, rect, desktop.scale(), dialog) {
         desktop.push(window);
         kprintln!("  desktop     : opened '{}' for '{path}'", App::OpenWith.title());
@@ -4895,7 +5016,7 @@ fn route(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Option<K
     // Диалог разбирает клавиши раньше остальных окон: набирать в нём нечего, а
     // ответ закрывает окно, и закрыть его может только стол.
     if let Some(app) = desktop.focused_app() {
-        if app == App::About || app == App::OpenWith || app == App::Hung || app == App::DeleteAsk || app.confirms_power().is_some() {
+        if app == App::About || app == App::OpenWith || app == App::Hung || app == App::DeleteAsk || app == App::SharePick || app.confirms_power().is_some() {
             if event.pressed {
                 // `Y` и `N` у вопроса о питании остались с тех пор, когда кнопок
                 // не было: на них стоит стенд, а человеку они не мешают.
@@ -6535,9 +6656,17 @@ fn finish_icon_edit(desktop: &mut Compositor, accept: Option<String>) {
         (Some(name), Some(path)) if !name.is_empty() && name != label => match context::rename_entry(&path, &name) {
             Ok(target) => {
                 kprintln!("  desktop     : renamed '{path}' to '{}'", context::base_name(&target));
+                // 27.11 (hw-log20): the icon keeps its cell under the new
+                // name - places are remembered by path.
+                let was = desktop.icon_slot_of(&path);
+                desktop.keep_icon_place(&path, &target);
                 desktop.reload_icons();
                 desktop.select_icon_path(&target);
                 log_icons(desktop);
+                match (was, desktop.icon_slot_of(&target)) {
+                    (Some(was), Some(now)) if was == now => kprintln!("  desktop     : renamed icon keeps its cell {now}"),
+                    (was, now) => kprintln!("  desktop     : renamed icon moved from cell {was:?} to {now:?}"),
+                }
             }
             Err(err) => kprintln!("  desktop     : cannot rename '{path}': {err}"),
         },
@@ -7142,6 +7271,12 @@ pub fn open_window_framed(task: u32, slot: u32, title: &str, pixels: Surface, fr
             "  desktop     : opened '{title}' for {}",
             crate::sched::TaskId::new(task)
         );
+        // Style flags given with the request (27.11): before the first frame.
+        let style = OPEN_STYLE.lock().take().filter(|(owner, _)| *owner == task);
+        if let Some((_, flags)) = style {
+            kprintln!("  desktop     : '{title}' styled at its opening ({flags:#x})");
+            let _ = apply_style(desktop, task, slot, flags);
+        }
         log_output(desktop, app);
         log_window(desktop, app, true);
         desktop.refresh_panel(&status_now());
@@ -7536,6 +7671,27 @@ pub fn client_cursor_image(task: u32, slot: u32, image: pointer::CustomCursor) -
     .is_some()
 }
 
+/// 28.11: `wp_cursor_shape_v1.set_shape` - one of our cursors over the
+/// program window by name (`None` - the default: the desktop's own arrow).
+pub fn client_cursor_shape(task: u32, slot: u32, shape: Option<pointer::Shape>) {
+    with_desktop_waiting(|desktop| {
+        let image = shape.and_then(|shape| desktop.pointer_shape_image(shape));
+        desktop.set_client_image(App::Program(task, slot), image, false);
+        desktop.present();
+    });
+}
+
+/// 28.11: `wp_pointer_warp_v1` - the program puts the pointer at the content
+/// point `(x, y)` of its focused window. `false` - refused.
+pub fn warp_pointer(task: u32, slot: u32, x: i32, y: i32) -> bool {
+    with_desktop_waiting(|desktop| {
+        let done = desktop.warp_pointer(App::Program(task, slot), x, y);
+        desktop.present();
+        done
+    })
+    .unwrap_or(false)
+}
+
 /// G3: raise and focus a program window (`xdg_activation_v1.activate`).
 pub fn activate_window(task: u32, slot: u32) -> Result<(), WindowError> {
     let app = App::Program(task, slot);
@@ -7697,8 +7853,28 @@ static FULL_ASKED: crate::sync::SpinLock<alloc::vec::Vec<(u32, u32)>> = crate::s
 
 /// Запомнить, что умеет окно программы (фаза 62b, `user_abi::SYS_WINSTYLE`).
 pub fn style_window(task: u32, slot: u32, flags: u32) -> Result<(), WindowError> {
-    let app = App::Program(task, slot);
     with_desktop(|desktop| {
+        apply_style(desktop, task, slot, flags)?;
+        desktop.present();
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(unavailable()))
+}
+
+/// Style flags a program gave to `SYS_WINOPEN` itself (27.11): applied by
+/// [`open_window_framed`] before the window is first shown - «Выполнить»
+/// opened in the middle and then jumped to the Start button.
+static OPEN_STYLE: SpinLock<Option<(u32, u32)>> = SpinLock::new(None);
+
+/// The next window of `task` opens with style `flags` (`None` - forget).
+pub fn set_open_style(task: u32, flags: Option<u32>) {
+    *OPEN_STYLE.lock() = flags.map(|flags| (task, flags));
+}
+
+/// [`style_window`] inside the desktop lock (no present).
+fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32) -> Result<(), WindowError> {
+    let app = App::Program(task, slot);
+    {
         let focused = desktop.focused_app() == Some(app);
         let Some(window) = desktop.find(app) else {
             return Err(WindowError::NoWindow);
@@ -7757,10 +7933,8 @@ pub fn style_window(task: u32, slot: u32, flags: u32) -> Result<(), WindowError>
                 desktop.repaint_all();
             }
         }
-        desktop.present();
         Ok(())
-    })
-    .unwrap_or_else(|| Err(unavailable()))
+    }
 }
 
 /// «Определить» asked (24.11): how long to show the plates, ms; zero — not

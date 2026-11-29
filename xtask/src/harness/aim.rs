@@ -113,6 +113,10 @@ pub enum Aim {
     /// сообщения (фаза N7c): размер окна зависит от ширины текста, а место
     /// кнопок от угла — нет.
     ProgramCorner(&'static str, i32, i32),
+    /// Point of a program window counted from its top right corner (27.11):
+    /// `dx` left of the right edge, `y` below the top of the logged window -
+    /// Chromium's "Restore pages?" bubble hangs under the app menu.
+    ProgramTopRight(&'static str, i32, i32),
     /// Пустое место правее любого окна из раскладки по умолчанию.
     ///
     /// Нужно там, где окна открыты: [`Aim::Empty`] стоит в середине экрана, а
@@ -489,6 +493,10 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
             let rect = window(log, title)?;
             (rect.x + rect.w - dx, rect.y + rect.h - dy)
         }
+        Aim::ProgramTopRight(title, dx, y) => {
+            let rect = window(log, title)?;
+            (rect.x + rect.w - dx, rect.y + y)
+        }
         Aim::Empty => (width / 2, height / 3),
         Aim::EmptyBelow => (width / 2, height * 3 / 4),
         Aim::EmptyRight => (width * 7 / 8, height / 4),
@@ -577,9 +585,15 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
         Aim::Point(x, y) => (x, y),
         Aim::Spot(name) => {
             // `snap:L.C` — зона макета прилипания (20.11).
-            let key = match name.strip_prefix("snap:") {
-                Some(zone) => format!("snap spot {zone} at "),
-                None => format!("start spot {name} at "),
+            // `share:` - the picker «Демонстрация экрана» (28.11): its
+            // cards `monitor-N` / `window-N`, `pointer`, `share`, `cancel`.
+            // `snip:` - the bar of «Ножницы» (28.11): `rect`, `window`,
+            // `screen`, `free`, `close`.
+            let key = match (name.strip_prefix("snap:"), name.strip_prefix("share:"), name.strip_prefix("snip:")) {
+                (Some(zone), _, _) => format!("snap spot {zone} at "),
+                (_, Some(spot), _) => format!("share spot {spot} at "),
+                (_, _, Some(spot)) => format!("snip spot {spot} at "),
+                _ => format!("start spot {name} at "),
             };
             let rect = log
                 .lines()

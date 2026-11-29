@@ -603,6 +603,8 @@ const fn plain_key(code: u8) -> Option<KeyCode> {
         0x51 => KeyCode::Keypad3,
         0x52 => KeyCode::Keypad0,
         0x53 => KeyCode::KeypadPeriod,
+        // Alt+PrtScr sends SysRq (0x54) instead of E0 37 (28.11, «Ножницы»).
+        0x54 => KeyCode::PrintScreen,
         0x57 => KeyCode::F11,
         0x58 => KeyCode::F12,
         // 0x00 — переполнение буфера клавиатуры, 0x54..0x56 — коды, которых нет

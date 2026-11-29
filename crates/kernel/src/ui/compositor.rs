@@ -91,6 +91,10 @@ const SHADOW_DROP: u32 = 10;
 /// прямоугольники лежит в самом столе (см. [`Compositor::out_rects`]).
 pub const MAX_OUTPUTS: usize = 8;
 
+/// How opaque the drag ghost is, of 255 (27.11): what is under it shows
+/// through, as in Windows.
+const GHOST_ALPHA: u8 = 175;
+
 /// G3 (21.11): fullscreen fast path on/off (`ui direct on|off`, for A/B).
 pub static DIRECT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 
@@ -311,6 +315,10 @@ pub struct Compositor {
     /// Контур перетаскивания (20.11, «Оформление»): где окажется окно, если
     /// его отпустить. Само окно стоит на месте до отпускания.
     outline: Option<Rect>,
+    /// What is dragged (27.11, hw-log20): a half-transparent picture under
+    /// the pointer over all layers - desktop icons, or rows of «Файлы»
+    /// (`SYS_CLIPBOARD`/`CLIP_DRAG`). `true` - asked by a program.
+    ghost: Option<(super::icons::Ghost, bool)>,
     /// Отпускание: отложенный размер применяется и в режиме контура.
     settling: bool,
     /// Какие края тянут ([`super::window::EDGE_LEFT`] и прочие).
@@ -341,6 +349,9 @@ pub struct Compositor {
     lock: Option<(super::lock::Lock, Surface)>,
     /// Screensaver (22.11, `saver`): over everything, the lock screen too.
     saver: Option<super::saver::Shown>,
+    /// «Ножницы» (28.11, Win+Shift+S): the frozen desktop under a dimmed
+    /// veil, the modes bar, the selection - over everything but the lock.
+    snip: Option<super::snip::Snip>,
     /// Уведомление (72h-2) и пакеты, о которых стол уже знает.
     toast: Option<super::toast::Toast>,
     /// «Определить» (24.11, like Windows): number plates on the monitors
@@ -563,6 +574,7 @@ impl Compositor {
             moved: None,
             pending_size: None,
             outline: None,
+            ghost: None,
             settling: false,
             resize_edges: 0,
             hovered: None,
@@ -577,6 +589,7 @@ impl Compositor {
             known_packages: None,
             lock: None,
             saver: None,
+            snip: None,
             reported_focus: None,
             held_keys: [None; 8],
             captured: None,
@@ -1950,9 +1963,96 @@ impl Compositor {
     /// Один объединяющий при быстром движении накрыл бы полэкрана, тогда как
     /// настоящих изменений два пятна размером с курсор.
     pub fn move_pointer(&mut self, dx: i32, dy: i32) {
+        let ghost = self.ghost_rect();
         self.move_pointer_by(dx, dy);
+        self.ghost_moved(ghost);
         if self.cursor_hidden_by.is_some() || !self.client_cursors.is_empty() {
             self.sync_client_cursor();
+        }
+    }
+
+    /// Where the drag ghost is drawn now.
+    fn ghost_rect(&self) -> Option<Rect> {
+        let (ghost, _) = self.ghost.as_ref()?;
+        let (x, y) = self.pointer.position();
+        Some(ghost.rect_at(x, y))
+    }
+
+    /// The pointer moved: the ghost leaves `before` and comes to its new place.
+    fn ghost_moved(&mut self, before: Option<Rect>) {
+        let after = self.ghost_rect();
+        if before != after {
+            for rect in [before, after].into_iter().flatten() {
+                self.mark(rect);
+            }
+        }
+    }
+
+    /// Show (`Some`) or take away the drag ghost (27.11); `program` - asked by
+    /// a program window (`CLIP_DRAG`), not by the desktop icons.
+    pub fn set_drag_ghost(&mut self, ghost: Option<super::icons::Ghost>, program: bool) {
+        if let Some(rect) = self.ghost_rect() {
+            self.mark(rect);
+        }
+        self.ghost = ghost.map(|ghost| (ghost, program));
+        if let Some(rect) = self.ghost_rect() {
+            self.mark(rect);
+        }
+    }
+
+    /// Is a ghost asked by a program shown.
+    #[must_use]
+    pub fn program_ghost(&self) -> bool {
+        self.ghost.as_ref().is_some_and(|(_, program)| *program)
+    }
+
+    /// The drag ghost of things a program drags: `(is a folder, name)`, the
+    /// first in front, `count` in all.
+    pub fn show_program_ghost(&mut self, items: &[(bool, alloc::string::String)], count: usize) -> bool {
+        let items: alloc::vec::Vec<super::icons::Item> = items
+            .iter()
+            .map(|(folder, name)| super::icons::Item {
+                kind: if *folder { Kind::Folder } else { Kind::File },
+                label: name.clone(),
+                path: None,
+                shortcut: None,
+            })
+            .collect();
+        let refs: alloc::vec::Vec<&super::icons::Item> = items.iter().collect();
+        let ghost = self.icons.ghost(&refs, count);
+        let shown = ghost.is_some();
+        self.set_drag_ghost(ghost, true);
+        shown
+    }
+
+    /// Is the point on the bare desktop: no window, panel or open menu over
+    /// it, on one of the monitors.
+    #[must_use]
+    pub fn bare_desktop_at(&self, x: i32, y: i32) -> bool {
+        let on_screen = self.out_rects[..self.outputs.len().min(MAX_OUTPUTS)].iter().any(|rect| rect.contains(x, y)) || self.outputs.is_empty();
+        on_screen && self.window_at(x, y).is_none() && self.panel_at(x, y).is_none() && !self.menu_open() && !self.context_open()
+    }
+
+    /// The desktop grid cell under a point (27.11, files dropped there).
+    #[must_use]
+    pub fn icon_slot_at(&self, x: i32, y: i32) -> Option<usize> {
+        self.icons.slot_at(x, y)
+    }
+
+    /// The cell of the desktop icon with this path (for the log).
+    #[must_use]
+    pub fn icon_slot_of(&self, path: &str) -> Option<usize> {
+        self.icons.slot_of_path(path)
+    }
+
+    /// Keep the place of the desktop icon `old` (a path) for its new path
+    /// `new` (27.11): saved before the desktop is re-read under the new name.
+    pub fn keep_icon_place(&mut self, old: &str, new: &str) {
+        if let Some(places) = self.icons.places_renamed(old, new) {
+            super::icons::set_places(&places);
+            if let Err(err) = super::prefs::store_icon_places(&places) {
+                crate::kprintln!("  desktop     : icon places not saved: {err}");
+            }
         }
     }
 
@@ -1997,7 +2097,9 @@ impl Compositor {
     /// это тот, кто хранит прежнее положение. Заодно из ответа исчезает та
     /// часть движения, которую съел край экрана.
     pub fn move_pointer_to(&mut self, x_fraction: u16, y_fraction: u16) -> (i32, i32) {
+        let ghost = self.ghost_rect();
         let moved = self.move_pointer_at(x_fraction, y_fraction);
+        self.ghost_moved(ghost);
         if self.cursor_hidden_by.is_some() || !self.client_cursors.is_empty() {
             self.sync_client_cursor();
         }
@@ -2323,10 +2425,31 @@ impl Compositor {
     pub fn lift_icons(&mut self, dx: i32, dy: i32) {
         let damage = self.icons.lift(dx, dy);
         self.icon_damage(damage);
+        // The first step shows the ghost of the carried icons (27.11).
+        if self.ghost.is_none() {
+            let ghost = self.icons.lift_ghost();
+            if ghost.is_some() {
+                crate::kprintln!("  desktop     : drag ghost of {} icon(s)", self.icons.marked().len());
+            }
+            self.set_drag_ghost(ghost, false);
+        }
+    }
+
+    /// The carried icons were released over a program window (27.11): the
+    /// ghost goes, the icons stay in their cells.
+    pub fn cancel_icon_lift(&mut self) {
+        if self.ghost.as_ref().is_some_and(|(_, program)| !program) {
+            self.set_drag_ghost(None, false);
+        }
+        let damage = self.icons.cancel_lift();
+        self.icon_damage(damage);
     }
 
     /// Положить несомые значки по сетке и запомнить их места.
     pub fn drop_icons(&mut self) {
+        if self.ghost.as_ref().is_some_and(|(_, program)| !program) {
+            self.set_drag_ghost(None, false);
+        }
         let before = self.icons.bounds();
         let (damage, places) = self.icons.drop_lifted();
         self.icon_damage(damage.union(&before).union(&self.icons.bounds()));
@@ -2527,6 +2650,80 @@ impl Compositor {
         self.mark(rect);
     }
 
+    /// The desktop as it is on the screens now, at full size, without the
+    /// pointer (28.11, «Ножницы», PrtScr): `area` cut out of it. Built band
+    /// by band with the same layers as the screen.
+    #[must_use]
+    pub fn grab(&self, area: Rect) -> Option<Surface> {
+        let area = area.intersect(&self.union);
+        if area.is_empty() {
+            return None;
+        }
+        let mut out = Surface::new(area.w, area.h, Color::rgb(0, 0, 0))?;
+        let rows = PEEK_STRIP.min(area.h).max(1);
+        let mut strip = Surface::new(self.union.w, rows, Color::rgb(0, 0, 0))?;
+        let mut top = area.y;
+        while top < area.bottom() {
+            let h = rows.min((area.bottom() - top) as u32);
+            let band = Rect::new(area.x, top, area.w, h);
+            self.compose_layers(&mut strip, band, false);
+            out.blit_from(&strip, (0, top - area.y), Rect::new(area.x, 0, area.w, h));
+            top += h as i32;
+        }
+        Some(out)
+    }
+
+    /// Open windows for a snip, top first: place and title.
+    #[must_use]
+    pub fn snip_windows(&self) -> Vec<(Rect, alloc::string::String)> {
+        self.windows
+            .iter()
+            .rev()
+            .filter(|window| !window.minimized && !window.popup && !window.rect.is_empty())
+            .map(|window| (window.rect.intersect(&self.union), self.label(window.app)))
+            .filter(|(rect, _)| !rect.is_empty())
+            .collect()
+    }
+
+    /// The whole desktop (every monitor).
+    #[must_use]
+    pub const fn desktop_rect(&self) -> Rect {
+        self.union
+    }
+
+    /// Start «Ножницы» over a frozen picture of the desktop.
+    pub fn snip_start(&mut self, snip: super::snip::Snip) {
+        self.snip = Some(snip);
+        if self.hw_cursor {
+            let (x, y) = self.pointer.position();
+            crate::display::cursor_visible(true, x, y);
+        }
+        self.repaint_all();
+    }
+
+    #[must_use]
+    pub const fn snipping(&self) -> bool {
+        self.snip.is_some()
+    }
+
+    /// Change the snip and repaint what it says changed.
+    pub fn snip_update<R>(&mut self, change: impl FnOnce(&mut super::snip::Snip) -> R) -> Option<R> {
+        let snip = self.snip.as_mut()?;
+        let result = change(snip);
+        let damage = snip.take_damage();
+        for rect in damage {
+            self.mark(rect);
+        }
+        Some(result)
+    }
+
+    /// End «Ножницы»: the live desktop again.
+    pub fn snip_end(&mut self) -> Option<super::snip::Snip> {
+        let snip = self.snip.take()?;
+        self.repaint_all();
+        Some(snip)
+    }
+
     /// Where a notification goes (22.11, `capture`): the primary monitor and
     /// the top of its panel.
     #[must_use]
@@ -2664,6 +2861,15 @@ impl Compositor {
         self.icons.reload();
         let after = self.icons.bounds();
         self.mark_layer(before.union(&after));
+        // Files dropped on the desktop took their cells, renamed ones kept
+        // theirs (27.11).
+        if let Some(places) = self.icons.take_places() {
+            super::icons::set_places(&places);
+            match super::prefs::store_icon_places(&places) {
+                Ok(()) => crate::kprintln!("  desktop     : icon places updated, saved"),
+                Err(err) => crate::kprintln!("  desktop     : icon places updated, not saved: {err}"),
+            }
+        }
     }
 
     /// Попадание в панель задач.
@@ -3967,6 +4173,7 @@ impl Compositor {
                     App::OpenWith => alloc::string::String::from("выбор программы"),
                     App::Hung => alloc::string::String::from("программа не отвечает"),
                     App::DeleteAsk => alloc::string::String::from("удаление"),
+                    App::SharePick => alloc::string::String::from("демонстрация экрана"),
                     App::Program(task, _) => alloc::format!("задача #{task}"),
                 },
                 age: tray::age_text(now.saturating_sub(window.minimized_at_ms)),
@@ -4876,6 +5083,87 @@ impl Compositor {
         }
     }
 
+    /// A picture of `area` of the desktop shrunk to `w`x`h` by averaging
+    /// (28.11, the miniatures of «Демонстрация экрана», `ui::sharepick`):
+    /// drawn in bands of [`PEEK_STRIP`] rows like the peek backdrop, each band
+    /// folded into the picture at once. `only` — just that window over a
+    /// plain fill (its miniature without what covers it); `None` — the
+    /// desktop as it is (wallpaper, icons, windows).
+    #[must_use]
+    pub fn snapshot(&self, area: Rect, only: Option<App>, w: u32, h: u32) -> Option<Surface> {
+        let bounds = self.union;
+        let area = area.intersect(&bounds);
+        if area.is_empty() || w == 0 || h == 0 {
+            return None;
+        }
+        let (w, h) = (w.min(area.w), h.min(area.h));
+        let mut out = Surface::new(w, h, Color::rgb(0, 0, 0))?;
+        let mut strip = Surface::new(bounds.w, PEEK_STRIP, theme::palette().wall_top)?;
+        let mut acc: Vec<[u32; 5]> = Vec::new();
+        acc.try_reserve_exact(w as usize).ok()?;
+        acc.resize(w as usize, [0; 5]);
+        let radius = super::look::corner(theme::R_WINDOW * self.scale);
+        let window = only.and_then(|app| self.windows.iter().find(|window| window.app == app));
+        let plain = theme::window_bg();
+        let mut row_out = 0u32;
+        let flush = |acc: &mut Vec<[u32; 5]>, out: &mut Surface, row: u32| {
+            if row >= out.height() {
+                return;
+            }
+            let line = out.row_mut(row);
+            for (pixel, cell) in line.iter_mut().zip(acc.iter_mut()) {
+                let n = cell[4].max(1);
+                *pixel = (cell[0] / n) | (cell[1] / n) << 8 | (cell[2] / n) << 16 | (cell[3] / n) << 24;
+                *cell = [0; 5];
+            }
+        };
+        let mut top = area.y;
+        while top < area.bottom() {
+            let rows = PEEK_STRIP.min((area.bottom() - top) as u32);
+            let band = Rect::new(area.x, top, area.w, rows);
+            let dy = -top;
+            match (only, window) {
+                (None, _) => {
+                    self.draw_background(&mut strip, band, dy);
+                    super::statusbar::draw(&mut strip, band, dy, self.primary.w, self.scale);
+                    self.icons.draw(&mut strip, band, dy);
+                    for window in self.windows.iter().filter(|window| !window.minimized && !window.popup) {
+                        if !window.shaped {
+                            self.drop_shadow(&mut strip, window.rect, band, dy, radius);
+                        }
+                        self.stack_window(&mut strip, window, band, dy, radius);
+                    }
+                }
+                (Some(_), Some(window)) => {
+                    strip.fill(Rect::new(band.x, 0, band.w, rows), plain);
+                    self.stack_window(&mut strip, window, band, dy, radius);
+                }
+                (Some(_), None) => return None,
+            }
+            for r in 0..rows {
+                let y = (top - area.y) as u32 + r;
+                let target = (u64::from(y) * u64::from(h) / u64::from(area.h)) as u32;
+                if target != row_out {
+                    flush(&mut acc, &mut out, row_out);
+                    row_out = target;
+                }
+                let line = strip.row(r);
+                for x in 0..area.w {
+                    let Some(&pixel) = line.get((area.x + x as i32 - bounds.x) as usize) else { continue };
+                    let cell = &mut acc[(u64::from(x) * u64::from(w) / u64::from(area.w)) as usize];
+                    cell[0] += pixel & 0xFF;
+                    cell[1] += (pixel >> 8) & 0xFF;
+                    cell[2] += (pixel >> 16) & 0xFF;
+                    cell[3] += pixel >> 24;
+                    cell[4] += 1;
+                }
+            }
+            top += rows as i32;
+        }
+        flush(&mut acc, &mut out, row_out);
+        Some(out)
+    }
+
     /// Собрать подложку подсмотра ([`Self::peek_back`]): стол полосами по
     /// [`PEEK_STRIP`] строк - обои и значки отдельно, окна отдельно, - каждая
     /// полоса сразу уменьшается. Окна на подложке - вполовину прозрачные
@@ -5510,6 +5798,7 @@ impl Compositor {
         if !DIRECT.load(core::sync::atomic::Ordering::Relaxed)
             || theme::is_mobile()
             || self.lock.is_some()
+            || self.snip.is_some()
             || self.ending.is_some()
             || self.flight.is_some()
             || self.scene.is_some()
@@ -5926,6 +6215,55 @@ impl Compositor {
         }
     }
 
+    /// 28.11: `wp_pointer_warp_v1` - the focused program window puts the
+    /// pointer at its content point `(x, y)`, like `SetCursorPos` on Windows
+    /// (Wine 11 warps so; before, only through a short lock with a position
+    /// hint). Refused for a window without the focus and for a point outside
+    /// its content. Under a lock the pointer stays hidden and the point is
+    /// where it shows again; a confinement keeps it inside its area.
+    pub fn warp_pointer(&mut self, app: App, x: i32, y: i32) -> bool {
+        if self.focused_app() != Some(app) {
+            return false;
+        }
+        let Some(window) = self.windows.iter().find(|window| window.app == app && !window.minimized) else {
+            return false;
+        };
+        let (ox, oy) = window.content_origin();
+        let body = Rect::new(ox, oy, window.rect.w.saturating_sub((ox - window.rect.x) as u32), window.rect.h.saturating_sub((oy - window.rect.y) as u32));
+        let (tx, ty) = (ox + x, oy + y);
+        if !body.contains(tx, ty) {
+            return false;
+        }
+        if let Some(c) = self.constraint.as_mut().filter(|c| c.app == app && c.active && c.lock) {
+            c.hint = Some((x, y));
+            return true;
+        }
+        let (tx, ty) = match self.confine_rect() {
+            Some(area) => (tx.clamp(area.x, area.right() - 1), ty.clamp(area.y, area.bottom() - 1)),
+            None => (tx, ty),
+        };
+        let ghost = self.ghost_rect();
+        let outs = self.out_rects;
+        let before = self.pointer.rect();
+        if self.pointer.move_to(tx, ty, &outs[..self.outputs.len().min(MAX_OUTPUTS)]) && !self.hand_cursor(false) {
+            self.mark(before);
+            let after = self.pointer.rect();
+            self.mark(after);
+        }
+        self.ghost_moved(ghost);
+        if self.cursor_hidden_by.is_some() || !self.client_cursors.is_empty() {
+            self.sync_client_cursor();
+        }
+        true
+    }
+
+    /// 28.11: one of our cursor shapes as a program cursor image
+    /// (`wp_cursor_shape_v1`), at the size drawn now.
+    #[must_use]
+    pub fn pointer_shape_image(&self, shape: super::pointer::Shape) -> Option<super::pointer::CustomCursor> {
+        self.pointer.shape_image(shape)
+    }
+
     /// Is the constraint of `app` active (`None` - none asked)?
     #[must_use]
     pub fn constraint_active(&self, app: App) -> Option<bool> {
@@ -6226,6 +6564,12 @@ impl Compositor {
     /// Тень слоя рисуется **перед** самим слоем и по тем же правилам порядка:
     /// тень окна ложится на всё, что ниже него, и не задевает то, что выше.
     fn compose_band(&self, back: &mut Surface, band: Rect) {
+        self.compose_layers(back, band, true);
+    }
+
+    /// [`Self::compose_band`]; `pointer` - draw the software pointer (a
+    /// snip's picture is taken without it, 28.11).
+    fn compose_layers(&self, back: &mut Surface, band: Rect, pointer: bool) {
         let dy = -band.y;
         // «Завершение работы» (24.11) closes everything on every monitor.
         if let Some(screen) = self.ending.as_ref() {
@@ -6251,6 +6595,19 @@ impl Compositor {
                 back.blit_from(picture, (part.x, part.y + dy), part.translate(-p.x, -p.y));
             }
             if !theme::is_mobile() && !self.hw_cursor {
+                self.pointer.draw(back, dy);
+            }
+            return;
+        }
+        // «Ножницы» (28.11): the frozen desktop, dimmed, the selection and
+        // the modes bar; nothing live shows through.
+        if let Some(snip) = self.snip.as_ref() {
+            snip.draw_back(back, band, dy);
+            for (surface, rect, radius) in snip.layers() {
+                self.drop_shadow(back, rect, band, dy, radius);
+                self.stack(back, surface, rect, band, dy, radius);
+            }
+            if pointer && !theme::is_mobile() && !self.hw_cursor {
                 self.pointer.draw(back, dy);
             }
             return;
@@ -6523,6 +6880,10 @@ impl Compositor {
                 self.stack(back, shade.surface(), rect, band, dy, r);
             }
         }
+        // What is dragged (27.11): a half-transparent copy under the pointer.
+        if let (Some((ghost, _)), Some(rect)) = (self.ghost.as_ref(), self.ghost_rect()) {
+            ghost.blit(back, band, dy, rect, GHOST_ALPHA);
+        }
         // Контур перетаскивания (20.11) — над всеми слоями, под указателем.
         if let Some(ghost) = self.outline {
             super::look::draw_outline(back, band, dy, ghost, self.outline_width());
@@ -6535,7 +6896,7 @@ impl Compositor {
         // следующее нажатие, — а палец уже стоит там, куда попадёт: он сам
         // виден человеку, и второй указатель на то же место означает, что
         // система показывает ему его собственный палец с опозданием на кадр.
-        if !theme::is_mobile() && !self.hw_cursor {
+        if pointer && !theme::is_mobile() && !self.hw_cursor {
             self.pointer.draw(back, dy);
         }
         let t_end = crate::time::uptime_ns();
@@ -7156,7 +7517,7 @@ fn uncovered(from: Rect, to: Rect) -> impl Iterator<Item = Rect> {
 
 /// Затемняет ли окно стол под собой: диалоги, которые ждут ответа (макет 18).
 fn dims(app: App) -> bool {
-    matches!(app, App::OpenWith | App::Hung | App::DeleteAsk | App::Shutdown | App::Restart)
+    matches!(app, App::OpenWith | App::Hung | App::DeleteAsk | App::SharePick | App::Shutdown | App::Restart)
 }
 
 /// Во сколько раз подложка подсмотра меньше стола (20.11).

@@ -2845,6 +2845,100 @@ fn start_host_site() -> Result<(HostServer, u16)> {
                 )
                 .into_bytes()
             }
+            // Chromium media page (27.11, `chromium-media`): emoji buttons with
+            // tooltips (`title`), a looping 440 Hz tone (autoplay, else on the
+            // first click - the autoplay flag did not fit the 256-character
+            // shell line), getUserMedia and the
+            // device list. Results go to console.log - with
+            // `--enable-logging=stderr` Chromium prints them into the log as
+            // `CONSOLE` lines; the title stays fixed for the harness aim.
+            "/media.html" => {
+                let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FossAi media</title>\
+                    <style>body{margin:0;padding:24px;background:#20262e;color:#fff;font-family:sans-serif}\
+                    button{font-size:36px;width:300px;height:140px;margin:0 16px 16px 0;background:#3a4452;color:#fff;border:0;border-radius:12px}</style></head>\
+                    <body><button id=\"mic\" title=\"Микрофон: подсказка\">🎤 Mic</button><button title=\"Экран\">🖥 Screen</button>\
+                    <button title=\"Рука\">✋ Hand</button><p style=\"font-size:28px\">👂 📷 😀 ❤ ⭐ 🔊</p><p id=\"out\"></p><script>\
+                    function t(s){console.log('fossai-media: '+s);document.getElementById('out').textContent+=s+' | ';}\
+                    var a=new Audio('/tone.wav');a.loop=true;function p(){a.play().then(function(){t('play ok')},function(e){t('play '+e.name)});}\
+                    p();document.addEventListener('pointerdown',function(){if(a.paused)p();});\
+                    if(!navigator.mediaDevices){t('mic no mediaDevices');}else{\
+                    navigator.mediaDevices.getUserMedia({audio:true}).then(function(s){var k=s.getAudioTracks()[0];t('mic ok '+(k?k.label:'?'));},\
+                    function(e){t('mic '+e.name+' '+e.message);}).then(function(){return navigator.mediaDevices.enumerateDevices();})\
+                    .then(function(d){t('devices '+d.map(function(x){return x.kind+':'+(x.label||'-');}).join(','));});}\
+                    </script></body></html>\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            }
+            // Screen sharing page (28.11, `chromium-screenshare`):
+            // getDisplayMedia on load (`--use-fake-ui-for-media-stream` picks
+            // the screen without the picker), the stream in a <video>, frames
+            // counted by requestVideoFrameCallback; results in console.log
+            // (`fossai-screen: ...` lines with `--enable-logging=stderr`).
+            // The pink plate (#ff00c8) is the page's own mark: at frame 60
+            // the frame is shrunk to 64x36 on a canvas and its pink share
+            // tells whether the stream shows the browser's own screen
+            // (`look own-screen`, the monitor Chromium is on) or another one
+            // (`look other-screen`, `chromium-screenshare-pick`: monitor 2).
+            "/screen.html" => {
+                let body = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FossAi screen</title>\
+                    <style>body{margin:0;padding:16px;background:#20262e;color:#fff;font:20px sans-serif}\
+                    video{width:640px;height:360px;background:#000;border:3px solid #6cf}\
+                    #mark{width:560px;height:120px;background:#ff00c8}</style></head>\
+                    <body><p>getDisplayMedia</p><div id=\"mark\"></div><video id=\"v\" autoplay muted playsinline></video><p id=\"out\"></p><script>\
+                    function t(s){console.log('fossai-screen: '+s);document.getElementById('out').textContent+=s+' | ';}\
+                    var v=document.getElementById('v'),n=0;\
+                    if(!navigator.mediaDevices||!navigator.mediaDevices.getDisplayMedia){t('error no getDisplayMedia');}else{\
+                    navigator.mediaDevices.getDisplayMedia({video:true}).then(function(s){var k=s.getVideoTracks()[0],st=k.getSettings();\
+                    t('ok '+st.width+'x'+st.height+' '+(k.label||'-')+' '+(st.displaySurface||'-'));v.srcObject=s;\
+                    function look(){var c=document.createElement('canvas');c.width=64;c.height=36;var g=c.getContext('2d');g.drawImage(v,0,0,64,36);\
+                    var d=g.getImageData(0,0,64,36).data,own=0,sum=0;for(var i=0;i<d.length;i+=4){sum+=d[i]+d[i+1]+d[i+2];\
+                    if(d[i]>200&&d[i+1]<70&&d[i+2]>150)own++;}var p=Math.round(own*1000/2304)/10;\
+                    t('look '+(p>=1.5?'own-screen':'other-screen')+' self='+p+'% mean='+Math.round(sum/6912));}\
+                    function f(){n++;if(n==1||(n%30==0&&n<=300))t('frames '+n+' '+v.videoWidth+'x'+v.videoHeight);if(n==60)look();v.requestVideoFrameCallback(f);}\
+                    v.requestVideoFrameCallback(f);k.onended=function(){t('ended');};},\
+                    function(e){t('error '+e.name+' '+e.message);});}\
+                    </script></body></html>\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            }
+            // Three seconds of 440 Hz, 48 kHz 16-bit stereo, for `media.html`.
+            "/tone.wav" => {
+                let rate = 48_000u32;
+                let frames = rate * 3;
+                let mut pcm = Vec::with_capacity(frames as usize * 4);
+                for i in 0..frames {
+                    let v = ((i as f64 * 440.0 * std::f64::consts::TAU / f64::from(rate)).sin() * 12_000.0) as i16;
+                    pcm.extend_from_slice(&v.to_le_bytes());
+                    pcm.extend_from_slice(&v.to_le_bytes());
+                }
+                let mut wav = Vec::with_capacity(44 + pcm.len());
+                wav.extend_from_slice(b"RIFF");
+                wav.extend_from_slice(&(36 + pcm.len() as u32).to_le_bytes());
+                wav.extend_from_slice(b"WAVEfmt ");
+                wav.extend_from_slice(&16u32.to_le_bytes());
+                wav.extend_from_slice(&1u16.to_le_bytes());
+                wav.extend_from_slice(&2u16.to_le_bytes());
+                wav.extend_from_slice(&rate.to_le_bytes());
+                wav.extend_from_slice(&(rate * 4).to_le_bytes());
+                wav.extend_from_slice(&4u16.to_le_bytes());
+                wav.extend_from_slice(&16u16.to_le_bytes());
+                wav.extend_from_slice(b"data");
+                wav.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
+                wav.extend_from_slice(&pcm);
+                let mut answer = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: audio/wav\r\nConnection: close\r\n\r\n",
+                    wav.len()
+                )
+                .into_bytes();
+                answer.extend_from_slice(&wav);
+                answer
+            }
             // Страница для NetSurf (начато 03.11): без скриптов, зато со
             // стилями, которые видно на снимке, — цветной заголовок, рамка,
             // таблица и ссылка. Не тот же `page.html`: тот проверяет
@@ -2904,6 +2998,51 @@ fn start_host_site() -> Result<(HostServer, u16)> {
                     document.getElementById('r').textContent=s;\
                     console.warn('obsos-webgl: '+s);\
                     </script></body></html>\n";
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .into_bytes()
+            }
+            // OBSOS calls (28.11, `obsos-webrtc`, OBSOS branch feat/freeos-webrtc):
+            // two RTCPeerConnection on one page - microphone (the test tone of
+            // `--env OBSOS_MEDIA_TEST_TONE`) both ways, the screen
+            // (getDisplayMedia) A -> B into a <video>, a data channel ping/pong.
+            // Progress goes to console.warn (OBSOS copies it into the kernel log),
+            // `#relay` adds iceTransportPolicy 'relay' with the TURN server from
+            // the query (`turn=host:port&u=..&p=..`).
+            "/webrtc.html" => {
+                let body = r##"<!DOCTYPE html><html><head><meta charset="utf-8"><title>OBSOS WebRTC</title>
+<style>body{font-family:sans-serif;margin:16px;background:#eef2fb}video{width:480px;height:270px;background:#222}#r{font-size:22px}</style></head>
+<body><h2>OBSOS: звонок на одной странице</h2><p id="r">...</p><video id="v" autoplay muted></video><audio id="a" autoplay></audio><script>
+var st={dcAB:false,dcBA:false,trackA:[],trackB:[],video:"",err:""};
+function w(s){console.warn("obsos-webrtc: "+s);}
+function ok(){return st.dcAB&&st.dcBA&&st.trackA.indexOf("audio")>=0&&st.trackB.indexOf("audio")>=0&&st.trackB.indexOf("video")>=0&&st.video!="";}
+function rep(){document.getElementById("r").textContent=(ok()?"WEBRTC OK ":"WEBRTC ... ")+JSON.stringify(st);}
+var q=new URLSearchParams(location.search),cfg={iceServers:[]};
+if(location.hash=="#relay"){cfg.iceServers=[{urls:"turn:"+q.get("turn"),username:q.get("u"),credential:q.get("p")}];cfg.iceTransportPolicy="relay";}
+async function run(){try{
+var A=new RTCPeerConnection(cfg),B=new RTCPeerConnection(cfg);
+A.onicecandidate=function(e){if(e.candidate){w("A cand "+e.candidate.candidate.split(" ")[7]);B.addIceCandidate(e.candidate);}};
+B.onicecandidate=function(e){if(e.candidate){A.addIceCandidate(e.candidate);}};
+A.oniceconnectionstatechange=function(){w("A ice "+A.iceConnectionState);};
+A.ontrack=function(e){st.trackA.push(e.track.kind);rep();};
+B.ontrack=function(e){st.trackB.push(e.track.kind);w("B track "+e.track.kind);var m=new MediaStream([e.track]);
+if(e.track.kind=="video"){var v=document.getElementById("v");v.srcObject=m;v.onloadedmetadata=function(){st.video=v.videoWidth+"x"+v.videoHeight;w("video "+st.video);rep();};}
+else{var a=document.getElementById("a");a.srcObject=m;a.play().catch(function(x){w("audio play "+x);});}rep();};
+var dc=A.createDataChannel("test");dc.onopen=function(){w("dc open");dc.send("ping");};
+dc.onmessage=function(e){if(e.data=="pong"){st.dcBA=true;w("dc pong");rep();}};
+B.ondatachannel=function(e){var c=e.channel;c.onmessage=function(x){if(x.data=="ping"){st.dcAB=true;c.send("pong");rep();}};};
+var mic=await navigator.mediaDevices.getUserMedia({audio:true});A.addStream(mic);
+var scr=await navigator.mediaDevices.getDisplayMedia({video:true});w("screen "+scr.getVideoTracks().length);A.addTrack(scr.getVideoTracks()[0],scr);
+var mic2=await navigator.mediaDevices.getUserMedia({audio:true});B.addStream(mic2);
+var o=await A.createOffer();await A.setLocalDescription(o);await B.setRemoteDescription(o);
+var an=await B.createAnswer();await B.setLocalDescription(an);await A.setRemoteDescription(an);w("negotiated");
+}catch(x){st.err=String(x);w("ERROR "+x);}rep();
+var n=0,t=setInterval(function(){n++;if(ok()){clearInterval(t);w("RESULT OK "+JSON.stringify(st));}else if(n>=90){clearInterval(t);w("RESULT FAIL "+JSON.stringify(st));}},1000);}
+run();
+</script></body></html>
+"##;
                 format!(
                     "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{body}",
                     body.len()
