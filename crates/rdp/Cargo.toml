@@ -1,0 +1,29 @@
+[package]
+name = "rdp"
+description = "Remote Desktop Protocol server side (MS-RDPBCGR): TLS 1.3 server, CredSSP/NTLMv2, X.224/MCS/GCC, capabilities, fast-path output and input. No I/O inside."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# HKDF-Expand-Label and SHA-256 come from our TLS client: one key schedule for
+# both directions of the system (fetch talks to servers, rdpd is one).
+tls = { path = "../tls" }
+sha2 = { version = "0.10", default-features = false }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+chacha20poly1305 = { version = "0.10", default-features = false }
+# AES-GCM is here (and not in the TLS client) because of Windows: Schannel of
+# mstsc may not offer ChaCha20 for TLS 1.3, while TLS_AES_128_GCM_SHA256 is the
+# one suite every TLS 1.3 client must implement (RFC 8446, 9.1).
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+# The host certificate and CertificateVerify: ECDSA P-256. Schannel does not
+# take Ed25519 certificates, and P-256 is in the lock already (rcgen/rustls).
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh"] }
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+
+[lints]
+workspace = true

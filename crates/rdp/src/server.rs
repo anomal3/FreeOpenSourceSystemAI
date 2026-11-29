@@ -1,0 +1,663 @@
+//! One RDP connection, the server side, as a state machine without I/O.
+//!
+//! The service ([`Host`]) gives it bytes from the socket ([`Server::feed`]),
+//! sends what [`Server::take_outgoing`] returns, answers its questions (NT
+//! hash of an account, check of a password) and reads [`Event`]s (logon,
+//! input, refresh). Once [`Server::is_active`], the service pushes screen
+//! changes ([`Server::send_bitmaps`]) and the pointer.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::bitmap::{self, Rect};
+use crate::cert::HostKey;
+use crate::credssp::{self, CredSsp, Outcome};
+use crate::pdu::{self, ClientCaps, ClientData, Frame, Input, Mcs};
+use crate::tls13::{TlsError, TlsServer};
+
+/// What the server asks of the service.
+pub trait Host {
+    /// NT hash (`MD4(UTF-16LE(password))`) of an account for NLA; `None` — no
+    /// such account or no hash kept for it.
+    fn nt_hash(&mut self, user: &str, domain: &str) -> Option<[u8; 16]>;
+    /// Check a password given in clear (Client Info of a TLS-only logon, or
+    /// the credentials CredSSP delegated).
+    fn check_password(&mut self, user: &str, password: &str) -> bool;
+    /// Is there any account NLA could check (any NT hash kept)? If not, the
+    /// server offers TLS without NLA and checks the password itself.
+    fn nla_possible(&mut self) -> bool;
+    /// Fresh random bytes.
+    fn random(&mut self, out: &mut [u8]);
+    /// Now as FILETIME (100 ns since 1601).
+    fn filetime(&mut self) -> u64;
+    /// The machine name (NTLM target, certificate name).
+    fn machine(&self) -> &str;
+}
+
+/// What happened, for the service.
+#[derive(Debug)]
+pub enum Event {
+    /// A line for the log.
+    Log(String),
+    /// The person is checked: user, domain, password (clear, for the NT hash
+    /// cache), `nla` — through CredSSP.
+    LoggedOn { user: String, domain: String, password: String, nla: bool },
+    /// The session is up: first frame wanted at this size.
+    Active { width: u16, height: u16 },
+    Input(Input),
+    /// Send the whole screen again (Refresh Rect, Suppress Output off).
+    Refresh,
+    /// The client minimized (`true`) or restored (`false`) its window.
+    Suppress(bool),
+    /// Data on a static virtual channel (`cliprdr`, `rdpsnd`...).
+    Channel { name: String, data: Vec<u8> },
+}
+
+/// Why the connection ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Closed {
+    /// The client left (MCS disconnect, TLS close_notify, TCP closed).
+    ByClient,
+    /// Wrong name or password.
+    LogonFailed(String),
+    /// Protocol trouble; the text says what.
+    Protocol(String),
+    /// The service ended it ([`Server::disconnect`]).
+    ByServer,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    ConnectionRequest,
+    Tls,
+    CredSsp,
+    ConnectInitial,
+    Domain,
+    ClientInfo,
+    ConfirmActive,
+    Finalize,
+    Active,
+    Done,
+}
+
+pub struct Server {
+    host_key: HostKey,
+    state: State,
+    /// Raw bytes before TLS.
+    raw_in: Vec<u8>,
+    raw_out: Vec<u8>,
+    tls: Option<TlsServer>,
+    /// Decrypted bytes not yet framed.
+    plain: Vec<u8>,
+    credssp: Option<CredSsp>,
+    requested: u32,
+    selected: u32,
+    client: ClientData,
+    caps: ClientCaps,
+    events: Vec<Event>,
+    closed: Option<Closed>,
+    logged_on: bool,
+    user: String,
+    width: u16,
+    height: u16,
+    /// Planar compression for bitmaps (off for tests of the raw path).
+    pub planar: bool,
+    pointer_cache: u16,
+    /// Virtual channel messages being put together from chunks.
+    vc_parts: Vec<(u16, Vec<u8>)>,
+}
+
+impl Server {
+    /// `width`×`height` — the desktop the session shows.
+    #[must_use]
+    pub fn new(host_key: HostKey, width: u16, height: u16) -> Self {
+        Self {
+            host_key,
+            state: State::ConnectionRequest,
+            raw_in: Vec::new(),
+            raw_out: Vec::new(),
+            tls: None,
+            plain: Vec::new(),
+            credssp: None,
+            requested: 0,
+            selected: 0,
+            client: ClientData::default(),
+            caps: ClientCaps::default(),
+            events: Vec::new(),
+            closed: None,
+            logged_on: false,
+            user: String::new(),
+            width,
+            height,
+            planar: true,
+            pointer_cache: 0,
+            vc_parts: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        self.state == State::Active
+    }
+
+    #[must_use]
+    pub fn closed(&self) -> Option<&Closed> {
+        self.closed.as_ref()
+    }
+
+    #[must_use]
+    pub fn user(&self) -> &str {
+        &self.user
+    }
+
+    #[must_use]
+    pub fn client(&self) -> &ClientData {
+        &self.client
+    }
+
+    #[must_use]
+    pub fn size(&self) -> (u16, u16) {
+        (self.width, self.height)
+    }
+
+    pub fn take_events(&mut self) -> Vec<Event> {
+        core::mem::take(&mut self.events)
+    }
+
+    /// Bytes to write to the socket.
+    pub fn take_outgoing(&mut self) -> Vec<u8> {
+        let mut out = core::mem::take(&mut self.raw_out);
+        if let Some(tls) = self.tls.as_mut() {
+            out.extend_from_slice(&tls.take_outgoing());
+        }
+        out
+    }
+
+    #[must_use]
+    pub fn has_outgoing(&self) -> bool {
+        !self.raw_out.is_empty() || self.tls.as_ref().is_some_and(TlsServer::has_outgoing)
+    }
+
+    fn log(&mut self, text: String) {
+        self.events.push(Event::Log(text));
+    }
+
+    fn fail(&mut self, why: Closed) {
+        if self.closed.is_none() {
+            self.log(format!("connection ends: {why:?}"));
+            self.closed = Some(why);
+        }
+        self.state = State::Done;
+    }
+
+    /// Encrypted send of one RDP PDU.
+    fn send(&mut self, data: &[u8]) {
+        if let Some(tls) = self.tls.as_mut() {
+            tls.send(data);
+        }
+    }
+
+    /// Slow-path PDU on the I/O channel.
+    fn send_io(&mut self, data: &[u8]) {
+        let pdu = pdu::send_data(pdu::IO_CHANNEL, data);
+        self.send(&pdu);
+    }
+
+    /// The service closes the session (shutdown, RDP turned off).
+    pub fn disconnect(&mut self, error_info: u32) {
+        if self.state == State::Active && error_info != 0 {
+            self.send_io(&pdu::set_error_info(error_info));
+        }
+        if self.tls.as_ref().is_some_and(TlsServer::is_ready) {
+            self.send(&pdu::disconnect_ultimatum());
+            if let Some(tls) = self.tls.as_mut() {
+                tls.close();
+            }
+        }
+        if self.closed.is_none() {
+            self.closed = Some(Closed::ByServer);
+        }
+        self.state = State::Done;
+    }
+
+    /// Bytes from the socket. `data` empty with `eof` — the peer closed.
+    pub fn feed(&mut self, data: &[u8], host: &mut dyn Host) {
+        if self.state == State::Done {
+            return;
+        }
+        if self.tls.is_none() {
+            self.raw_in.extend_from_slice(data);
+            if self.state == State::ConnectionRequest {
+                let Some((Frame::Tpkt, len)) = pdu::frame(&self.raw_in) else {
+                    if self.raw_in.len() > 4 && self.raw_in[0] != 3 {
+                        self.fail(Closed::Protocol(String::from("not RDP")));
+                    }
+                    return;
+                };
+                let frame: Vec<u8> = self.raw_in.drain(..len).collect();
+                self.connection_request(&frame, host);
+            }
+            if self.state == State::Tls && !self.raw_in.is_empty() {
+                let pending = core::mem::take(&mut self.raw_in);
+                self.tls_feed(&pending, host);
+            }
+            return;
+        }
+        self.tls_feed(data, host);
+    }
+
+    fn tls_feed(&mut self, data: &[u8], host: &mut dyn Host) {
+        let Some(tls) = self.tls.as_mut() else { return };
+        let was_ready = tls.is_ready();
+        if let Err(err) = tls.feed(data) {
+            let why = match err {
+                TlsError::Alert(0) => Closed::ByClient,
+                TlsError::NoTls13 => Closed::Protocol(String::from("the client has no TLS 1.3 (old Windows 10 mstsc?)")),
+                other => Closed::Protocol(format!("TLS: {other:?}")),
+            };
+            self.fail(why);
+            return;
+        }
+        if !was_ready && tls.is_ready() {
+            let suite = tls.suite_name();
+            self.log(format!("TLS 1.3 up, {suite}"));
+            self.state = if self.selected & (pdu::PROTOCOL_HYBRID | pdu::PROTOCOL_HYBRID_EX) != 0 {
+                let mut challenge = [0u8; 8];
+                host.random(&mut challenge);
+                let filetime = host.filetime();
+                self.credssp = Some(CredSsp::new(self.host_key.public_key.clone(), challenge, filetime, host.machine()));
+                State::CredSsp
+            } else {
+                State::ConnectInitial
+            };
+        }
+        let plain = self.tls.as_mut().map(TlsServer::take_plaintext).unwrap_or_default();
+        self.plain.extend_from_slice(&plain);
+        self.process(host);
+    }
+
+    fn connection_request(&mut self, frame: &[u8], host: &mut dyn Host) {
+        let Some(request) = pdu::parse_connection_request(frame) else {
+            self.fail(Closed::Protocol(String::from("bad X.224 Connection Request")));
+            return;
+        };
+        let requested = request.protocols.unwrap_or(pdu::PROTOCOL_RDP);
+        self.requested = requested;
+        let nla = host.nla_possible();
+        self.selected = if requested & pdu::PROTOCOL_HYBRID_EX != 0 && nla {
+            pdu::PROTOCOL_HYBRID_EX
+        } else if requested & pdu::PROTOCOL_HYBRID != 0 && nla {
+            pdu::PROTOCOL_HYBRID
+        } else if requested & pdu::PROTOCOL_SSL != 0 {
+            pdu::PROTOCOL_SSL
+        } else {
+            self.raw_out.extend_from_slice(&pdu::connection_failure(1));
+            self.fail(Closed::Protocol(String::from("the client wants old RDP security without TLS")));
+            return;
+        };
+        let cookie = request.cookie;
+        let selected = self.selected;
+        self.log(format!("X.224: cookie '{cookie}', requested {requested:#x}, selected {selected:#x} (NLA {})", if nla { "possible" } else { "impossible: no NT hash kept" }));
+        self.raw_out.extend_from_slice(&pdu::connection_confirm(self.selected));
+        let mut entropy = [0u8; 64];
+        host.random(&mut entropy);
+        self.tls = Some(TlsServer::new(self.host_key.clone(), entropy));
+        self.state = State::Tls;
+    }
+
+    fn process(&mut self, host: &mut dyn Host) {
+        loop {
+            if self.state == State::Done {
+                return;
+            }
+            if self.state == State::CredSsp {
+                let Some(len) = credssp::complete(&self.plain) else { return };
+                let request: Vec<u8> = self.plain.drain(..len).collect();
+                self.credssp_step(&request, host);
+                continue;
+            }
+            let Some((kind, len)) = pdu::frame(&self.plain) else { return };
+            let frame: Vec<u8> = self.plain.drain(..len).collect();
+            match kind {
+                Frame::FastPath => {
+                    for event in pdu::parse_fastpath_input(&frame) {
+                        if self.state == State::Active {
+                            self.events.push(Event::Input(event));
+                        }
+                    }
+                }
+                Frame::Tpkt => self.slow_path(&frame, host),
+            }
+        }
+    }
+
+    fn credssp_step(&mut self, request: &[u8], host: &mut dyn Host) {
+        let Some(mut nla) = self.credssp.take() else { return };
+        let outcome = nla.feed(request, |user, domain| host.nt_hash(user, domain));
+        match outcome {
+            Outcome::Reply(reply) => {
+                self.send(&reply);
+                self.credssp = Some(nla);
+            }
+            Outcome::Done { identity, password } => {
+                self.log(format!("NLA: '{}' (domain '{}') authenticated with NTLMv2", identity.user, identity.domain));
+                if self.selected == pdu::PROTOCOL_HYBRID_EX {
+                    self.send(&0u32.to_le_bytes());
+                }
+                self.logged_on = true;
+                self.user = identity.user.clone();
+                self.events.push(Event::LoggedOn { user: identity.user, domain: identity.domain, password, nla: true });
+                self.state = State::ConnectInitial;
+            }
+            Outcome::Refused { reply, reason, identity } => {
+                if !reply.is_empty() {
+                    self.send(&reply);
+                }
+                self.fail(Closed::LogonFailed(format!("NLA refused '{}': {reason:?}", identity.user)));
+            }
+            Outcome::Broken(why) => self.fail(Closed::Protocol(format!("CredSSP: {why}"))),
+        }
+    }
+
+    fn slow_path(&mut self, frame: &[u8], host: &mut dyn Host) {
+        let Some(payload) = pdu::x224_payload(frame) else {
+            self.fail(Closed::Protocol(String::from("TPKT without X.224 data")));
+            return;
+        };
+        match self.state {
+            State::ConnectInitial => {
+                let Some(client) = pdu::parse_connect_initial(payload) else {
+                    self.fail(Closed::Protocol(String::from("bad MCS Connect-Initial")));
+                    return;
+                };
+                self.log(format!(
+                    "client '{}' build {}, asks {}x{} at {} bpp, channels {:?}, monitors {}",
+                    client.client_name,
+                    client.client_build,
+                    client.width,
+                    client.height,
+                    client.high_color,
+                    client.channels,
+                    client.monitors.len()
+                ));
+                let response = pdu::connect_response(&client, self.requested);
+                self.client = client;
+                self.send(&pdu::x224_data(&response));
+                self.state = State::Domain;
+            }
+            _ => match pdu::parse_mcs(payload) {
+                Some(Mcs::ErectDomain) => {}
+                Some(Mcs::AttachUser) => self.send(&pdu::attach_user_confirm()),
+                Some(Mcs::ChannelJoin { channel }) => {
+                    self.send(&pdu::channel_join_confirm(channel));
+                    if self.state == State::Domain {
+                        self.state = State::ClientInfo;
+                    }
+                }
+                Some(Mcs::SendData { channel, data }) => {
+                    let data = data.to_vec();
+                    if channel == pdu::IO_CHANNEL {
+                        self.io_data(&data, host);
+                    } else if let Some(name) = channel.checked_sub(pdu::FIRST_VC).and_then(|i| self.client.channels.get(usize::from(i))) {
+                        let name = name.clone();
+                        self.channel_chunk(channel, name, &data);
+                    }
+                }
+                Some(Mcs::Disconnect) => self.fail(Closed::ByClient),
+                Some(Mcs::Other(kind)) => self.log(format!("MCS PDU {kind} ignored")),
+                None => self.fail(Closed::Protocol(String::from("bad MCS PDU"))),
+            },
+        }
+    }
+
+    /// A chunk of a static virtual channel (CHANNEL_PDU_HEADER: total
+    /// length, flags FIRST 1 / LAST 2): whole messages become events.
+    fn channel_chunk(&mut self, channel: u16, name: String, data: &[u8]) {
+        let mut r = pdu::Le::new(data);
+        let (Some(total), Some(flags)) = (r.u32(), r.u32()) else { return };
+        let at = match self.vc_parts.iter().position(|(c, _)| *c == channel) {
+            Some(at) => at,
+            None => {
+                self.vc_parts.push((channel, Vec::new()));
+                self.vc_parts.len() - 1
+            }
+        };
+        let buffer = &mut self.vc_parts[at].1;
+        if flags & 1 != 0 {
+            buffer.clear();
+        }
+        if buffer.len() + r.data.len() > 16 * 1024 * 1024 {
+            buffer.clear();
+            return;
+        }
+        buffer.extend_from_slice(r.data);
+        if flags & 2 != 0 {
+            let mut data = core::mem::take(buffer);
+            data.truncate(total as usize);
+            self.events.push(Event::Channel { name, data });
+        }
+    }
+
+    fn io_data(&mut self, data: &[u8], host: &mut dyn Host) {
+        if self.state == State::ClientInfo {
+            let Some(info) = pdu::parse_client_info(data) else {
+                self.fail(Closed::Protocol(String::from("expected Client Info")));
+                return;
+            };
+            if !self.logged_on {
+                // TLS without NLA: the password is in Client Info.
+                if info.user.is_empty() || info.password.is_empty() || !host.check_password(&info.user, &info.password) {
+                    let who = info.user.clone();
+                    self.log(format!("logon '{who}' refused (TLS, password from Client Info)"));
+                    // License first so the client shows our error, not a protocol one.
+                    self.send_io(&pdu::license_valid_client());
+                    self.send_io(&pdu::set_error_info(0x0000_0009));
+                    self.send(&pdu::disconnect_ultimatum());
+                    self.fail(Closed::LogonFailed(format!("password of '{who}' does not match")));
+                    return;
+                }
+                self.logged_on = true;
+                self.user = info.user.clone();
+                self.log(format!("'{}' authenticated by password (TLS, no NLA)", info.user));
+                self.events.push(Event::LoggedOn { user: info.user, domain: info.domain, password: info.password, nla: false });
+            }
+            self.send_io(&pdu::license_valid_client());
+            let demand = pdu::demand_active(self.width, self.height);
+            self.send_io(&demand);
+            self.state = State::ConfirmActive;
+            return;
+        }
+        let Some((kind, body)) = pdu::parse_share_control(data) else {
+            self.log(String::from("unparsed I/O PDU"));
+            return;
+        };
+        match kind {
+            0 => {}
+            pdu::PDUTYPE_CONFIRMACTIVE => {
+                let caps = pdu::parse_confirm_active(body).unwrap_or_default();
+                self.log(format!(
+                    "Confirm Active: {} bpp, fast-path output {}, multifragment {}, pointer cache {}",
+                    caps.bpp, caps.fastpath_output, caps.multifragment, caps.color_pointer_cache
+                ));
+                self.caps = caps;
+                self.pointer_cache = caps.color_pointer_cache.min(25);
+                self.state = State::Finalize;
+            }
+            pdu::PDUTYPE_DATA => {
+                let Some((kind2, data)) = pdu::parse_share_data(body) else { return };
+                self.data_pdu(kind2, data);
+            }
+            other => self.log(format!("share PDU {other} ignored")),
+        }
+    }
+
+    fn data_pdu(&mut self, kind: u8, data: &[u8]) {
+        match kind {
+            pdu::PDUTYPE2_SYNCHRONIZE | pdu::PDUTYPE2_CONTROL => {}
+            43 => {} // persistent key list
+            pdu::PDUTYPE2_FONTLIST => {
+                self.send_io(&pdu::synchronize());
+                self.send_io(&pdu::control(4));
+                self.send_io(&pdu::control(2));
+                self.send_io(&pdu::font_map());
+                if self.state == State::Finalize {
+                    self.state = State::Active;
+                    let (width, height) = (self.width, self.height);
+                    self.log(format!("session active, {width}x{height}"));
+                    self.events.push(Event::Active { width, height });
+                }
+            }
+            pdu::PDUTYPE2_INPUT => {
+                for event in pdu::parse_slowpath_input(data) {
+                    self.events.push(Event::Input(event));
+                }
+            }
+            pdu::PDUTYPE2_REFRESH_RECT => self.events.push(Event::Refresh),
+            pdu::PDUTYPE2_SUPPRESS_OUTPUT => {
+                let suppress = data.first() == Some(&0);
+                self.events.push(Event::Suppress(suppress));
+                if !suppress {
+                    self.events.push(Event::Refresh);
+                }
+            }
+            pdu::PDUTYPE2_SHUTDOWN_REQUEST => {
+                // Windows asks "log off?"; we simply end the connection.
+                self.send(&pdu::disconnect_ultimatum());
+                self.fail(Closed::ByClient);
+            }
+            other => self.log(format!("data PDU {other} ignored")),
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Output
+    // -----------------------------------------------------------------------
+
+    /// Send these rectangles of `frame` (`stride` pixels per row, `0x00RRGGBB`).
+    /// Returns bytes queued.
+    pub fn send_bitmaps(&mut self, rects: &[Rect], frame: &[u32], stride: usize) -> usize {
+        if self.state != State::Active {
+            return 0;
+        }
+        let mut queued = 0;
+        let mut batch: Vec<Vec<u8>> = Vec::new();
+        let mut batch_bytes = 0;
+        let limit = pdu::FP_MAX - 64;
+        for &rect in rects {
+            let encoded = bitmap::encode(rect, frame, stride, self.planar);
+            if encoded.len() + 16 > limit {
+                // Too big for one PDU even alone: split by rows.
+                let half = rect.h / 2;
+                if half == 0 {
+                    continue;
+                }
+                let top = Rect { h: half, ..rect };
+                let bottom = Rect { y: rect.y + half, h: rect.h - half, ..rect };
+                queued += self.send_bitmaps(&[top, bottom], frame, stride);
+                continue;
+            }
+            if batch_bytes + encoded.len() + 4 > limit && !batch.is_empty() {
+                queued += self.flush_batch(&batch);
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch_bytes += encoded.len();
+            batch.push(encoded);
+        }
+        if !batch.is_empty() {
+            queued += self.flush_batch(&batch);
+        }
+        queued
+    }
+
+    fn flush_batch(&mut self, batch: &[Vec<u8>]) -> usize {
+        let update = bitmap::update(batch);
+        let pdu = pdu::fastpath_update(pdu::FP_BITMAP, &update);
+        let len = pdu.len();
+        self.send(&pdu);
+        len
+    }
+
+    /// Pointer position (desktop coordinates).
+    pub fn send_pointer_position(&mut self, x: u16, y: u16) {
+        if self.state == State::Active {
+            let mut d = pdu::Out::default();
+            d.u16(x).u16(y);
+            let pdu = pdu::fastpath_update(pdu::FP_PTR_POSITION, &d.0);
+            self.send(&pdu);
+        }
+    }
+
+    /// Hide the pointer.
+    pub fn send_pointer_hidden(&mut self) {
+        if self.state == State::Active {
+            let pdu = pdu::fastpath_update(pdu::FP_PTR_NULL, &[]);
+            self.send(&pdu);
+        }
+    }
+
+    /// A new pointer picture: `pixels` `0xAARRGGBB` straight alpha, rows top
+    /// down, `w`×`h` (up to 96), hotspot `hx, hy`; cached in slot `slot`.
+    pub fn send_pointer(&mut self, slot: u16, w: u16, h: u16, hx: u16, hy: u16, pixels: &[u32]) {
+        if self.state != State::Active || w == 0 || h == 0 {
+            return;
+        }
+        let (w, h) = (w.min(96), h.min(96));
+        let mut xor = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
+        for row in (0..usize::from(h)).rev() {
+            for col in 0..usize::from(w) {
+                let p = pixels.get(row * usize::from(w) + col).copied().unwrap_or(0);
+                xor.extend_from_slice(&p.to_le_bytes());
+            }
+        }
+        // AND mask: 1 bpp rows padded to 2 bytes; zero = use the XOR pixel.
+        let and_stride = usize::from(w).div_ceil(16) * 2;
+        let and = vec![0u8; and_stride * usize::from(h)];
+        let mut d = pdu::Out::default();
+        let large = w > 32 || h > 32;
+        if large && self.caps.large_pointer {
+            d.u16(32).u16(slot).u16(hx).u16(hy).u16(w).u16(h).u32(and.len() as u32).u32(xor.len() as u32);
+        } else {
+            d.u16(32).u16(slot).u16(hx).u16(hy).u16(w).u16(h).u16(and.len() as u16).u16(xor.len() as u16);
+        }
+        d.bytes(&xor).bytes(&and).u8(0);
+        let code = if large && self.caps.large_pointer { pdu::FP_PTR_LARGE } else { pdu::FP_PTR_NEW };
+        for piece in pdu::fastpath_fragmented(code, &d.0) {
+            self.send(&piece);
+        }
+    }
+
+    /// Use a pointer picture sent before (slot of [`Server::send_pointer`]).
+    pub fn send_pointer_cached(&mut self, slot: u16) {
+        if self.state == State::Active {
+            let pdu = pdu::fastpath_update(pdu::FP_PTR_CACHED, &slot.to_le_bytes());
+            self.send(&pdu);
+        }
+    }
+
+    /// Cached pointer slots the client has (0 — pointer pictures not sent).
+    #[must_use]
+    pub fn pointer_slots(&self) -> u16 {
+        self.pointer_cache
+    }
+
+    /// Data on a static virtual channel by name (with the channel PDU header:
+    /// total length, flags FIRST|LAST, then `data`).
+    pub fn send_channel(&mut self, name: &str, data: &[u8]) {
+        let Some(index) = self.client.channels.iter().position(|c| c == name) else { return };
+        let channel = pdu::FIRST_VC + index as u16;
+        for (i, chunk) in data.chunks(1600).enumerate() {
+            let mut flags = 0u32;
+            if i == 0 {
+                flags |= 1;
+            }
+            if (i + 1) * 1600 >= data.len() {
+                flags |= 2;
+            }
+            let mut d = pdu::Out::default();
+            d.u32(data.len() as u32).u32(flags).bytes(chunk);
+            let pdu = pdu::send_data(channel, &d.0);
+            self.send(&pdu);
+        }
+    }
+}

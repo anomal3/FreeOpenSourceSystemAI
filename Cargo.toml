@@ -25,6 +25,7 @@ members = [
     "crates/nvgpu",
     "crates/osupdate",
     "crates/raster",
+    "crates/rdp",
     "crates/screencast",
     "crates/slots",
     "crates/smb",
