@@ -105,6 +105,17 @@ pub fn trash(path: &str) -> Result<String, String> {
     }
 }
 
+/// Erase `path` past the Recycle Bin (29.11, Shift+Delete as in Windows): the
+/// whole tree; an object of the bin loses its `.trashinfo` too.
+pub fn erase(path: &str) -> Result<(), String> {
+    remove_tree(path, 0)?;
+    let files = files_dir();
+    if let Some(name) = path.strip_prefix(&alloc::format!("{files}/")) {
+        let _ = crate::fs::remove_as(cred(), &alloc::format!("{}/{name}.trashinfo", info_dir()));
+    }
+    Ok(())
+}
+
 /// Очистить корзину: стереть всё безвозвратно. Ответ — сколько стёрто.
 pub fn empty() -> Result<usize, String> {
     let (files, info) = (files_dir(), info_dir());

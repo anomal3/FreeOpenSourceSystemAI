@@ -9147,17 +9147,17 @@ pub const ALL: &[Scenario] = &[
             Step::Await("desktop     : icons 5, 1 from /home/roman/Desktop", 15_000),
             Step::Line("ls /home/roman/Desktop"),
             Step::Await("Reports", 15_000),
-            // Удаление спрашивает окном «Удаление файла» (макет 18) и
-            // переносит в корзину; `y` — «Удалить».
+            // «Удалить» переносит в корзину сразу, без вопроса (29.11, как в
+            // Windows; вопрос — только у Shift+Delete).
             Step::Aim(Aim::Icon(4)),
             Step::RightClick,
             Step::Await("desktop     : context menu at", 15_000),
             Step::Aim(Aim::ContextLabel("Удалить")),
             Step::Click,
-            Step::Wait(1_500),
-            Step::Shot("04-delete-confirm"),
-            Step::Key("y"),
+            Step::Await("desktop     : 1 item(s) to the trash without asking", 15_000),
             Step::Await("desktop     : deleted '/home/roman/Desktop/Reports' to the trash as 'Reports'", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("04-deleted"),
             Step::Await("desktop     : icons 4, 0 from /home/roman/Desktop", 15_000),
             Step::Line("ls /home/roman/.local/share/Trash/info"),
             Step::Await("Reports.trashinfo", 15_000),
@@ -12746,10 +12746,9 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(800),
             Step::Key("delete"),
             Step::Await("desktop     : Delete key on 1 item(s)", 15_000),
-            Step::Wait(1_000),
-            Step::Shot("01-delete-unknown"),
-            Step::Key("y"),
+            // Straight to the trash (29.11, as in Windows), no question.
             Step::Await("desktop     : deleted '/home/roman/Desktop/unknownfile' to the trash as 'unknownfile'", 15_000),
+            Step::Absent("opened 'Удаление файла'"),
             Step::Await(", 1 from /home/roman/Desktop", 15_000),
             Step::Wait(1_000),
             Step::Shot("02-after-delete"),
@@ -12759,7 +12758,6 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(800),
             Step::Key("delete"),
             Step::Await("desktop     : Delete key on 1 item(s)", 15_000),
-            Step::Key("y"),
             Step::Await("desktop     : deleted '/home/roman/Desktop/My text note.txt' to the trash as 'My text note.txt'", 15_000),
             Step::Await(", 0 from /home/roman/Desktop", 15_000),
             Step::Absent("KERNEL PANIC"),

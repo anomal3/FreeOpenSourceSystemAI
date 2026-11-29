@@ -990,13 +990,13 @@ fn with_desktop<R>(action: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
     // иначе строки программы встали бы на экран не в том порядке, в каком она
     // их напечатала.
     flush_deferred(&mut desktop);
+    let result = action(&mut desktop);
     // A program the desktop starts (Start, a shortcut, a file opened) has no
     // terminal: its output goes to the kernel log, not into the first tab
     // of the terminal (29.11, `sched::detached`).
     crate::sched::set_detach_children(true);
-    let result = action(&mut desktop);
-    crate::sched::set_detach_children(false);
     // Окно оболочки могли растянуть или развернуть — а всё, что двигает окна,
+    crate::sched::set_detach_children(false);
     // проходит здесь.
     remember_shell_size(&mut desktop);
     // И фокус меняет только то, что проходит здесь.
@@ -1199,6 +1199,15 @@ fn report_focus(desktop: &mut Compositor) {
         };
         if window.is_program() {
             window.push_event(WinEvent { kind: WIN_FOCUS, code, x: 0, y: 0 });
+        }
+    }
+}
+
+/// Влить отложенный вывод в окно оболочки.
+fn flush_deferred(desktop: &mut Compositor) {
+    while let Some((session, text)) = take_deferred() {
+        feed_session(desktop, session, &text);
+        desktop.present();
             // A menu-like window (Win+X, 29.11) closes when the focus leaves.
             if code == 0 && window.transient {
                 window.transient = false;
@@ -1226,10 +1235,10 @@ fn close_transients(desktop: &mut Compositor, x: i32, y: i32) {
             window.push_event(WinEvent { kind: WIN_CLOSE, code: 0, x: 0, y: 0 });
             let name = name_of(desktop, app);
             kprintln!("  desktop     : '{name}' closed: click outside");
-        }
     }
 }
 
+/// Где на экране стоит окно программы.
 /// Win+R / Win+X (29.11): with no focused window the launch comes from the
 /// monitor under the pointer (`origin`), not the primary.
 fn note_keyboard_origin(desktop: &Compositor) {
@@ -1239,15 +1248,6 @@ fn note_keyboard_origin(desktop: &Compositor) {
     }
 }
 
-/// Влить отложенный вывод в окно оболочки.
-fn flush_deferred(desktop: &mut Compositor) {
-    while let Some((session, text)) = take_deferred() {
-        feed_session(desktop, session, &text);
-        desktop.present();
-    }
-}
-
-/// Где на экране стоит окно программы.
 ///
 /// Новые окна открываются на основном мониторе: раскладка считается в его
 /// координатах и сдвигается на его место на столе.
@@ -2871,7 +2871,7 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         && !event.mods.contains(Modifiers::ALT)
         && !desktop.context_open()
         && !desktop.menu_open()
-        && desktop_delete_key(desktop)
+        && desktop_delete_key(desktop, event.mods.contains(Modifiers::SHIFT))
     {
         desktop.present();
         return None;
@@ -2944,7 +2944,6 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         }
         // Win+R — «Выполнить», как в Windows (фаза П1, 20.11): /bin/run.
         KeyCode::R if event.mods.contains(Modifiers::META) => {
-            note_keyboard_origin(desktop);
             run_choice(desktop, panel::Choice::Program("run", ""));
             desktop.refresh_panel(status);
             return None;
@@ -2952,7 +2951,6 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         // Win+X — меню опытного пользователя, как в Windows (П3, 20.11):
         // окно `/bin/admin --winx` у кнопки «Пуск».
         KeyCode::X if event.mods.contains(Modifiers::META) => {
-            note_keyboard_origin(desktop);
             run_choice(desktop, panel::Choice::Program("admin", "--winx"));
             desktop.refresh_panel(status);
             return None;
@@ -2964,6 +2962,7 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
             return None;
         }
         // Alt+Tab по кругу поднимает окна. До фазы N7h это делал голый Tab, и
+            note_keyboard_origin(desktop);
         // окну программы он не доставался вовсе: форма WinForms не могла
         // перейти от поля к кнопке — первое, что пробует человек, пришедший из
         // Windows. Там окна переключает Alt+Tab, и здесь теперь так же, а Tab
@@ -2971,6 +2970,7 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         KeyCode::Tab if event.mods.contains(Modifiers::ALT) => {
             desktop.focus_next();
             log_focus(desktop);
+            note_keyboard_origin(desktop);
             desktop.refresh_panel(status);
             desktop.present();
             return None;
@@ -3549,9 +3549,6 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
         wheel(desktop, x, y, event.wheel);
     }
 
-    if event.pressed(Buttons::LEFT) || event.pressed(Buttons::RIGHT) || event.pressed(Buttons::MIDDLE) {
-        close_transients(desktop, x, y);
-    }
     if event.pressed(Buttons::LEFT) {
         press(desktop, x, y, status, event.at_ms);
     }
@@ -3595,6 +3592,9 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
                 | PanelHit::Stack
                 | PanelHit::Search => None,
             }
+    if event.pressed(Buttons::LEFT) || event.pressed(Buttons::RIGHT) || event.pressed(Buttons::MIDDLE) {
+        close_transients(desktop, x, y);
+    }
         } else if let Some((index, hit)) = desktop.window_at(x, y) {
             // Правая кнопка внутри окна программы доходит до неё событием с
             // кодом 2 — так у файлового менеджера появляется своё меню. Окно
@@ -4726,9 +4726,12 @@ fn answer_dialog(desktop: &mut Compositor, app: App, answer: Answer) {
             } else {
                 kprintln!("  desktop     : emptying the trash cancelled");
             }
+        } else if answer == Answer::Confirm && ERASE_PENDING.swap(false, Ordering::Relaxed) {
+            erase_entries(desktop, &entries);
         } else if answer == Answer::Confirm {
             trash_entries(desktop, &entries);
         } else {
+            ERASE_PENDING.store(false, Ordering::Relaxed);
             kprintln!("  desktop     : delete cancelled");
         }
         return;
@@ -6283,29 +6286,21 @@ fn context_action(desktop: &mut Compositor, action: context::Action, status: &St
             None => desktop.context_note("nothing is selected"),
         },
         // «Удалить» — окном «Удаление файла» (макет 18), а не в меню.
+        // 29.11 (Roman, as in Windows): straight to the Recycle Bin without
+        // a question; Shift held — past the bin, asked first.
         context::Action::Delete => {
             let mut entries = selected_entries(desktop);
             if entries.is_empty() {
                 entries.extend(selected_entry(desktop));
             }
-            let question = match entries.as_slice() {
-                [] => {
-                    desktop.context_note("nothing is selected");
-                    return;
-                }
-                [(_, label)] => alloc::format!("Удалить «{label}»?"),
-                many => alloc::format!("Удалить объекты ({})?", many.len()),
-            };
+            if entries.is_empty() {
+                desktop.context_note("nothing is selected");
+                return;
+            }
             desktop.close_context();
             kprintln!("  desktop     : context menu closed");
-            *DELETE_PENDING.lock() = entries;
-            EMPTY_PENDING.store(false, Ordering::Relaxed);
-            let rect = layout(desktop, App::DeleteAsk);
-            if let Some(window) = Window::dialog(App::DeleteAsk, rect, desktop.scale(), Dialog::Delete { question, forever: false }) {
-                desktop.push(window);
-                kprintln!("  desktop     : opened '{}'", App::DeleteAsk.title());
-                log_focus(desktop);
-            }
+            let forever = crate::input::modifiers().contains(Modifiers::SHIFT);
+            delete_entries(desktop, entries, forever);
         }
         // «Очистить корзину» спрашивает тем же окном, что и удаление (21.11),
         // а не строкой в карточке меню: вопрос о безвозвратном стирании —
@@ -6757,29 +6752,69 @@ fn selected_entries(desktop: &Compositor) -> alloc::vec::Vec<(String, String)> {
         .collect()
 }
 
-/// Клавиша Delete на столе: выделенные файлы и каталоги — тем же окном
-/// «Удаление файла», что пункт меню «Удалить». `false` — удалять нечего
-/// (выделен системный значок или ярлык программы).
-fn desktop_delete_key(desktop: &mut Compositor) -> bool {
+/// Клавиша Delete на столе: выделенные файлы и каталоги. `false` — удалять
+/// нечего (выделен системный значок или ярлык программы). `forever` —
+/// Shift+Delete.
+fn desktop_delete_key(desktop: &mut Compositor, forever: bool) -> bool {
     let mut entries = selected_entries(desktop);
     if entries.is_empty() && desktop.icon_selection().is_some_and(|index| matches!(desktop.icon_kind(index), Some(icons::Kind::Folder | icons::Kind::File))) {
         entries.extend(selected_entry(desktop));
     }
+    if entries.is_empty() {
+        return false;
+    }
+    kprintln!("  desktop     : {}Delete key on {} item(s)", if forever { "Shift+" } else { "" }, entries.len());
+    delete_entries(desktop, entries, forever);
+    true
+}
+
+/// Delete desktop entries as Windows does (29.11, Roman): to the Recycle Bin
+/// at once, without a question; `forever` (Shift+Delete) — past the bin,
+/// after the «Удаление файла» window asks.
+fn delete_entries(desktop: &mut Compositor, entries: alloc::vec::Vec<(String, String)>, forever: bool) {
+    if !forever {
+        kprintln!("  desktop     : {} item(s) to the trash without asking", entries.len());
+        trash_entries(desktop, &entries);
+        return;
+    }
     let question = match entries.as_slice() {
-        [] => return false,
-        [(_, label)] => alloc::format!("Удалить «{label}»?"),
-        many => alloc::format!("Удалить объекты ({})?", many.len()),
+        [] => return,
+        [(_, label)] => alloc::format!("Удалить «{label}» безвозвратно?"),
+        many => alloc::format!("Удалить безвозвратно объекты ({})?", many.len()),
     };
-    kprintln!("  desktop     : Delete key on {} item(s)", entries.len());
     *DELETE_PENDING.lock() = entries;
     EMPTY_PENDING.store(false, Ordering::Relaxed);
+    ERASE_PENDING.store(true, Ordering::Relaxed);
     let rect = layout(desktop, App::DeleteAsk);
-    if let Some(window) = Window::dialog(App::DeleteAsk, rect, desktop.scale(), Dialog::Delete { question, forever: false }) {
+    if let Some(window) = Window::dialog(App::DeleteAsk, rect, desktop.scale(), Dialog::Delete { question, forever: true }) {
         desktop.push(window);
-        kprintln!("  desktop     : opened '{}'", App::DeleteAsk.title());
+        kprintln!("  desktop     : opened '{}' to erase past the trash", App::DeleteAsk.title());
         log_focus(desktop);
     }
-    true
+}
+
+/// The «Удаление файла» window asks about erasing past the bin (Shift+Delete).
+static ERASE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// Erase desktop entries past the Recycle Bin (Shift+Delete answered «Да»).
+fn erase_entries(desktop: &mut Compositor, entries: &[(String, String)]) {
+    let mut erased = 0usize;
+    for (path, _) in entries {
+        match trash::erase(path) {
+            Ok(()) => {
+                kprintln!("  desktop     : erased '{path}' past the trash");
+                erased += 1;
+            }
+            Err(err) => {
+                kprintln!("  desktop     : cannot erase '{path}': {err}");
+                desktop.context_note(&err);
+            }
+        }
+    }
+    if erased > 0 {
+        desktop.reload_icons();
+        log_icons(desktop);
+    }
 }
 
 /// Выделенные значки стола (файлы, каталоги) — в буфер обмена системы
@@ -7962,11 +7997,6 @@ fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32) -> Re
         if dialog {
             kprintln!("  desktop     : '{}' is a dialog", name_of(desktop, app));
         }
-        let transient = flags & user_abi::WIN_STYLE_TRANSIENT != 0;
-        let became = desktop.find(app).is_some_and(|window| !core::mem::replace(&mut window.transient, transient) && transient);
-        if became {
-            kprintln!("  desktop     : '{}' is transient", name_of(desktop, app));
-        }
         // У кнопки «Пуск» (20.11, «Выполнить»): в угол рабочей области,
         // ближайший к кнопке, — у нижней панели это левый нижний.
         if flags & user_abi::WIN_STYLE_AT_START != 0 && !theme::is_mobile() {
@@ -8083,6 +8113,11 @@ pub fn cursor_window(task: u32, slot: u32, shape: pointer::Shape) -> Result<(), 
     .unwrap_or_else(|| Err(unavailable()))
 }
 
+        let transient = flags & user_abi::WIN_STYLE_TRANSIENT != 0;
+        let became = desktop.find(app).is_some_and(|window| !core::mem::replace(&mut window.transient, transient) && transient);
+        if became {
+            kprintln!("  desktop     : '{}' is transient", name_of(desktop, app));
+        }
 /// Сменить имя окна программы (фаза 62c, `user_abi::SYS_WINTITLE`).
 pub fn title_window(task: u32, slot: u32, title: &str) -> Result<(), WindowError> {
     let app = App::Program(task, slot);

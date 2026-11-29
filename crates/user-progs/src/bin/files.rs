@@ -1032,6 +1032,8 @@ struct Files {
     /// «Удалить содержимое папки» asked (25.11): the folder and how many
     /// objects are in it.
     emptying: Option<(String, usize)>,
+    /// Shift+Delete (29.11, as in Windows): past the Recycle Bin, asked first.
+    delete_forever: bool,
     /// Ctrl зажат — перетаскивание копирует (нажатие и `WIN_KEYUP`).
     ctrl_held: bool,
     /// Shift held (27.11): a drag moves, even to another volume.
@@ -1443,6 +1445,7 @@ impl Files {
             no_cursor: false,
             press_mods: 0,
             emptying: None,
+            delete_forever: false,
             ctrl_held: false,
             shift_held: false,
             band: None,
@@ -1829,10 +1832,7 @@ impl Files {
                 if row.is_none() {
                     return false;
                 }
-                self.open_menu(None, Some(focus));
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.mode = MenuMode::Confirm(0);
-                }
+                self.request_delete(focus, false);
             }
         }
         true
@@ -2211,10 +2211,8 @@ impl Files {
             }
             WIN_KEY_DELETE => {
                 if let Some(focus) = self.focus().filter(|index| self.rows.get(*index).is_some_and(|row| !row.is_volume())) {
-                    self.open_menu(None, Some(focus));
-                    if let Some(menu) = self.menu.as_mut() {
-                        menu.mode = MenuMode::Confirm(0);
-                    }
+                    let forever = self.delete_forever;
+                    self.request_delete(focus, forever);
                     return true;
                 }
                 false
@@ -2808,11 +2806,15 @@ impl Files {
                 Some(index) => self.start_rename(index),
                 None => self.close_menu(),
             },
-            MenuItem::Delete => {
-                if let Some(menu) = self.menu.as_mut() {
-                    menu.mode = MenuMode::Confirm(0);
+            MenuItem::Delete => match target {
+                // Shift held at the right click — past the Recycle Bin.
+                Some(index) => self.request_delete(index, app::right_click_mods() & WIN_MOD_SHIFT != 0),
+                None => {
+                    if let Some(menu) = self.menu.as_mut() {
+                        menu.mode = MenuMode::Confirm(0);
+                    }
                 }
-            }
+            },
             MenuItem::CopyPath => {
                 self.close_menu();
                 if let Some(row) = target.and_then(|index| self.rows.get(index)) {
@@ -3296,6 +3298,13 @@ impl Files {
         let name = target.and_then(|index| self.rows.get(index)).map_or(String::new(), |row| row.name.clone());
         let many = self.picked.len() > 1;
         match (target, self.in_trash()) {
+            (Some(_), false) if self.delete_forever => Question {
+                title: if many { format!("Удалить безвозвратно объекты ({})?", self.picked.len()) } else { format!("Удалить «{name}» безвозвратно?") },
+                text: if many { "Объекты будут стёрты, минуя корзину. Восстановить их будет нельзя." } else { "Объект будет стёрт, минуя корзину. Восстановить его будет нельзя." },
+                detail: String::new(),
+                action: "Удалить навсегда",
+                forever: true,
+            },
             (None, _) => Question {
                 title: format!("Очистить корзину? Объектов: {}", self.rows.len()),
                 text: "Объекты будут стёрты безвозвратно. Восстановить их из корзины будет нельзя.",
@@ -3487,6 +3496,26 @@ impl Files {
         }
     }
 
+    /// Delete the row `index` (and the other picked ones) as Windows does
+    /// (29.11, Roman): Delete moves to the Recycle Bin at once, without a
+    /// question; Shift+Delete (`forever`) erases past the bin and asks first;
+    /// inside the bin and on a volume without one — erasing — asks too.
+    fn request_delete(&mut self, index: usize, forever: bool) {
+        self.delete_forever = forever;
+        self.open_menu(None, Some(index));
+        let path = self.rows.get(index).map(|row| join(&self.path, &row.name)).unwrap_or_default();
+        let quiet = !forever && !self.in_trash() && !path.starts_with(&format!("{}/", self.trash)) && self.trash_reachable();
+        if quiet {
+            println("files: Delete moves to the trash without asking");
+            self.finish_delete();
+        } else {
+            println(&format!("files: asking before deleting{}", if forever { " past the trash" } else { "" }));
+            if let Some(menu) = self.menu.as_mut() {
+                menu.mode = MenuMode::Confirm(0);
+            }
+        }
+    }
+
     /// Удалить строку меню; без строки (в корзине) — очистить корзину.
     fn finish_delete(&mut self) {
         if let Some((dir, _)) = self.emptying.take() {
@@ -3502,6 +3531,7 @@ impl Files {
             }
             return;
         };
+        let forever = core::mem::take(&mut self.delete_forever);
         // Отмечено несколько — удаляются все отмеченные.
         let names: Vec<String> = if self.picked.len() > 1 {
             self.picked.iter().filter_map(|index| self.rows.get(*index)).map(|row| row.name.clone()).collect()
@@ -3510,7 +3540,7 @@ impl Files {
         };
         self.close_menu();
         for name in names {
-            self.delete_named(&name);
+            self.delete_named(&name, forever);
         }
         let keep = self.selected.min(index);
         self.reload();
@@ -3518,9 +3548,20 @@ impl Files {
     }
 
     /// Удалить одну запись папки (в корзину или навсегда).
-    fn delete_named(&mut self, name: &str) {
+    fn delete_named(&mut self, name: &str, forever: bool) {
         let name = name.to_string();
         let path = join(&self.path, &name);
+        if forever && !self.in_trash() {
+            let code = remove_tree(&path, 0);
+            if code < 0 {
+                println(&format!("files: delete of '{name}' failed: {code}"));
+                self.note = Some(format!("Не удалось удалить: {}", error_text(code)));
+            } else {
+                println(&format!("files: deleted '{name}' past the trash"));
+                self.note = Some(format!("Удалено навсегда «{name}»"));
+            }
+            return;
+        }
         // В корзине «Удалить» стирает навсегда, вне её — переносит в
         // корзину. С тома, где корзины нет (другой диск, `rename` между
         // томами не бывает), — стирается, как раньше, и об этом сказано.
@@ -7087,6 +7128,9 @@ impl App for Files {
                 self.picked.clear();
                 self.no_cursor = false;
             }
+        }
+        if code == WIN_KEY_DELETE && self.menu.is_none() {
+            self.delete_forever = mods & WIN_MOD_SHIFT != 0;
         }
         let changed = self.on_key(code);
         // Курсор, сдвинутый клавишей, — новый якорь Shift+щелчка.
