@@ -11847,7 +11847,11 @@ pub const ALL: &[Scenario] = &[
             Step::Move(600, 0),
             Step::Move(20, 20),
             Step::AwaitAny("shows its own cursor image 32x32 (hotspot 16,16)", 60_000),
-            Step::AwaitAny("d3dprobe: mouse cursor: raw input moves", 60_000),
+            // Only the tail: d3dprobe's eprintln! writes in pieces and Wine's
+            // +cursor trace lands between them ("d3dprobe: mouse cursor" /
+            // trace / ": raw input moves", reg30). Forward search, so it is
+            // this phase's line; the phase is checked by "raw dx" below.
+            Step::Await(": raw input moves", 60_000),
             Step::Await("d3dprobe: mouse cursor: raw dx", 60_000),
             Step::Wait(1_500),
             Step::ShotHead("proton-mouse-cursor", 1),
@@ -11866,7 +11870,8 @@ pub const ALL: &[Scenario] = &[
             Step::Move(100, 0),
             Step::Move(100, 0),
             Step::Move(0, 60),
-            Step::AwaitAny("d3dprobe: mouse lock: raw input moves", 60_000),
+            // The tail only, as in the cursor phase above.
+            Step::Await(": raw input moves", 60_000),
             Step::AwaitAny("d3dprobe: mouse lock: raw dx", 60_000),
             Step::Wait(1_000),
             Step::ShotHead("proton-mouse-locked", 1),
