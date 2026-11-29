@@ -5911,6 +5911,10 @@ pub const ALL: &[Scenario] = &[
         // `hda-output`; virtio-snd нет, звук может уйти только через HDA.
         extra: &["-audiodev", "wav,id=snd0,path={wav}", "-device", "intel-hda", "-device", "hda-output,audiodev=snd0"],
         steps: &[
+            // Outputs with their roles and the first jack sense (30.11,
+            // `hda_realtek.rs`): printed while the codec is set up.
+            Step::Await("hda         : outputs ", BOOT),
+            Step::Await("hda         : jacks: headphones ", BOOT),
             // Строку успеха выдаёт только найденный путь: «… -> pin N».
             Step::AwaitAny(", 48000 Hz 16-bit stereo", BOOT),
             Step::Await(PROMPT, BOOT),

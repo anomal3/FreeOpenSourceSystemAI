@@ -81,6 +81,8 @@ usb-hid = { path = "../usb-hid" }
 edid = { path = "../edid" }
 # Realtek r8169 family: chip table, ring descriptors, PHY sequences (host tests).
 rtl-nic = { path = "../rtl-nic" }
+# Realtek HD-audio: codec names, EAPD coefficients, board fix-ups, auto-mute (host tests).
+hda-quirks = { path = "../hda-quirks" }
 # NVK поверх GSP-RM: договор GpuBackend, раскладки uAPI nouveau, таблицы GMMU,
 # GPFIFO и программный GPU для QEMU. Чистая логика без ядра — проверяется на
 # хосте (`cargo test -p nvgpu`); реальный бэкенд — `display/nvidia_rm_*.rs`.

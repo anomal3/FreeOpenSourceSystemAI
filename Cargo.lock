@@ -635,6 +635,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "hda-quirks"
+version = "0.9.0"
+
+[[package]]
 name = "heck"
 version = "0.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -713,6 +717,7 @@ dependencies = [
  "filelocks",
  "font8x8",
  "fpk",
+ "hda-quirks",
  "linked_list_allocator",
  "mini-ui",
  "nvgpu",

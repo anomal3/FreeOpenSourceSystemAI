@@ -47,8 +47,9 @@
 //! # Чего нет
 //!
 //! Прерываний (поток опрашивается, пока драйвер ждёт места), других
-//! форматов, громкости, переключения при вставке наушников (unsolicited
-//! responses отбрасываются), HDMI-кодеков как цели (у них нет аналоговых
+//! форматов, громкости, unsolicited responses (отбрасываются; наушники с
+//! 30.11 замечаются опросом гнёзд во время игры — `hda_realtek.rs`, там же
+//! исправления плат Realtek и EAPD), HDMI-кодеков как цели (у них нет аналоговых
 //! разъёмов — выход на них драйвер не найдёт и честно скажет).
 
 use core::sync::atomic::{Ordering, fence};
@@ -57,6 +58,10 @@ use crate::kprintln;
 use crate::mm::dma::{self, DmaBuffer, DmaError};
 use crate::mm::{PAGE_SIZE, PageFlags, VirtAddr};
 use crate::pci::{self, Device};
+
+/// Realtek fix-ups, EAPD, headphone auto-mute (30.11).
+#[path = "hda_realtek.rs"]
+mod realtek;
 
 /// Класс и подкласс PCI контроллера HDA.
 const CLASS_MULTIMEDIA: u8 = 0x04;
@@ -293,6 +298,8 @@ struct Hda {
     /// Когда позицию смотрели последний раз и когда она двигалась.
     checked_ms: u64,
     moved_ms: u64,
+    /// Fix-up and output jacks (30.11, `hda_realtek.rs`).
+    jack: realtek::Jack,
 }
 
 /// Вход кодека (28.11): разъём и путь к нему от АЦП.
@@ -803,6 +810,7 @@ impl Hda {
             filling: None,
             checked_ms: 0,
             moved_ms: 0,
+            jack: realtek::Jack::new(realtek::pci_ssid(device)),
         };
 
         let gcap = hda.read16(GCAP);
@@ -984,6 +992,7 @@ impl Hda {
         }
         let afg = afg.ok_or(HdaError::NoOutput)?;
         self.command(codec, afg, SET_POWER_STATE, 0)?;
+        self.realtek_setup(codec, afg)?;
         let afg_out_amp = self.parameter(codec, afg, P_OUT_AMP_CAPS)?;
         let afg_in_amp = self.parameter(codec, afg, P_IN_AMP_CAPS)?;
 
@@ -1005,10 +1014,12 @@ impl Hda {
                 let (inputs, count) = self.connections(codec, node as u8)?;
                 widgets[node].inputs = inputs;
                 widgets[node].input_count = count;
+                self.jack.connections(node as u8, &mut widgets[node]);
             }
             if widgets[node].kind == W_PIN {
                 let pin_caps = self.parameter(codec, node as u8, P_PIN_CAPS)?;
                 let config = self.command(codec, node as u8, GET_CONFIG_DEFAULT, 0)?;
+                let config = self.jack.pin_config(node as u8, config);
                 pin_info[node] = (pin_caps, config);
                 if pin_caps & PINCAP_OUT == 0 || config >> 30 == PORT_NONE {
                     continue;
@@ -1062,6 +1073,8 @@ impl Hda {
             return Err(HdaError::NoOutput);
         };
         self.dac = dac;
+        self.codec = codec;
+        self.realtek_outputs(codec, &widgets, &pin_info)?;
         self.command(codec, dac, SET_FORMAT, u32::from(FORMAT_48K_16_STEREO))?;
         self.command(codec, dac, SET_STREAM_CHANNEL, u32::from(STREAM_TAG) << 4)?;
         Ok(())
@@ -1349,7 +1362,10 @@ impl Hda {
                 let mut control = PIN_IN_ENABLE;
                 if input.is_mic() {
                     // Опорное напряжение для электретного микрофона.
-                    if input.pin_caps & PINCAP_VREF_80 != 0 {
+                    // 50 % first on boards whose fix-up asks for it (ALCS1200A).
+                    if self.jack.mic_vref50() && input.pin_caps & PINCAP_VREF_50 != 0 {
+                        control |= PIN_VREF_50;
+                    } else if input.pin_caps & PINCAP_VREF_80 != 0 {
                         control |= PIN_VREF_80;
                     } else if input.pin_caps & PINCAP_VREF_50 != 0 {
                         control |= PIN_VREF_50;
@@ -1479,6 +1495,8 @@ impl Hda {
     }
 
     fn feed(&mut self, mut bytes: &[u8]) -> Result<(), HdaError> {
+        // Headphones in or out: speakers / line-out follow (30.11).
+        self.jack_poll(false);
         // Обрывок кадра отбрасывается, как у virtio-snd.
         let whole = bytes.len() / 4 * 4;
         bytes = &bytes[..whole];
