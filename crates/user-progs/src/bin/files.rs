@@ -6873,6 +6873,14 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         user_progs::exit(paste_headless(dir));
     }
 
+    // `files --open PATH` (29.11): open a file the way a double click here
+    // does, without a window - `xdg-open` of Linux programs (Chromium's
+    // «Открыть» of a download, the OpenURI portal of fossai-portal).
+    if args.get(1) == Some("--open") {
+        let path = (2..args.len()).filter_map(|index| args.get(index)).collect::<Vec<_>>().join(" ");
+        user_progs::exit(open_headless(&path));
+    }
+
     // The window wants more than the default megabyte (24.11): at 200 % on
     // 2560×1440 theme icons of 96–128 points, the font and the rows ran it
     // out («user: panic», exit 101). Asked before the first allocation.
@@ -8222,6 +8230,38 @@ fn chosen_program(name: &str) -> Option<String> {
         return legacy;
     }
     user_progs::reg_get(&key).filter(installed)
+}
+
+/// `files --open PATH` (29.11): the program a double click in «Файлы» starts
+/// for this file - .NET and Windows programs, the person's choice
+/// (`filetypes/.ext/default`), text in «Блокнот»; anything else (and a
+/// folder) - «Файлы» on it, the file selected. 0 - started.
+fn open_headless(path: &str) -> i64 {
+    let path = &*sysconf::winpath::to_unix(path);
+    let mut info = Stat::default();
+    if path.is_empty() || stat(path, &mut info) < 0 {
+        println(&format!("files: --open: no such file '{path}'"));
+        return 1;
+    }
+    let name = path.rsplit('/').next().unwrap_or(path);
+    let line = if info.kind == KIND_DIRECTORY {
+        format!("/bin/files {path}")
+    } else if let Some(line) = dotnet_command(path).or_else(|| windows_command(path)) {
+        line
+    } else if let Some(command) = chosen_program(name) {
+        with_line(&command, path)
+    } else if is_text(name) {
+        format!("/bin/notepad {path}")
+    } else {
+        format!("/bin/files {path}")
+    };
+    let id = spawn(&line);
+    if id < 0 {
+        println(&format!("files: --open: cannot start '{line}': error {id}"));
+        return 2;
+    }
+    println(&format!("files: --open '{path}': started '{line}' as #{id}"));
+    0
 }
 
 /// С какого каталога начать.

@@ -1220,6 +1220,9 @@ static void app_name(const char *sender, char *out, size_t len)
 		pretty_name(g_app_id, out, len);
 }
 
+// FileManager1, OpenURI, FileChooser, Notifications (29.11).
+#include "fossai-portal-desktop.c"
+
 static void create_session(DBusMessage *call, const char *sender)
 {
 	DBusMessageIter it;
@@ -1502,7 +1505,7 @@ static void properties(DBusMessage *call, const char *member)
 			reply_error(call, DBUS_ERROR_INVALID_ARGS, "Get(ss)");
 			return;
 		}
-		if (strcmp(iface, SCREENCAST) != 0 || !screencast_property(name, &value)) {
+		if (!(strcmp(iface, SCREENCAST) == 0 && screencast_property(name, &value)) && !desktop_property(iface, name, &value)) {
 			reply_error(call, DBUS_ERROR_UNKNOWN_PROPERTY, "no such interface or property");
 			return;
 		}
@@ -1520,7 +1523,9 @@ static void properties(DBusMessage *call, const char *member)
 			reply_error(call, DBUS_ERROR_INVALID_ARGS, "GetAll(s)");
 			return;
 		}
-		if (strcmp(iface, SCREENCAST) != 0) {
+		uint32_t version = 0;
+		bool desktop = desktop_property(iface, "version", &version);
+		if (strcmp(iface, SCREENCAST) != 0 && !desktop) {
 			reply_error(call, DBUS_ERROR_UNKNOWN_INTERFACE, "no such interface");
 			return;
 		}
@@ -1528,9 +1533,13 @@ static void properties(DBusMessage *call, const char *member)
 		DBusMessageIter it, dict;
 		dbus_message_iter_init_append(reply, &it);
 		dbus_message_iter_open_container(&it, DBUS_TYPE_ARRAY, "{sv}", &dict);
-		dict_uint(&dict, "AvailableSourceTypes", SOURCE_TYPES);
-		dict_uint(&dict, "AvailableCursorModes", CURSOR_MODES);
-		dict_uint(&dict, "version", VERSION);
+		if (desktop) {
+			dict_uint(&dict, "version", version);
+		} else {
+			dict_uint(&dict, "AvailableSourceTypes", SOURCE_TYPES);
+			dict_uint(&dict, "AvailableCursorModes", CURSOR_MODES);
+			dict_uint(&dict, "version", VERSION);
+		}
 		dbus_message_iter_close_container(&it, &dict);
 		dbus_connection_send(g_bus, reply, NULL);
 		dbus_message_unref(reply);
@@ -1576,10 +1585,16 @@ static DBusHandlerResult on_message(DBusConnection *bus, DBusMessage *msg, void 
 		dbus_message_unref(reply);
 		return DBUS_HANDLER_RESULT_HANDLED;
 	}
+	if (desktop_message(msg, path, iface, member, sender))
+		return DBUS_HANDLER_RESULT_HANDLED;
 	if (strcmp(path, PORTAL_PATH) == 0) {
 		if (iface && strcmp(iface, "org.freedesktop.DBus.Introspectable") == 0 && strcmp(member, "Introspect") == 0) {
 			DBusMessage *reply = dbus_message_new_method_return(msg);
-			const char *xml = INTROSPECT;
+			// ScreenCast and the interfaces of fossai-portal-desktop.c.
+			static char whole[sizeof(INTROSPECT) + sizeof(DESKTOP_PORTAL_XML)];
+			const char *end = strstr(INTROSPECT, "</node>");
+			snprintf(whole, sizeof(whole), "%.*s%s</node>\n", (int)(end - INTROSPECT), INTROSPECT, DESKTOP_PORTAL_XML);
+			const char *xml = whole;
 			dbus_message_append_args(reply, DBUS_TYPE_STRING, &xml, DBUS_TYPE_INVALID);
 			dbus_connection_send(g_bus, reply, NULL);
 			dbus_message_unref(reply);
@@ -1614,6 +1629,7 @@ static DBusHandlerResult on_message(DBusConnection *bus, DBusMessage *msg, void 
 	if (strncmp(path, PORTAL_PATH "/request/", strlen(PORTAL_PATH "/request/")) == 0 && strcmp(member, "Close") == 0) {
 		// Requests answer at once, except a Start waiting for the picker:
 		// the program gave up - take the picker away, no Response.
+		dialog_close(path, sender);
 		for (int i = 0; i < MAX_SESSIONS; i++) {
 			struct session *s = &g_sessions[i];
 			if (s->used && s->pick_fd >= 0 && strcmp(s->pick_request, path) == 0 && strcmp(s->sender, sender) == 0) {
@@ -1634,8 +1650,9 @@ static DBusHandlerResult on_message(DBusConnection *bus, DBusMessage *msg, void 
 
 int main(int argc, char **argv)
 {
-	(void)argc;
-	(void)argv;
+	// The scenarios' client of the desktop services (29.11).
+	if (argc > 1 && strcmp(argv[1], "--test") == 0)
+		return desktop_test(argc, argv);
 	g_kmsg = open("/dev/kmsg", O_WRONLY | O_CLOEXEC);
 	g_test = getenv("FOSSAI_PORTAL_TEST") && getenv("FOSSAI_PORTAL_TEST")[0] == '1';
 	if (g_test) {
@@ -1661,6 +1678,7 @@ int main(int argc, char **argv)
 		return 1;
 	}
 	dbus_bus_add_match(g_bus, "type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'", NULL);
+	desktop_init();
 	dbus_connection_add_filter(g_bus, on_message, NULL, NULL);
 	say("ready: %s (ScreenCast %u) on the session bus, pipewire connected%s", PORTAL_NAME, VERSION,
 	    g_test ? " (test picture)" : "");
@@ -1672,8 +1690,11 @@ int main(int argc, char **argv)
 			close(f);
 	}
 	// An open picker is polled every 100 ms between bus messages.
-	while (dbus_connection_read_write_dispatch(g_bus, picks_open() ? 100 : -1))
+	// So are open file windows and live notifications (29.11).
+	while (dbus_connection_read_write_dispatch(g_bus, picks_open() ? 100 : desktop_wait())) {
 		poll_picks();
+		desktop_poll();
+	}
 	say("session bus gone");
 	return 0;
 }

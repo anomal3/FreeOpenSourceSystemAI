@@ -98,6 +98,81 @@ const ALSA_CONF: &str = "pcm.fossai_out { type plug slave.pcm \"hw:0,0\" }\n\
     pcm.!default { type asym playback.pcm \"fossai_out\" capture.pcm \"fossai_mic\" }\n\
     ctl.!default { type hw card 0 }\n";
 
+/// The user agent of Chrome 150 on Windows 10 x64 (29.11; Chrome sends the
+/// reduced form `150.0.0.0`).
+const WINDOWS_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/150.0.0.0 Safari/537.36";
+
+/// `xdg-open` for Linux programs (29.11, Roman: «Показать в папке» opened a
+/// Chromium window): web addresses to the browser, files to the program
+/// FossAi opens them with (`/bin/files --open`: the settings store
+/// `filetypes/.ext/default`, then the system's defaults), folders to «Файлы».
+/// Paths go from the Linux view to the system's (`/tmp` is `/var/tmp`, what
+/// the Debian root has is under `/opt/debian`).
+const XDG_OPEN: &str = "#!/bin/bash\n\
+    # xdg-open of FossAi (package chromium, 29.11).\n\
+    target=$1\n\
+    case $target in\n\
+    \thttp://*|https://*|ftp://*|mailto:*|about:*|chrome:*|data:*) exec /bin/bash /opt/chromium/bin/chromium \"$target\" ;;\n\
+    \tfile://*) path=${target#file://}; path=${path#localhost}; path=$(printf '%b' \"${path//%/\\\\x}\") ;;\n\
+    \t/*) path=$target ;;\n\
+    \t'') echo 'usage: xdg-open { file | URL }' >&2; exit 1 ;;\n\
+    \t*://*) echo \"xdg-open: no program for $target\" >&2; exit 3 ;;\n\
+    \t*) path=$PWD/$target ;;\n\
+    esac\n\
+    case $path in\n\
+    \t/tmp|/tmp/*) system=/var/tmp${path#/tmp} ;;\n\
+    \t*) if [ \"$path\" != / ] && [ -e \"/opt/debian$path\" ]; then system=/opt/debian$path; else system=$path; fi ;;\n\
+    esac\n\
+    [ -e \"$path\" ] || { echo \"xdg-open: $path does not exist\" >&2; exit 2; }\n\
+    exec /bin/files --open \"$system\"\n";
+
+/// The extension that finishes the Windows user agent (29.11): `--user-agent`
+/// changes the UA string only - Client Hints keep platform "Linux" and
+/// `navigator.platform` stays "Linux x86_64". A content script in the page's
+/// own world answers "Win32" / "Windows" (userAgentData, getHighEntropyValues),
+/// declarativeNetRequest rewrites the Sec-CH-UA-Platform headers.
+const UA_MANIFEST: &str = r#"{
+  "manifest_version": 3,
+  "name": "FossAi: Windows user agent",
+  "version": "1.0",
+  "description": "Sites see Chrome on Windows 10 x64 (FossAi). Off: reg set user chromium/user_agent linux",
+  "permissions": ["declarativeNetRequest"],
+  "host_permissions": ["<all_urls>"],
+  "declarative_net_request": { "rule_resources": [{ "id": "ua", "enabled": true, "path": "rules.json" }] },
+  "content_scripts": [{ "matches": ["<all_urls>"], "js": ["ua.js"], "run_at": "document_start", "all_frames": true, "match_about_blank": true, "world": "MAIN" }]
+}
+"#;
+
+const UA_SCRIPT: &str = r#"(() => {
+  const get = (object, key, value) => {
+    try { Object.defineProperty(object, key, { get: () => value, configurable: true, enumerable: true }); } catch (e) {}
+  };
+  get(Navigator.prototype, 'platform', 'Win32');
+  if (self.NavigatorUAData) {
+    const proto = NavigatorUAData.prototype;
+    get(proto, 'platform', 'Windows');
+    const high = proto.getHighEntropyValues;
+    proto.getHighEntropyValues = function (hints) {
+      return high.call(this, hints).then((values) => Object.assign(values, {
+        platform: 'Windows', platformVersion: '10.0.0', architecture: 'x86', bitness: '64', model: '', wow64: false,
+      }));
+    };
+    const json = proto.toJSON;
+    proto.toJSON = function () { const values = json.call(this); values.platform = 'Windows'; return values; };
+  }
+})();
+"#;
+
+const UA_RULES: &str = r#"[{
+  "id": 1, "priority": 1,
+  "action": { "type": "modifyHeaders", "requestHeaders": [
+    { "header": "sec-ch-ua-platform", "operation": "set", "value": ""Windows"" },
+    { "header": "sec-ch-ua-platform-version", "operation": "set", "value": ""10.0.0"" }
+  ] },
+  "condition": { "resourceTypes": ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "media", "websocket", "webtransport", "webbundle", "other"] }
+}]
+"#;
+
 /// Пакеты: путь в архиве и SHA-256 из `Packages` bookworm (снимок 20261020).
 const PACKAGES: [(&str, &str); 112] = [
     ("pool/main/a/at-spi2-core/at-spi2-common_2.46.0-5_all.deb", "441bc1c6cefdc01f519310abf55823deb868898480dee09a05aa44e8c83cabc2"),
@@ -363,6 +438,10 @@ pub fn build(arch: Arch) -> Result<()> {
         # в / легло бы в корень Debian и пережило бы удаление пакета.\n\
         export HOME=${HOME:-/root}\n\
         export TMPDIR=${TMPDIR:-$HOME}\n\
+        # Our xdg-open first (29.11): files and folders to FossAi programs;\n\
+        # PWA shortcuts start this launcher, not the bare binary.\n\
+        export PATH=/opt/chromium/bin:$PATH\n\
+        export CHROME_WRAPPER=/opt/chromium/bin/chromium\n\
         # Звук — ALSA ядра (27.11): настройки libasound и своё `default`.\n\
         export ALSA_CONFIG_DIR=/opt/chromium/share/alsa\n\
         export ALSA_CONFIG_PATH=/opt/chromium/share/alsa/alsa.conf:/opt/chromium/share/alsa/fossai.conf\n\
@@ -382,10 +461,27 @@ pub fn build(arch: Arch) -> Result<()> {
         case \" $* \" in *\" --headless\"*) ;; *) \"$BASH\" /opt/chromium/bin/fossai-screencast ;; esac\n\
         platform=--ozone-platform=wayland\n\
         case \" $* \" in *\" --headless\"*) platform= ;; esac\n\
+        # Sites see Chrome on Windows 10 x64 (29.11, Roman): the UA string and,\n\
+        # through share/fossai-ua, navigator.platform, userAgentData and the\n\
+        # Sec-CH-UA-Platform headers. Off: FOSSAI_CHROMIUM_UA=linux or the\n\
+        # settings key chromium/user_agent=linux (reg set user chromium/user_agent linux).\n\
+        ua_mode=${FOSSAI_CHROMIUM_UA:-}\n\
+        for f in \"$HOME/.config/registry/chromium.reg\" /etc/registry/chromium.reg; do\n\
+          [ -z \"$ua_mode\" ] && [ -r \"$f\" ] || continue\n\
+          while IFS= read -r l; do case $l in user_agent=*) ua_mode=${l#user_agent=} ;; esac; done < \"$f\"\n\
+        done\n\
+        ua=()\n\
+        case $ua_mode in linux|Linux|off|0) ;; *) ua=(\"--user-agent=$WINDOWS_UA\" --load-extension=/opt/chromium/share/fossai-ua) ;; esac\n\
         exec /opt/chromium/chrome/chromium --no-sandbox --disable-gpu $platform \\\n\
-          --no-first-run --no-default-browser-check --password-store=basic --ipc-connection-timeout=120 \\\n\
-          --enable-features=WebRTCPipeWireCapturer --disable-features=HttpsUpgrades,OmniboxDefaultTypedNavigationsToHttps \"$@\"\n";
+          --no-first-run --no-default-browser-check --password-store=basic --ipc-connection-timeout=120 \"${ua[@]}\" \\\n\
+          --enable-features=WebRTCPipeWireCapturer --disable-features=HttpsUpgrades,OmniboxDefaultTypedNavigationsToHttps,DisableLoadExtensionCommandLineSwitch \"$@\"\n";
+    let script = script.replace("$WINDOWS_UA", WINDOWS_UA);
     files.push((String::from("bin/chromium"), script.as_bytes().to_vec(), 0o755));
+    // xdg-open of the package (29.11) and the Windows user agent extension.
+    files.push((String::from("bin/xdg-open"), XDG_OPEN.as_bytes().to_vec(), 0o755));
+    for (name, text) in [("manifest.json", UA_MANIFEST), ("ua.js", UA_SCRIPT), ("rules.json", UA_RULES)] {
+        files.push((format!("share/fossai-ua/{name}"), text.as_bytes().to_vec(), 0o644));
+    }
 
     let mut builder = Builder::new(Kind::Package, "chromium", "150");
     builder.field("summary", "Chromium 150 from Debian 12 with the libraries it loads; windows through the kernel Wayland server");
