@@ -71,6 +71,14 @@ use user_abi::WinEvent;
 /// ошибка — оно стоит одной перерисовки экрана.
 const MAX_DAMAGE: usize = 12;
 
+/// Snap zone at an edge shared by two monitors (29.11), unscaled points.
+const SHARED_SNAP_EDGE: u32 = 24;
+
+/// How far a dragged window's pointer is pushed into the edge between two
+/// monitors before it passes on (29.11, `Compositor::edge_resist`), points
+/// at 100 %.
+const EDGE_PUSH: u32 = 90;
+
 /// Шаг разметки на фоне рабочего стола.
 const DOT_STEP: u32 = 24;
 
@@ -341,6 +349,15 @@ pub struct Compositor {
     peek_back: Option<Surface>,
     /// Миниатюры окон над кнопкой панели (72e).
     thumbs: Option<super::thumbs::Thumbs>,
+    /// Snap Assist on the empty half after a snap (29.11).
+    snap_assist: Option<super::snapassist::Assist>,
+    /// The snap preview's frosted picture (29.11): what lies under the
+    /// preview place without the dragged window, blurred and tinted, alpha
+    /// outside the rounded corners - made once when the place changes.
+    snap_frost: Option<(Rect, Surface)>,
+    /// A dragged window held at the edge between two monitors (29.11, the
+    /// «упор» of Windows): since when and how far it was pushed into it.
+    edge_push: Option<(u64, i32)>,
     /// Окно трея (72h-1).
     tray_pop: Option<super::traypop::TrayPop>,
     /// «Завершение работы» screen (24.11): over everything on every monitor.
@@ -581,6 +598,9 @@ impl Compositor {
             peek: None,
             peek_back: None,
             thumbs: None,
+            snap_assist: None,
+            snap_frost: None,
+            edge_push: None,
             tray_pop: None,
             ending: None,
             toast: None,
@@ -3139,6 +3159,257 @@ impl Compositor {
             crate::kprintln!("  desktop     : snap preview {} at {},{} {}x{}", zone.name(), rect.x, rect.y, rect.w, rect.h);
         }
         self.snap = next;
+        self.snap_frost = next.and_then(|(_, rect)| self.frost_under(rect));
+    }
+
+    /// The frosted picture for the snap preview at `rect` (29.11, Roman: «a
+    /// translucent preview with blur, not just a blue frame», as Windows 11):
+    /// the desktop under the place without the dragged window, shrunk 4
+    /// times, box-blurred twice, stretched back, tinted with the accent;
+    /// alpha 0 outside the rounded corners (`Surface::blend_from` lays it).
+    fn frost_under(&mut self, rect: Rect) -> Option<(Rect, Surface)> {
+        let ctx = mini_ui::paint::Ctx::scaled(self.scale);
+        let shown = rect.shrink(ctx.px(8)).intersect(&self.union);
+        if shown.is_empty() {
+            return None;
+        }
+        // The dragged window is left out of the picture: it is what is
+        // being placed, and its blurred copy would stay behind it.
+        let dragged = self.drag.and_then(|app| self.index_of(app));
+        let was = dragged.and_then(|i| self.windows.get_mut(i)).map(|window| core::mem::replace(&mut window.minimized, true));
+        let grabbed = self.grab(shown);
+        if let (Some(i), Some(was)) = (dragged, was) {
+            if let Some(window) = self.windows.get_mut(i) {
+                window.minimized = was;
+            }
+        }
+        let mut picture = grabbed?;
+        const STEP: u32 = 4;
+        let (sw, sh) = (shown.w.div_ceil(STEP).max(1), shown.h.div_ceil(STEP).max(1));
+        let mut small = Surface::new(sw, sh, Color::rgb(0, 0, 0))?;
+        for y in 0..sh {
+            let y0 = y * STEP;
+            let y1 = (y0 + STEP).min(shown.h);
+            for x in 0..sw {
+                let x0 = x * STEP;
+                let x1 = (x0 + STEP).min(shown.w);
+                let (mut c0, mut c1, mut c2, mut n) = (0u32, 0u32, 0u32, 0u32);
+                for yy in y0..y1 {
+                    for &pixel in &picture.row(yy)[x0 as usize..x1 as usize] {
+                        c0 += pixel & 0xFF;
+                        c1 += (pixel >> 8) & 0xFF;
+                        c2 += (pixel >> 16) & 0xFF;
+                        n += 1;
+                    }
+                }
+                let n = n.max(1);
+                small.row_mut(y)[x as usize] = 0xFF00_0000 | ((c2 / n) << 16) | ((c1 / n) << 8) | (c0 / n);
+            }
+        }
+        let r = (3 * self.scale.pct() / 100).max(2);
+        box_blur(&mut small, r);
+        box_blur(&mut small, r);
+        // Back to full size (bilinear), tinted with the accent and lightened
+        // a little - the «Mica/acrylic» look of the Windows 11 preview.
+        let p = theme::palette();
+        let tint = 0xFF00_0000 | (u32::from(p.acc.r) << 16) | (u32::from(p.acc.g) << 8) | u32::from(p.acc.b);
+        let radius = ctx.px(theme::R_WINDOW) as i32;
+        let (w, h) = (shown.w as i32, shown.h as i32);
+        for y in 0..h {
+            // Source row in the small picture, 8.8 fixed point.
+            let fy = ((y * 256 + 128) / STEP as i32 - 128).max(0);
+            let (r0, ry) = ((fy >> 8) as u32, (fy & 0xFF) as u32);
+            let r1 = (r0 + 1).min(sh - 1);
+            let r0 = r0.min(sh - 1);
+            let row = picture.row_mut(y as u32);
+            for x in 0..w {
+                let fx = ((x * 256 + 128) / STEP as i32 - 128).max(0);
+                let (c0, cx) = ((fx >> 8) as u32, (fx & 0xFF) as u32);
+                let c1 = (c0 + 1).min(sw - 1);
+                let c0 = c0.min(sw - 1);
+                let top = lerp(small.row(r0)[c0 as usize], small.row(r0)[c1 as usize], cx);
+                let bottom = lerp(small.row(r1)[c0 as usize], small.row(r1)[c1 as usize], cx);
+                let mixed = lerp(lerp(top, bottom, ry), tint, 72);
+                let lit = lerp(mixed, 0xFFFF_FFFF, 24);
+                // Rounded corners: outside them nothing (alpha 0).
+                let (dx, dy) = (
+                    if x < radius { radius - x } else if x >= w - radius { x - (w - radius - 1) } else { 0 },
+                    if y < radius { radius - y } else if y >= h - radius { y - (h - radius - 1) } else { 0 },
+                );
+                row[x as usize] = if dx > 0 && dy > 0 && dx * dx + dy * dy > radius * radius { 0 } else { lit | 0xFF00_0000 };
+            }
+        }
+        Some((shown, picture))
+    }
+
+    /// A dragged window's pointer motion `(dx, dy)` at the edge between two
+    /// monitors (29.11, Roman: «with a stop, as in Windows»): the pointer
+    /// stays on the last column of its monitor - on the snap place of that
+    /// half - until it is pushed on by [`EDGE_PUSH`] more points; a fast
+    /// throw goes through at once. Outer edges stop the pointer anyway.
+    pub fn edge_resist(&mut self, dx: i32, dy: i32) -> (i32, i32) {
+        if dx == 0 || self.drag.is_none() || self.drag_resizes || theme::is_mobile() || self.outputs.len() < 2 || self.snap_pop.is_some() {
+            if dx != 0 {
+                self.edge_push = None;
+            }
+            return (dx, dy);
+        }
+        let (x, y) = self.pointer.position();
+        let here = self.output_near(x, y);
+        let Some(monitor) = self.output_rects().get(here).copied() else {
+            return (dx, dy);
+        };
+        let (edge, beyond) = if dx > 0 { (monitor.right() - 1, monitor.right()) } else { (monitor.x, monitor.x - 1) };
+        let crossing = if dx > 0 { x + dx > edge } else { x + dx < edge };
+        let shared = self.output_rects().iter().any(|r| r.contains(beyond, y));
+        if !crossing || !shared {
+            self.edge_push = None;
+            return (dx, dy);
+        }
+        let now = crate::time::uptime_ms();
+        let limit = (EDGE_PUSH * self.scale.pct() / 100) as i32;
+        // A throw (a big step) is not stopped.
+        if dx.abs() >= limit {
+            self.edge_push = None;
+            return (dx, dy);
+        }
+        let (since, pushed) = self.edge_push.unwrap_or((now, 0));
+        let pushed = pushed + (x + dx - edge).abs();
+        if pushed >= limit {
+            crate::kprintln!("  desktop     : edge stop passed after {} ms", now.saturating_sub(since));
+            self.edge_push = None;
+            return (dx, dy);
+        }
+        if self.edge_push.is_none() {
+            crate::kprintln!("  desktop     : edge stop at x {edge}");
+        }
+        self.edge_push = Some((since, pushed));
+        (edge - x, dy)
+    }
+
+    /// Offer the other windows on the half of the monitor left empty by
+    /// `app` snapped to `zone` (29.11, Snap Assist). Nothing to offer - no
+    /// offer.
+    pub fn open_snap_assist(&mut self, app: App, zone: Snap) {
+        self.close_snap_assist();
+        if !matches!(zone, Snap::Left | Snap::Right) || theme::is_mobile() {
+            return;
+        }
+        let Some(rect) = self.rect_of(app) else {
+            return;
+        };
+        let area = self.work_rect_under(rect);
+        let half = area.w / 2;
+        let other = match zone {
+            Snap::Left => Rect::new(area.x + half as i32, area.y, area.w - half, area.h),
+            _ => Rect::new(area.x, area.y, half, area.h),
+        };
+        // Every other open window that can take a half, top first.
+        let apps: Vec<(App, Rect)> = self
+            .windows
+            .iter()
+            .rev()
+            .filter(|window| window.app != app && !window.minimized && !window.popup && !window.rect.is_empty() && window.can_maximize())
+            .map(|window| (window.app, window.rect))
+            .take(12)
+            .collect();
+        let Some(assist) = super::snapassist::Assist::new(other, apps, self.scale) else {
+            return;
+        };
+        crate::kprintln!(
+            "  desktop     : snap assist at {},{} {}x{} with {} window(s)",
+            other.x,
+            other.y,
+            other.w,
+            other.h,
+            assist.apps.len()
+        );
+        for (index, card) in assist.cards.iter().enumerate() {
+            crate::kprintln!("  desktop     : snap spot assist-{} at {},{} {}x{}", index + 1, card.x, card.y, card.w, card.h);
+        }
+        self.mark_layer(other);
+        self.snap_assist = Some(assist);
+    }
+
+    /// Close Snap Assist.
+    pub fn close_snap_assist(&mut self) {
+        if let Some(assist) = self.snap_assist.take() {
+            self.mark_layer(assist.half);
+            crate::kprintln!("  desktop     : snap assist closed");
+        }
+    }
+
+    #[must_use]
+    pub fn snap_assist_open(&self) -> bool {
+        self.snap_assist.is_some()
+    }
+
+    /// The pointer over Snap Assist: light the card under it.
+    pub fn snap_assist_hover(&mut self, x: i32, y: i32) {
+        let Some(assist) = self.snap_assist.as_mut() else {
+            return;
+        };
+        let hovered = assist.hit(x, y);
+        if hovered != assist.hovered {
+            assist.hovered = hovered;
+            let half = assist.half;
+            self.mark(half);
+        }
+    }
+
+    /// A click with Snap Assist open: on a card - its window goes to the
+    /// empty half (`Some(app)`); anywhere else the offer closes (`None`).
+    pub fn snap_assist_press(&mut self, x: i32, y: i32) -> Option<App> {
+        let assist = self.snap_assist.as_ref()?;
+        let chosen = assist.hit(x, y).and_then(|index| assist.apps.get(index).copied());
+        let half = assist.half;
+        self.close_snap_assist();
+        let app = chosen?;
+        let previous = self.rect_of(app)?;
+        if !self.snap_window_to(app, half, previous, false) {
+            return None;
+        }
+        if let Some(index) = self.index_of(app) {
+            self.raise(index);
+        }
+        Some(app)
+    }
+
+    /// Draw Snap Assist: the empty half veiled, the cards with the window's
+    /// icon, name and miniature; the card under the pointer in the accent.
+    fn draw_snap_assist(&self, back: &mut Surface, band: Rect, dy: i32, assist: &super::snapassist::Assist) {
+        use mini_ui::typeface::Role;
+        let ctx = mini_ui::paint::Ctx::scaled(self.scale);
+        let p = ctx.palette;
+        let px = |value: u32| value * self.scale;
+        let radius = px(theme::R_WINDOW);
+        let veil = assist.half.shrink(px(8)).translate(0, dy);
+        draw::rounded(back, veil, radius, Color::rgb(0, 0, 0), 70);
+        draw::rounded_stroke(back, veil, radius, p.line3.color, p.line3.alpha);
+        let fill = p.tb1.over(p.tb2.color);
+        let ctx = ctx.on(fill);
+        for (index, card) in assist.cards.iter().enumerate() {
+            if card.intersect(&band).is_empty() {
+                continue;
+            }
+            let Some(window) = self.windows.iter().find(|window| window.app == assist.apps[index]) else {
+                continue;
+            };
+            let hovered = assist.hovered == Some(index);
+            let at = card.translate(0, dy);
+            self.drop_shadow(back, *card, band, dy, px(8));
+            draw::rounded(back, at, px(8), if hovered { p.btnhov.over(fill) } else { fill }, 255);
+            draw::rounded_stroke(back, at, px(8), if hovered { p.acc } else { p.line3.color }, if hovered { 255 } else { p.line3.alpha });
+            let icon = Rect::new(at.x + px(10) as i32, at.y + px(8) as i32, px(16), px(16));
+            window.icon_art().draw(ctx, back, icon);
+            let text_x = icon.right() + px(8) as i32;
+            let head = Rect::new(at.x, at.y, at.w, px(super::snapassist::HEAD_H));
+            let room = (at.right() - px(10) as i32 - text_x).max(0) as u32;
+            mini_ui::paint::text_clipped(ctx, back, Role::Body, text_x, mini_ui::paint::baseline(ctx, Role::Body, head), room, &window.label(), p.ink);
+            let shot = super::snapassist::Assist::shot_rect(*card, self.scale);
+            back.fill(shot.translate(0, dy), p.sunk.over(fill));
+            super::snapassist::draw_miniature(back, window.surface(), shot, band, dy);
+        }
     }
 
     /// Куда прилипнет окно, если указатель у края `x, y`, и место для него.
@@ -3147,8 +3418,17 @@ impl Compositor {
         let monitor = *self.output_rects().get(index)?;
         // У каждого края каждого монитора, в том числе на стыке двух (20.11,
         // как в Windows): монитор — тот, что под указателем.
-        let edge = (2u32 * self.scale) as i32;
-        let zone = if x < monitor.x + edge {
+        // 29.11 (Roman: «the zone wider, and at the border between the
+        // monitors»): an outer edge stops the pointer, a few points are
+        // enough; at an edge shared with another monitor the pointer passes
+        // on, so the zone there is wider (and `edge_resist` holds it).
+        let outer = (6u32 * self.scale) as i32;
+        let inner = (SHARED_SNAP_EDGE * self.scale) as i32;
+        let shared = |bx: i32| self.output_rects().iter().any(|r| r.contains(bx, y));
+        let left = if shared(monitor.x - 1) { inner } else { outer };
+        let right = if shared(monitor.right()) { inner } else { outer };
+        let edge = outer;
+        let zone = if x < monitor.x + left {
             Snap::Left
         } else if x >= monitor.right() - edge {
             Snap::Right
@@ -3334,7 +3614,17 @@ impl Compositor {
         let p = theme::palette();
         let radius = ctx.px(theme::R_WINDOW);
         let at = shown.translate(0, dy);
-        draw::rounded(back, at, radius, p.acc, 64);
+        // Frosted (29.11): the blurred desktop under the place; until it is
+        // made (or without memory for it) - the accent plate as before.
+        match self.snap_frost.as_ref().filter(|(place, _)| *place == shown.intersect(&self.union)) {
+            Some((place, picture)) => {
+                let src = band.intersect(place);
+                if !src.is_empty() {
+                    back.blend_from(picture, (src.x, src.y + dy), Rect::new(src.x - place.x, src.y - place.y, src.w, src.h));
+                }
+            }
+            None => draw::rounded(back, at, radius, p.acc, 64),
+        }
         draw::rounded_stroke(back, at, radius, p.acc, 190);
     }
 
@@ -5865,6 +6155,7 @@ impl Compositor {
             || self.tray.is_some()
             || self.power.is_some()
             || self.thumbs.is_some()
+            || self.snap_assist.is_some()
             || self.tray_pop.is_some()
             || self.snap_pop.is_some()
             || self.identify.is_some()
@@ -6899,6 +7190,12 @@ impl Compositor {
             let grown = Rect::new(thumbs.rect.x - halo, thumbs.rect.y - halo, thumbs.rect.w + halo as u32 * 2, thumbs.rect.h + halo as u32 * 2);
             if !grown.intersect(&band).is_empty() {
                 self.draw_thumbs(back, band, dy, thumbs);
+            }
+        }
+        // Snap Assist (29.11) - over the windows, under the menus.
+        if let Some(assist) = self.snap_assist.as_ref() {
+            if !assist.half.intersect(&band).is_empty() {
+                self.draw_snap_assist(back, band, dy, assist);
             }
         }
         // Макеты прилипания (20.11) — над миниатюрами, под меню стола.

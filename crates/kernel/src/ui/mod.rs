@@ -79,6 +79,7 @@ pub mod statusbar;
 pub mod term;
 pub mod thumbs;
 pub mod snaplay;
+pub mod snapassist;
 pub mod toast;
 pub mod launch;
 pub mod origin;
@@ -2915,6 +2916,13 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         return None;
     }
 
+    // Snap Assist (29.11): Esc closes the offer, as in Windows.
+    if event.pressed && event.code == KeyCode::Escape && desktop.snap_assist_open() {
+        desktop.close_snap_assist();
+        desktop.present();
+        return None;
+    }
+
     match event.code {
         // F1 — то же, что кнопка «FreeOS» на панели и клавиша с логотипом.
         // Продублирована не для удобства: Meta доходит не с каждой клавиатуры и
@@ -3184,6 +3192,7 @@ fn hover(desktop: &mut Compositor, x: i32, y: i32, buttons: Buttons, status: &St
     // уход с плашки и кнопки — закрыть.
     if desktop.dragging().is_none() {
         desktop.snap_layouts_hover(x, y);
+        desktop.snap_assist_hover(x, y);
     }
     // Форма курсора (72c): растяжка у уголка и пока тянут, текст над
     // терминалом, иначе стрелка.
@@ -3464,6 +3473,8 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
         None if event.dx != 0 || event.dy != 0 => {
             relative = (event.dx, event.dy);
             let (mx, my) = desktop.constrain_motion(event.dx, event.dy).unwrap_or((event.dx, event.dy));
+            // A dragged window stops at the edge between monitors (29.11).
+            let (mx, my) = desktop.edge_resist(mx, my);
             if mx != 0 || my != 0 {
                 desktop.move_pointer(mx, my);
             }
@@ -3549,6 +3560,12 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
                 }
             }
         }
+    }
+    // Snap Assist closes on the right or middle button (29.11); the left
+    // one is weighed in `press` - it may hit a card.
+    if (event.pressed(Buttons::RIGHT) || event.pressed(Buttons::MIDDLE)) && desktop.snap_assist_open() {
+        desktop.close_snap_assist();
+        desktop.present();
     }
     if dx != 0 || dy != 0 {
         hover(desktop, x, y, event.buttons, status);
@@ -3883,6 +3900,8 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
             if let Some(zone) = desktop.drop_snap(app) {
                 kprintln!("  desktop     : snapped '{}' {}", name_of(desktop, app), zone.name());
                 log_window(desktop, app, true);
+                // Snap Assist (29.11): the other windows on the other half.
+                desktop.open_snap_assist(app, zone);
             }
         }
         // Где окно оказалось — в журнал: это единственное видимое снаружи
@@ -4288,6 +4307,20 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
     // 0-tray. Окно трея (72h-1).
     if desktop.tray_pop_kind().is_some() && press_tray_pop(desktop, x, y, status) {
         return;
+    }
+
+    // 0-assist. Snap Assist (29.11): a card puts its window on the empty
+    // half; a click anywhere else closes it and goes on as usual.
+    if desktop.snap_assist_open() {
+        if let Some(app) = desktop.snap_assist_press(x, y) {
+            kprintln!("  desktop     : snapped '{}' by snap assist", name_of(desktop, app));
+            log_focus(desktop);
+            log_window(desktop, app, true);
+            desktop.refresh_panel(status);
+            desktop.present();
+            return;
+        }
+        desktop.present();
     }
 
     // 0-snap. Макеты прилипания (20.11, как Snap Layouts в Windows 11):
