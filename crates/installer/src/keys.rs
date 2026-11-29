@@ -27,6 +27,8 @@ pub enum Key {
     Down,
     Left,
     Right,
+    /// F2 — переход в прежний текстовый режим (29.11).
+    F2,
     /// Всё остальное — чтобы вызывающий мог не разбирать его и не заметить.
     Other,
 }
@@ -79,6 +81,7 @@ fn translate(key: UefiKey) -> Key {
             ScanCode::RIGHT => Key::Right,
             ScanCode::ESCAPE => Key::Escape,
             ScanCode::DELETE => Key::Backspace,
+            ScanCode::FUNCTION_2 => Key::F2,
             _ => Key::Other,
         },
     }

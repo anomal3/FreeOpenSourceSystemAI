@@ -688,7 +688,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 21] = [
+const PACKAGES: [(&CStr16, &str); 26] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Программа WinForms пакетом (фаза N8).
@@ -732,6 +732,14 @@ const PACKAGES: [(&CStr16, &str); 21] = [
     // Node.js 24 with npm, git and ripgrep for AI coding agents (29.11.2026)
     // - only if built and `FOSSAI_WITH_NODE=1`.
     (cstr16!("\\FREEOS\\PKG\\NODEJS.FPK"), "nodejs-24.fpk"),
+    // Craft apps (29.11, the wizard's components): `xtask image` puts them on
+    // the medium under `craft::esp_name`; the file name in `/media` is the
+    // package name, which `pkg install pdfcraft` finds.
+    (cstr16!("\\FREEOS\\PKG\\PDFCRAFT.FPK"), "pdfcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\WORDCRAF.FPK"), "wordcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\GRIDCRAF.FPK"), "gridcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\MAILCRAF.FPK"), "mailcraft.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\CRAFTUPD.FPK"), "craftupd.fpk"),
 ];
 
 /// Размер файла по данным файловой системы.
@@ -778,9 +786,20 @@ impl Payload {
         self.items.iter().filter(|item| !item.what.on_root()).map(|item| item.size).sum()
     }
 
-    /// Длины файлов, которые ложатся на корневой раздел.
-    pub fn root_sizes(&self) -> impl Iterator<Item = u64> + '_ {
-        self.items.iter().filter(|item| item.what.on_root()).map(|item| item.size)
+    /// Длины файлов, которые ложатся на корневой раздел. `keep` — выбор
+    /// компонентов (29.11): по флагу на пункт описи, нет флага — едет.
+    pub fn root_sizes<'a>(&'a self, keep: &'a [bool]) -> impl Iterator<Item = u64> + 'a {
+        self.items
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| item.what.on_root() && keep.get(*index).copied().unwrap_or(true))
+            .map(|(_, item)| item.size)
+    }
+
+    /// Пункт описи пакета с таким именем в `/media` (`obsos-0.1.fpk`).
+    #[must_use]
+    pub fn package(&self, name: &str) -> Option<usize> {
+        self.items.iter().position(|item| item.what == What::Package && item.target == name)
     }
 
     /// Прочитать файл целиком.

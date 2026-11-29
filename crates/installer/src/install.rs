@@ -118,7 +118,7 @@ impl Plan {
     /// работающими. Раздел, вмещающий ровно один комплект, сделал бы обновление
     /// невозможным, и выяснилось бы это в момент, когда обновляться уже
     /// понадобилось.
-    pub fn for_disk(disk: &Disk, payload: &Payload) -> Result<Self, Error> {
+    pub fn for_disk(disk: &Disk, payload: &Payload, keep: &[bool]) -> Result<Self, Error> {
         let plan = Self::layout_for(disk, payload.esp_bytes())?;
         let Some(root) = plan.layout.root else { return Ok(plan) };
         // Корень проверяется здесь, при перечислении дисков (27.11): раньше
@@ -130,7 +130,7 @@ impl Plan {
         let geometry = ext2::Geometry::plan_on(root.first_lba, root.sectors(), sector)
             .map_err(|_| Error::TooSmall)?;
         let have = geometry.data_bytes();
-        let need = payload.root_sizes().map(|len| geometry.file_bytes(len)).sum::<u64>() + ROOT_SLACK;
+        let need = payload.root_sizes(keep).map(|len| geometry.file_bytes(len)).sum::<u64>() + ROOT_SLACK;
         logln!(
             "[install] root room on {} {}: need {} MiB, have {} MiB",
             disk.bus,
@@ -207,6 +207,17 @@ pub struct Settings<'a> {
     /// пишет копией и после сброса открывается на последней фиксации.
     /// ext2 остался откатом для сравнения скорости (см. ROADMAP).
     pub state_ext2: bool,
+    /// Which payload items go to the disk (29.11, the wizard's components):
+    /// one flag per `Payload::items`; a missing flag means "copy".
+    pub keep: &'a [bool],
+    /// Extra files for the state partition, path under it and text
+    /// (`etc/install.cfg` with the chosen edition and components).
+    pub extra_state: &'a [(&'a str, String)],
+}
+
+/// Is the payload item `index` to be copied.
+fn kept(settings: &Settings, index: usize) -> bool {
+    settings.keep.get(index).copied().unwrap_or(true)
 }
 
 /// Путь на корневом разделе, куда ложится файл учётных записей.
@@ -224,8 +235,10 @@ pub fn run(
     payload: &mut Payload,
     account: &Draft,
     settings: &Settings,
-    mut progress: impl FnMut(u32, Step),
+    mut progress: impl FnMut(u32, Step, u64),
 ) -> Result<(), Error> {
+    // Bytes of the payload written so far - the wizard's percentages.
+    let mut copied = 0u64;
     let mut dev = UefiDisk::open(target).map_err(|status| {
         logln!("[install] cannot open the target disk: {status:?}");
         Error::Disk
@@ -239,10 +252,10 @@ pub fn run(
         plan.layout.root.map(|root| (root.first_lba, root.last_lba)),
     );
 
-    progress(0, Step::Wipe);
+    progress(0, Step::Wipe, copied);
     gpt::wipe(&mut dev)?;
 
-    progress(1, Step::Gpt);
+    progress(1, Step::Gpt, copied);
     let mut partitions = Vec::new();
     // GUID системного раздела нужен дважды: здесь — в таблице разделов, и в
     // самом конце — в загрузочной записи, которая называет раздел именно им.
@@ -293,7 +306,7 @@ pub fn run(
         &partitions,
     )?;
 
-    progress(2, Step::FormatEsp);
+    progress(2, Step::FormatEsp, copied);
     let mut volume = fat32::format(
         &mut dev,
         plan.layout.esp,
@@ -326,12 +339,13 @@ pub fn run(
             payload::What::Initrd => INITRD_A,
             _ => target_path,
         };
-        progress(3, Step::Copy(what));
+        progress(3, Step::Copy(what), copied);
         logln!("[install] copying {} -> \\{target_path} ({size} bytes)", what.tag());
         let data = payload.read(index).map_err(Error::Payload)?;
         volume.write_file_path(&mut dev, target_path, &data)?;
         // Освобождаем сразу: следующий файл может оказаться крупнее.
         drop(data);
+        copied += size;
     }
 
     // Запись о слотах. Создаётся здесь и только здесь: загрузчик её правит, но
@@ -354,12 +368,12 @@ pub fn run(
     // установку, которая почти удалась.
     let Some(root) = plan.layout.root else {
         logln!("[install] no root partition: the account has nowhere to go");
-        progress(6, Step::Flush);
+        progress(6, Step::Flush, copied);
         dev.flush()?;
         return Ok(());
     };
 
-    progress(4, Step::FormatRoot);
+    progress(4, Step::FormatRoot, copied);
     let ext2_options = ext2::FormatOptions {
         label: ROOT_LABEL,
         uuid: expand(settings.entropy, b"freeos-root-fs"),
@@ -378,7 +392,7 @@ pub fn run(
         fs.geometry().groups,
     );
 
-    progress(5, Step::Config);
+    progress(5, Step::Config, copied);
 
     // Точки монтирования. Пустые каталоги на корне, за которыми при работе
     // системы стоит раздел состояния — ровно так же, как в любом Unix. Без них
@@ -408,10 +422,11 @@ pub fn run(
         if payload.items[index].what != payload::What::Keys {
             continue;
         }
-        progress(5, Step::Copy(payload::What::Keys));
+        progress(5, Step::Copy(payload::What::Keys), copied);
         let data = payload.read(index).map_err(Error::Payload)?;
         logln!("[install] copying update keys -> /os-keys ({} bytes)", data.len());
         fs.write_file_path(&mut dev, "os-keys", &data, 0o644, 0, 0)?;
+        copied += data.len() as u64;
     }
 
     // Эталонные настройки. Лежат в корневом образе, а не на разделе состояния,
@@ -435,10 +450,11 @@ pub fn run(
             continue;
         }
         let target = payload.items[index].target;
-        progress(5, Step::Copy(payload::What::Defaults));
+        progress(5, Step::Copy(payload::What::Defaults), copied);
         let data = payload.read(index).map_err(Error::Payload)?;
         logln!("[install] copying default settings -> /{target} ({} bytes)", data.len());
         fs.write_file_path(&mut dev, target, &data, 0o644, 0, 0)?;
+        copied += data.len() as u64;
     }
 
     // Программы. `/bin` принадлежит root и открыт всем на чтение и проход, сами
@@ -455,11 +471,12 @@ pub fn run(
         if what != payload::What::Program {
             continue;
         }
-        progress(5, Step::Copy(what));
+        progress(5, Step::Copy(what), copied);
         logln!("[install] copying program -> /bin/{name} ({size} bytes)");
         let data = payload.read(index).map_err(Error::Payload)?;
         fs.write_file_path(&mut dev, &format!("bin/{name}"), &data, 0o755, 0, 0)?;
         drop(data);
+        copied += size;
         programs += 1;
     }
     logln!("[install] root: {programs} program(s) in /bin");
@@ -477,7 +494,11 @@ pub fn run(
         if what != payload::What::Package {
             continue;
         }
-        progress(5, Step::Copy(what));
+        if !kept(settings, index) {
+            logln!("[install] package /media/{name} not chosen, skipped");
+            continue;
+        }
+        progress(5, Step::Copy(what), copied);
         logln!("[install] copying package -> /media/{name} ({size} bytes)");
         // Кусками по 8 МиБ (12.11): пакет целиком в память установщика не
         // помещается (Proton — полтора гигабайта при 512 МиБ машины).
@@ -489,6 +510,9 @@ pub fn run(
                     failed = Some(err);
                     return Err(payload::Error::NoVolume);
                 }
+                // The screen follows big packages chunk by chunk: Proton is
+                // a minute and a half of one file.
+                progress(5, Step::Copy(what), copied + offset + chunk.len() as u64);
                 Ok(())
             })
             .or_else(|err| if failed.is_some() { Ok(()) } else { Err(err) })
@@ -496,6 +520,7 @@ pub fn run(
         if let Some(err) = failed {
             return Err(err.into());
         }
+        copied += size;
         packages += 1;
     }
     logln!("[install] root: {packages} package(s) in /media");
@@ -521,7 +546,7 @@ pub fn run(
         logln!("[install] slot B: reserved and left empty until the first update");
     }
 
-    progress(6, Step::Flush);
+    progress(6, Step::Flush, copied);
     dev.flush()?;
 
     // Запись о загрузке заводится **после** того, как всё записано и сброшено:
@@ -557,9 +582,9 @@ fn write_state(
     range: gpt::Range,
     account: &Draft,
     settings: &Settings,
-    progress: &mut impl FnMut(u32, Step),
+    progress: &mut impl FnMut(u32, Step, u64),
 ) -> Result<(), Error> {
-    progress(5, Step::Config);
+    progress(5, Step::Config, u64::MAX);
     let uuid = expand(settings.entropy, b"freeos-state-fs");
     let bytes = range.sectors() * dev.sector_size() as u64;
     // btrfs — по умолчанию (02.11); ext2 — по метке на носителе и на
@@ -681,6 +706,11 @@ fn write_state(
         account::FIRST_UID,
         account::FIRST_UID,
     )?;
+
+    for (path, text) in settings.extra_state {
+        fs.write_file_path(dev, path, text.as_bytes(), 0o644, 0, 0)?;
+        logln!("[install] state: /{path} written ({} bytes)", text.len());
+    }
 
     logln!("[install] state: /etc/passwd, /etc/system.cfg, /{home}, /opt");
 

@@ -309,6 +309,64 @@ impl UefiDisk {
     }
 }
 
+/// What is on a disk now (29.11, the wizard's table of partitions).
+pub enum Layout {
+    /// A GPT with these partitions.
+    Gpt(disk::gpt::Table),
+    /// No partition table at all.
+    Empty,
+    /// An MBR (DOS) table: shown as one whole, the installer does not read it.
+    Mbr,
+    /// Could not be read.
+    Unreadable,
+}
+
+/// Read the partition table of a disk without taking it from the firmware
+/// (`GetProtocol`, like the enumeration: the installation medium's own
+/// filesystem must stay connected).
+#[must_use]
+pub fn read_layout(disk: &Disk) -> Layout {
+    let Some(io) = peek::<BlockIO>(disk.handle) else { return Layout::Unreadable };
+    let bounce = if disk.io_align > 1 {
+        let mut buffer = Vec::new();
+        if buffer.try_reserve_exact(MAX_TRANSFER / 8).is_err() {
+            return Layout::Unreadable;
+        }
+        buffer.resize(MAX_TRANSFER / 8, 0u64);
+        Some(buffer.into_boxed_slice())
+    } else {
+        None
+    };
+    let mut dev = UefiDisk {
+        io,
+        media_id: disk.media_id,
+        block_size: disk.block_size,
+        sectors: disk.sectors,
+        read_only: true,
+        bounce,
+    };
+    if !sector_size_supported(disk.block_size) {
+        return Layout::Unreadable;
+    }
+    match disk::gpt::read(&mut dev) {
+        Ok(table) => Layout::Gpt(table),
+        Err(disk::Error::NotPartitioned) => {
+            let mut sector = alloc::vec![0u8; disk.block_size as usize];
+            if dev.read(0, &mut sector).is_err() {
+                return Layout::Unreadable;
+            }
+            let signed = sector.get(510..512) == Some(&[0x55, 0xAA][..]);
+            // Partition types of the four MBR entries (offset 446 + 16*i + 4).
+            let used = (0..4).any(|i| sector.get(446 + 16 * i + 4).is_some_and(|&kind| kind != 0));
+            if signed && used { Layout::Mbr } else { Layout::Empty }
+        }
+        Err(err) => {
+            logln!("[disk] {} {}: partition table unreadable ({err})", disk.bus, disk.size_text());
+            Layout::Unreadable
+        }
+    }
+}
+
 impl UefiDisk {
     /// Кусок передачи через буфер: целое число секторов, не больше буфера.
     fn chunk(&self) -> usize {

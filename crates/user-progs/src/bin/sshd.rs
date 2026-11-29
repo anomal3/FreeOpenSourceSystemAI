@@ -207,6 +207,13 @@ static mut FILE_BUFFER: [u8; FILE_LIMIT] = [0u8; FILE_LIMIT];
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _start() -> ! {
+    // The installer's "Components" step (29.11): SSH left unchecked writes
+    // /etc/sshd.cfg with `enabled=0`, and the service ends with 0 (the
+    // supervisor does not restart it). No file or `enabled=1` - it serves.
+    if disabled_by_config() {
+        error("sshd: disabled by /etc/sshd.cfg (enabled=0)\n");
+        exit(0);
+    }
     let Some(host_seed) = host_key() else {
         error("sshd: no host key and cannot make one\n");
         exit(1);
@@ -2084,6 +2091,17 @@ fn trustworthy(path: &str, user: &User, kind: u32) -> bool {
 }
 
 // --- мелочи ------------------------------------------------------------------
+
+/// `/etc/sshd.cfg` says `enabled=0` (or `no`/`off`).
+fn disabled_by_config() -> bool {
+    let Some(len) = read_file("/etc/sshd.cfg") else { return false };
+    // SAFETY: буфер статический, программа однопоточная.
+    let text = unsafe { &(&raw const FILE_BUFFER).as_ref().unwrap()[..len] };
+    text.split(|&b| b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        matches!(line.strip_prefix(b"enabled="), Some(b"0" | b"no" | b"off"))
+    })
+}
 
 /// Прочитать файл целиком в статический буфер. Возвращает длину.
 fn read_file(path: &str) -> Option<usize> {
