@@ -166,8 +166,8 @@ const UA_SCRIPT: &str = r#"(() => {
 const UA_RULES: &str = r#"[{
   "id": 1, "priority": 1,
   "action": { "type": "modifyHeaders", "requestHeaders": [
-    { "header": "sec-ch-ua-platform", "operation": "set", "value": ""Windows"" },
-    { "header": "sec-ch-ua-platform-version", "operation": "set", "value": ""10.0.0"" }
+    { "header": "sec-ch-ua-platform", "operation": "set", "value": "\"Windows\"" },
+    { "header": "sec-ch-ua-platform-version", "operation": "set", "value": "\"10.0.0\"" }
   ] },
   "condition": { "resourceTypes": ["main_frame", "sub_frame", "stylesheet", "script", "image", "font", "object", "xmlhttprequest", "ping", "media", "websocket", "webtransport", "webbundle", "other"] }
 }]
@@ -769,4 +769,178 @@ fn build_portal(cache: &std::path::Path, extra: &BTreeMap<String, Node>) -> Resu
         bail!("fossai-portal.c не собрался ({status})");
     }
     Ok(fs::read(&output)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{UA_MANIFEST, UA_RULES};
+
+    /// A strict JSON reader (RFC 8259, no extensions): Chromium refuses an
+    /// extension whose manifest or ruleset does not parse - with a modal
+    /// "Error Loading Extension" over every window (reg30, 30.11:
+    /// `"value": ""Windows""`). xtask has no JSON crate, and this is all the
+    /// test needs. Returns the decoded strings in document order.
+    fn parse(text: &str) -> Result<Vec<String>, String> {
+        struct P<'a> {
+            s: &'a [u8],
+            at: usize,
+            strings: Vec<String>,
+        }
+        impl P<'_> {
+            fn ws(&mut self) {
+                while self.at < self.s.len() && matches!(self.s[self.at], b' ' | b'\t' | b'\n' | b'\r') {
+                    self.at += 1;
+                }
+            }
+            fn err<T>(&self, what: &str) -> Result<T, String> {
+                let line = self.s[..self.at.min(self.s.len())].iter().filter(|&&b| b == b'\n').count() + 1;
+                Err(format!("{what} at byte {} (line {line})", self.at))
+            }
+            fn eat(&mut self, b: u8) -> Result<(), String> {
+                self.ws();
+                if self.s.get(self.at) == Some(&b) {
+                    self.at += 1;
+                    Ok(())
+                } else {
+                    self.err(&format!("expected '{}'", b as char))
+                }
+            }
+            fn value(&mut self) -> Result<(), String> {
+                self.ws();
+                match self.s.get(self.at) {
+                    Some(b'{') => {
+                        self.at += 1;
+                        self.ws();
+                        if self.s.get(self.at) == Some(&b'}') {
+                            self.at += 1;
+                            return Ok(());
+                        }
+                        loop {
+                            self.ws();
+                            self.string()?;
+                            self.eat(b':')?;
+                            self.value()?;
+                            self.ws();
+                            match self.s.get(self.at) {
+                                Some(b',') => self.at += 1,
+                                Some(b'}') => {
+                                    self.at += 1;
+                                    return Ok(());
+                                }
+                                _ => return self.err("expected ',' or '}'"),
+                            }
+                        }
+                    }
+                    Some(b'[') => {
+                        self.at += 1;
+                        self.ws();
+                        if self.s.get(self.at) == Some(&b']') {
+                            self.at += 1;
+                            return Ok(());
+                        }
+                        loop {
+                            self.value()?;
+                            self.ws();
+                            match self.s.get(self.at) {
+                                Some(b',') => self.at += 1,
+                                Some(b']') => {
+                                    self.at += 1;
+                                    return Ok(());
+                                }
+                                _ => return self.err("expected ',' or ']'"),
+                            }
+                        }
+                    }
+                    Some(b'"') => self.string(),
+                    Some(b't') => self.word("true"),
+                    Some(b'f') => self.word("false"),
+                    Some(b'n') => self.word("null"),
+                    Some(b'-' | b'0'..=b'9') => {
+                        let start = self.at;
+                        while self.at < self.s.len() && matches!(self.s[self.at], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                            self.at += 1;
+                        }
+                        let number = std::str::from_utf8(&self.s[start..self.at]).unwrap_or("");
+                        if number.parse::<f64>().is_err() || (number.len() > 1 && number.starts_with('0') && !number.starts_with("0.")) {
+                            return self.err("bad number");
+                        }
+                        Ok(())
+                    }
+                    _ => self.err("expected a value"),
+                }
+            }
+            fn word(&mut self, word: &str) -> Result<(), String> {
+                if self.s[self.at..].starts_with(word.as_bytes()) {
+                    self.at += word.len();
+                    Ok(())
+                } else {
+                    self.err("bad literal")
+                }
+            }
+            fn string(&mut self) -> Result<(), String> {
+                if self.s.get(self.at) != Some(&b'"') {
+                    return self.err("expected a string");
+                }
+                self.at += 1;
+                let mut out = Vec::new();
+                loop {
+                    match self.s.get(self.at) {
+                        None => return self.err("unterminated string"),
+                        Some(b'"') => {
+                            self.at += 1;
+                            self.strings.push(String::from_utf8(out).map_err(|e| e.to_string())?);
+                            return Ok(());
+                        }
+                        Some(b'\\') => {
+                            let escaped = match self.s.get(self.at + 1) {
+                                Some(b'"') => b'"',
+                                Some(b'\\') => b'\\',
+                                Some(b'/') => b'/',
+                                Some(b'n') => b'\n',
+                                Some(b't') => b'\t',
+                                Some(b'r') => b'\r',
+                                Some(b'b') => 8,
+                                Some(b'f') => 12,
+                                _ => return self.err("unsupported escape"),
+                            };
+                            out.push(escaped);
+                            self.at += 2;
+                        }
+                        Some(&b) if b < 0x20 => return self.err("control character in a string"),
+                        Some(&b) => {
+                            out.push(b);
+                            self.at += 1;
+                        }
+                    }
+                }
+            }
+        }
+        let mut p = P { s: text.as_bytes(), at: 0, strings: Vec::new() };
+        p.value()?;
+        p.ws();
+        if p.at != p.s.len() {
+            return p.err("trailing data");
+        }
+        Ok(p.strings)
+    }
+
+    #[test]
+    fn the_reader_refuses_what_chromium_refuses() {
+        assert!(parse(r#"{"value": ""Windows""}"#).is_err());
+        assert!(parse(r#"{"a": 1,}"#).is_err());
+        assert!(parse(r#"[1, 2] x"#).is_err());
+        assert_eq!(parse(r#"{"value": "\"Windows\""}"#).unwrap(), ["value", "\"Windows\""]);
+    }
+
+    /// Every JSON file of the package's `share/fossai-ua` extension parses,
+    /// and the Client Hints headers carry quoted values as Chrome sends them.
+    #[test]
+    fn the_user_agent_extension_is_valid_json() {
+        let manifest = parse(UA_MANIFEST).unwrap_or_else(|e| panic!("manifest.json: {e}"));
+        assert!(manifest.iter().any(|s| s == "rules.json"));
+        let rules = parse(UA_RULES).unwrap_or_else(|e| panic!("rules.json: {e}"));
+        let after = |key: &str| rules.iter().position(|s| s == key).map(|i| rules[i + 4].as_str());
+        assert_eq!(after("sec-ch-ua-platform"), Some("\"Windows\""));
+        assert_eq!(after("sec-ch-ua-platform-version"), Some("\"10.0.0\""));
+    }
 }
