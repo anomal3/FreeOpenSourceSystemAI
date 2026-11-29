@@ -464,6 +464,17 @@ pub fn sysinfo() -> Option<SysInfo> {
     (result == 0).then_some(out)
 }
 
+/// Where the occupied memory went (29.11, `user_abi::MemInfo`): RAM volumes,
+/// on the live stick the packages unpacked into memory. `None` - an older
+/// kernel.
+#[must_use]
+pub fn meminfo() -> Option<user_abi::MemInfo> {
+    let mut out = user_abi::MemInfo::default();
+    // SAFETY: структура живёт в памяти программы, выравнивание от типа.
+    let result = unsafe { syscall(SYS_SYSINFO, core::ptr::from_mut(&mut out) as usize, user_abi::SYSINFO_MEMORY, 0) };
+    (result == 0).then_some(out)
+}
+
 /// Точки монтирования текстом: по строке `точка<TAB>фс` на том.
 ///
 /// Возвращает, сколько байт буфера занято, либо отрицательный код. См.

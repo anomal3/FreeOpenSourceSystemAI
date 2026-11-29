@@ -289,6 +289,20 @@ impl SettingsView {
         let (free, total) = super::super::memory_mib();
         let memory = format!("{} МиБ · свободно {} МиБ", total, free);
         y = row(pass, x, y, w, Some(Fi::Memory), "Память", "", Ctl::Value(&memory), None);
+        // Where the memory went (29.11, Roman on the live stick: «всё закрыл —
+        // занято 11652 МБ»): the packages unpacked into the RAM `/opt` and
+        // `/var`, given back only by a reboot.
+        let volumes = fs::ramvol::usage();
+        if fs::ramvol::live() {
+            let packages: u64 = volumes.iter().filter(|(path, _)| matches!(*path, "/opt" | "/var")).map(|(_, bytes)| bytes).sum();
+            let text = format!("{} МиБ", packages >> 20);
+            y = row(pass, x, y, w, Some(Fi::Memory), "Пакеты живой флешки в памяти", "Распакованы в память, освобождаются перезагрузкой", Ctl::Value(&text), None);
+        }
+        let all: u64 = volumes.iter().map(|(_, bytes)| bytes).sum();
+        if all > 0 {
+            let text = format!("{} МиБ", all >> 20);
+            y = row(pass, x, y, w, Some(Fi::Memory), "Тома в памяти", "/opt, /var, /root, /tmp без диска под ними", Ctl::Value(&text), None);
+        }
         let screen = format!("{} × {}", self.screen.0, self.screen.1);
         y = row(pass, x, y, w, Some(Fi::Monitor), "Экран", "", Ctl::Mono(&screen), None);
         let pci = self.cache.devices.lines().filter(|line| line.starts_with("pci\t")).count();

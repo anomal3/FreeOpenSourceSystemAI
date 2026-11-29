@@ -507,6 +507,10 @@ struct Manager {
     services: Vec<Service>,
     accounts: Vec<(String, u32)>,
     info: SysInfo,
+    /// Where the memory went (29.11): RAM volumes, live-stick packages.
+    mem: user_abi::MemInfo,
+    /// Last memory breakdown written to the log (in MiB) - logged on change.
+    mem_logged: (u64, u64),
     cpu_history: Vec<u16>,
     memory_history: Vec<u16>,
     heap_history: Vec<u16>,
@@ -545,6 +549,8 @@ impl Manager {
             services: Vec::new(),
             accounts: read_accounts(),
             info,
+            mem: user_abi::MemInfo::default(),
+            mem_logged: (u64::MAX, u64::MAX),
             cpu_history: Vec::new(),
             memory_history: Vec::new(),
             heap_history: Vec::new(),
@@ -602,6 +608,23 @@ impl Manager {
         }
         self.services = list_services(&self.tasks);
 
+        if let Some(mem) = user_progs::meminfo() {
+            self.mem = mem;
+            let mib = 1024 * 1024;
+            let now = (mem.ram_volumes / mib, mem.live_packages / mib);
+            // Breaking the line on change only: the stand reads it, a person
+            // reading the log needs no line every second.
+            if now != self.mem_logged {
+                self.mem_logged = now;
+                println(&format!(
+                    "taskmgr: memory used {} MiB, RAM volumes {} MiB, live packages {} MiB{}",
+                    self.info.frames_total.saturating_sub(self.info.frames_free) / mib,
+                    now.0,
+                    now.1,
+                    if mem.flags & user_abi::MEMINFO_LIVE != 0 { " (live stick)" } else { "" }
+                ));
+            }
+        }
         let total = self.cpu_total();
         push(&mut self.cpu_history, total.min(1000) as u16);
         let used = self.info.frames_total.saturating_sub(self.info.frames_free);
@@ -1262,14 +1285,18 @@ impl Manager {
         };
         paint::text_clipped(ctx, s, Role::Caption, x, y, w, &caption, p.ink4);
         y += line_h(ctx, Role::Caption) + ctx.px(8) as i32;
-        let graph_h = (body.bottom() - y - ctx.px(130) as i32).max(ctx.px(60) as i32) as u32;
+        // Memory (29.11): a third row says where the memory went - RAM
+        // volumes, on the live stick the packages unpacked into memory.
+        let mem_row = self.meter == Meter::Memory && self.mem.ram_volumes > 0;
+        let reserve = if mem_row { 130 + 48 } else { 130 };
+        let graph_h = (body.bottom() - y - ctx.px(reserve) as i32).max(ctx.px(60) as i32) as u32;
         let big = Rect::new(x, y, w, graph_h);
         graph(ctx, s, big, self.history(self.meter), true);
         y = big.bottom() + ctx.px(16) as i32;
 
         let info = &self.info;
         let mib = 1024 * 1024;
-        let facts: [(&str, String); 6] = [
+        let mut facts: Vec<(&str, String)> = alloc::vec![
             ("Время работы", uptime_text(info.uptime_ms)),
             ("Задач", format!("{}", self.tasks.len())),
             ("Процессоров", format!("{}", self.cpus)),
@@ -1277,6 +1304,16 @@ impl Manager {
             ("Окон на столе", format!("{}", info.windows)),
             ("Кадров собрано", group_digits(info.frames_composed)),
         ];
+        if mem_row {
+            let mem = &self.mem;
+            if mem.flags & user_abi::MEMINFO_LIVE != 0 {
+                facts.push(("Пакеты живой флешки в памяти", format!("{} МиБ", mem.live_packages / mib)));
+            }
+            facts.push(("Тома в памяти, всего", format!("{} МиБ", mem.ram_volumes / mib)));
+            if mem.ram_root > 0 {
+                facts.push(("Из них профили (/root)", format!("{} МиБ", mem.ram_root / mib)));
+            }
+        }
         let col_w = w / 3;
         for (index, (label, value)) in facts.iter().enumerate() {
             let cx = x + ((index as u32 % 3) * col_w) as i32;

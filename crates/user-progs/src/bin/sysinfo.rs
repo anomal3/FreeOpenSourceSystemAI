@@ -312,6 +312,21 @@ impl App for Info {
 // Сбор сведений
 // ---------------------------------------------------------------------------
 
+/// Where the occupied memory went (29.11, Roman: «всё закрыл — занято 11652
+/// МБ» on the live stick): the packages unpacked into the RAM `/opt` and
+/// `/var` and every RAM volume, kept until the reboot.
+fn memory_rows(rows: &mut Vec<Row>) {
+    let Some(mem) = user_progs::meminfo() else {
+        return;
+    };
+    if mem.flags & user_abi::MEMINFO_LIVE != 0 {
+        rows.push(item("Пакеты живой флешки в памяти", size_text(mem.live_packages)));
+    }
+    if mem.ram_volumes > 0 {
+        rows.push(item("Тома в памяти (до перезагрузки)", size_text(mem.ram_volumes)));
+    }
+}
+
 fn collect(section: Section) -> Vec<Row> {
     let info = user_progs::sysinfo();
     let mut rows = Vec::new();
@@ -327,6 +342,7 @@ fn collect(section: Section) -> Vec<Row> {
                 // SysInfo — в байтах (договор user_abi), а не в кадрах.
                 rows.push(item("Оперативная память", size_text(info.frames_total)));
                 rows.push(item("Свободно памяти", size_text(info.frames_free)));
+                memory_rows(&mut rows);
                 rows.push(item("Экран", format!("{} × {}", info.screen_w, info.screen_h)));
                 rows.push(item("Время работы", uptime_text(info.uptime_ms)));
             }
@@ -345,6 +361,7 @@ fn collect(section: Section) -> Vec<Row> {
                 rows.push(group("Память"));
                 rows.push(item("Всего", format!("{} ({} кадров по 4 КиБ)", size_text(info.frames_total), info.frames_total / 4096)));
                 rows.push(item("Свободно", size_text(info.frames_free)));
+                memory_rows(&mut rows);
                 rows.push(item("Куча ядра", format!("{} КиБ, свободно {} КиБ", info.heap_size / 1024, info.heap_free / 1024)));
                 rows.push(item("Окно DMA", format!("{} КиБ, занято {} КиБ", info.dma_total / 1024, info.dma_used / 1024)));
                 rows.push(group("Графика и ввод"));

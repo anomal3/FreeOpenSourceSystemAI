@@ -2407,6 +2407,32 @@ pub struct SysInfo {
     pub cpus: u32,
 }
 
+/// Second argument of [`SYS_SYSINFO`] (29.11): write [`MemInfo`] instead of
+/// [`SysInfo`]. Zero (every older caller, libc too) keeps [`SysInfo`]: the
+/// struct cannot grow - C programs reserve its 144 bytes themselves.
+pub const SYSINFO_MEMORY: usize = 1;
+
+/// Where the occupied memory went - [`SYS_SYSINFO`] with [`SYSINFO_MEMORY`]
+/// (29.11, Roman on the live stick: «всё закрыл — занято 11652 МБ»). Bytes.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemInfo {
+    /// Frames held by every RAM volume (`/opt`, `/var`, `/root`, `/tmp`,
+    /// `/etc` without a disk under them). A deleted file is not given back
+    /// until the reboot.
+    pub ram_volumes: u64,
+    /// Of them `/opt` and `/var` of the live stick - the packages unpacked
+    /// there (Proton, Chromium, OBS, Debian, VLC…). Zero off the live stick.
+    pub live_packages: u64,
+    /// Of them `/root` (program profiles, Wine prefixes).
+    pub ram_root: u64,
+    /// [`MEMINFO_LIVE`].
+    pub flags: u64,
+}
+
+/// [`MemInfo::flags`]: the system runs from the live stick.
+pub const MEMINFO_LIVE: u64 = 1;
+
 /// [`SysInfo::pixel_format`]: красный лежит в младшем байте точки.
 pub const PIXEL_RGB: u32 = 1;
 /// [`SysInfo::pixel_format`]: синий лежит в младшем байте точки.

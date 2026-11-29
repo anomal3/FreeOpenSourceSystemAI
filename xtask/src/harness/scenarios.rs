@@ -22741,6 +22741,14 @@ pub const ALL: &[Scenario] = &[
             Step::Await("taskmgr: tab performance", 15_000),
             Step::Wait(800),
             Step::Shot("05-performance"),
+            // Память (29.11, Роман: «всё закрыл — занято 11652 МБ» на живой
+            // флешке): куда ушла память — тома в памяти (здесь `/tmp` и
+            // `/root` без диска), на живой флешке ещё пакеты в `/opt`.
+            Step::Expect("taskmgr: memory used "),
+            Step::Expect(" MiB, RAM volumes "),
+            Step::Key("down"),
+            Step::Wait(1_500),
+            Step::Shot("05b-memory"),
             // С фазы 69c разделы слева по макету: «Службы» шестые.
             Step::Key("6"),
             Step::Await("taskmgr: tab services", 15_000),

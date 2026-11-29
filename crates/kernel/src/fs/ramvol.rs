@@ -25,6 +25,23 @@ pub struct Sparse {
     sectors: u64,
     /// Кадры-листы: по 512 адресов кадров данных (0 — страницы нет).
     leaves: Vec<Option<PhysAddr>>,
+    /// Frames this volume holds (data and leaves), 29.11: shown as «Тома в
+    /// памяти» / «Пакеты живой флешки в памяти» ([`usage`]). Frames are never
+    /// given back (ext2 does not discard), so a deleted file still counts.
+    frames: Arc<AtomicU64>,
+}
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Mounted RAM volumes and their frame counters ([`usage`]).
+static VOLUMES: crate::sync::SpinLock<Vec<(&'static str, Arc<AtomicU64>)>> = crate::sync::SpinLock::new(Vec::new());
+
+/// Memory held by every RAM volume: mount point and bytes (29.11, Roman:
+/// «всё закрыл — занято 11652 МБ» on the live stick - the packages unpacked
+/// into the RAM `/opt`).
+#[must_use]
+pub fn usage() -> Vec<(&'static str, u64)> {
+    VOLUMES.lock().iter().map(|(path, frames)| (*path, frames.load(Ordering::Relaxed) * 4096)).collect()
 }
 
 const SECTOR: usize = 512;
@@ -36,7 +53,7 @@ impl Sparse {
         let pages = sectors.div_ceil(PER_PAGE);
         let mut leaves = Vec::new();
         leaves.resize(pages.div_ceil(PER_LEAF) as usize, None);
-        Self { sectors, leaves }
+        Self { sectors, leaves, frames: Arc::new(AtomicU64::new(0)) }
     }
 
     fn slot(&self, index: u64) -> Option<*mut u64> {
@@ -60,6 +77,7 @@ impl Sparse {
             // SAFETY: свежий кадр, наш целиком.
             unsafe { core::ptr::write_bytes(leaf.to_direct_map().as_mut_ptr::<u8>(), 0, 4096) };
             self.leaves[at] = Some(leaf);
+            self.frames.fetch_add(1, Ordering::Relaxed);
         }
         let slot = self.slot(index).ok_or(disk::Error::OutOfRange)?;
         // SAFETY: см. `slot`.
@@ -120,6 +138,7 @@ impl disk::BlockDevice for Sparse {
                     // SAFETY: свежий кадр, наш целиком.
                     unsafe { core::ptr::write_bytes(frame.to_direct_map().as_mut_ptr::<u8>(), 0, 4096) };
                     self.insert(page, frame)?;
+                    self.frames.fetch_add(1, Ordering::Relaxed);
                     frame.to_direct_map().as_mut_ptr::<u8>()
                 }
             };
@@ -139,6 +158,7 @@ impl disk::BlockDevice for Sparse {
 pub fn mount(path: &'static str, mib: u64, label: &str, uuid: [u8; 16]) -> bool {
     let sectors = mib * 2048;
     let mut disk = Sparse::new(sectors);
+    let frames = Arc::clone(&disk.frames);
     let options = ext2::FormatOptions { label, uuid, time: 0 };
     if let Err(err) = ext2::format(&mut disk, 0, sectors, &options) {
         crate::kprintln!("  ramvol      : could not format the RAM volume for {path} ({err:?})");
@@ -147,6 +167,7 @@ pub fn mount(path: &'static str, mib: u64, label: &str, uuid: [u8; 16]) -> bool 
     match super::Ext2Fs::mount(Box::new(disk), 0, true) {
         Ok(fs) => {
             super::mount_volume_at(path, Arc::new(fs));
+            VOLUMES.lock().push((path, frames));
             crate::kprintln!("  ramvol      : {mib} MiB RAM volume at {path} (pages on demand, lost on reboot)");
             true
         }

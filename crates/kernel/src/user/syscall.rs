@@ -237,6 +237,7 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         user_abi::SYS_SETCLOCK => setclock(a0, a1, a2),
         user_abi::SYS_MODEM => modem(a0, a1, a2),
         // Фаза 47b: счётчики системы — их показывает программа, а не ядро.
+        SYS_SYSINFO if a1 == user_abi::SYSINFO_MEMORY => meminfo(a0),
         SYS_SYSINFO => sysinfo(a0),
         // Фаза С4: тома для «Моего компьютера».
         SYS_MOUNTS => mounts(a0, a1),
@@ -2700,6 +2701,29 @@ fn mounts(ptr: usize, len: usize) -> i64 {
         written += bytes.len();
     }
     written as i64
+}
+
+/// `SYS_SYSINFO(out, SYSINFO_MEMORY)` (29.11): where the occupied memory
+/// went - the RAM volumes (`fs::ramvol::usage`), on the live stick the
+/// packages unpacked into the RAM `/opt` and `/var`.
+fn meminfo(out: usize) -> i64 {
+    use user_abi::MemInfo;
+    if out % align_of::<MemInfo>() != 0 || !space::user_can(out, size_of::<MemInfo>(), PageFlags::WRITE) {
+        return ERR_BAD_ADDRESS;
+    }
+    let live = crate::fs::ramvol::live();
+    let mut value = MemInfo { flags: if live { user_abi::MEMINFO_LIVE } else { 0 }, ..MemInfo::default() };
+    for (path, bytes) in crate::fs::ramvol::usage() {
+        value.ram_volumes += bytes;
+        match path {
+            "/opt" | "/var" if live => value.live_packages += bytes,
+            "/root" => value.ram_root += bytes,
+            _ => {}
+        }
+    }
+    // SAFETY: адрес проверен на выравнивание и на запись.
+    unsafe { core::ptr::write(out as *mut MemInfo, value) };
+    0
 }
 
 fn sysinfo(out: usize) -> i64 {
