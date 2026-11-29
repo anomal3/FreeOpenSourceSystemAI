@@ -109,7 +109,7 @@ pub enum Aim {
     /// программа получает щелчок (фаза N6a: форма WinForms).
     Program(&'static str, i32, i32),
     /// A point the program printed itself (29.11): the last line with
-    /// `<key> at X,Y` gives the point in its window's content (the column
+    /// `<key>[ ...] at X,Y` gives the point in its window's content (the column
     /// border of «Файлы», the buttons of the progress window).
     ProgramSpot(&'static str, &'static str),
     /// Точка содержимого окна программы, отсчитанная от его правого нижнего
@@ -493,11 +493,13 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
         }
         Aim::ProgramSpot(title, key) => {
             let rect = window(log, title)?;
-            let needle = format!("{key} at ");
+            // `<key>[ anything] at X,Y`: the line may name more after the key
+            // (`taskmgr: column border 1 at 430,79`).
             let (x, y) = log
                 .lines()
                 .filter_map(|line| {
-                    let rest = line.split(&needle).nth(1)?;
+                    let after = line.split(key).nth(1)?;
+                    let rest = after.split(" at ").nth(1)?;
                     let (x, rest) = rest.split_once(',')?;
                     let y: String = rest.chars().take_while(|c| c.is_ascii_digit() || *c == '-').collect();
                     Some((x.trim().parse::<i32>().ok()?, y.parse::<i32>().ok()?))
