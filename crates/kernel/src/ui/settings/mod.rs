@@ -31,6 +31,8 @@ mod background;
 mod displays;
 mod kit;
 mod pages;
+// 29.11: «Удалённый рабочий стол» (RDP, `/bin/rdpd`).
+pub mod remote;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -62,6 +64,8 @@ pub enum Section {
     Power,
     Storage,
     About,
+    /// «Удалённый рабочий стол» (29.11, RDP — `/bin/rdpd`).
+    Remote,
     Devices,
     Keyboard,
     Usb,
@@ -111,7 +115,7 @@ const NAV: [Section; 13] = [
 ];
 
 /// Все страницы — для поиска.
-const ALL: [Section; 29] = [
+const ALL: [Section; 30] = [
     Section::Home,
     Section::System,
     Section::Display,
@@ -119,6 +123,7 @@ const ALL: [Section; 29] = [
     Section::Power,
     Section::Storage,
     Section::About,
+    Section::Remote,
     Section::Devices,
     Section::Keyboard,
     Section::Usb,
@@ -154,6 +159,7 @@ impl Section {
             Section::Power => "Питание",
             Section::Storage => "Хранилище",
             Section::About => "О системе",
+            Section::Remote => "Удалённый рабочий стол",
             Section::Devices => "Устройства",
             Section::Keyboard => "Клавиатура",
             Section::Usb => "USB-устройства",
@@ -191,7 +197,7 @@ impl Section {
     /// Чей это подраздел.
     pub const fn parent(self) -> Option<Section> {
         match self {
-            Section::Display | Section::Sound | Section::Power | Section::Storage | Section::About => {
+            Section::Display | Section::Sound | Section::Power | Section::Storage | Section::About | Section::Remote => {
                 Some(Section::System)
             }
             Section::Keyboard | Section::Usb => Some(Section::Devices),
@@ -220,6 +226,7 @@ impl Section {
             Section::Power => Fi::Power,
             Section::Storage => Fi::Drive,
             Section::About => Fi::Info,
+            Section::Remote => Fi::Monitor,
             Section::Devices | Section::Keyboard => Fi::Keyboard,
             Section::Usb => Fi::Usb,
             Section::Network => Fi::Globe,
@@ -276,6 +283,7 @@ impl Section {
             Section::Power => "Гашение экрана, выключение, перезагрузка",
             Section::Storage => "Диски, тома, проверка файловых систем",
             Section::About => "Версия, архитектура, оборудование",
+            Section::Remote => "Подключение к этому компьютеру по RDP (mstsc)",
             Section::Devices => "Клавиатура и USB",
             Section::Keyboard => "Раскладка и горячие клавиши",
             Section::Usb => "Подключённые устройства и контроллеры",
@@ -311,6 +319,7 @@ impl Section {
             Section::Power => "питание выключить перезагрузить гасить экран сон",
             Section::Storage => "хранилище диск том проверка fsck смонтировано место",
             Section::About => "о системе версия архитектура процессор память время работы сборка",
+            Section::Remote => "удалённый рабочий стол удаленный rdp mstsc remote desktop 3389 nla подключение терминал",
             Section::Devices => "устройства",
             Section::Keyboard => "клавиатура раскладка горячие клавиши alt shift",
             Section::Usb => "usb xhci ehci ohci контроллер мышь планшет",
@@ -433,6 +442,8 @@ enum Deed {
     NetStatic,
     /// A switch of «Параметры общего доступа»: registry key and the new state.
     Share(&'static str, bool),
+    /// «Удалённый рабочий стол» (29.11): включить, NLA.
+    Remote(remote::RemoteDeed),
     /// Open a computer of the network (`/net/<name>`) — `netlogon --open`.
     NetOpen(String),
     /// Включить Wi-Fi (`crate::wifi::enable`, 03.11).
@@ -1369,6 +1380,12 @@ impl SettingsView {
             }
             Deed::DesktopIcons => {
                 self.request = Some(Request::DesktopIcons);
+            }
+            Deed::Remote(deed) => {
+                self.report = Some(match remote::apply(deed) {
+                    Ok(text) => Report::ok(String::from(text)),
+                    Err(text) => Report::bad(text),
+                });
             }
             Deed::Share(key, on) => {
                 crate::net::lan::set_flag(key, on);

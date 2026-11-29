@@ -5711,6 +5711,8 @@ fn section_named(name: &str) -> Option<Section> {
         "power" | "powersleep" | "batterysaver" => Section::Power,
         "storage" | "storagesense" => Section::Storage,
         "about" => Section::About,
+        // 29.11: ms-settings:remotedesktop.
+        "remote" | "remotedesktop" | "rdp" => Section::Remote,
         "sound" | "sounds" | "apps-volume" => Section::Sound,
         "devices" | "mousetouchpad" | "mouse" | "bluetooth" | "printers" => Section::Devices,
         "keyboard" | "typing" | "regionlanguage" | "language" => Section::Keyboard,

@@ -29,7 +29,7 @@ impl SettingsView {
             Section::Home => self.home(pass, x, y, w),
             Section::System => {
                 let mut y = y;
-                for section in [Section::Display, Section::Sound, Section::Power, Section::Storage, Section::About] {
+                for section in [Section::Display, Section::Sound, Section::Power, Section::Storage, Section::Remote, Section::About] {
                     y = nav_row(pass, x, y, w, section);
                 }
             }
@@ -38,6 +38,7 @@ impl SettingsView {
             Section::Power => power(pass, x, y, w),
             Section::Storage => self.storage(pass, x, y, w),
             Section::About => self.about(pass, x, y, w),
+            Section::Remote => super::remote::page(pass, x, y, w),
             Section::Devices => {
                 let mut y = y;
                 for section in [Section::Keyboard, Section::Usb, Section::Network] {
