@@ -1,0 +1,10 @@
+[package]
+name = "intel-disp"
+description = "Intel display Gen9-Gen13 (Skylake .. Raptor Lake): platform by PCI ID, OpRegion and VBT parsing, port/DDC/AUX maps, GMBUS and DP AUX message encoding, transcoder state decoding - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

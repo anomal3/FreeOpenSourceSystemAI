@@ -2550,6 +2550,153 @@ ROADMAP велел найти, **что именно** усыпляет маши
 
 **Размер.** M.
 
+## Веха: драйверы (30.11) — встроенная графика Intel, Realtek LAN, Realtek HDA
+
+Роман: «для встроенной графики, для Realtek LAN и аудио». Видеокарты AMD (и
+встроенная графика AMD) — зона соавтора Романа, здесь не трогаются. Чистая
+логика каждого драйвера — в своём крейте с тестами на хосте (в QEMU этих
+устройств нет), тесты крейтов входят в `cargo xtask check`.
+
+### 1. Realtek LAN: одно семейство r8169 — **сделано в коде, проверить на железе**
+
+- **Крейт `crates/rtl-nic`** (`cargo test -p rtl-nic`, 20 тестов): таблица
+  XID → версия MAC → имя/семейство в том же порядке, что `rtl_chip_infos` Linux
+  (номера версий — линуксовые `RTL_GIGA_MAC_VER_xx`, строку журнала можно
+  искать прямо в `r8169_main.c`); значения `RxConfig`/`TxConfig`/
+  `MaxTxPacketSize`, размеры FIFO, биты PLL, маска прерываний, выключение
+  Wake-on-LAN по ревизиям; разбор `PHYstatus` (10/100/1000/2500/5000);
+  дескрипторы колец (OWN/EOR/FS/LS, длина без FCS, ошибки) с моделью карты,
+  которая ходит по кольцу (три круга, переполнение и выход из него, занятый
+  слот передачи); PHY — операции «страница/регистр/OCP», перевод страницы в
+  адрес OCP (`r8168g_mdio_write`), последовательности: фиксапы старых ревизий
+  (8168B, 8168CP, 8102E, 8105E/8106E), ALDPS выкл (8168G+), EEE выкл (страница
+  `0xa5d`/`0xa6d4` у OCP-PHY, MMD 7.60 через 13/14 у 8168E/F), объявление
+  скоростей и перезапуск согласования. Тест закрепляет, что путь 8125 пишет в
+  PHY ровно то, что писал первый драйвер.
+- **Ядро, `net/r8169.rs`** (бывший `net/rtl8125.rs`): одна проба на все карты
+  `rtl8169_pci_tbl` (10ec:8168/8161/8162/8136/8167/8169/8125/8126/2502/2600/
+  3000/5000, D-Link, Linksys…). Два расклада регистров: 8125/8126 — путь
+  первого драйвера регистр в регистр (+ отличия 8126 по Linux: `0xd8`,
+  `0xe614`, `0xea1c`, 5G в `0xa5d4`), старше — 16-битные `IntrMask/Status`
+  (`0x3c/0x3e`), `TxPoll` `0x38`, PHY через `PHYAR` до 8168F и через OCP с
+  8168G, ERI (`0x70/0x74`) для FIFO/фильтра/EEE/WoL. Запуск 8168 —
+  `rtl_hw_init_8168g` (выход из OOB), сброс, PLL, ASPM/CLKREQ выкл, C+ без
+  разгрузок, FIFO и пороги паузы, ворота RXDV, кольца 256/64. MAC — из ERI
+  `0xe0/0xe4` (8168E-VL+), `0x19e0` (8125), иначе `MAC0`. MSI, без MSI —
+  MSI-X (вектор 0, таблица из своего BAR), без обоих — опрос. Wake-on-LAN
+  выключается (Config3/Config5, ERI `0xdc` бит 16, OCP `0xc0b6`), EEE —
+  с обеих сторон. Смена линка — в журнал (по прерыванию LinkChg или раз в
+  0,5 с). Имя карты — по семейству: `rtl8125` (как раньше), `rtl8168`,
+  `rtl8101`, `rtl8126`, `rtl8169`; «Сетевые подключения» показывают
+  «Realtek PCIe GbE/FE/2.5GbE/5GbE Family Controller».
+- **Не сделано (названо):** прошивки PHY `rtl_nic/*.fw` (Linux без них
+  предупреждает и работает), таблицы EPHY `rtl_hw_start_8168x` (PCIe-PHY
+  настроила прошивка платы — так же живёт FreeBSD `re(4)`), передача от DASH
+  на 8168DP/EP (офисные платы), jumbo, разгрузка контрольных сумм/VLAN,
+  RTL8127A (10G) — опознаётся, но не запускается.
+- **QEMU:** карт этого семейства нет (только `rtl8139`); проверено, что
+  цепочка проб и остальная сеть не задеты (см. ниже, что прогнано).
+
+**Что смотреть на железе (LOG.TXT):**
+- `rtl8168     : RTL8168h/8111h at 03:00.0 10ec:8168 (TxConfig 0x54100000, xid 0x541, mac version 46, up to 1000M)` — что за чип;
+- `rtl8168     : started, address …, PHY status 0x0013 (1000M, full duplex), 256 receive descriptors, Wake-on-LAN off, EEE off`;
+- `rtl8168     : MSI -> 0x… data 0x…, frames arrive by interrupt` (или `MSI-X`, или `frames will be polled for`);
+- `rtl8168     : link 1000M, full duplex (PHY status 0x0013)` — при каждой смене линка (выдернуть/воткнуть кабель);
+- у RTL8125 строки те же, что были (`rtl8125     : RTL8125B at …`), плюс `Wake-on-LAN off, EEE off`;
+- `network     : the Realtek card did not come up: unknown chip (TxConfig …, xid 0x…)` — прислать xid, добавлю в таблицу;
+- `receive ring overflowed N time(s)` — как раньше.
+
+Коммит ed5f62f.
+
+### 2. Realtek HDA: quirk-и плат, наушники ↔ колонки, EAPD — **сделано в коде, проверить на железе**
+
+- **Крейт `crates/hda-quirks`** (`cargo test -p hda-quirks`, 7 тестов): имена
+  и семейства кодеков по vendor ID (`snd_hda_id_realtek` Linux 6.12: ALC2xx,
+  ALC662/897/892, ALC88x/1150/1220/S1200A), `alc_fill_eapd_coef` по кодеку
+  (и по ревизии из коэффициента 0), фиксапы Linux со свёрнутыми цепочками и их
+  строки `SND_PCI_QUIRK`: ALC1220 Gigabyte X570 (связи 0x14/0x1b → 0x0c и
+  четыре коэффициента), MSI/Clevo P950 (то же + `coef 7 |= 0x3c3`),
+  двухкодековые платы (без автоотключения), ALC887 ASUS, ALC889 Gigabyte,
+  ALCS1200A (микрофоны VREF 50 %), ALC897 Lenovo ThinkCentre (гарнитурный
+  микрофон 0x1a, смещение на 0x1b при вставленных наушниках) и HP, ALC892
+  ASRock, ALC668 Dell, ALC2xx ASUS/Dell/Acer/Lenovo/RedmiBook (гарнитурные
+  микрофоны), ALC294 ASUS (коэффициенты динамиков), ALC285/289 (второй динамик
+  на ЦАП 1); два pin-quirk ALC1220 (ASUS, MSI MS-7C35) по конфигурации пинов;
+  правила автоотключения `hda_generic` по умолчанию.
+- **Ядро, `sound/hda_realtek.rs`** (подмодуль `hda`; в `hda.rs` только хуки —
+  ветка amd-gpu с No Snoop/периодом не задета): после включения AFG — имя
+  кодека, subsystem ID (AFG `F20`, нет — PCI SSID контроллера), выбор quirk-а,
+  коэффициенты EAPD и quirk-а на узле 0x20; подмена `config default` пинов и
+  списков соединений там, где `hda.rs` их читает (поиск пути и список
+  микрофонов видят исправленную плату); EAPD на 0x0f/0x10/0x14/0x15/0x17, у
+  которых он есть; управление пинами из quirk-а. Выходы запоминаются с ролью;
+  **пока играет звук, гнёзда наушников и линейного выхода опрашиваются 4 раза
+  в секунду**: наушники вставлены — колонки и задний линейный (ПК, как у
+  Windows) выключаются управлением пина, вынуты — включаются. Усиление
+  микрофона +20 дБ на пине было и осталось. Коммит 876c200.
+- **QEMU:** кодеки QEMU не Realtek — проверяется, что путь не сломан и
+  появились строки `outputs`/`jacks` (сценарий `hda` их ждёт), `hda-mic`,
+  `sound`.
+
+**Что смотреть на железе (LOG.TXT):**
+- `hda         : codec 0 Realtek ALC897 (10ec0897), subsystem 1462:7d25, coef0 0x…[, fix-up ALC…_FIXUP_… (плата)]`;
+- `hda         : outputs 0x14 LineOut, 0x1b Headphone` — роли; `(no jack sense)` у гнезда — переключения не будет;
+- `hda         : jacks: headphones in, line out out; muted: 0x14` — при каждой вставке/выемке во время звука;
+- нет звука при найденном пути — прислать строку `codec …` (subsystem), это новый quirk.
+
+### 3. Встроенная графика Intel Gen9–Gen13: что подключено — **сделано (только чтение), проверить на железе**
+
+- **Крейт `crates/intel-disp`** (`cargo test -p intel-disp`, 15 тестов):
+  платформа по PCI ID (`i915_pciids.h` 6.12: SKL, BXT, GLK, KBL, CFL, WHL,
+  CML, ICL, EHL, JSL, TGL, RKL, DG1, ADL-S, RPL-S, ADL-P/N, RPL-P/U; display
+  9…13, семейство PCH); OpRegion (`ASLS`, ящик 4 или `RVDA` 2.0/2.1+) и VBT
+  (заголовки, обход блоков с исключением блока 53, блок 2 — дочерние
+  устройства: тип eDP/DP/DP++/HDMI/DVI/LVDS/DSI/VGA, порт DVO, пин DDC, канал
+  AUX, USB-C/Thunderbolt; блок 40 — тип панели); порты DVO → `enum port` и
+  пины DDC → GMBUS по платформам (SPT/CNP/ICP/TGP/RKL/ADL-S/ADL-P), каналы
+  AUX; команды GMBUS; запросы/ответы DP AUX (родные и I²C-over-AUX, упаковка
+  big-endian, ACK/NACK/DEFER); разбор `TRANS_DDI_FUNC_CTL` (порт, сигнал,
+  бит/цвет, линии) для Gen9–11 и Gen12+; биты hotplug порта.
+- **Ядро, `display/intel_gen9.rs`**: при загрузке (`display::claim_adapters`)
+  и по `intel outputs` (и просто `intel` на Gen9+) — платформа, статус
+  hotplug, горящие транскодеры (→ порт, сигнал, размер), плоскости 1 труб
+  A–C, VBT и по каждому разъёму: горит ли (`DDI_BUF_CTL`), вставлен ли
+  (биты HPD), **EDID монитора** — HDMI/DVI/DP++ через GMBUS (I²C PCH), DP/eDP
+  через I²C-over-AUX только на горящих портах (регистры power well не
+  пишутся) — разбор крейтом `edid`: производитель, модель, имя, родной режим.
+  Hotplug — повтором `intel outputs`. Режим не меняется: на Gen9+ панель и так
+  в родном режиме от GOP.
+
+**Что смотреть на железе (LOG.TXT):** строки `intel-gfx   :` — платформа
+(`… Tiger Lake (display 12, PCH Tgp)`), `hotplug status: …`,
+`transcoder A: on -> port A, DP, 8 bpc, 4 lane(s), 1920x1080`,
+`VBT 2xx from OpRegion … mailbox 4: N output(s)`, по разъёму
+`port B: HDMI, dark, hotplug PLUGGED, monitor DEL 41234 "DELL U2719D" 2560x1440@60 (… EDID over GMBUS)`
+или `EDID: <причина>`. Плохо: `VBT: no OpRegion`/`no valid $VBT header`,
+`EDID: GMBUS timeout` — прислать строки.
+
+### Проверено
+
+`cargo test -p rtl-nic` 20/20, `-p hda-quirks` 7/7, `-p intel-disp` 15/15;
+каждый коммит — `cargo xtask check` в чистом временном worktree (HEAD + только
+свои файлы: в основном дереве лежали незаконченные правки других агентов).
+Регрессия QEMU `hda,hda-mic,sound,e1000,net` — из чистого worktree HEAD (см.
+итог в отчёте вехи; если не дошла — прогнать первым делом).
+
+### TODO
+
+- **Intel Gen9+: смена режима и второй монитор.** Порядок: «родной режим той
+  же панели без смены частот» на Gen9+ (как `intel.rs` для Gen5–8, но через
+  `PLANE_*`/`PIPESRC`/масштабировщик `PS_CTRL`), потом второй монитор на уже
+  обученном порту, потом DPLL (SKL `DPLL_CTRL1/2`, ICL+ combo/TC PLL),
+  обучение канала DP (DPCD `0x100…`, vswing/pre-emphasis по VBT), HDMI TMDS,
+  power wells (`PWR_WELL_CTL*`, AUX), прерывания hotplug вместо команды.
+- **HDA:** «headset mode» ALC2xx (CTIA/OMTP), светодиоды mute, unsolicited
+  responses (вставка наушников в тишине заметится с первым звуком), второй
+  кодек двухкодековых плат (передняя панель ALC1220 у Gigabyte/MSI), выход на
+  наушники, если до них не доходит ЦАП колонок.
+- **r8169:** прошивки PHY, EPHY, DASH, jumbo, разгрузки, RTL8127A (см. выше).
+
 ## Веха — драйверы, которые скачиваются по VID:PID — **начата 26.09.2026 по слову Романа; Д1 сделана**
 
 **Зачем.** Чтобы система могла доставить драйвер устройства, которого не знала в

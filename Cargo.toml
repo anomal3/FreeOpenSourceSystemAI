@@ -21,6 +21,7 @@ members = [
     "crates/hda-quirks",
     "crates/http",
     "crates/installer",
+    "crates/intel-disp",
     "crates/kernel",
     "crates/mini-ui",
     "crates/nvgpu",

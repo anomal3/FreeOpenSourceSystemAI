@@ -85,6 +85,8 @@ qrcode = { path = "../qrcode" }
 rtl-nic = { path = "../rtl-nic" }
 # Realtek HD-audio: codec names, EAPD coefficients, board fix-ups, auto-mute (host tests).
 hda-quirks = { path = "../hda-quirks" }
+# Intel display Gen9+: platforms, VBT, GMBUS/AUX encoding, port maps (host tests).
+intel-disp = { path = "../intel-disp" }
 # NVK поверх GSP-RM: договор GpuBackend, раскладки uAPI nouveau, таблицы GMMU,
 # GPFIFO и программный GPU для QEMU. Чистая логика без ядра — проверяется на
 # хосте (`cargo test -p nvgpu`); реальный бэкенд — `display/nvidia_rm_*.rs`.
