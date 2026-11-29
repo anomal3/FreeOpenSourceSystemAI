@@ -10955,6 +10955,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("/opt/debian/usr/libexec/fossai/ipccheck: exited with code 0", 30_000),
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             Step::Absent("linuxcheck: FAILED"),
             Step::Absent("forkcheck: FAILED"),
             Step::Absent("ipccheck: FAILED"),
@@ -11015,6 +11018,9 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("netcheck: served 14 bytes", 30_000),
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             Step::Absent("netcheck: FAILED"),
             Step::Absent("user        : killed by"),
             Step::Absent("KERNEL PANIC"),
@@ -11169,6 +11175,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("frames scanned out of the client buffer", 30_000),
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             // G3: the fullscreen window went to the screen without compose
             // and the desktop composed again when it left.
             Step::Expect("shows a fullscreen window directly"),
@@ -11373,6 +11382,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("`wldirect flip off` -> wldirect: on", 10_000),
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             Step::Expect("does not flip: flip is off"),
             Step::Expect("scans the fullscreen window's buffer out directly"),
             Step::Expect("scans its frame buffer out again"),
@@ -11927,6 +11939,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("pkg: removed chromium", 300_000),
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -14506,6 +14521,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("desktop     : packages changed, 4 icons", 30_000),
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             Step::Absent("protocol error on object"),
             Step::Absent("KERNEL PANIC"),
         ],
@@ -14633,6 +14651,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("pkg: removed chromium", 300_000),
             Step::Line("run /bin/pkg remove debian"),
             Step::Await("pkg: removed debian", 120_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             Step::Absent("protocol error on object"),
             Step::Absent("KERNEL PANIC"),
         ],
@@ -24881,6 +24902,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("pkg: removed java", 300_000),
             Step::Line("pkg remove debian"),
             Step::Await("pkg: removed debian", 300_000),
+            // The removal is on the disk only after the sync (reg30: QEMU
+            // killed before it left a registry entry without /opt/debian).
+            Step::Await("pkg: synced to disk", 60_000),
             Step::Absent("protocol error on object"),
             Step::Absent("KERNEL PANIC"),
         ],
