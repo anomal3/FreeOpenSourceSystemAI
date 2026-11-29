@@ -291,7 +291,12 @@ pub unsafe fn reboot_on_key_or_after(rsdp: u64, seconds: u64, reboot_at_end: boo
                 return false;
             }
         }
-        if hz != 0 && super::tsc::counter().wrapping_sub(start) > hz * patience_s {
+        // Only for the plain wait: with `reboot_at_end` the end is the `left
+        // == 0` branch above. Checked here as well, it raced it (30.11, QEMU
+        // `panic`): "1 s left", the countdown line redrawn, and by this line
+        // the time was up - the function returned and the machine halted
+        // with the screen saying "restart in 1 s".
+        if !reboot_at_end && hz != 0 && super::tsc::counter().wrapping_sub(start) > hz * patience_s {
             return false;
         }
         core::hint::spin_loop();

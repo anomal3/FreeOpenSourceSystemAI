@@ -20121,10 +20121,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await("the catalogue offers edu", 30_000),
             Step::Await("tty         : foreground released", 300_000),
             // A second TLS session by name (RSA-PSS each time, 30.11): the
-            // catalogue itself, as text.
+            // catalogue itself (`-`: counted, not kept).
             Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers -"),
-            Step::Await("[driver]", 60_000),
             Step::Await(" bytes in ", 60_000),
+            Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("update-domain"),
             Step::Absent("KERNEL PANIC"),
         ],
