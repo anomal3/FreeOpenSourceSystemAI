@@ -88,6 +88,7 @@ pub mod wallart;
 pub mod wallpaper;
 pub mod window;
 pub mod winapps;
+pub mod xdgentry;
 pub mod openwith;
 
 use alloc::string::String;
@@ -5986,6 +5987,19 @@ fn launch(desktop: &mut Compositor, app: App) {
     }
     // Памяти под ещё одно окно может не хватить, и это не повод останавливать
     // систему: меню просто не откроет программу.
+        // A Linux shortcut (`.desktop`, 29.11: Chromium's web apps) - its `Exec=`.
+        Some(icons::Kind::File) if desktop.icon_path(index).is_some_and(|path| xdgentry::is_entry(&path)) => {
+            let Some(path) = desktop.icon_path(index) else {
+                return;
+            };
+            match xdgentry::read(&path).filter(|entry| !entry.command.is_empty()) {
+                Some(entry) => {
+                    kprintln!("  desktop     : shortcut '{}' ({path})", entry.name);
+                    start(desktop, &entry.command);
+                }
+                None => start(desktop, &alloc::format!("/bin/notepad {path}")),
+            }
+        }
     if let Some(window) = build(desktop, app) {
         desktop.push(window);
         // A fresh terminal window has an empty grid while the shell of the

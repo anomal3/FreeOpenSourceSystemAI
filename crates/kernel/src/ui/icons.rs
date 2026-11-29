@@ -831,6 +831,13 @@ impl Icons {
                 let icon = super::winapps::icon_of_lnk(&path);
                 super::appicon::of_manifest(if icon.is_empty() { "windows-apps" } else { &icon })
             });
+            // A Linux shortcut (`.desktop`, 29.11: Chromium's web apps): its picture.
+            let shortcut = shortcut.or_else(|| {
+                (!directory && super::xdgentry::is_entry(&name))
+                    .then(|| super::xdgentry::read(&path))
+                    .flatten()
+                    .map(|entry| entry.icon.map_or(super::appicon::Art::glyph(Icon::Network), super::appicon::Art::Image))
+            });
             self.items.push(Item {
                 kind: if directory { Kind::Folder } else { Kind::File },
                 label: name,
@@ -1578,8 +1585,11 @@ impl Icons {
             }
             return;
         }
+        // A Linux shortcut (29.11) is shown by its `Name=`.
+        let entry_name = (matches!(item.kind, Kind::File) && super::xdgentry::is_entry(&item.label)).then(|| item.path.as_deref().and_then(super::xdgentry::read)).flatten().map(|entry| entry.name);
         // У ярлыка Windows расширения `.lnk` не видно, как в Проводнике.
         let label = match item.kind {
+            Kind::File if entry_name.is_some() => entry_name.as_deref().unwrap_or(&item.label),
             Kind::File if item.shortcut.is_some() => item.label.strip_suffix(".lnk").or_else(|| item.label.strip_suffix(".LNK")).unwrap_or(&item.label),
             // «Скрывать расширения для известных типов файлов» (24.11).
             Kind::File => sysconf::store::shown_name(&item.label, false, hide_known_ext()),
