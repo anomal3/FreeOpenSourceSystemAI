@@ -3223,7 +3223,11 @@ fn hover(desktop: &mut Compositor, x: i32, y: i32, buttons: Buttons, status: &St
     }
     // Форма курсора (72c): растяжка у уголка и пока тянут, текст над
     // терминалом, иначе стрелка.
-    let shape = if desktop.resizing() {
+    // 29.11: the lock screen and the first-run setup cover the windows - an
+    // arrow, and the windows under them get no pointer moves.
+    let shape = if desktop.locked() {
+        pointer::Shape::Arrow
+    } else if desktop.resizing() {
         resize_shape(desktop.resize_edges())
     } else if desktop.dragging().is_some() || desktop.menu_open() || desktop.context_open() {
         pointer::Shape::Arrow
@@ -3241,7 +3245,7 @@ fn hover(desktop: &mut Compositor, x: i32, y: i32, buttons: Buttons, status: &St
         }
     };
     desktop.set_pointer_shape(shape);
-    let busy = desktop.dragging().is_some() || desktop.menu_open() || desktop.context_open();
+    let busy = desktop.locked() || desktop.dragging().is_some() || desktop.menu_open() || desktop.context_open();
     let under = if busy { None } else { desktop.program_under(x, y) };
     let now = under.map(|(app, _, _)| app);
     if let Some(was) = desktop.hovered().filter(|was| Some(*was) != now) {
@@ -4283,9 +4287,17 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
     if desktop.locked() {
         // Кнопка питания на экране блокировки выключает сразу, как в
         // Windows: выключить машину вправе и тот, кто пароля не знает.
-        if desktop.lock_click(x, y) == lock::Outcome::Power {
-            kprintln!("  desktop     : shutdown from the lock screen");
-            crate::power::request(false, crate::power::Source::Desktop);
+        let setup = desktop.in_setup();
+        match desktop.lock_click(x, y) {
+            lock::Outcome::Power => {
+                kprintln!("  desktop     : shutdown from the lock screen");
+                crate::power::request(false, crate::power::Source::Desktop);
+            }
+            // «Начать» of the first-run setup (29.11), the phone's tap.
+            lock::Outcome::Unlock => {
+                kprintln!("  desktop     : {}", if setup { "first-run setup done" } else { "unlocked" });
+            }
+            _ => {}
         }
         return;
     }

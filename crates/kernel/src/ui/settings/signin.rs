@@ -86,7 +86,7 @@ impl SettingsView {
         } else {
             ("Не задан: быстрый вход 4–8 цифрами вместо пароля", "Добавить")
         };
-        y = row(pass, x, y, w, Some(Fi::Pin), "ПИН-код", pin_desc, Ctl::Button(pin_button, Weight::Normal), Some(Deed::Sign(SignDeed::Open(Form::Pin))));
+        y = row(pass, x, y, w, Some(Fi::Keyboard), "ПИН-код", pin_desc, Ctl::Button(pin_button, Weight::Normal), Some(Deed::Sign(SignDeed::Open(Form::Pin))));
         if form == Some(Form::Pin) {
             y = self.form_rows(pass, x, y, w, Form::Pin);
         }

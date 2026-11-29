@@ -2753,6 +2753,23 @@ fn ui_status(argument: &str) {
         }
         return;
     }
+    // Keyboard layout now and in /etc/system.cfg (29.11): `ui keyboard us|ru`.
+    if let Some(word) = argument.trim().strip_prefix("keyboard") {
+        let layout = match word.trim() {
+            "us" | "en" => crate::input::keymap::Layout::Us,
+            "ru" => crate::input::keymap::Layout::Ru,
+            _ => {
+                sprintln!("  usage: ui keyboard us|ru (now {})", crate::input::keymap::layout().tag());
+                return;
+            }
+        };
+        crate::input::keymap::set_layout(layout);
+        match crate::input::keymap::store_layout(layout) {
+            Ok(()) => sprintln!("  ui keyboard: {} stored", layout.tag()),
+            Err(err) => sprintln!("  ui keyboard: {} now, not stored: {err:?}", layout.tag()),
+        }
+        return;
+    }
     // «Определить» (24.11): `ui identify [ms]` — number plates on the monitors.
     if let Some(word) = argument.trim().strip_prefix("identify") {
         ui::identify_monitors(word.trim().parse().unwrap_or(0));

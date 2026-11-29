@@ -79,7 +79,7 @@ impl Step {
             Step::Computer => Fi::Laptop,
             Step::Account => Fi::User,
             Step::Password => Fi::Lock,
-            Step::Pin => Fi::Pin,
+            Step::Pin => Fi::Keyboard,
             Step::Privacy => Fi::ShieldCheck,
             Step::Done => Fi::Check,
         }

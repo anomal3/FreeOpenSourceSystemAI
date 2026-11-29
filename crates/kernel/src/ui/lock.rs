@@ -402,7 +402,7 @@ impl Lock {
                 let side = px(48);
                 let gap = px(16);
                 let row_y = link.bottom() + px(10) as i32;
-                for (index, (spot, icon, chosen)) in [(Spot::Pin, Fi::Pin, pin), (Spot::Password, Fi::Lock, !pin)].into_iter().enumerate() {
+                for (index, (spot, icon, chosen)) in [(Spot::Pin, Fi::Keyboard, pin), (Spot::Password, Fi::Lock, !pin)].into_iter().enumerate() {
                     let x = cx - side as i32 - gap as i32 / 2 + index as i32 * (side + gap) as i32;
                     let tile = Rect::new(x, row_y, side, side);
                     draw::rounded(s, tile, px(8), Color::rgb(0x30, 0x3A, 0x55), if chosen { 255 } else { 190 });
