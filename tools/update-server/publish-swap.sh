@@ -53,7 +53,9 @@ if [ -f index ]; then
     echo "publish: index updated:"
     grep -E '^(version|arch|file)=' "$LIVE/index" | paste -sd' ' -
     # Images no index (current or previous) names any more go away.
-    keep=$(cat "$LIVE/index" "$LIVE/index.prev" 2>/dev/null | sed -n 's/^file=//p' | sort -u)
+    # `|| true`: on the first publish there is no index.prev, cat fails and
+    # pipefail + set -e ended the script here (30.11), before the cleanup.
+    keep=$(cat "$LIVE/index" "$LIVE/index.prev" 2>/dev/null | sed -n 's/^file=//p' | sort -u || true)
     for f in "$LIVE"/freeos-*.fpk; do
         [ -e "$f" ] || continue
         echo "$keep" | grep -qxF "$(basename "$f")" || { rm -f "$f"; echo "publish: removed old $(basename "$f")"; }
