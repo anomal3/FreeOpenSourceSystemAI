@@ -157,10 +157,30 @@ fn known(file: &str) -> bool {
         || HIDDEN.iter().any(|(_, files)| files.contains(&file))
 }
 
+/// Is every component the medium carries chosen ("Select all").
+fn all_chosen(payload: &Payload, choice: &[bool]) -> bool {
+    CATALOG
+        .iter()
+        .enumerate()
+        .all(|(index, component)| choice.get(index).copied().unwrap_or(false) || !available(payload, component))
+}
+
+/// Is a package file a hidden part (Debian root, craftupd).
+fn hidden(file: &str) -> bool {
+    HIDDEN.iter().any(|(_, files)| files.contains(&file))
+}
+
 /// One flag per payload item: copy it or not.
+///
+/// "Select all" copies the hidden parts too, even when no chosen component
+/// needs them: everything means the system as before the "Components" step,
+/// with the whole medium in `/media` (30.11: a medium with Debian but without
+/// Chromium/Proton/OBS/VLC/Node.js left the Debian root out, and `pkg install
+/// /media/debian-12.fpk` of the Linux scenarios found nothing).
 #[must_use]
 pub fn keep_flags(payload: &Payload, choice: &[bool]) -> Vec<bool> {
     let files = chosen_files(choice);
+    let everything = all_chosen(payload, choice);
     payload
         .items
         .iter()
@@ -169,6 +189,7 @@ pub fn keep_flags(payload: &Payload, choice: &[bool]) -> Vec<bool> {
                 || !known(item.target)
                 || ALWAYS.contains(&item.target)
                 || files.contains(&item.target)
+                || (everything && hidden(item.target))
         })
         .collect()
 }
