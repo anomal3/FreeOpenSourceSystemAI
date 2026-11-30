@@ -1803,7 +1803,7 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     let open_window = text.trim().starts_with("ui open ")
         || text.trim().starts_with("ui deskicons")
         || crate::net::adapter::is_read_only(text);
-    if !super::credentials().is_root() && !open_window && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs") {
+    if !super::credentials().is_root() && !open_window && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
         return ERR_PERMISSION;
     }
     let text = alloc::string::String::from(text);

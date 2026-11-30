@@ -3462,7 +3462,7 @@ impl Compositor {
         let edge = outer;
         let zone = if x < monitor.x + left {
             Snap::Left
-        } else if x >= monitor.right() - edge {
+        } else if x >= monitor.right() - right {
             Snap::Right
         } else if y < monitor.y + edge {
             Snap::Top

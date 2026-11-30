@@ -8125,7 +8125,9 @@ fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32) -> Re
             kprintln!("  desktop     : '{}' is transient", name_of(desktop, app));
         }
         // У кнопки «Пуск» (20.11, «Выполнить»): в угол рабочей области,
-        // ближайший к кнопке, — у нижней панели это левый нижний.
+        // ближайший к кнопке, — у нижней панели это левый нижний. 29.11: of
+        // the monitor the launch came from (`origin`: the click, the focused
+        // window, the pointer for Win+R/Win+X), not always the primary.
         if flags & user_abi::WIN_STYLE_AT_START != 0 && !theme::is_mobile() {
             let (work, home) = desktop.start_corner_at(origin::of_task(task, None));
             let margin = (12u32 * desktop.scale()) as i32;

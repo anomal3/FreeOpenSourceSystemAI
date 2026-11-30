@@ -752,7 +752,9 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // том, сделанный ЧУЖОЙ программой, и ошибка в смещении поля даёт не отказ, а
     // правдоподобный мусор. В эмуляторе это выглядит как «файл прочитался не
     // так», и до причины оттуда полдня; здесь — секунда и номер байта.
-    for package in ["btrfs", "fdt", "fpk", "http", "mini-ui", "slots", "ssh", "sysconf", "ttf", "user-abi", "xtask"] {
+    // `rtl-nic` (30.11): QEMU has no card of the r8169 family, so the chip
+    // table, ring descriptors and PHY sequences are proven here or nowhere.
+    for package in ["btrfs", "fdt", "fpk", "http", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "xtask"] {
         let mut cmd = cargo();
         cmd.arg("test").arg("--package").arg(package);
         util::run(&mut cmd, &format!("cargo test ({package})"))?;
