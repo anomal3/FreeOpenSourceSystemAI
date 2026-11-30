@@ -2811,8 +2811,10 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         desktop.refresh_panel(status);
         return None;
     }
-    // Экран блокировки (72h-4) забирает все клавиши.
-    if desktop.locked() {
+    // Экран блокировки (72h-4) забирает все клавиши. 30.11: but not the
+    // serial line's - those are the shell's (`ui oobe skip` on a boot right
+    // after a real installation, typed by the harness under the setup).
+    if desktop.locked() && !event.mods.contains(Modifiers::SERIAL) {
         if event.pressed {
             let setup = desktop.in_setup();
             let outcome = desktop.lock_key(event.code, keymap::char_for(event));
