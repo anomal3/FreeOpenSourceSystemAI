@@ -16,6 +16,13 @@ STAMP=$(date +%Y%m%d-%H%M%S)
 id freeos-bugs >/dev/null 2>&1 || useradd --system --no-create-home --shell /usr/sbin/nologin freeos-bugs
 install -d -m 755 /opt/freeos-bugs
 install -m 644 server.py /opt/freeos-bugs/server.py
+# Demo reports (shown while no real report came): the directory mirrors the
+# repository's tools/bugtracker/demo; no directory there = no demos here.
+rm -rf /opt/freeos-bugs/demo
+if [ -d demo ] && ls demo/*.json >/dev/null 2>&1; then
+    install -d -m 755 /opt/freeos-bugs/demo
+    install -m 644 demo/*.json /opt/freeos-bugs/demo/
+fi
 install -m 644 freeos-bugs.service /etc/systemd/system/freeos-bugs.service
 install -d -m 750 -o freeos-bugs -g freeos-bugs /var/lib/freeos-bugs
 # The update repository's directory (already there since 26.09) and a staging
@@ -51,3 +58,4 @@ fi
 sleep 1
 systemctl is-active freeos-bugs
 curl -s http://127.0.0.1:5290/api/health; echo
+journalctl -u freeos-bugs -n 1 --no-pager -o cat

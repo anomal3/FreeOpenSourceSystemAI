@@ -1,0 +1,142 @@
+{
+ "schema": 1,
+ "demo": true,
+ "received": "2026-11-29 17:30",
+ "kind": "hardware",
+ "install": "a04c7d11e93b5f20",
+ "os": {
+  "version": "0.9.1154",
+  "build": "1154",
+  "edition": "standard",
+  "arch": "x86_64"
+ },
+ "title": "hardware profile 0.9.1154 x86_64",
+ "text": "",
+ "hardware": {
+  "cpu": {
+   "model": "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz",
+   "smbios": "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz",
+   "count": 8
+  },
+  "memory_mib": 7936,
+  "memory_modules": [
+   "8192 MiB, DDR4, 2400 MT/s, Samsung M471A1K43CB1-CRC"
+  ],
+  "board": {
+   "vendor": "LENOVO",
+   "product": "20KHCTO1WW",
+   "version": "SDK0J40697 WIN"
+  },
+  "system": {
+   "vendor": "LENOVO",
+   "product": "ThinkPad E480",
+   "version": "ThinkPad E480",
+   "family": "ThinkPad E480"
+  },
+  "bios": {
+   "vendor": "LENOVO",
+   "version": "R0PET65W (1.42 )",
+   "date": "11/08/2022"
+  },
+  "monitors": [
+   "LGD 0521 'LP140WF6-SPB7' 1920x1080@60 309x174mm"
+  ],
+  "screen": "1920x1080",
+  "display_driver": "intel-gen9",
+  "pci": [
+   {
+    "address": "00:00.0",
+    "id": "8086:5914",
+    "class": "host bridge",
+    "driver": "-",
+    "state": "not-needed"
+   },
+   {
+    "address": "00:02.0",
+    "id": "8086:5917",
+    "class": "vga display",
+    "driver": "intel-gen9",
+    "state": "active"
+   },
+   {
+    "address": "00:14.0",
+    "id": "8086:9d2f",
+    "class": "usb controller (xhci)",
+    "driver": "xhci",
+    "state": "active"
+   },
+   {
+    "address": "00:16.0",
+    "id": "8086:9d3a",
+    "class": "communication controller",
+    "driver": "-",
+    "state": "not-needed"
+   },
+   {
+    "address": "00:17.0",
+    "id": "8086:9d03",
+    "class": "sata controller (ahci)",
+    "driver": "ahci",
+    "state": "active"
+   },
+   {
+    "address": "00:1f.3",
+    "id": "8086:9d71",
+    "class": "multimedia controller",
+    "driver": "hda",
+    "state": "active"
+   },
+   {
+    "address": "00:1f.4",
+    "id": "8086:9d23",
+    "class": "smbus controller",
+    "driver": "-",
+    "state": "not-needed"
+   },
+   {
+    "address": "01:00.0",
+    "id": "10ec:8168",
+    "class": "ethernet controller",
+    "driver": "r8169",
+    "state": "active"
+   },
+   {
+    "address": "02:00.0",
+    "id": "8086:24fd",
+    "class": "network controller",
+    "driver": "iwlwifi",
+    "state": "active"
+   },
+   {
+    "address": "03:00.0",
+    "id": "144d:a808",
+    "class": "nvme controller",
+    "driver": "nvme",
+    "state": "active"
+   }
+  ],
+  "usb": [
+   {
+    "id": "13d3:56a6",
+    "kind": "video (webcam)",
+    "driver": "-"
+   },
+   {
+    "id": "8087:0a2b",
+    "kind": "bluetooth",
+    "driver": "-"
+   }
+  ],
+  "disks": [
+   {
+    "kind": "nvme",
+    "size": "238.5 GiB"
+   }
+  ],
+  "network_oui": "8c:16:45:xx:xx:xx"
+ },
+ "components": [
+  "obsos",
+  "chromium"
+ ]
+}

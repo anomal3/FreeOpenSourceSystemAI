@@ -19,25 +19,37 @@ address is used for the rate limit in memory and never written down.
 
 Identical failures are grouped by a signature: the kind plus the title with
 addresses, numbers and pids taken out, so ``crashed: foo (page fault at
-0x7f00...)`` from a hundred machines is one line with a counter.
+0x7f00...)`` from a hundred machines is one group with a counter.
 
-Optional: with ``GITHUB_TOKEN`` (and ``GITHUB_REPO``) in the environment a new
-group is also opened as a GitHub issue. The token lives only on the server
-(``/etc/freeos-bugs.env``, mode 600) and never in the OS image.
+GitHub (optional): with ``GITHUB_TOKEN`` in the environment (from
+``/etc/freeos-bugs.env``, mode 600; never in the OS image) a crash, panic or
+manual report of a new group opens an issue in ``GITHUB_REPO``; later reports
+of the same group become comments in that issue, at most one per group per
+``COMMENT_GAP`` (the ones in between are counted in the next comment).
+Hardware profiles never go to GitHub: they only count machines. Without a
+token the reports stay here and the journal says so.
+
+Demo reports: ``demo/*.json`` next to this file (the client's format plus
+``"demo": true``) are shown, marked as demo, while the tracker has no real
+reports; they are never stored or sent anywhere. Delete the directory or set
+``FREEOS_BUGS_DEMO=off`` to drop them.
 """
 
 import argparse
+import calendar
+import collections
 import hashlib
 import html
 import json
 import os
+import queue
 import re
 import sqlite3
 import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
-from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY = 512 * 1024
@@ -54,8 +66,9 @@ KIND_NAMES = {
 RATE = [(60, 6), (3600, 40)]
 # All addresses together, per day: a flood must not fill the disk.
 DAILY_CAP = 5000
-PAGE = 50
+PAGE = 48
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://game.blueboxproduction.ru/bugs/")
+HERE = os.path.dirname(os.path.abspath(__file__))
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS groups (
@@ -83,6 +96,13 @@ CREATE TABLE IF NOT EXISTS reports (
 CREATE INDEX IF NOT EXISTS reports_sig ON reports(sig, id);
 CREATE INDEX IF NOT EXISTS reports_received ON reports(received);
 """
+# Columns added after the first release (30.11): ALTER TABLE when missing.
+MIGRATIONS = {
+    "reports": [("log", "TEXT")],
+    # issue_count: the group's count when GitHub last heard of it;
+    # issue_at: when that was.
+    "groups": [("issue_count", "INTEGER NOT NULL DEFAULT 0"), ("issue_at", "INTEGER NOT NULL DEFAULT 0")],
+}
 
 # ── Personal data: the second fence ──────────────────────────────────────────
 
@@ -145,6 +165,10 @@ def signature(kind, title):
 
 # ── Storage ──────────────────────────────────────────────────────────────────
 
+REPORT_SELECT = (
+    "SELECT r.*, g.count AS group_count, g.issue AS issue FROM reports r JOIN groups g ON g.sig = r.sig"
+)
+
 
 class Store:
     def __init__(self, data):
@@ -155,6 +179,11 @@ class Store:
         self.db = sqlite3.connect(os.path.join(data, "bugs.db"), check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.executescript(SCHEMA)
+        for table, columns in MIGRATIONS.items():
+            have = {row[1] for row in self.db.execute(f"PRAGMA table_info({table})")}
+            for name, decl in columns:
+                if name not in have:
+                    self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.commit()
 
@@ -176,7 +205,7 @@ class Store:
             cur.execute("UPDATE groups SET last_seen=?, count=count+1 WHERE sig=?", (now, sig))
             cur.execute(
                 "INSERT INTO reports(received, kind, sig, title, install, os_version, os_build, os_edition, os_arch,"
-                " hardware, components, text, dump_size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " hardware, components, text, log, dump_size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     now, kind, sig, title,
                     report.get("install"),
@@ -184,6 +213,7 @@ class Store:
                     json.dumps(report.get("hardware"), ensure_ascii=False) if report.get("hardware") is not None else None,
                     json.dumps(report.get("components"), ensure_ascii=False) if report.get("components") is not None else None,
                     report.get("text"),
+                    report.get("log"),
                     len(dump.encode()) if dump else 0,
                 ),
             )
@@ -211,23 +241,64 @@ class Store:
     def group(self, sig):
         with self.lock:
             g = self.db.execute("SELECT * FROM groups WHERE sig=?", (sig,)).fetchone()
-            if g is None:
-                return None, []
-            reports = self.db.execute(
-                "SELECT id, received, os_version, os_build, os_arch, dump_size FROM reports WHERE sig=? ORDER BY id DESC LIMIT 200",
-                (sig,),
-            ).fetchall()
-            return dict(g), [dict(r) for r in reports]
+            return dict(g) if g else None
+
+    def reports(self, kind=None, sig=None, offset=0, limit=PAGE):
+        where, args = [], []
+        if kind:
+            where.append("r.kind=?")
+            args.append(kind)
+        if sig:
+            where.append("r.sig=?")
+            args.append(sig)
+        sql = REPORT_SELECT + (" WHERE " + " AND ".join(where) if where else "") + " ORDER BY r.id DESC LIMIT ? OFFSET ?"
+        with self.lock:
+            return [dict(r) for r in self.db.execute(sql, (*args, limit, offset)).fetchall()]
 
     def report(self, rid):
         with self.lock:
-            r = self.db.execute("SELECT * FROM reports WHERE id=?", (rid,)).fetchone()
+            r = self.db.execute(REPORT_SELECT + " WHERE r.id=?", (rid,)).fetchone()
             return dict(r) if r else None
 
-    def set_issue(self, sig, url):
+    def dump(self, rid):
+        file = os.path.join(self.dumps, f"{int(rid)}.txt")
+        if not os.path.isfile(file):
+            return None
+        with open(file, encoding="utf-8", errors="replace") as f:
+            return f.read()
+
+    def kind_counts(self):
         with self.lock:
-            self.db.execute("UPDATE groups SET issue=? WHERE sig=?", (url, sig))
+            return dict(self.db.execute("SELECT kind, COUNT(*) FROM reports GROUP BY kind").fetchall())
+
+    def machines(self):
+        """Machines that shared statistics: distinct anonymous install ids, plus
+        hardware profiles that came without one (an old client)."""
+        with self.lock:
+            with_id = self.db.execute("SELECT COUNT(DISTINCT install) FROM reports WHERE install IS NOT NULL").fetchone()[0]
+            without = self.db.execute("SELECT COUNT(*) FROM reports WHERE install IS NULL AND kind='hardware'").fetchone()[0]
+            return with_id + without
+
+    # GitHub bookkeeping.
+    def set_issue(self, sig, url, count, at):
+        with self.lock:
+            self.db.execute("UPDATE groups SET issue=?, issue_count=?, issue_at=? WHERE sig=?", (url, count, at, sig))
             self.db.commit()
+
+    def mark_commented(self, sig, count, at):
+        with self.lock:
+            self.db.execute("UPDATE groups SET issue_count=?, issue_at=? WHERE sig=?", (count, at, sig))
+            self.db.commit()
+
+    def groups_to_comment(self, before):
+        """Groups with an issue, new reports since GitHub last heard, and the
+        last comment older than ``before``."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT * FROM groups WHERE issue IS NOT NULL AND count>issue_count AND issue_at<=? ORDER BY last_seen",
+                (before,),
+            ).fetchall()
+            return [dict(r) for r in rows]
 
     def stats(self):
         with self.lock:
@@ -277,6 +348,9 @@ def validate(body):
     dump = data.get("dump")
     if dump is not None and not isinstance(dump, str):
         dump = None
+    log = data.get("log")
+    if log is not None and not isinstance(log, str):
+        log = None
     return {
         "kind": kind,
         "title": title,
@@ -285,10 +359,72 @@ def validate(body):
         "hardware": scrub_tree(data.get("hardware")) if data.get("hardware") is not None else None,
         "components": components,
         "text": scrub(clip(data.get("text"), MAX_TEXT)),
+        "log": scrub(clip(log, MAX_TEXT)) if log else None,
         "dump": scrub(dump) if dump else None,
         # `bugreport ping` (the QEMU scenario): checked like any report, answered, not kept.
         "test": data.get("test") is True,
     }, None
+
+
+# ── Demo reports ─────────────────────────────────────────────────────────────
+
+
+class Demo:
+    """``demo/*.json``: one example per kind, shown while nothing real came."""
+
+    def __init__(self, folder):
+        self.rows = []
+        if os.environ.get("FREEOS_BUGS_DEMO", "on").lower() in ("off", "0", "no") or not os.path.isdir(folder):
+            return
+        for name in sorted(os.listdir(folder)):
+            if not name.endswith(".json"):
+                continue
+            stem = re.sub(r"[^a-z0-9-]", "", name[:-5].lower())
+            try:
+                with open(os.path.join(folder, name), "rb") as f:
+                    raw = f.read()
+                report, err = validate(raw)
+                received = json.loads(raw).get("received")
+            except (OSError, ValueError) as err_:
+                print(f"demo: {name} skipped: {err_}", flush=True)
+                continue
+            if err:
+                print(f"demo: {name} skipped: {err}", flush=True)
+                continue
+            try:
+                ts = calendar.timegm(time.strptime(received, "%Y-%m-%d %H:%M")) if received else 0
+            except (TypeError, ValueError):
+                ts = 0
+            dump = report.get("dump")
+            self.rows.append({
+                "id": f"demo-{stem}",
+                "received": ts or int(time.time()),
+                "kind": report["kind"],
+                "sig": signature(report["kind"], report["title"]),
+                "title": report["title"],
+                "install": None,
+                "os_version": report["os"].get("version"),
+                "os_build": report["os"].get("build"),
+                "os_edition": report["os"].get("edition"),
+                "os_arch": report["os"].get("arch"),
+                "hardware": json.dumps(report["hardware"], ensure_ascii=False) if report.get("hardware") is not None else None,
+                "components": json.dumps(report["components"], ensure_ascii=False) if report.get("components") is not None else None,
+                "text": report.get("text"),
+                "log": report.get("log"),
+                "dump_size": len(dump.encode()) if dump else 0,
+                "dump_text": dump,
+                "group_count": 1,
+                "issue": None,
+                "demo": True,
+            })
+        order = {k: i for i, k in enumerate(("panic", "crash", "manual", "hardware"))}
+        self.rows.sort(key=lambda r: order.get(r["kind"], 9))
+
+    def get(self, rid):
+        return next((r for r in self.rows if r["id"] == rid), None)
+
+    def list(self, kind=None):
+        return [r for r in self.rows if not kind or r["kind"] == kind]
 
 
 # ── Rate limit (memory only) ─────────────────────────────────────────────────
@@ -315,54 +451,374 @@ class Limiter:
             return True
 
 
-# ── GitHub (optional) ────────────────────────────────────────────────────────
+# ── Hardware summaries ───────────────────────────────────────────────────────
+
+PCI_VENDORS = {
+    "8086": "Intel", "10de": "NVIDIA", "1002": "AMD", "1022": "AMD", "10ec": "Realtek", "14e4": "Broadcom",
+    "168c": "Qualcomm Atheros", "1969": "Qualcomm Atheros", "17cb": "Qualcomm", "144d": "Samsung",
+    "1987": "Phison", "15b7": "Sandisk/WD", "c0a9": "Micron/Crucial", "1c5c": "SK hynix", "1e0f": "KIOXIA",
+    "126f": "Silicon Motion", "1b4b": "Marvell", "1b21": "ASMedia", "1106": "VIA", "1912": "Renesas",
+    "1033": "NEC", "104c": "Texas Instruments", "1217": "O2 Micro", "10b5": "PLX", "1af4": "Red Hat virtio",
+    "1b36": "Red Hat QEMU", "1234": "QEMU/Bochs", "15ad": "VMware", "80ee": "VirtualBox", "1414": "Microsoft Hyper-V",
+    "1d6a": "Aquantia", "1fc9": "Tehuti", "13b5": "ARM", "1ae0": "Google", "106b": "Apple", "1c00": "WCH", "2646": "Kingston", "1cc1": "ADATA", "1d97": "Shenzhen Longsys",
+}
 
 
-def open_issue(store, sig, report):
-    token = os.environ.get("GITHUB_TOKEN")
-    repo = os.environ.get("GITHUB_REPO", "anomal3/FreeOpenSourceSystemAI")
-    if not token or report["kind"] == "hardware":
-        return
-    body = (
-        f"Автоматически из баг-трекера FreeOS: {PUBLIC_URL}g/{sig}\n\n"
-        f"Тип: {KIND_NAMES[report['kind']]}\n"
-        f"Версия: {report['os'].get('version')} ({report['os'].get('arch')})\n\n"
-        f"```\n{(report.get('text') or '')[:4000]}\n```\n"
-    )
-    request = urllib.request.Request(
-        f"https://api.github.com/repos/{repo}/issues",
-        data=json.dumps({"title": f"[{report['kind']}] {report['title'][:200]}", "body": body, "labels": ["bugreport"]}).encode(),
-        headers={"Authorization": f"Bearer {token}", "Accept": "application/vnd.github+json", "User-Agent": "freeos-bugs"},
-        method="POST",
-    )
+def load_json(text):
+    if not text:
+        return None
     try:
-        with urllib.request.urlopen(request, timeout=20) as response:
-            url = json.loads(response.read()).get("html_url")
-            if url:
-                store.set_issue(sig, url)
-    except Exception as err:  # noqa: BLE001 - a failed issue must not lose the report
-        print(f"github: issue for {sig} not opened: {err}", flush=True)
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def vendor_name(pci_id):
+    return PCI_VENDORS.get(str(pci_id or "").split(":")[0].lower(), "")
+
+
+def size_gib(mib):
+    try:
+        mib = int(mib)
+    except (TypeError, ValueError):
+        return ""
+    if mib <= 0:
+        return ""
+    gib = mib / 1024
+    return (f"{gib:.0f}" if gib >= 10 else f"{gib:.1f}".replace(".", ",")) + " ГБ"
+
+
+def known(value):
+    return value if value and str(value).strip().lower() not in ("unknown", "-", "none", "default string", "to be filled by o.e.m.") else ""
+
+
+def hw_brief(hw):
+    """CPU, GPU, RAM and board as short lines (empty strings when unknown)."""
+    if not isinstance(hw, dict):
+        return {}
+    cpu = hw.get("cpu") if isinstance(hw.get("cpu"), dict) else {}
+    cpu_line = known(cpu.get("model")) or known(cpu.get("smbios"))
+    if cpu_line and cpu.get("count"):
+        cpu_line += f" · {cpu['count']} потоков"
+    gpus = []
+    for dev in hw.get("pci") or []:
+        if not isinstance(dev, dict):
+            continue
+        if "display" in str(dev.get("class", "")) or "vga" in str(dev.get("class", "")):
+            line = " ".join(x for x in (vendor_name(dev.get("id")), str(dev.get("id") or "")) if x)
+            if known(dev.get("driver")):
+                line += f" · {dev['driver']}"
+            gpus.append(line)
+    if not gpus and known(hw.get("display_driver")):
+        gpus.append(str(hw["display_driver"]))
+
+    def two(obj):
+        if not isinstance(obj, dict):
+            return ""
+        return " ".join(x for x in (known(obj.get("vendor")), known(obj.get("product"))) if x)
+
+    board = two(hw.get("board")) or two(hw.get("system"))
+    ram = size_gib(hw.get("memory_mib"))
+    modules = [m for m in hw.get("memory_modules") or [] if isinstance(m, str)]
+    if ram and modules:
+        ram += f" · {len(modules)} мод."
+    return {"cpu": cpu_line, "gpu": "; ".join(gpus), "ram": ram, "board": board}
+
+
+def os_line(r):
+    parts = []
+    version = r.get("os_version")
+    if version:
+        parts.append(f"FossAi {version}")
+    if r.get("os_build") and r.get("os_build") not in str(version or "").split(".")[-1:]:
+        parts.append(f"сборка {r['os_build']}")
+    parts += [x for x in (r.get("os_arch"), r.get("os_edition")) if x]
+    return " · ".join(parts)
+
+
+def panic_fields(text):
+    out = {}
+    for line in (text or "").splitlines():
+        key, sep, value = line.partition(":")
+        if sep and key.strip() in ("reason", "location", "code", "version", "uptime") and key.strip() not in out:
+            out[key.strip()] = value.strip()
+    return out
+
+
+def split_dump(dump):
+    """A panic dump is a header, then ``---- kernel log ...``."""
+    if not dump:
+        return "", ""
+    head, sep, log = dump.partition("---- kernel log")
+    if not sep:
+        return dump, ""
+    return head.rstrip(), log.split("\n", 1)[1] if "\n" in log else ""
+
+
+def cause_line(r):
+    """The second line of a card: where it happened / what the person wrote."""
+    kind = r.get("kind")
+    if kind == "panic":
+        f = panic_fields(r.get("text"))
+        return " · ".join(x for x in (f.get("location"), f.get("code")) if x)
+    if kind in ("crash", "manual"):
+        first = next((line.strip() for line in (r.get("text") or "").splitlines() if line.strip()), "")
+        if kind == "crash":
+            # `  linux       : D2R.exe crashed: ...`: the journal's source column goes.
+            first = re.sub(r"^[a-z][\w-]*\s*:\s+", "", first)
+        return first[:220]
+    return ""
+
+
+def card_title(r, hw):
+    if r.get("kind") == "hardware":
+        sys = hw.get("system") if isinstance(hw, dict) and isinstance(hw.get("system"), dict) else {}
+        name = " ".join(x for x in (known(sys.get("vendor")), known(sys.get("product"))) if x)
+        return name or hw_brief(hw).get("board") or "Профиль оборудования"
+    if r.get("kind") == "manual":
+        return re.sub(r"^manual:\s*", "", r.get("title") or "") or KIND_NAMES["manual"]
+    if r.get("kind") == "panic":
+        reason = panic_fields(r.get("text")).get("reason")
+        if reason:
+            return reason
+    return r.get("title") or KIND_NAMES.get(r.get("kind"), "")
+
+
+# ── GitHub ───────────────────────────────────────────────────────────────────
+
+GITHUB_API = os.environ.get("GITHUB_API", "https://api.github.com")
+ISSUE_KINDS = ("crash", "panic", "manual")
+ISSUE_LIMITS = [(3600, 10), (86400, 40)]
+COMMENT_LIMITS = [(3600, 30), (86400, 200)]
+# One comment per group per hour; repeats in between go into the next one.
+COMMENT_GAP = 3600
+# How often waiting repeats are looked at without a new report.
+SWEEP = 600
+
+
+def fence(text, limit):
+    text = (text or "").strip()
+    if len(text) > limit:
+        text = text[:limit] + "\n… (обрезано)"
+    return "````text\n" + text.replace("````", "` ` ` `") + "\n````\n"
+
+
+class GitHub:
+    """Issues for crash/panic/manual groups; repeats as comments; one worker
+    thread so two reports of one group never open two issues."""
+
+    def __init__(self, store, token=None, repo=None, api=None):
+        self.store = store
+        self.token = (os.environ.get("GITHUB_TOKEN", "") if token is None else token).strip()
+        self.repo = repo or os.environ.get("GITHUB_REPO", "anomal3/FreeOpenSourceSystemAI")
+        self.api = (api or GITHUB_API).rstrip("/")
+        self.queue = queue.Queue(maxsize=1000)
+        self.spent = {"issue": collections.deque(), "comment": collections.deque()}
+        self.pause_until = 0.0
+        self.warned = False
+        if self.token:
+            threading.Thread(target=self.run, daemon=True, name="github").start()
+
+    # Called by the HTTP handler for every stored report.
+    def submit(self, rid, kind):
+        if kind not in ISSUE_KINDS:
+            return
+        if not self.token:
+            print(f"github: off (no GITHUB_TOKEN in /etc/freeos-bugs.env), report #{rid} stays only in the tracker", flush=True)
+            return
+        try:
+            self.queue.put_nowait(rid)
+        except queue.Full:
+            print(f"github: queue full, report #{rid} not forwarded", flush=True)
+
+    def run(self):
+        while True:
+            try:
+                rid = self.queue.get(timeout=SWEEP)
+            except queue.Empty:
+                rid = None
+            try:
+                if rid is not None:
+                    self.handle(rid)
+                self.sweep()
+            except Exception as err:  # noqa: BLE001 - the worker must live on
+                print(f"github: {err!r}", flush=True)
+
+    def budget(self, what):
+        now = time.time()
+        if now < self.pause_until:
+            return False
+        limits = ISSUE_LIMITS if what == "issue" else COMMENT_LIMITS
+        spent = self.spent[what]
+        longest = max(w for w, _ in limits)
+        while spent and now - spent[0] >= longest:
+            spent.popleft()
+        return all(sum(1 for t in spent if now - t < window) < limit for window, limit in limits)
+
+    def handle(self, rid):
+        r = self.store.report(rid)
+        if not r or r["kind"] not in ISSUE_KINDS:
+            return
+        g = self.store.group(r["sig"])
+        if g is None or g.get("issue"):
+            return  # a repeat: sweep() comments when the group's gap has passed
+        if not self.budget("issue"):
+            print(f"github: issue limit reached, group {g['sig']} waits for its next report", flush=True)
+            return
+        answer = self.call("POST", "/issues", {
+            "title": f"[{r['kind']}] {g['title'][:200]}",
+            "body": self.issue_body(g, r),
+            "labels": ["bugreport", r["kind"]],
+        })
+        url = answer.get("html_url") if answer else None
+        if url:
+            self.spent["issue"].append(time.time())
+            self.store.set_issue(g["sig"], url, g["count"], int(time.time()))
+            print(f"github: group {g['sig']} -> {url}", flush=True)
+
+    def sweep(self):
+        now = int(time.time())
+        for g in self.store.groups_to_comment(now - COMMENT_GAP):
+            if g["kind"] not in ISSUE_KINDS:
+                continue
+            m = re.search(r"/issues/(\d+)", g["issue"] or "")
+            if not m:
+                continue
+            if not self.budget("comment"):
+                print("github: comment limit reached, repeats wait", flush=True)
+                return
+            latest = self.store.reports(sig=g["sig"], limit=1)
+            if not latest:
+                continue
+            answer = self.call("POST", f"/issues/{m.group(1)}/comments", {"body": self.comment_body(g, latest[0])})
+            if answer is not None:
+                self.spent["comment"].append(time.time())
+                self.store.mark_commented(g["sig"], g["count"], now)
+                print(f"github: group {g['sig']} +{g['count'] - g['issue_count']} -> comment on #{m.group(1)}", flush=True)
+
+    def call(self, method, path, payload, retry=True):
+        request = urllib.request.Request(
+            f"{self.api}/repos/{self.repo}{path}",
+            data=json.dumps(payload, ensure_ascii=False).encode(),
+            headers={
+                "Authorization": f"Bearer {self.token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "Content-Type": "application/json",
+                "User-Agent": "freeos-bugs",
+            },
+            method=method,
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=20) as response:
+                return json.loads(response.read() or b"{}")
+        except urllib.error.HTTPError as err:
+            detail = err.read()[:300].decode("utf-8", "replace")
+            if err.code == 422 and retry and "labels" in payload:
+                # A token that may not create labels: open the issue without them.
+                return self.call(method, path, {k: v for k, v in payload.items() if k != "labels"}, retry=False)
+            if err.code in (403, 429):
+                try:
+                    wait = int(err.headers.get("Retry-After") or 900)
+                except ValueError:
+                    wait = 900
+                self.pause_until = time.time() + wait
+                print(f"github: {err.code}, paused for {wait} s: {detail}", flush=True)
+            else:
+                print(f"github: {method} {path}: HTTP {err.code}: {detail}", flush=True)
+        except Exception as err:  # noqa: BLE001 - a failed call must not lose the report
+            print(f"github: {method} {path}: {err}", flush=True)
+        return None
+
+    @staticmethod
+    def facts(r):
+        hw = hw_brief(load_json(r.get("hardware")))
+        rows = [("Версия", os_line(r)), ("ЦП", hw.get("cpu")), ("Видео", hw.get("gpu")), ("ОЗУ", hw.get("ram")), ("Плата", hw.get("board"))]
+        return "\n".join(f"| {k} | {str(v).replace('|', '/')} |" for k, v in rows if v)
+
+    def issue_body(self, g, r):
+        body = (
+            f"**{KIND_NAMES[r['kind']]}** из баг-трекера FreeOS: группа [{g['sig']}]({PUBLIC_URL}g/{g['sig']}), "
+            f"отчёт [#{r['id']}]({PUBLIC_URL}r/{r['id']})"
+            + (f", уже {g['count']} раз" if g["count"] > 1 else "")
+            + "\n\n| | |\n|---|---|\n" + self.facts(r) + "\n\n### Что случилось\n" + fence(r.get("text"), 6000)
+        )
+        if r["kind"] == "panic":
+            dump = self.store.dump(r["id"]) or ""
+            head, log = split_dump(dump)
+            if log:
+                tail = "\n".join(log.rstrip().splitlines()[-80:])
+                body += "\n### Журнал ядра (последние строки)\n" + fence(tail, 20000)
+            body += f"\nПолный дамп: {PUBLIC_URL}r/{r['id']}/dump\n"
+        elif r.get("log"):
+            body += "\n### Журнал\n" + fence("\n".join(r["log"].rstrip().splitlines()[-80:]), 20000)
+        body += "\n---\n_Создано автоматически баг-трекером FreeOS. Повторы этой ошибки приходят сюда комментариями._\n"
+        return body[:60000]
+
+    def comment_body(self, g, r):
+        new = g["count"] - g["issue_count"]
+        return (
+            f"Повторилась ещё {new} раз (всего {g['count']}). Последний отчёт: [#{r['id']}]({PUBLIC_URL}r/{r['id']})\n\n"
+            "| | |\n|---|---|\n" + self.facts(r) + "\n\n" + fence(r.get("text"), 2000)
+        )[:60000]
 
 
 # ── HTML ─────────────────────────────────────────────────────────────────────
 
 CSS = """
-:root{color-scheme:dark}
-body{margin:0;font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:#0f1115;color:#e6e8ec}
-header{padding:22px 32px;background:#161a21;border-bottom:1px solid #262b34}
+:root{color-scheme:dark;--bg:#0f1115;--panel:#161a21;--card:#171b23;--line:#262b34;--muted:#8a93a3;--soft:#9aa3b2;--text:#e6e8ec;--link:#7cb3ff}
+*{box-sizing:border-box}
+body{margin:0;font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
+header{padding:22px 32px;background:var(--panel);border-bottom:1px solid var(--line)}
 header h1{margin:0;font-size:22px;font-weight:600}
-header p{margin:6px 0 0;color:#9aa3b2;max-width:900px}
-main{padding:20px 32px;max-width:1200px}
-a{color:#7cb3ff;text-decoration:none}a:hover{text-decoration:underline}
-nav a{margin-right:14px}
-table{border-collapse:collapse;width:100%;margin-top:12px}
-th,td{text-align:left;padding:7px 10px;border-bottom:1px solid #232833;vertical-align:top}
-th{color:#9aa3b2;font-weight:500;font-size:13px}
-.k{display:inline-block;padding:1px 8px;border-radius:10px;font-size:12px;background:#283041}
-.k.panic{background:#5a1f2a}.k.crash{background:#5a3d1f}.k.hardware{background:#1f3d5a}.k.manual{background:#2f4a2a}
-pre{background:#161a21;border:1px solid #262b34;padding:12px;overflow:auto;white-space:pre-wrap;word-break:break-word}
-.muted{color:#8a93a3}
-dl{display:grid;grid-template-columns:max-content auto;gap:4px 18px}dt{color:#9aa3b2}
+header p{margin:6px 0 0;color:var(--soft);max-width:900px}
+main{padding:20px 32px 40px;max-width:1360px;margin:0 auto}
+a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+.stat{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;margin:0 0 14px;color:var(--soft)}
+.stat b{color:var(--text);font-size:18px}
+nav.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 18px;border-bottom:1px solid var(--line);padding-bottom:10px}
+nav.tabs a{padding:6px 12px;border-radius:8px;color:var(--soft);background:#1a1f28}
+nav.tabs a.on{background:#2a3446;color:var(--text)}
+nav.tabs a span{color:var(--muted);margin-left:4px}
+.note{background:#1d2333;border:1px solid #2d3a55;border-radius:10px;padding:10px 14px;margin:0 0 16px;color:#c9d4ea}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-left:4px solid #3a4355;border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;min-width:0}
+.card.panic{border-left-color:#d0485e}.card.crash{border-left-color:#e08a3c}.card.hardware{border-left-color:#3c8ee0}.card.manual{border-left-color:#5cb85c}
+.card .top{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px;color:var(--muted)}
+.card .top time{margin-left:auto}
+.card h3{margin:0;font-size:16px;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
+.card h3 a{color:var(--text)}
+.card .cause{margin:0;font:13px/1.4 ui-monospace,Consolas,monospace;color:#d9c7a3;overflow-wrap:anywhere}
+.card dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 10px;font-size:13px}
+.card dt{color:var(--muted)}.card dd{margin:0;overflow-wrap:anywhere}
+.card footer{margin-top:auto;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:13px;color:var(--muted);padding-top:6px;border-top:1px solid #222733}
+.card footer .more{margin-left:auto}
+.b{display:inline-block;padding:1px 9px;border-radius:10px;font-size:12px;background:#283041;color:var(--text);white-space:nowrap}
+.b.panic{background:#5a1f2a}.b.crash{background:#5a3d1f}.b.hardware{background:#1f3d5a}.b.manual{background:#2f4a2a}
+.b.demo{background:#5b4a12;color:#ffe39a}
+.empty{color:var(--muted);padding:30px 0}
+.back{margin:0 0 10px}
+h2.t{margin:4px 0 6px;font-size:22px;overflow-wrap:anywhere}
+.meta{color:var(--soft);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin-bottom:18px}
+section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:0 0 14px}
+section h3{margin:0 0 10px;font-size:16px}
+section h4{margin:14px 0 6px;font-size:14px;color:var(--soft);font-weight:500}
+section dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 18px}
+section dt{color:var(--soft)}section dd{margin:0;overflow-wrap:anywhere}
+.chips span{display:inline-block;background:#232a36;border-radius:6px;padding:0 8px;margin:0 4px 4px 0;font-size:13px}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid #232833;vertical-align:top;white-space:nowrap}
+td.w{white-space:normal}
+th{color:var(--soft);font-weight:500}
+code,pre{font:13px/1.45 ui-monospace,Consolas,monospace}
+pre{background:#0c0e12;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:6px 0;overflow:auto;white-space:pre-wrap;word-break:break-word}
+details summary{cursor:pointer;color:var(--link);margin:4px 0}
+.quote{white-space:pre-wrap;background:#0c0e12;border-left:3px solid #5cb85c;padding:10px 14px;border-radius:6px}
+.ok{color:#7fd17f}.warn{color:#e0b24a}.muted{color:var(--muted)}
+.pager{margin:18px 0}
+@media (max-width:640px){header{padding:16px}main{padding:14px}.grid{grid-template-columns:1fr}.card .top time{margin-left:0;width:100%}
+section{padding:12px}section dl{grid-template-columns:1fr}section dt{margin-top:6px}}
 """
 
 
@@ -374,12 +830,21 @@ def when(ts):
     return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
 
 
+def plural(n, one, few, many):
+    n = abs(int(n))
+    if n % 10 == 1 and n % 100 != 11:
+        return one
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return few
+    return many
+
+
 def page(title, body):
     return (
         "<!doctype html><html lang=ru><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
         f"<title>{esc(title)}</title><style>{CSS}</style></head><body>"
-        "<header><h1><a href='./' style='color:inherit'>FreeOS — отчёты об ошибках</a></h1>"
+        "<header><h1><a href='/bugs/' style='color:inherit'>FreeOS — отчёты об ошибках</a></h1>"
         "<p>Открытый список того, что присылают машины с FreeOS, если владелец включил "
         "«Параметры → Конфиденциальность → Диагностика». В отчётах нет имён, файлов, "
         "адресов IP и MAC, серийных номеров. Если ваша система только что перезапустилась "
@@ -389,85 +854,231 @@ def page(title, body):
     )
 
 
-def render_index(store, kind, offset):
-    stats = store.stats()
-    links = ["<a href='./'>Все</a>"] + [
-        f"<a href='./?kind={k}'>{KIND_NAMES[k]} ({stats.get(k, (0, 0))[1] or 0})</a>" for k in KINDS
-    ]
-    rows = []
-    for g in store.groups(kind, offset):
-        issue = f" · <a href='{esc(g['issue'])}'>issue</a>" if g.get("issue") else ""
-        rows.append(
-            f"<tr><td><span class='k {esc(g['kind'])}'>{esc(KIND_NAMES.get(g['kind'], g['kind']))}</span></td>"
-            f"<td><a href='g/{esc(g['sig'])}'>{esc(g['title'])}</a>{issue}</td>"
-            f"<td>{g['count']}</td><td class=muted>{when(g['last_seen'])}</td></tr>"
-        )
-    more = ""
-    if len(rows) == PAGE:
-        q = f"kind={kind}&" if kind else ""
-        more = f"<p><a href='./?{q}offset={offset + PAGE}'>Дальше →</a></p>"
-    table = (
-        "<table><tr><th>Тип</th><th>Что случилось</th><th>Сколько раз</th><th>Последний раз</th></tr>"
-        + "".join(rows)
-        + "</table>"
-        if rows
-        else "<p class=muted>Отчётов пока нет.</p>"
+def kind_badge(kind):
+    return f"<span class='b {esc(kind)}'>{esc(KIND_NAMES.get(kind, kind))}</span>"
+
+
+def render_card(r, base):
+    hw = load_json(r.get("hardware"))
+    brief = hw_brief(hw)
+    link = f"{base}r/{esc(r['id'])}"
+    demo = "<span class='b demo'>Демо-пример</span>" if r.get("demo") else ""
+    cause = cause_line(r)
+    rows = [("ОС", os_line(r)), ("ЦП", brief.get("cpu")), ("Видео", brief.get("gpu")), ("ОЗУ", brief.get("ram"))]
+    if r.get("kind") != "hardware" or card_title(r, hw) != brief.get("board"):
+        rows.append(("Плата", brief.get("board")))
+    dl = "".join(f"<dt>{k}</dt><dd>{esc(v)}</dd>" for k, v in rows if v)
+    foot = []
+    if not r.get("demo") and r.get("group_count", 1) > 1:
+        foot.append(f"<a href='{base}g/{esc(r['sig'])}'>{r['group_count']} {plural(r['group_count'], 'раз', 'раза', 'раз')} в группе</a>")
+    if r.get("issue"):
+        num = re.search(r"/issues/(\d+)", r["issue"])
+        foot.append(f"<a href='{esc(r['issue'])}'>GitHub #{num.group(1) if num else ''}</a>")
+    if r.get("dump_size"):
+        foot.append(f"дамп {r['dump_size'] // 1024 or 1} КБ")
+    foot.append(f"<a class=more href='{link}'>Подробнее →</a>")
+    return (
+        f"<article class='card {esc(r['kind'])}'>"
+        f"<div class=top>{kind_badge(r['kind'])}{demo}<time>{when(r['received'])}</time></div>"
+        f"<h3><a href='{link}'>{esc(card_title(r, hw))}</a></h3>"
+        + (f"<p class=cause>{esc(cause)}</p>" if cause and cause != card_title(r, hw) else "")
+        + (f"<dl>{dl}</dl>" if dl else "")
+        + f"<footer>{' · '.join(foot[:-1])}{foot[-1]}</footer></article>"
     )
-    return page("FreeOS — отчёты об ошибках", f"<nav>{' '.join(links)}</nav>{table}{more}")
+
+
+def render_index(store, demo, kind, offset):
+    counts = store.kind_counts()
+    total = sum(counts.values())
+    showing_demo = total == 0 and bool(demo.rows)
+    tab_counts = {k: len(demo.list(k)) for k in KINDS} if showing_demo else counts
+    tabs = [f"<a class='{'on' if not kind else ''}' href='./'>Все<span>{sum(tab_counts.values())}</span></a>"] + [
+        f"<a class='{'on' if kind == k else ''}' href='./?kind={k}'>{KIND_NAMES[k]}<span>{tab_counts.get(k, 0)}</span></a>"
+        for k in KINDS
+    ]
+    machines = store.machines()
+    stat = (
+        f"<div class=stat><span>Поделились статистикой: <b>{machines}</b> {plural(machines, 'машина', 'машины', 'машин')}</span>"
+        f"<span>Отчётов: <b>{total}</b></span></div>"
+    )
+    note = ""
+    more = ""
+    if showing_demo:
+        rows = demo.list(kind)
+        note = ("<p class=note>Настоящих отчётов пока нет. Ниже — <b>демо-примеры</b> каждого типа, "
+                "чтобы было видно, как выглядит отчёт; они не настоящие, не хранятся в базе и не уходят в GitHub, "
+                "и исчезнут, как только придёт первый настоящий отчёт.</p>")
+    else:
+        rows = store.reports(kind, offset=offset)
+        if len(rows) == PAGE:
+            q = f"kind={kind}&" if kind else ""
+            more = f"<p class=pager><a href='./?{q}offset={offset + PAGE}'>Дальше →</a></p>"
+    cards = "".join(render_card(r, "") for r in rows)
+    body = stat + f"<nav class=tabs>{''.join(tabs)}</nav>" + note + (
+        f"<div class=grid>{cards}</div>" if cards else "<p class=empty>Отчётов этого типа пока нет.</p>"
+    ) + more
+    return page("FreeOS — отчёты об ошибках", body)
 
 
 def render_group(store, sig):
-    g, reports = store.group(sig)
+    g = store.group(sig)
     if g is None:
         return None
-    def dump_link(r):
-        return f"<a href='../r/{r['id']}/dump'>дамп</a>" if r["dump_size"] else ""
-
-    rows = "".join(
-        f"<tr><td><a href='../r/{r['id']}'>#{r['id']}</a></td><td>{esc(r['os_version'])} {esc(r['os_arch'])}</td>"
-        f"<td class=muted>{when(r['received'])}</td><td>{dump_link(r)}</td></tr>"
-        for r in reports
-    )
-    issue = f"<p>GitHub: <a href='{esc(g['issue'])}'>{esc(g['issue'])}</a></p>" if g.get("issue") else ""
+    reports = store.reports(sig=sig, limit=200)
+    issue = f"<a href='{esc(g['issue'])}'>GitHub Issue</a>" if g.get("issue") else ""
     body = (
-        f"<p><a href='../'>← ко всем</a></p><h2>{esc(g['title'])}</h2>"
-        f"<p><span class='k {esc(g['kind'])}'>{esc(KIND_NAMES.get(g['kind'], g['kind']))}</span> "
-        f"· {g['count']} раз · впервые {when(g['first_seen'])} · последний раз {when(g['last_seen'])}</p>{issue}"
-        f"<table><tr><th>Отчёт</th><th>Версия</th><th>Получен</th><th></th></tr>{rows}</table>"
+        f"<p class=back><a href='../'>← ко всем отчётам</a></p><h2 class=t>{esc(g['title'])}</h2>"
+        f"<div class=meta>{kind_badge(g['kind'])}<span>{g['count']} {plural(g['count'], 'раз', 'раза', 'раз')}</span>"
+        f"<span>впервые {when(g['first_seen'])}</span><span>последний раз {when(g['last_seen'])}</span>{issue}</div>"
+        f"<div class=grid>{''.join(render_card(r, '../') for r in reports)}</div>"
     )
     return page(g["title"], body)
 
 
-def render_report(store, rid):
-    r = store.report(rid)
-    if r is None:
-        return None
-    hw = ""
-    if r.get("hardware"):
-        try:
-            hw = json.dumps(json.loads(r["hardware"]), ensure_ascii=False, indent=2)
-        except json.JSONDecodeError:
-            hw = r["hardware"]
-    comps = ", ".join(json.loads(r["components"])) if r.get("components") else ""
-    dump = f"<p><a href='{rid}/dump'>Скачать дамп ({r['dump_size']} байт)</a></p>" if r["dump_size"] else ""
-    body = (
-        f"<p><a href='../g/{esc(r['sig'])}'>← к группе</a></p><h2>#{rid}: {esc(r['title'])}</h2>"
-        f"<dl><dt>Тип</dt><dd>{esc(KIND_NAMES.get(r['kind'], r['kind']))}</dd>"
-        f"<dt>Получен</dt><dd>{when(r['received'])}</dd>"
-        f"<dt>Версия</dt><dd>{esc(r['os_version'])} (сборка {esc(r['os_build'])})</dd>"
-        f"<dt>Редакция</dt><dd>{esc(r['os_edition'])}</dd><dt>Архитектура</dt><dd>{esc(r['os_arch'])}</dd>"
-        f"<dt>Компоненты</dt><dd>{esc(comps)}</dd></dl>{dump}"
-        + (f"<h3>Подробности</h3><pre>{esc(r['text'])}</pre>" if r.get("text") else "")
-        + (f"<h3>Оборудование</h3><pre>{esc(hw)}</pre>" if hw else "")
-    )
-    return page(f"Отчёт #{rid}", body)
+def mono_head(text, keep=30):
+    """A monospace block; a long one shows its beginning and folds the rest."""
+    lines = (text or "").rstrip().splitlines()
+    if len(lines) <= keep + 5:
+        return f"<pre>{esc(chr(10).join(lines))}</pre>"
+    return (f"<pre>{esc(chr(10).join(lines[:keep]))}</pre><details><summary>Показать ещё {len(lines) - keep} строк</summary>"
+            f"<pre>{esc(chr(10).join(lines[keep:]))}</pre></details>")
+
+
+def mono_tail(text, keep=30):
+    """A log: the newest lines (the end) are shown, the older ones folded."""
+    lines = (text or "").rstrip().splitlines()
+    if len(lines) <= keep + 5:
+        return f"<pre>{esc(chr(10).join(lines))}</pre>"
+    return (f"<details><summary>Более ранние строки: {len(lines) - keep}</summary><pre>{esc(chr(10).join(lines[:-keep]))}</pre></details>"
+            f"<pre>{esc(chr(10).join(lines[-keep:]))}</pre>")
+
+
+def dl(rows):
+    items = "".join(f"<dt>{esc(k)}</dt><dd>{v}</dd>" for k, v in rows if v)
+    return f"<dl>{items}</dl>" if items else ""
+
+
+def table(head, rows):
+    if not rows:
+        return ""
+    th = "".join(f"<th>{esc(h)}</th>" for h in head)
+    body = "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
+    return f"<div class=tw><table><tr>{th}</tr>{body}</table></div>"
+
+
+def render_report(r, dump, base):
+    hw = load_json(r.get("hardware")) or {}
+    brief = hw_brief(hw)
+    comps = load_json(r.get("components")) or []
+    rid = r["id"]
+    demo = r.get("demo")
+
+    meta = [kind_badge(r["kind"])]
+    if demo:
+        meta.append("<span class='b demo'>Демо-пример</span>")
+    meta.append(f"<span>{when(r['received'])}</span>")
+    if not demo:
+        n = r.get("group_count", 1)
+        meta.append(f"<a href='{base}g/{esc(r['sig'])}'>группа: {n} {plural(n, 'отчёт', 'отчёта', 'отчётов')}</a>")
+    if r.get("issue"):
+        meta.append(f"<a href='{esc(r['issue'])}'>GitHub Issue</a>")
+    elif not demo and r["kind"] in ISSUE_KINDS:
+        meta.append("<span class=muted>GitHub Issue не создан</span>")
+    elif demo and r["kind"] in ISSUE_KINDS:
+        meta.append("<span class=muted>демо в GitHub не отправляется</span>")
+
+    out = [f"<p class=back><a href='{base}'>← ко всем отчётам</a></p>",
+           f"<h2 class=t>{esc(card_title(r, hw))}</h2>", f"<div class=meta>{''.join(meta)}</div>"]
+    if demo:
+        out.append("<p class=note>Это демо-пример: так будет выглядеть настоящий отчёт этого типа. Данные выдуманы.</p>")
+
+    # What happened.
+    what = []
+    head, log = split_dump(dump)
+    if r["kind"] == "panic":
+        f = panic_fields(r.get("text"))
+        what.append(dl([("Причина", f"<code>{esc(f.get('reason'))}</code>" if f.get("reason") else ""),
+                        ("Где", f"<code>{esc(f.get('location'))}</code>" if f.get("location") else ""),
+                        ("Код", f"<code>{esc(f.get('code'))}</code>" if f.get("code") else ""),
+                        ("Группа", f"<code>{esc(r['title'])}</code>")]))
+        if head:
+            what.append("<h4>Дамп паники</h4>" + mono_head(head))
+    elif r["kind"] == "crash":
+        what.append(dl([("Программа и сбой", f"<code>{esc(r['title'])}</code>")]))
+        if r.get("text"):
+            what.append("<h4>Строка журнала</h4>" + mono_head(r["text"]))
+        if head and not log:
+            what.append("<h4>Дамп</h4>" + mono_head(head))
+    elif r["kind"] == "manual":
+        what.append(f"<div class=quote>{esc(r.get('text') or '(пусто)')}</div>")
+    else:
+        what.append(f"<p>Профиль оборудования: машина присылает его один раз для каждой версии системы "
+                    f"(здесь — {esc(r.get('os_version') or '?')}), чтобы было видно, на чём FreeOS запускают.</p>")
+    if dump:
+        what.append(f"<p><a href='{esc(rid)}/dump'>Скачать дамп целиком ({len(dump.encode())} байт)</a></p>")
+    out.append("<section><h3>Что случилось</h3>" + "".join(what) + "</section>")
+
+    # System.
+    out.append("<section><h3>Система</h3>" + dl([
+        ("Версия", esc(f"FossAi {r['os_version']}") if r.get("os_version") else ""),
+        ("Сборка", esc(r.get("os_build"))),
+        ("Редакция", esc(r.get("os_edition"))),
+        ("Архитектура", esc(r.get("os_arch"))),
+        ("Компоненты", "<span class=chips>" + "".join(f"<span>{esc(c)}</span>" for c in comps) + "</span>" if comps else ""),
+        ("Экран", esc(hw.get("screen"))),
+        ("Видеодрайвер", esc(hw.get("display_driver"))),
+        ("Получен", when(r["received"])),
+    ]) + "</section>")
+
+    # Hardware.
+    if hw:
+        def obj(name):
+            o = hw.get(name) if isinstance(hw.get(name), dict) else {}
+            return esc(" ".join(str(v) for k, v in o.items() if known(v)))
+        cpu = hw.get("cpu") if isinstance(hw.get("cpu"), dict) else {}
+        parts = [dl([
+            ("Процессор", esc(known(cpu.get("model")) or known(cpu.get("smbios")))),
+            ("Потоков", esc(cpu.get("count") or "")),
+            ("Память", esc(size_gib(hw.get("memory_mib")))),
+            ("Модули памяти", "<br>".join(esc(m) for m in hw.get("memory_modules") or [])),
+            ("Видео", esc(brief.get("gpu"))),
+            ("Плата", obj("board")),
+            ("Система", obj("system")),
+            ("BIOS", obj("bios")),
+            ("Мониторы", "<br>".join(esc(m) for m in hw.get("monitors") or [])),
+            ("Сетевая карта", esc(hw.get("network_oui") and f"производитель {hw['network_oui']}")),
+        ])]
+        pci = [d for d in hw.get("pci") or [] if isinstance(d, dict)]
+        state_cls = {"active": "ok", "none": "warn"}
+        parts.append(f"<h4>PCI-устройства ({len(pci)})</h4>" + table(
+            ["Адрес", "vendor:device", "Производитель", "Класс", "Драйвер", "Состояние"],
+            [[esc(d.get("address")), f"<code>{esc(d.get('id'))}</code>", esc(vendor_name(d.get("id"))), esc(d.get("class")),
+              esc(d.get("driver")), f"<span class='{state_cls.get(d.get('state'), '')}'>{esc(d.get('state'))}</span>"] for d in pci],
+        ) if pci else "")
+        usb = [d for d in hw.get("usb") or [] if isinstance(d, dict)]
+        parts.append(f"<h4>USB ({len(usb)})</h4>" + table(
+            ["vendor:product", "Тип", "Драйвер"],
+            [[f"<code>{esc(d.get('id'))}</code>", esc(d.get("kind")), esc(d.get("driver"))] for d in usb]) if usb else "")
+        disks = [d for d in hw.get("disks") or [] if isinstance(d, dict)]
+        parts.append("<h4>Диски</h4>" + table(
+            ["Тип", "Размер"], [[esc(d.get("kind")), esc(d.get("size"))] for d in disks]) if disks else "")
+        out.append("<section><h3>Оборудование</h3>" + "".join(parts) + "</section>")
+
+    # Journal.
+    journal = log or r.get("log")
+    out.append("<section><h3>Журнал</h3>" + (
+        ("<p class=muted>Последние строки журнала ядра перед ошибкой; новые — внизу.</p>" if log else "") + mono_tail(journal)
+        if journal else "<p class=muted>Журнал с этим отчётом не прислан.</p>") + "</section>")
+    if not demo:
+        out.append(f"<p class=muted>Исходные данные: <a href='{base}api/report/{rid}'>JSON</a></p>")
+    return page(f"Отчёт {rid}: {card_title(r, hw)}", "".join(out))
 
 
 # ── HTTP ─────────────────────────────────────────────────────────────────────
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "freeos-bugs/1"
+    server_version = "freeos-bugs/2"
     sys_version = ""
 
     def log_message(self, fmt, *args):  # no client addresses in the journal
@@ -492,6 +1103,9 @@ class Handler(BaseHTTPRequestHandler):
 
     def json(self, status, value):
         self.send(status, json.dumps(value, ensure_ascii=False), "application/json; charset=utf-8")
+
+    def not_found(self, what):
+        return self.send(404, page(what, f"<p class=back><a href='/bugs/'>← ко всем отчётам</a></p><p>{esc(what)}.</p>"))
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
@@ -518,8 +1132,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.json(202, {"id": 0, "test": True, "url": PUBLIC_URL})
         rid, sig, new_group = self.server.store.add(report)
         print(f"report #{rid} {report['kind']} group {sig}{' (new)' if new_group else ''}: {report['title'][:120]}", flush=True)
-        if new_group:
-            threading.Thread(target=open_issue, args=(self.server.store, sig, report), daemon=True).start()
+        self.server.github.submit(rid, report["kind"])
         self.json(201, {"id": rid, "group": sig, "url": f"{PUBLIC_URL}r/{rid}"})
 
     def do_HEAD(self):
@@ -530,6 +1143,7 @@ class Handler(BaseHTTPRequestHandler):
         path = parts.path
         query = urllib.parse.parse_qs(parts.query)
         store = self.server.store
+        demo = self.server.demo
         if path in ("/", ""):
             kind = query.get("kind", [None])[0]
             kind = kind if kind in KINDS else None
@@ -537,24 +1151,31 @@ class Handler(BaseHTTPRequestHandler):
                 offset = max(0, int(query.get("offset", ["0"])[0]))
             except ValueError:
                 offset = 0
-            return self.send(200, render_index(store, kind, offset))
+            return self.send(200, render_index(store, demo, kind, offset))
         m = re.fullmatch(r"/g/([0-9a-f]{16})", path)
         if m:
             body = render_group(store, m.group(1))
-            return self.send(200, body) if body else self.send(404, page("Нет такой группы", "<p>Нет такой группы.</p>"))
-        m = re.fullmatch(r"/r/(\d+)", path)
+            return self.send(200, body) if body else self.not_found("Нет такой группы")
+        m = re.fullmatch(r"/r/(\d+|demo-[a-z0-9-]+)", path)
         if m:
-            body = render_report(store, int(m.group(1)))
-            return self.send(200, body) if body else self.send(404, page("Нет такого отчёта", "<p>Нет такого отчёта.</p>"))
-        m = re.fullmatch(r"/r/(\d+)/dump", path)
+            key = m.group(1)
+            r = demo.get(key) if key.startswith("demo-") else store.report(int(key))
+            if r is None:
+                return self.not_found("Нет такого отчёта")
+            dump = r.get("dump_text") if r.get("demo") else (store.dump(r["id"]) if r.get("dump_size") else None)
+            return self.send(200, render_report(r, dump, "../"))
+        m = re.fullmatch(r"/r/(\d+|demo-[a-z0-9-]+)/dump", path)
         if m:
-            file = os.path.join(store.dumps, f"{int(m.group(1))}.txt")
-            if not os.path.isfile(file):
+            key = m.group(1)
+            if key.startswith("demo-"):
+                r = demo.get(key)
+                data = r.get("dump_text") if r else None
+            else:
+                data = store.dump(int(key))
+            if not data:
                 return self.send(404, "no dump", "text/plain; charset=utf-8")
-            with open(file, "rb") as f:
-                data = f.read()
             return self.send(200, data, "text/plain; charset=utf-8",
-                             {"Content-Disposition": f"attachment; filename=freeos-dump-{int(m.group(1))}.txt"})
+                             {"Content-Disposition": f"attachment; filename=freeos-dump-{key}.txt"})
         m = re.fullmatch(r"/api/report/(\d+)", path)
         if m:
             r = store.report(int(m.group(1)))
@@ -568,9 +1189,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/groups":
             kind = query.get("kind", [None])[0]
             return self.json(200, store.groups(kind if kind in KINDS else None))
+        if path == "/api/stats":
+            return self.json(200, {"machines": store.machines(), "reports": store.kind_counts()})
         if path == "/api/health":
-            return self.json(200, {"ok": True})
-        return self.send(404, page("Не найдено", "<p>Такой страницы нет.</p>"))
+            return self.json(200, {"ok": True, "github": bool(self.server.github.token), "demo": len(demo.rows)})
+        return self.not_found("Такой страницы нет")
+
+
+def make_server(host, port, data, demo_dir=None, github=None):
+    os.makedirs(data, exist_ok=True)
+    server = ThreadingHTTPServer((host, port), Handler)
+    server.daemon_threads = True
+    server.store = Store(data)
+    server.limiter = Limiter()
+    server.demo = Demo(demo_dir or os.path.join(HERE, "demo"))
+    server.github = github or GitHub(server.store)
+    return server
 
 
 def main():
@@ -578,14 +1212,12 @@ def main():
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=5290)
     parser.add_argument("--data", default="/var/lib/freeos-bugs")
+    parser.add_argument("--demo", default=os.path.join(HERE, "demo"), help="directory of demo reports (*.json)")
     args = parser.parse_args()
-    os.makedirs(args.data, exist_ok=True)
-    server = ThreadingHTTPServer((args.host, args.port), Handler)
-    server.daemon_threads = True
-    server.store = Store(args.data)
-    server.limiter = Limiter()
+    server = make_server(args.host, args.port, args.data, args.demo)
     print(f"freeos-bugs: listening on {args.host}:{args.port}, data in {args.data}, "
-          f"github {'on' if os.environ.get('GITHUB_TOKEN') else 'off'}", flush=True)
+          f"github {'on, ' + server.github.repo if server.github.token else 'off (no GITHUB_TOKEN)'}, "
+          f"demo reports: {len(server.demo.rows)}", flush=True)
     server.serve_forever()
 
 

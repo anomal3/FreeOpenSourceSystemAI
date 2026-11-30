@@ -28,13 +28,49 @@ Report body (`schema` 1):
 {"schema":1,"kind":"hardware|crash|panic|manual","install":"<random hex>",
  "os":{"version":"","build":"","edition":"","arch":""},
  "title":"one line, the grouping key","text":"details",
- "hardware":{},"components":[],"dump":"text"}
+ "hardware":{},"components":[],"dump":"text","log":"optional journal lines"}
 ```
 
-GitHub issues for new groups: put `GITHUB_TOKEN=...` (and optionally
-`GITHUB_REPO=owner/name`) into `/etc/freeos-bugs.env` (mode 600) on the server
-and `systemctl restart freeos-bugs`. TODO: not enabled - no token was given; the
-token must never be in the OS image or in this repository.
+Pages (30.11): the list is a grid of cards (kind badge, date, OS version and
+build, CPU/GPU/RAM/board, the reason line, group counter, GitHub link), tabs by
+kind, "shared statistics: N machines" (distinct anonymous install ids, plus
+hardware profiles without one). A report page has the sections "Что
+случилось" (reason/location/code, dump with the long part folded), "Система",
+"Оборудование" (PCI table with vendor:device, USB, disks), "Журнал" (the
+kernel log part of a panic dump or the `log` field). `/api/stats`,
+`/api/health` (`github`: token present, `demo`: demo reports loaded).
+
+Demo reports: `demo/*.json` (one per kind, `"demo": true`) are shown with the
+badge "Демо-пример" while the tracker has no real report; they live only in
+memory, are never stored or sent to GitHub, and are always reachable as
+`/bugs/r/demo-<kind>`. To remove them: delete `tools/bugtracker/demo` and run
+`deploy.cmd` (install.sh mirrors the directory), or put `FREEOS_BUGS_DEMO=off`
+into `/etc/freeos-bugs.env`.
+
+### GitHub issues
+
+`GITHUB_TOKEN=...` (and optionally `GITHUB_REPO=owner/name`, default
+`anomal3/FreeOpenSourceSystemAI`) in `/etc/freeos-bugs.env` (root, mode 600),
+then `systemctl restart freeos-bugs`; `/bugs/api/health` then says
+`"github": true`. Token: a fine-grained personal access token for that one
+repository with "Issues: Read and write" (labels `bugreport` + kind are created
+with the issue when the token may; otherwise the issue is opened without them).
+The token must never be in the OS image or in this repository.
+
+- crash, panic, manual: a new group opens an issue (`[panic] <title>`, facts,
+  text, last 80 lines of the kernel log, link to the report and the dump);
+- the same signature again: no new issue, a comment "повторилась ещё N раз" in
+  that issue, at most one per group per hour (repeats in between are counted
+  in the next comment; a sweep every 10 minutes posts them);
+- hardware: never an issue, only the machine counter;
+- limits: 10 issues/hour and 40/day, 30 comments/hour; on 403/429 from GitHub
+  the forwarding pauses (Retry-After or 15 min); a group that hit the limit
+  gets its issue with its next report;
+- without a token every report stays in the tracker and the journal says
+  `github: off (no GITHUB_TOKEN ...)`.
+
+Offline check (mock GitHub on localhost, no token, no network):
+`python3 -I tools/bugtracker/test_server.py`.
 
 ## Publishing an update
 
