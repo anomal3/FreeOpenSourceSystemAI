@@ -14940,7 +14940,9 @@ pub const ALL: &[Scenario] = &[
             // through the shell's history hint (chromium-screenshare's long
             // command), redrawn on every key, and was not in after 15 s.
             Step::Await(PROMPT, 60_000),
-            Step::Line("run -b /opt/debian/bin/bash /opt/chromium/bin/chromium --enable-logging=stderr http://10.0.2.2:{site}/desk.html"),
+            // The host page as a secure context: navigator.userAgentData
+            // exists only there (reg30fix: "ch none" over plain http).
+            Step::Line("run -b /opt/debian/bin/bash /opt/chromium/bin/chromium --enable-logging=stderr --unsafely-treat-insecure-origin-as-secure=http://10.0.2.2:{site} http://10.0.2.2:{site}/desk.html"),
             Step::Capture("started as #", 60_000),
             Step::AwaitAny("fossai-portal: ready", 180_000),
             Step::Await("fossai-desk: ua Mozilla/5.0 (Windows NT 10.0; Win64; x64)", 300_000),
