@@ -493,6 +493,9 @@ extern "C" fn resume_on_kernel_stack(boot_info: usize) -> ! {
     if info.framebuffer.is_present() {
         kprintln!("  framebuffer : still reachable at {:#018x}", info.framebuffer.base);
     }
+    // Снимки экрана AMD-теста читают этот framebuffer (адрес уже в верхней половине).
+    #[cfg(target_arch = "x86_64")]
+    display::amd::shots::set_screen(info.framebuffer);
 
     // Время суток запоминается сразу после запуска таймера: до этого момента
     // складывать точку отсчёта не с чем, а после — счётчик тиков уже идёт, и
@@ -573,6 +576,9 @@ extern "C" fn resume_on_kernel_stack(boot_info: usize) -> ! {
         // Видеокарта NVIDIA (13.11, этапы 1–2): только узнать, что за чип.
         // SAFETY: см. выше.
         unsafe { display::nvidia::probe(&root) };
+        // Видеокарта AMD (17.11, этап A1): только разведка, ничего не пишется.
+        // SAFETY: см. выше.
+        unsafe { display::amd::probe(&root) };
         // Видеокарты, у которых драйвер в ядре (фаза 68h): режим им меняется
         // по просьбе, а «свои» они с загрузки.
         display::claim_adapters();
@@ -901,6 +907,12 @@ fn run_session(have_input: bool) -> ! {
         if display::nvidia::found().is_some() {
             if let Err(err) = sched::spawn_daemon("nvidia", display::nvidia_gsp::auto_task) {
                 kprintln!("  spawn nvidia failed: {err}");
+            }
+        }
+        // AMD Polaris (21.11): the SMC start by the marker on the stick.
+        if display::amd::probed() {
+            if let Err(err) = sched::spawn_daemon("amd", display::amd::auto_task) {
+                kprintln!("  spawn amd failed: {err}");
             }
         }
         // Журнал на живую флешку (15.11): снимает кольцо с самого начала, пишет,

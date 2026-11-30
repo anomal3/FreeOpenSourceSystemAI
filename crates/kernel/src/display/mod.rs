@@ -30,6 +30,7 @@
 mod bochs;
 #[cfg(target_arch = "x86_64")]
 pub mod intel;
+pub mod amd;
 /// Intel Gen9+ (Skylake … Raptor Lake): ports, VBT, EDID, hotplug — read-only (30.11).
 #[cfg(target_arch = "x86_64")]
 pub mod intel_gen9;

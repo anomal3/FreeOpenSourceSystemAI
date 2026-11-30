@@ -32,10 +32,11 @@
 //! * [`nouveau`] — ioctl nouveau, [`nvif`] — крошечная эмуляция NVIF,
 //!   [`vm`] — учёт VA (`VM_BIND`), [`sysfs`] — файлы для libdrm.
 
+pub mod amdgpu;
 mod gem;
 mod nouveau;
 mod nvif;
-mod sync;
+pub(crate) mod sync;
 pub mod sysfs;
 mod vm;
 
@@ -188,10 +189,40 @@ pub(crate) fn backend() -> Option<Arc<dyn GpuBackend>> {
     b.soft.clone()
 }
 
-/// Есть ли сейчас `/dev/dri/renderD128`.
+/// Есть ли сейчас `/dev/dri/renderD128`: узел AMD (`amdnode soft on`) или NVIDIA.
 #[must_use]
 pub fn node_visible() -> bool {
-    backend().is_some()
+    amdgpu::active() || backend().is_some()
+}
+
+/// Что про карту узла знает sysfs: драйвер, идентификаторы PCI, слот.
+pub(crate) struct Ident {
+    pub driver: &'static str,
+    pub vendor: u16,
+    pub device: u16,
+    pub revision: u8,
+    pub subsys_vendor: u16,
+    pub subsys_device: u16,
+    pub slot_name: alloc::string::String,
+}
+
+/// Описание карты узла: AMD, если он включён, иначе NVIDIA.
+pub(crate) fn node_ident() -> Option<Ident> {
+    if let Some(ident) = amdgpu::ident() {
+        return Some(ident);
+    }
+    let gpu = backend()?;
+    let info = gpu.info();
+    let slot = info.pci_slot;
+    Some(Ident {
+        driver: "nouveau",
+        vendor: info.pci_vendor,
+        device: info.pci_device,
+        revision: info.pci_revision,
+        subsys_vendor: info.subsys_vendor,
+        subsys_device: info.subsys_device,
+        slot_name: alloc::format!("{:04x}:{:02x}:{:02x}.{:x}", slot.domain, slot.bus, slot.dev, slot.func),
+    })
 }
 
 /// `nvk trace on|off`.
@@ -290,6 +321,18 @@ impl Drop for FileState {
     }
 }
 
+impl sync::SyncHost for DrmFile {
+    fn syncobj_get(&self, handle: u32) -> Option<Arc<sync::Syncobj>> {
+        self.st.lock().syncobjs.get(&handle).cloned()
+    }
+    fn syncobj_add(&self, obj: Arc<sync::Syncobj>) -> u32 {
+        self.st.lock().add_syncobj(obj)
+    }
+    fn syncobj_remove(&self, handle: u32) -> bool {
+        self.st.lock().syncobjs.remove(&handle).is_some()
+    }
+}
+
 impl Drop for DrmFile {
     fn drop(&mut self) {
         let st = self.st.lock();
@@ -349,6 +392,9 @@ pub fn open(linux: &str, flags: usize) -> Option<i64> {
     if linux != RENDER_NODE {
         return None;
     }
+    if amdgpu::active() {
+        return Some(amdgpu::open(flags));
+    }
     let gpu = backend()?;
     let pid = crate::user::with_current(|program| program.linux_pid).unwrap_or(0);
     crate::kprintln!("nvgpu: drm open pid {pid}");
@@ -359,14 +405,15 @@ pub fn open(linux: &str, flags: usize) -> Option<i64> {
 /// `st_rdev` для `stat` по пути: узел рендера, если он есть.
 #[must_use]
 pub fn rdev(linux: &str) -> Option<u64> {
-    (linux == RENDER_NODE && backend().is_some()).then(render_rdev)
+    (linux == RENDER_NODE && node_visible()).then(render_rdev)
 }
 
 /// `st_rdev` для `fstat` открытого: `drmGetDevice2` libdrm узнаёт устройство
 /// по нему.
 #[must_use]
 pub fn object_rdev(object: &dyn Object) -> Option<u64> {
-    object.as_any().downcast_ref::<DrmFile>().map(|_| render_rdev())
+    (object.as_any().downcast_ref::<DrmFile>().is_some() || object.as_any().downcast_ref::<amdgpu::AmdFile>().is_some())
+        .then(render_rdev)
 }
 
 /// `readlink` ссылок sysfs (`…/device/subsystem` → `…/bus/pci`).
@@ -386,6 +433,12 @@ pub fn mmap_object(fd: usize, offset: u64, len: usize) -> Option<Result<(Arc<cra
     if let Some(file) = object.as_any().downcast_ref::<DrmFile>() {
         return Some(gem::mmap_file(file, offset, len as u64));
     }
+    if let Some(file) = object.as_any().downcast_ref::<amdgpu::AmdFile>() {
+        return Some(amdgpu::mmap_file(file, offset, len as u64));
+    }
+    if let Some(buf) = object.as_any().downcast_ref::<amdgpu::AmdDmaBuf>() {
+        return Some(amdgpu::mmap_dmabuf(buf, offset, len as u64));
+    }
     let buf = object.as_any().downcast_ref::<gem::DmaBuf>()?;
     Some(gem::mmap_bo(&buf.0, offset, len as u64))
 }
@@ -399,6 +452,9 @@ pub fn mmap_object(fd: usize, offset: u64, len: usize) -> Option<Result<(Arc<cra
 /// пришедшей через `SCM_RIGHTS`. Память держит буфер живым, пока её держат.
 #[must_use]
 pub fn dmabuf_memory(object: &dyn Object) -> Option<(Arc<crate::user::shm::SharedMem>, u64)> {
+    if let Some(buf) = object.as_any().downcast_ref::<amdgpu::AmdDmaBuf>() {
+        return Some(buf.memory());
+    }
     let buf = object.as_any().downcast_ref::<gem::DmaBuf>()?;
     let bo = buf.bo();
     Some((gem::shared_of(bo)?, bo.size))
@@ -429,10 +485,13 @@ pub fn install_dmabuf(bo: Arc<Bo>) -> i64 {
 /// dma-buf.
 pub fn dmabuf_seek(fd: usize, offset: i64, whence: usize) -> Option<i64> {
     let object = object_of(fd)?;
-    let buf = object.as_any().downcast_ref::<gem::DmaBuf>()?;
+    let size = match object.as_any().downcast_ref::<amdgpu::AmdDmaBuf>() {
+        Some(buf) => buf.memory().1,
+        None => object.as_any().downcast_ref::<gem::DmaBuf>()?.bo().size,
+    };
     Some(match (offset, whence) {
         (0, 0) => 0,
-        (0, 2) => buf.bo().size as i64,
+        (0, 2) => size as i64,
         _ => -e::EINVAL,
     })
 }
@@ -442,6 +501,12 @@ pub fn dmabuf_seek(fd: usize, offset: i64, whence: usize) -> Option<i64> {
 #[must_use]
 pub fn exported_by_frame(first: u64) -> Option<Arc<Bo>> {
     gem::exported_by_frame(first)
+}
+
+/// 26.11: a buffer whose memory starts at physical `first_frame` was committed
+/// (see `gem::frame_committed`).
+pub fn frame_committed(first_frame: u64) {
+    gem::frame_committed(first_frame);
 }
 
 /// 25.11: is the GPU still drawing the frame of the dma-buf whose memory
@@ -467,6 +532,13 @@ pub fn fence_stats() -> (bool, u64) {
 pub fn ioctl(fd: usize, request: usize, arg: usize) -> Option<i64> {
     let object = object_of(fd)?;
     let request = request as u32;
+    if let Some(file) = object.as_any().downcast_ref::<amdgpu::AmdFile>() {
+        let answer = amdgpu::ioctl(file, canonical(request), arg);
+        if trace() || (answer < 0 && answer != -e::EAGAIN && answer != -ETIME) {
+            log_ioctl(request, answer);
+        }
+        return Some(answer);
+    }
     if let Some(file) = object.as_any().downcast_ref::<DrmFile>() {
         let answer = file_ioctl(file, canonical(request), arg);
         if trace() || (answer < 0 && answer != -e::EAGAIN && answer != -ETIME) {
@@ -474,13 +546,50 @@ pub fn ioctl(fd: usize, request: usize, arg: usize) -> Option<i64> {
         }
         return Some(answer);
     }
-    if object.as_any().downcast_ref::<gem::DmaBuf>().is_some() {
+    if object.as_any().downcast_ref::<gem::DmaBuf>().is_some() || object.as_any().downcast_ref::<amdgpu::AmdDmaBuf>().is_some() {
         return Some(gem::dmabuf_ioctl(&object, request, arg));
     }
-    if object.as_any().downcast_ref::<sync::SyncFile>().is_some() || object.as_any().downcast_ref::<sync::SyncobjFile>().is_some() {
+    if let Some(file) = object.as_any().downcast_ref::<sync::SyncFile>() {
+        return Some(sync_file_ioctl(file, request, arg));
+    }
+    if object.as_any().downcast_ref::<sync::SyncobjFile>().is_some() {
         return Some(-e::ENOTTY);
     }
     None
+}
+
+/// `struct sync_merge_data` (Linux `uapi/linux/sync_file.h`): имя, второй fd, результат, флаги.
+#[derive(Clone, Copy)]
+#[repr(C)]
+struct SyncMergeData {
+    name: [u8; 32],
+    fd2: i32,
+    fence: i32,
+    flags: u32,
+    pad: u32,
+}
+
+/// ioctl на `sync_file`: `SYNC_IOC_MERGE` (`_IOWR('>', 3, struct sync_merge_data)`) - новый
+/// `sync_file`, который сигнален, когда сигнальны оба. Остальное - `ENOTTY`.
+fn sync_file_ioctl(file: &sync::SyncFile, request: u32, arg: usize) -> i64 {
+    const SYNC_IOC_MERGE: u32 = 0xc030_3e03;
+    if request != SYNC_IOC_MERGE {
+        return -e::ENOTTY;
+    }
+    let Ok(mut data) = get::<SyncMergeData>(arg) else { return -e::EFAULT };
+    if data.flags != 0 || data.pad != 0 {
+        return -e::EINVAL;
+    }
+    let Some(other) = object_of(data.fd2 as u32 as usize) else { return -e::EBADF };
+    let Some(other) = other.as_any().downcast_ref::<sync::SyncFile>() else { return -e::EINVAL };
+    let mut merged = file.0.clone();
+    merged.merge(&other.0);
+    let fd = install(Arc::new(sync::SyncFile(merged)), false, true);
+    if fd < 0 {
+        return fd;
+    }
+    data.fence = fd as i32;
+    if put(arg, data).is_err() { -e::EFAULT } else { 0 }
 }
 
 /// Номер ioctl так, как его знает ядро. Linux (`drm_ioctl`) берёт из запроса

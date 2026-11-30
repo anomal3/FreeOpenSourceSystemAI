@@ -561,14 +561,18 @@ pub fn build(arch: Arch) -> Result<()> {
         export GALLIUM_DRIVER=llvmpipe\n\
         # NVK (18.11.2026): есть узел nouveau ядра /dev/dri/renderD128 - оба\n\
         # драйвера, NVK первым (DXVK берёт дискретную видеокарту, lavapipe -\n\
-        # запасной); FOSSAI_VULKAN=lvp - только lavapipe, =nvk - только NVK.\n\
-        # `--nvk` / `--lvp` первым ключом (20.11) - то же, что FOSSAI_VULKAN=nvk|lvp.\n\
-        case \"$1\" in --nvk) FOSSAI_VULKAN=nvk; shift ;; --lvp) FOSSAI_VULKAN=lvp; shift ;; esac\n\
+        # запасной); FOSSAI_VULKAN=lvp - только lavapipe, =nvk - только NVK, =radv - только RADV (AMD, узел amdgpu).\n\
+        # `--nvk` / `--lvp` / `--radv` первым ключом (20.11) - то же, что FOSSAI_VULKAN=nvk|lvp|radv.\n\
+        case \"$1\" in --nvk) FOSSAI_VULKAN=nvk; shift ;; --lvp) FOSSAI_VULKAN=lvp; shift ;; --radv) FOSSAI_VULKAN=radv; shift ;; esac\n\
+
         V=$P/share/vulkan/icd.d\n\
         case \"${FOSSAI_VULKAN:-auto}\" in\n\
         \tlvp) export VK_DRIVER_FILES=$V/lvp_icd.x86_64.json ;;\n\
         \tnvk) export VK_DRIVER_FILES=$V/nouveau_icd.x86_64.json ;;\n\
-        \t*) if [ -e /dev/dri/renderD128 ] && [ -e $V/nouveau_icd.x86_64.json ]; then\n\
+        \tradv) export VK_DRIVER_FILES=$V/radeon_icd.x86_64.json ;;\n\
+        \t*) D=$(cat /sys/class/drm/renderD128/device/uevent 2>/dev/null); if [ -e $V/radeon_icd.x86_64.json ] && [ \"${D#*DRIVER=amdgpu}\" != \"$D\" ]; then\n\
+        \t\texport VK_DRIVER_FILES=$V/radeon_icd.x86_64.json:$V/lvp_icd.x86_64.json\n\
+        \telif [ -e /dev/dri/renderD128 ] && [ -e $V/nouveau_icd.x86_64.json ]; then\n\
         \t\texport VK_DRIVER_FILES=$V/nouveau_icd.x86_64.json:$V/lvp_icd.x86_64.json\n\
         \telse\n\
         \t\texport VK_DRIVER_FILES=$V/lvp_icd.x86_64.json\n\
@@ -1373,6 +1377,7 @@ $W "$@" 2>&1 | {
         printf -v lo '%d.%02d' $((lo / 100)) $((lo % 100))
         printf -v hi '%d.%02d' $((hi / 100)) $((hi % 100))
         say "bench: $label avg $a fps (min $lo, max $hi, $n samples from $src), first frames after $((first / 10)).$((first % 10)) s, LP_NUM_THREADS=$LP_NUM_THREADS"
+        : > /tmp/fossai-bench.ok
     else
         say "bench: $label no frames in $secs s"
     fi
@@ -1451,7 +1456,8 @@ P=/opt/proton/bin/fossai-proton
 B=/opt/debian/bin/bash
 X=/opt/proton/share/fossai/d3dprobe.exe
 # Только NVK (fossai-proton читает FOSSAI_VULKAN до разбора `--env=`).
-export FOSSAI_VULKAN=nvk
+D=$(cat /sys/class/drm/renderD128/device/uevent 2>/dev/null)
+if [ "${D#*DRIVER=amdgpu}" != "$D" ]; then export FOSSAI_VULKAN=radv; VKNAME=RADV; GPUFLAG=--radv; else export FOSSAI_VULKAN=nvk; VKNAME=NVK; GPUFLAG=--nvk; fi
 NVK=
 WHAT=${1:-all}
 VKFAIL=
@@ -1485,7 +1491,7 @@ if [ ! -e /dev/dri/renderD128 ]; then
 fi
 case $WHAT in all|vk)
     # 1. Vulkan на NVK: устройство, отправка с забором, заливка и копия 1 МиБ.
-    step vkprobe 300 $B $P $NVK --run=vkprobe NVK || VKFAIL=1
+    step vkprobe 300 $B $P $NVK --run=vkprobe $VKNAME || VKFAIL=1
     # 2. Что видит загрузчик (имя, драйвер, версии) - для журнала.
     step vulkaninfo 120 $B $P $NVK --run=vulkaninfo --summary
     # 3. vkcube: 600 кадров через zwp_linux_dmabuf_v1 (окно на столе).
@@ -1524,10 +1530,41 @@ case $WHAT in all|d3d)
     # 4. Direct3D 9 (как у TMNF) через DXVK на NVK: 20 с кадров, замер.
     step d3d9-dxvk-nvk 600 $B $P $NVK --bench=20,d3dprobe9-dxvk-nvk --dxvk $X 9 20 ;;
 esac
+case $WHAT in d3d11)
+    # Direct3D 11 через DXVK: 20 с кадров, замер (RADV на AMD; имя ступени - как у NVK).
+    step d3d11-dxvk 600 $B $P $NVK --bench=20,d3dprobe11-dxvk --dxvk $X 11 20 ;;
+esac
+case $WHAT in vsync)
+    # Direct3D 9 без VSync и с ним: без упора в частоту монитора видно, сколько карта успевает рисовать.
+    for vs in off on; do
+        step d3d9-vsync-$vs 600 $B $P --vsync $vs --bench=20,d3dprobe9-vsync-$vs --dxvk $X 9 20
+    done ;;
+esac
+case $WHAT in apps)
+    # Программы из пакетов: открыть окно и убедиться, что через 30 с оно живо (ядро снимает экран на 25-й).
+    pids=
+    [ -f /opt/vlc/bin/fossai-vlc ] && { $B /opt/vlc/bin/fossai-vlc >/tmp/amd-vlc.log 2>&1 & vlc=$!; }
+    [ -f /opt/obs/bin/fossai-obs ] && { $B /opt/obs/bin/fossai-obs >/tmp/amd-obs.log 2>&1 & obs=$!; }
+    LD_LIBRARY_PATH= sleep 30
+    for app in vlc obs; do
+        pid=${!app}
+        [ -z "$pid" ] && continue
+        if kill -0 $pid 2>/dev/null; then
+            pass=$((pass + 1)); say "PASS $app is running after 30 s"
+        else
+            fail=$((fail + 1)); names="$names $app"; say "FAIL $app exited within 30 s"
+            while IFS= read -r line; do echo "$app: $line"; done < /tmp/amd-$app.log
+        fi
+    done ;;
+esac
 case $WHAT in all|tmnf)
     # 5. TMNF через DXVK на NVK: замер 60 с (`bench:` - к/с), игра снимается.
     if [ -x /opt/tmnf/bin/tmnf ] || [ -f /opt/tmnf/bin/tmnf ]; then
-        step tmnf-nvk 1800 $B /opt/tmnf/bin/tmnf --nvk --bench=60
+        rm -f /tmp/fossai-bench.ok
+        if ! step tmnf-nvk 1800 $B /opt/tmnf/bin/tmnf $GPUFLAG --bench=60 && [ -f /tmp/fossai-bench.ok ]; then
+            # Игра сама не выходит: после замера её снимает `wineserver -k`, и код выхода не ноль.
+            fail=$((fail - 1)); pass=$((pass + 1)); names=${names% tmnf-nvk}; say "PASS tmnf-nvk (measured; the non-zero exit is from stopping the game)"
+        fi
     else
         say "tmnf: package not installed - skipped"
     fi ;;
@@ -1625,6 +1662,9 @@ fn windows_tool(name: &str) -> Result<Vec<u8>> {
         .current_dir(&dir)
         .env_remove("RUSTFLAGS")
         .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        // The .exe is read from the tool's own target/ below; an inherited
+        // CARGO_TARGET_DIR (a scratch target of the outer build) would put it elsewhere.
+        .env_remove("CARGO_TARGET_DIR")
         .status()?;
     anyhow::ensure!(status.success(), "{name} не собрался");
     Ok(fs::read(dir.join(format!("target/x86_64-pc-windows-msvc/release/{name}.exe")))?)

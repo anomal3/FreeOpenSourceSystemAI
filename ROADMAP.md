@@ -11820,6 +11820,310 @@ Ampere, nonstall-прерывание канала будит ожидающих
 свой дисплей DCN) — `docs/AMD_PLAN.md`; его целиком отдают агенту. Ветка
 `amd-gpu`. Тестовое железо — встроенная графика Ryzen `1002:13c0` на ПК Романа.
 
+**A1 (разведка) — написана 17.11, на железе НЕ проверена.** Коммит `7e4e4ef`,
+`crates/kernel/src/display/amd.rs`, команда оболочки `amd`, строки журнала
+`amdgpu : …`. Только чтение: PCI и BAR0/2/5 из конфигурации (размеры BAR не
+замеряются — замер гасил бы декодирование памяти, а на карте может висеть
+экран), таблица IP discovery через `MM_INDEX`/`MM_DATA` в BAR5 (размер VRAM —
+`RCC_CONFIG_MEMSIZE` = dword 0xde3, таблица — 10 КиБ за 64 КиБ до конца VRAM,
+как в `amdgpu_discovery.c` v6.12), VBIOS из ACPI VFCT, кандидаты имён
+прошивок. Разбор таблицы проверен на синтетической таблице (хост-тест);
+компилируется на x86_64 и aarch64. **Не сделано:** путь, когда
+`CONFIG_MEMSIZE` = 0 (таблица в системной памяти через ACPI TMR). **Нужно от
+Романа:** собрать живой образ, загрузить на машину с `1002:13c0`, прислать
+строки `amdgpu` из `\FREEOS\LOG.TXT` (или вывод команды `amd`) — по ним
+уточняются версии GC/SDMA/PSP/SMU/DCN и список прошивок для A2–A3. Версия GC
+10.3.6 у Raphael — предположение, не из таблицы.
+
+**Polaris (RX 590, 18–19.11): A1 ПРОВЕРЕНА НА ЖЕЛЕЗЕ.** Машина Романа с этим
+репозиторием — ПК с **RX 590 GME** (`1002:6fdf` rev `e7`, шина 03:00.0, Polaris 10,
+VI/GFX8), а не Ryzen `13c0`; IP discovery у Polaris нет, поэтому в `amd.rs` есть
+отдельная ветка `polaris()` (по списку PCI-ID; регистры — dword-индексы
+`vi.c`/`gmc_v8_0.c`/`*_d.h` Linux 6.12) и команда `amd vbios` (ПЗУ через
+`SMC_IND_INDEX_11`, как `vi_read_bios_from_rom`; пишет индексные регистры, не
+PCI config). Что прочитано с живой карты (`LOG.TXT`, образ 0.8.2): BAR0
+`0xe0000000` (VRAM, окно 256 МиБ), BAR2 `0xf0000000`, BAR5 `0xfbe00000`;
+`CONFIG_MEMSIZE` 8192 МиБ; VRAM в адресах GPU `0xf400000000..0xf5ffffffff`;
+`BIOS_SCRATCH_7` = `0x41220301` → карту уже POST'нула прошивка (Linux POST не
+делает); `GB_ADDR_CONFIG` `0x22011003`. **Состояние блоков:** GFX простаивает,
+RLC остановлен (`RLC_CNTL`=0), CE/PFP/ME остановлены (`CP_ME_CNTL`=`0x15000000`),
+оба SDMA остановлены, IH выключен, VM: `VM_L2_CNTL` бит 0 = 0 и
+`VM_CONTEXT0_CNTL` бит 0 = 0 (кэш L2 и контекст 0 выключены). То есть UEFI
+оставил только вывод картинки (GOP), движки не запущены — их поднимать нам.
+VFCT в ACPI нет (у дискретной карты и не ожидалось). Прошивки, которые запросил
+бы Linux для 6FDF/E7: `polaris10_{ce,pfp,me,mec,mec2}_2.bin` (откат на
+`*.bin`), `polaris10_rlc.bin`, `polaris10_sdma{,1}.bin`, `polaris10_mc.bin`,
+`polaris10_k_smc.bin` (`ASICID_IS_P20`), UVD/VCE — только для видео. На VI
+микрокод CP/RLC/SDMA грузит SMC сообщением `LoadUcodes`
+(`AMDGPU_FW_LOAD_SMU`), поэтому порядок работ: **SMC (залить образ в SRAM,
+запустить) → MC-ucode → таблица ucode + `LoadUcodes` → RLC/CP/SDMA → кольца → IH
+и VM**. Файлы `polaris10_*.bin` — из `linux-firmware`, в репозиторий не
+коммитить (`build/amd-fw/`). Не прочитано: `amd vbios` (вывод Роман не
+присылал).
+
+**Polaris, P2: SMC ЗАПУЩЕНА (21.11, образ 0.8.7, проверено на железе).**
+После POST от UEFI SMC крутит загрузочное ПЗУ (`ck_disable` 0, `SMC_PC_C` ≈
+0x2a44…0x2b4c < порога 0x20100; режим защищённый: `SMU_FIRMWARE` `0x00030006`,
+`smu_mode` 1, `smu_sel` 1 → образ `polaris10_k_smc.bin`). `amd smc start`
+(`display/amd.rs`, `polaris_smc_start`) повторяет `polaris10_start_smu_in_protection_mode`:
+rst_reg=1 → образ 129 988 байт в SRAM SMC с 0x20000 (через `SMC_IND_INDEX_11`/
+`DATA_11`, автоинкремент `SMC_IND_ACCESS_CNTL` бит 11) → `SMU_STATUS`=0, ck_disable=0,
+rst_reg=0 → сообщение `Test(0x20000)` (ответ 1) → `SMU_STATUS` `0x3` (done+pass) →
+`FIRMWARE_FLAGS`=0, импульс сброса → `FIRMWARE_FLAGS` бит 0 = 1; итог `SMC_PC_C`
+≈ 0x205f0 (выше порога), `SMU_FIRMWARE` `0x0003001e`. Машина не зависла, экран
+остался. Повторный `amd smc start` честно отвечает «already runs». **Автозапуск без
+клавиатуры:** USB-клавиатура живой флешки опознаётся не всегда (порт 4, USB 1.1,
+таймаут первого чтения дескрипторов 500 мс; повтор «через 4000 мс» в журнале не
+виден — **отдельная ошибка USB-стека, не разобрана**). Образ, собранный с
+`FOSSAI_AMD_SMC_START=1`, кладёт на флешку `\FREEOS\AMD\START.TXT`, и фоновая
+задача `amd` запускает SMC сама, как только появится флешка; без маркера в карту
+ничего не пишется. Прошивка SMC едет файлом `\FREEOS\AMD\SMC.BIN` (из
+`build/amd-fw/polaris10_k_smc.bin`, в репозиторий не коммитится). **Дальше (P3):**
+`smu7_request_smu_load_fw` — таблица ucode `SMU_DRAMData_TOC` в видеопамяти (через
+BAR0, GPU-адрес `0xf400000000+смещение`), сообщения `DRV_DRAM_ADDR_HI/LO` и
+`LoadUcodes` (0x254) с маской блоков (CP CE/PFP/ME/MEC/MEC2, RLC, SDMA0/1), ожидание
+`UcodeLoadStatus`; потом RLC/CP/SDMA, кольца, IH и VM (GMC v8).
+
+**Polaris, P3: МИКРОКОД ЗАГРУЖЕН (21.11, образ 0.8.8, проверено на железе).**
+`amd ucode` (`display/amd.rs`, `polaris_ucode`) по схеме `smu7_request_smu_load_fw`:
+образы CE/PFP/ME/MEC(+JT)/RLC/SDMA0/1 — в **видеопамять** (Linux кладёт их в GTT,
+мы обошли GART: область 2 МиБ со смещения 192 МиБ окна BAR0, GPU-адрес
+`0xf40c000000`), таблица `SMU_DRAMData_TOC` (9 записей) и буфер SMU, сообщения
+SMC `SMU_DRAM_ADDR_HI/LO` (0x252/0x253), `DRV_DRAM_ADDR_HI/LO` (0x250/0x251) и
+`LoadUcodes` (0x254) с маской 0x47e; `soft_regs_start` = SRAM[0x20030] = `0x3fa24`,
+`UcodeLoadStatus` по `+0x6c`. Итог: `UcodeLoadStatus` = `0x5fe` (все блоки маски
+плюс JT1/JT2) — «ALL loaded». **Системная апертура MC была нулевой** (`LOW/HIGH/
+DEFAULT` = 0): после POST прошивка её не задаёт, поэтому `amd ucode` пишет её как
+`mc_program` (LOW = `vram_start>>12`, HIGH = `vram_end>>12`); без этого SMC образы
+из VRAM не видит. После загрузки: `RLC_CNTL` = 1 (RLC запущен), CP (CE/PFP/ME) и оба
+SDMA **остановлены** (`CP_ME_CNTL` `0x15000000`, `SDMAx_F32_CNTL` бит 0) — их снимает
+с останова драйвер при старте колец (`gfx_v8_0_cp_gfx_enable`, `sdma_v3_0_start`), то
+есть дальше (P4): golden registers, `gfx_v8_0_constants_init`, `rlc_resume`, кольцо GFX
+(`CP_RB0_*`) с тестом пакетом `WRITE_DATA`/`NOP` + fence, затем SDMA, IH, VM (GMC v8).
+Автоцепочка на флешке: `FOSSAI_AMD_SMC_START=1` (`START.TXT`) и
+`FOSSAI_AMD_UCODE=1` (`UCODE.TXT`); без маркеров в карту ничего не пишется.
+
+**Polaris, P4: КОЛЬЦО GFX РАБОТАЕТ (22.11, образ 0.8.9, проверено на железе).**
+`amd ring` (`display/amd.rs`, `polaris_ring`) по `gfx_v8_0_cp_gfx_resume/start`:
+кольцо 8 КиБ (`CP_RB0_CNTL` `0x41880a`) и writeback-слоты — в видеопамяти (область
+`UCODE_AREA`+2 МиБ, GPU `0xf40c200000`), без GART и таблиц страниц GPU (VMID0 при
+выключенном `VM_CONTEXT0` пропускает адреса из системной апертуры), CP снят с
+останова (`CP_ME_CNTL` `0x15000000` → 0). **Тест 1:** пакет `SET_UCONFIG_REG` записал
+`0xDEADBEEF` в `SCRATCH_REG0` — пройден. **Тест 2:** пакет `WRITE_DATA`
+(DST_SEL 5, WR_CONFIRM) записал `0xBEEFCAFE` в видеопамять (GPU `0xf40c202080`),
+хост прочитал его через BAR0 (после `HDP_DEBUG0`=1) — пройден. Нюансы: `RB0_RPTR`
+дошёл до `0xa0`/`0x1a0` (CP считает по-своему, не равен wptr 256/512);
+writeback-слот rptr остался 0 (CP его не обновляет при нашей настройке —
+для проверок читаем регистр); в `GRBM_STATUS` после тестов `0xa0003028` (GUI_ACTIVE +
+CP_BUSY: CP доедает хвост NOP `PACKET3(NOP,0x3FFF)`, как и у Linux). Цепочка на
+флешке: `FOSSAI_AMD_SMC_START=1`, `FOSSAI_AMD_UCODE=1`, `FOSSAI_AMD_RING=1`
+(маркеры `START.TXT`/`UCODE.TXT`/`RING.TXT`). **Не сделано до рабочего драйвера:**
+golden registers и `gfx_v8_0_constants_init` (тайлинг, SH_MEM) и clear-state
+(нужны для 3D), SDMA-кольцо, IH (прерывания; пока опрос), GMC v8: GART и VM-контексты
+(нужны для GEM_VA у программ), IB и fence (`EVENT_WRITE_EOP`), compute-очереди
+(KIQ/HQD), затем DRM-слой Linux (A4: `/dev/dri/renderD128`, `AMDGPU_INFO`, `CS`),
+пакет RADV и DXVK. Заготовки DRM уже есть в `main` (`linux/drm/`, nouveau).
+
+**Polaris, P5: GART, FENCE, IB И ПОЛЬЗОВАТЕЛЬСКОЕ АДРЕСНОЕ ПРОСТРАНСТВО РАБОТАЮТ (22.11,
+образ 0.8.11, проверено на железе — все тесты прошли с первого запуска).**
+- **GART (`amd gart`, VMID 0):** 16 МиБ по GPU-адресу `0xff00000000`, таблица 32 КиБ в
+  VRAM, PTE `0x77` (VALID|SYSTEM|SNOOPED|EXEC|READ|WRITE) на системную страницу;
+  регистры менялись «прочитать-изменить-записать» (до: `L1_TLB` `0x503`, `L2_CNTL`
+  `0x0c0b8602`, `L2_CNTL3` `0x80100004`, `CONTEXT0_CNTL` `0x00fffed8`; после: `0x55b`,
+  `0x0c0b8e03`, `0x80148009`, `0x00fffed9`). CP через GART записал слово в системную
+  страницу, ядро его прочитало.
+- **Fence:** `EVENT_WRITE_EOP` (`0xc0044700`, control `0x38514`, `DATA_SEL(1)`) записал
+  число в VRAM.
+- **IB:** `INDIRECT_BUFFER` (`0xc0023f00`, control = длина | VMID<<24) исполнил буфер из
+  5 dword с `WRITE_DATA`.
+- **VMID 1 (`amd cs`):** PD (4 КиБ) + PT (8 КиБ) в VRAM, 1 ГиБ VA (`END` = 2^18-1,
+  `PAGE_TABLE_DEPTH` 1, блок 10 бит), PDE1 → PT (MC-адрес), PTE: системная страница
+  `0x77`, VRAM-страницы `0x71`. IB исполнился с VMID 1 по пользовательскому VA
+  (`0x403000`) и записал в три страницы: системную и две VRAM — **обе формы адреса VRAM в
+  PTE сработали** (смещение от начала VRAM и MC-адрес с `vram_start`: железо, видимо,
+  отбрасывает старшие разряды); канонична форма Linux — **смещение от начала VRAM**
+  (`vram_base_offset` = 0 у dGPU). `CONTEXT1_CNTL` `0x00fffed8` → `0x01fffedb`.
+- Цепочка на флешке: `START/UCODE/RING/GART/CS.TXT` (переменные `FOSSAI_AMD_SMC_START`,
+  `_UCODE`, `_RING`, `_GART`, `_CS` = 1 при сборке образа).
+**Что осталось до рабочего драйвера (A4+):** golden registers, `constants_init`
+(тайлинг, SH_MEM_CONFIG/BASES по VMID), clear-state — для 3D; менеджер VMID и
+пользовательских таблиц страниц (PD/PT на процесс, фрагменты, TLB flush через кольцо);
+менеджер памяти GPU (VRAM/GTT, `GEM_CREATE`/`GEM_MMAP`/`GEM_VA`); `CS`-ioctl поверх
+`ring_submit` + fence-таблица; IH/MSI (пока опрос); SDMA и compute-очереди (KIQ/HQD);
+DRM-слой Linux по `docs/AMD_A4_CALLS.md` (`/dev/dri/renderD128`, `AMDGPU_INFO`...) на
+основе `linux/drm/` из `main`; RADV в пакет Proton; потом DXVK. Код `amd.rs` сейчас —
+линейные проверки; для драйвера его надо разложить на модули (smc, gfx/ring, gmc/vm).
+
+**Polaris, P6: ПЕРВЫЙ COMPUTE-ШЕЙДЕР ВЫПОЛНЕН (22.11, образ 0.8.12, проверено на железе).**
+`amd shader` (`display/amd.rs`, `polaris_shader`): (1) настройка GFX как у Linux —
+`golden_settings_polaris10_a11` + `polaris10_golden_common_all` (25 записей по правилу
+`(old & ~mask) | value`, при маске `0xffffffff` — просто значение) и `SH_MEM_CONFIG`
+(`0x378`)/`BASES`/`APE1` для VMID 0; (2) dispatch на **кольце GFX** — шейдер из libdrm
+(`amdgpu_sync_dependency_test`, массив `shader_bin` для GFX8: цикл на 10 млн шагов, затем
+`buffer_store_dword` значения 42 по V# `s[0:3]`, `s[0:1]` = адрес из
+`COMPUTE_USER_DATA_0/1`, `s2` = -1, `s3` = `0xf000`) в видеопамяти; IB:
+`CONTEXT_CONTROL`, `COMPUTE_PGM_LO/HI` (адрес >> 8), `RSRC1` `0x002c0040`, `RSRC2`
+`0x10`, `STATIC_THREAD_MGMT_SE0..3` = `0xffffffff`, `TMPRING_SIZE` `0x100`,
+`RESOURCE_LIMITS` 0, `NUM_THREAD` 1x1x1, `DISPATCH_DIRECT` 1x1x1 (initiator `0x45`),
+`EVENT_WRITE` `CS_PARTIAL_FLUSH` (`0x407`), `WRITE_DATA` флаг 99. **Обычные заголовки
+пакетов (без бита compute) сработали с первой попытки:** шейдер записал 42, CP после
+`CS_PARTIAL_FLUSH` записал флаг 99. Значит, SPI/SQ/CU работают, `SQ_CONFIG` после
+golden `0x07180000`, `SPI_RESOURCE_RESERVE_EN_CU_0` `0x00ff7fbf`. Образ 0.8.12 — полная
+цепочка `START/UCODE/RING/GART/CS/SHADER.TXT` (переменные `FOSSAI_AMD_*` = 1).
+**Итог по железу:** запуск карты, CP, кольцо, GART, VMID 1 с пользовательскими
+таблицами страниц, IB, fence, шейдеры — всё работает на RX 590 из нашего ядра.
+**Дальше (программная часть, A4):** разложить `amd.rs` на модули (smc, gfx/ring, gmc/vm,
+cs), менеджеры VMID, памяти и fence; DRM-слой Linux на основе `linux/drm/` из `main`;
+RADV; DXVK.
+
+**A4, шаг 1 (22.11): узел DRM amdgpu на программной карте — РАБОТАЕТ В QEMU.**
+`crates/kernel/src/linux/drm/amdgpu.rs` (новый) + правки `drm/mod.rs`, `drm/sysfs.rs`:
+отдельный тип файла `AmdFile` рядом с `DrmFile` (nouveau не тронут: `nvk-soft` зелёный до
+и после), общий `Ident` для sysfs (`DRIVER=amdgpu`, PCI `1002:6fdf` rev `e7`, слот
+`03:00.0`), команда оболочки `amdnode soft on|off` (пока включена — `renderD128` отдан
+AMD). Отвечает на `VERSION` (amdgpu 3.59.0), `GET_UNIQUE`, `GET_CAP`, `SET_CLIENT_CAP`,
+`AMDGPU_INFO`: `ACCEL_WORKING`, `DEV_INFO` (440 байт, `family` 130 VI, `external_rev`
+0x50, 4 SE × 9 CU — **часть чисел взята из драйвера Linux, RADV не проверялась**),
+`READ_MMR_REG` 0x263e (= `GB_ADDR_CONFIG` 0x22011003 с настоящей карты), `HW_IP_INFO/COUNT`
+(GFX 8.0, одно кольцо; compute и SDMA — 0), `FW_VERSION`, `MEMORY`, `VRAM_GTT`,
+`TIMESTAMP`. Проба `libc/linux/amdprobe.c` (+ строка в `LINUX_PROGRAMS`) и сценарий
+`amd-soft` (`cargo xtask test -a x86_64 -s amd-soft`): 0 failed. **На ПК для QEMU
+поставлены** QEMU 11.1.0 и LLVM 23.1.6 (winget) — без `clang` пробы Linux не собираются.
+Дальше по `docs/AMD_DRM_PLAN.md`: GEM (GEM_CREATE/MMAP/CLOSE, PRIME), `GEM_VA`, `CTX`, `CS`
+(+fence, syncobj), RADV в пакет Proton (`mesa.rs`/`proton.rs`), бэкенд на железе поверх
+`display::amd`.
+
+**A4, шаг 2 (22.11): буферы, адреса и контексты на программной карте — РАБОТАЮТ В QEMU.**
+В `linux/drm/amdgpu.rs`: `GEM_CREATE` (домены CPU/GTT/VRAM, GDS/GWS/OA/doorbell — EINVAL;
+все буферы — кадры системной памяти, как у `SoftGpu`), `GEM_MMAP` + `mmap` по
+поддельному смещению (`drm::mmap_object` → `amdgpu::mmap_file`, `SharedMem::from_frames`),
+`GEM_CLOSE` (ручка уходит, отображение живёт), `GEM_METADATA` (SET/GET, до 256 байт),
+`GEM_OP` (`GET_GEM_CREATE_INFO`, `SET_PLACEMENT`), `GEM_WAIT_IDLE`; `GEM_VA`
+(`MAP`/`UNMAP`/`REPLACE`/`CLEAR`) — учёт отображений в `BTreeMap` с проверками Linux
+(выравнивание 4 КиБ, нижний резерв 64 КиБ, верхняя граница = наш 1 ГиБ PD, пересечение при
+`MAP` — EINVAL, неизвестные флаги — EINVAL); `CTX` (`ALLOC`/`FREE`/`QUERY_STATE(2)`/стабильное
+p-state). Проба `amdprobe` расширена (≈45 проверок), `amd-soft` 0 failed, `nvk-soft`
+зелёный. **Не сделано:** PRIME (dma-buf на AMD-буферах: общий `gem::DmaBuf` завязан на
+`nvgpu::Bo`), `CS`/`WAIT_CS`, заборы, syncobj AMD, `GEM_USERPTR`, PRT-отображения.
+Дальше: `CS` с мини-интерпретатором PM4 на программной карте, syncobj/заборы, RADV в
+пакет Proton, бэкенд на железе поверх `display::amd`.
+
+**A4, шаг 3 (22.11): `CS`/`WAIT_CS`/syncobj на программной карте — РАБОТАЮТ В QEMU.**
+`AMDGPU_CS` разбирает чанки (IB, FENCE, DEPENDENCIES, SYNCOBJ_IN/OUT, BO_HANDLES,
+TIMELINE_WAIT/SIGNAL, CP_GFX_SHADOW) и исполняет буфер команд мини-интерпретатором PM4 по
+VA контекста: `WRITE_DATA`, `EVENT_WRITE_EOP` (пользовательский fence), вложенный
+`INDIRECT_BUFFER`, `DMA_DATA` (fill/copy). `WAIT_CS` по номеру последней отправки;
+неотображённый VA, закрытый контекст, неверный номер — EINVAL. Syncobj/timeline общие с
+nouveau: `sync.rs` обобщён трейтом `SyncHost`. Проба `amdprobe` (`test_cs`), `amd-soft`
+0 failed, `nvk-soft` зелёный. **Не сделано:** диспатч шейдеров на программной карте,
+sync_file MERGE, PRIME; настоящее исполнение на железе — через бэкенд поверх `display::amd`.
+
+**A4, шаг 4 (23.11): RADV на программном узле и бэкенд DRM на железе.** QEMU: RADV из пакета
+Proton (`libvulkan_radeon.so`, `radeon_icd`) загружается на узле amdgpu, видит `AMD Radeon
+Graphics (RADV POLARIS10)` (discrete, 1002:6fdf), создаёт устройство, отправляет буфер и
+получает забор; `vulkaninfo` проходит (сценарий `radv-soft-vk`; заливка/копия 1 МиБ — compute-шейдер,
+программная карта их не исполняет). Ошибки пути: запускатель определял узел через `grep`
+(в пакете Debian его нет), `gametest` жёстко ставил NVK, `virtual_address_max` 1 ГиБ
+(libdrm_amdgpu выдаёт VA с 4 ГиБ) — теперь 64 ГиБ, плюс PRT-резервы. **Железо (RX 590, флешка
+0.8.18): `HW RESULT: PASSED`** — `display/amd/hw.rs`: VMID 1 на 64 ГиБ (PD 128 КиБ и пул из 1024
+PT в VRAM за кольцом), страницы системной памяти выше 4 ГиБ, IB из двух `WRITE_DATA` исполнен
+кольцом GFX с VMID 1, fence пришёл. Вся цепочка той же загрузки зелёная: SMC, микрокод, кольцо,
+GART, fence/IB/VM, шейдер, HW. `amdnode hw on` направляет `CS` на карту, `amd hw` — самотест
+(маркер `FOSSAI_AMD_HW=1`). **Шейдер в VMID 1 на железе (флешка 0.8.19): `HW SHADER RESULT:
+PASSED`** — `SH_MEM_*` VMID 1..15 как в `gfx_v8_0_constants_init` (SH_MEM_CONFIG 0x378, BASES
+0x2000), шейдер libdrm на странице с VA 12 ГиБ, IB из пользовательского VA, `buffer_store_dword`
+записал 42 по VA 10 ГиБ, флаг 99 после `CS_PARTIAL_FLUSH`: то есть путь `vkCmdFillBuffer`
+RADV (compute на кольце GFX) на карте возможен.
+
+**A4, шаг 5 (24.11): RADV РАБОТАЕТ НА РЕАЛЬНОЙ RX 590 (флешка 0.8.22, без диска).** Живая флешка
+с `FOSSAI_WITH_PROTON=1` ставит Debian и Proton в память сама (5 с и 107 с), маркер `RADV.TXT`
+(`FOSSAI_AMD_RADV=1`) дожидается этого и гонит `gpu gametest hw -- vk` на настоящем узле
+(`amdnode hw on`, `CS` в кольцо GFX). Результат по `LOG.TXT`: `vulkaninfo` PASS — устройство
+`AMD Radeon Graphics (RADV POLARIS10)`, DISCRETE_GPU, 1002:6fdf, driverID RADV, Mesa 25.0.7;
+`vkprobe` **0 failed**: `vkCreateDevice`, пустая отправка, `vkCmdFillBuffer` + `vkCmdCopyBuffer`
+1 МиБ — compute-шейдеры RADV исполнены картой, данные прочитаны обратно точно. `vkcube`
+дошёл до окна и четырёх dmabuf-буферов (PRIME на AMD работает с сервером Wayland, показ 59 к/с), но
+был убит клиентской libwayland («listener function for opcode 5 of wl_pointer is NULL»): сервер
+слал `wl_pointer.frame` клиентам, связавшимся с `wl_seat` версии < 5; исправлено (`frame` только с
+версии 5). Ошибок `CS on the card failed` не было. На экране теста — строки `==== AMD TEST`.
+**Флешка 0.8.23 (после правки `frame`): `vkcube` PASS — 600 кадров за 10,1 с (59 к/с, FIFO под
+монитор), `gametest: summary: 3 passed, 0 failed` (`vkprobe`, `vulkaninfo`, `vkcube`) на реальной RX 590:
+то есть draw-вызовы RADV (графический конвейер, вращающийся куб) тоже исполняются картой через наш
+слой DRM, кадры уходят dmabuf-буферами (PRIME AMD) на экран Wayland.**
+**DXVK на RADV на реальной RX 590 (флешка 0.8.25, 25.11): `gametest: PASS d3d9-dxvk-nvk` —
+Direct3D 9 (`d3dprobe`, DXVK 3.1.1-GE-Proton, адаптер `AMD Radeon Graphics (RADV POLARIS10)`):
+1199 кадров, 60,00 к/с (min 60, max 60; упор в монитор — FIFO/VSync), Wine-префикс создался сам.**
+Путь этого шага: на флешке 0.8.24 первая отправка после создания swapchain падала с ошибкой
+страницы GPU (`fault status 0x2008002 address 0x100021`, `VK_ERROR_DEVICE_LOST`): DXVK
+многопоточный (презентер в новом потоке делает `GEM_VA`), а `hw_forget` обнулял таблицы железа под
+IB, идущий в другом потоке; исправлено замком `HW_EXEC` (перестройка таблиц, IB и ожидание fence
+— по одному; снятие таблиц ждёт своей очереди). Сценарий: `FOSSAI_AMD_RADV=2`.
+**Буферы в видеопамяти и полный прогон на реальной RX 590 (флешка 0.8.27, 25.11): всё PASS.**
+VRAM-домен (`wants_vram`: только VRAM, без GTT/CPU/CPU_ACCESS/VRAM_CLEARED; пул с 256 МиБ вверх, PTE без
+SYSTEM; процессору такие буферы недоступны): `HW VRAM RESULT: PASSED` (система → VRAM → VRAM → система без
+потерь). Копирование CP DMA, 64 МиБ: система→система 4503 МиБ/с, система→VRAM 5309, VRAM→VRAM 6700,
+VRAM→система 6125. DXVK/vkd3d на RADV: Direct3D 9 / 11 / 12 (vkd3d-proton) — по 60 к/с (VSync);
+Direct3D 9 **без VSync — 659,5 к/с** (проба `d3dprobe`, простая сцена); **Trackmania Nations Forever через
+DXVK на RADV — в среднем 74 к/с (макс 90,3), `PASS tmnf`**, 60-секундный замер, первые кадры через 14 с.
+`vkprobe`/`vulkaninfo`/`vkcube` по-прежнему PASS. Сообщений `CS on the card failed` и `PRIME export ...
+refused` не было.
+**Мусор и мерцание в окнах GPU — исправлено (25.11, флешка 0.8.35, RX 590).** Симптом: на экране
+(Роман) в окнах Direct3D и `vkcube` артефакты и мерцание, рабочий стол цел; `PASS` и к/с этого не
+показывали. Причина по снимкам экрана (`display::amd::shots`, `FREEOS\SHOTS.BIN`): `AMDGPU_INFO
+READ_MMR_REG` отвечал нулями на `GB_TILE_MODE0..31`/`GB_MACROTILE_MODE0..15`, и RADV считал раскладку
+картинок неверно (в самой карте эти регистры уже заполнены VBIOS: `before 0x800310`). Теперь ядро
+отдаёт таблицы Polaris10 из `gfx_v8_0.c` (и пишет их в карту). Подтверждено снимками: `vkcube` —
+куб с текстурой, окна `d3dprobe` 9/11 — ровная заливка. Попутно: `zwp_linux_dmabuf_v1` v4 (кадры
+копируются в линейный буфер), экран прошивки 1280x1024. TMNF: `avg 89,35 fps`, но шаг помечен
+`FAIL` (код 1 после `wineserver -k` по окончании замера; первые кадры через 225 с — установка игры).
+**Не проверено глазами:** картинка Trackmania на этой сборке.
+**Полный прогон с автозапуском (26.11, флешка 0.8.37, RX 590): всё PASS** — vk, d3d9, d3d11,
+d3d12, без VSync (776 к/с), TMNF 97,3 к/с (макс 111; было 89), VLC и OBS живы через 30 с, 7-Zip.
+Драйвер поднялся сам (`amdgpu: READY`), ход теста виден уведомлениями стола. `amdgpu perf` в TMNF:
+~880 отправок/с, **ожидание GPU 3,56 с из 5 с (812 мкс на отправку), таблицы страниц 0–2 мс**
+(точечные таблицы сработали). Вывод: главный резерв скорости — асинхронные отправки (сейчас
+процессор 71 % времени стоит в `CS`, пока карта считает). Картинка самой игры снимком не проверена
+(в момент снимка шла распаковка установщика). **Подтверждено на мониторе (Роман, 26.11): Trackmania шла отлично, VLC и OBS работают.**
+**Дальше:** асинхронные отправки, замеры тяжёлых сцен и игр (TMNF в 1080p, другие), fence-ожидание
+без опроса и прерывания (IH), SDMA/compute-очереди, VRAM-домен буферов (сейчас вся память —
+системная; влияет на скорость), пропускная способность (замер к/с в играх).
+
+**Асинхронные отправки (26.11, флешки 0.8.38-0.8.39, RX 590).** `CS` ставит IB в кольцо и не ждёт:
+каждый IB ждёт номер предыдущего (`WAIT_REG_MEM`), syncobj/`WAIT_CS`/`GEM_WAIT_IDLE` ждут номер,
+снятие страниц ждёт простоя карты; `HW ASYNC RESULT: PASSED`. Direct3D 9 без VSync: 776 → 1267-1383
+к/с. TMNF после загрузки 100-120 к/с (0.8.39; средняя за замер 82 - в неё входят провалы загрузки).
+**Дефект 0.8.38:** игра «тряслась» - сервер Wayland читал кадр, который карта ещё рисовала (забор
+кадра он проверял только у корневой поверхности, а Wine показывает подповерхностью). Исправлено в
+0.8.39: забор «всё поданное» ставится при `commit` на буферы карты; по `amdgpu perf` в TMNF на
+момент показа ещё рисуются все кадры. Откат к прежнему поведению - файл `FREEOS\AMD\SYNC.TXT`.
+**Подтверждено на мониторе (27.11, флешка 0.8.40): тряски нет.**
+**Открыто:** треск звука в TMNF. В 0.8.40 счётчики показали: 121,4 с звука за 121 с, ни одного
+недобора программы и опустошения кольца HDA - портится не по пути от игры. В 0.9.43 у контроллера
+Intel снимается No Snoop (`DEVC` 0x78, как в Linux) и периоды выгоняются из кэша; ждёт проверки.
+
+**Перед слиянием в `main` (29.11).** Уборка: `amd.rs` разложен на модули (`amd/{polaris,smc,auto,
+autotest,ucode,ring,gart,gfx,hw,shots}.rs`), команды `amd cs`/`amd shader` убраны (есть `amd hw`),
+`SHOTS.BIN` и строки `amdgpu perf` - только в тестовом образе. Влит `main` af7063b8. Прогон x86-64
+debug без сценариев со сторонними программами: 107 из 122; из 15 падений 12 повторяются на
+af7063b8 без наших изменений (mobile, saver, winapps, lag, lag-gpu, tablet, clock, iso, libc, sdk,
+filemap-big, power; `pkg` - тот же шаг при `-j 1`), `linux` и `screenrec-mp4` проходят по одному.
+`radv-soft-vk` (release, с Proton) - ок. **Не гонялись:** AArch64, release-набор, сценарии Proton,
+OBS, VLC, Chromium, OBSOS, Mono и игр (`cargo xtask test --full` на этом ПК не доходит до конца:
+не собраны сторонние программы). Образ 0.9.49 ждёт проверки на RX 590.
+
+**A4, подготовка (17.11):** `docs/AMD_A4_CALLS.md` — точный список обращений
+libdrm/RADV (Debian 13: Mesa 25.0.7, libdrm 2.4.124) к ядру: файлы sysfs для
+`drmGetDevices2`, ioctl для `vulkaninfo` и для рендера, поля
+`drm_amdgpu_info_device`, chunk'и `AMDGPU_CS`. Собрано субагентом по текстам
+исходников, **не проверено на нашем ядре**; раздел 7 документа — что не нашлось.
+Главное: (1) для `vulkaninfo` хватает `VERSION`, `GET_CAP(SYNCOBJ)` и семи
+запросов `AMDGPU_INFO` (в т.ч. `READ_MMR_REG 0x263e` для любого семейства);
+(2) RADV по умолчанию рисует через dma-buf (`zwp_linux_dmabuf_v1` обязателен) —
+наш Wayland с `wl_shm` потребует `MESA_VK_WSI_DEBUG=sw,noshm`; (3) `BO_LIST`,
+`WAIT_FENCES` RADV 25.0.7 не использует. Для A4 нужен дамп `vulkaninfo` /
+`RADV_DEBUG=info` с живой машины с этой картой (числа GC 10.3.6 в источниках не
+нашлись).
+
 ## СЛЕДУЮЩАЯ КРУПНАЯ ВЕХА после Proton: свой файловый менеджер и единый интерфейс (Роман 16.11)
 
 Роман: «крупная работа по своему файловому менеджеру впереди, после того как
