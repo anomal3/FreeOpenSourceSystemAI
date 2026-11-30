@@ -161,6 +161,15 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
     for (file_name, bytes) in crate::craft::packages(arch)? {
         samples.push((Box::leak(file_name.into_boxed_str()), bytes));
     }
+    // Packages a FOSSAI_WITH_* flag asked for but that are not built. A medium
+    // without them is not what the run asked for (30.11: build\toolchain was
+    // wiped, the medium came out with no Debian/Proton/OBS/VLC/Chromium/Node,
+    // and the installed-system chain failed scenario after scenario on
+    // `pkg: cannot open /media/...`), so the build stops instead of skipping.
+    let mut wanted_missing: Vec<String> = Vec::new();
+    if arch == Arch::X86_64 && std::env::var_os("FOSSAI_OBSOS_DIR").is_some_and(|d| !d.is_empty()) && obsos_browser(arch).is_none() {
+        wanted_missing.push(format!("obsos (FOSSAI_OBSOS_DIR): no servo-browser-{}", arch.name()));
+    }
     // Корень программ Linux (фаза 71b) — готовым пакетом от `xtask thirdparty`.
     if arch == Arch::X86_64 {
         let path = crate::debian::package_path();
@@ -168,6 +177,10 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             samples.push((crate::debian::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("пакет debian пропущен: нет {} — собрать: cargo xtask thirdparty --only debian", path.display());
+            // Chromium, Proton, OBS, VLC and Node.js stand on the Debian root.
+            if crate::chromium::enabled() || crate::proton::enabled() || crate::obs::enabled() || crate::vlc::enabled() || crate::nodejs::enabled() {
+                wanted_missing.push(format!("debian (needed by the FOSSAI_WITH_* packages): no {}", path.display()));
+            }
         }
         // Chromium без окна (фаза 71h) — тоже от `xtask thirdparty`.
         let path = crate::chromium::package_path();
@@ -175,6 +188,9 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             samples.push((crate::chromium::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("пакет chromium пропущен: нет {} — собрать: cargo xtask thirdparty --only chromium", path.display());
+            if crate::chromium::enabled() {
+                wanted_missing.push(format!("chromium (FOSSAI_WITH_CHROMIUM=1): no {}", path.display()));
+            }
         }
         // Java (JBR из дистрибутива Rider) — тоже от `xtask thirdparty`.
         let path = crate::java::package_path();
@@ -206,6 +222,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             }
         } else {
             say!("пакет proton пропущен: нет {} — собрать: cargo xtask thirdparty --only proton", path.display());
+            wanted_missing.push(format!("proton (FOSSAI_WITH_PROTON=1): no {}", path.display()));
         }
         // OBS Studio (23.11) — полгигабайта, только с `FOSSAI_WITH_OBS=1`.
         let path = crate::obs::package_path();
@@ -215,6 +232,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             samples.push((crate::obs::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("пакет obs пропущен: нет {} — собрать: cargo xtask thirdparty --only obs", path.display());
+            wanted_missing.push(format!("obs (FOSSAI_WITH_OBS=1): no {}", path.display()));
         }
         // VLC (24.11) — двести мегабайт, только с `FOSSAI_WITH_VLC=1`.
         let path = crate::vlc::package_path();
@@ -224,6 +242,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             samples.push((crate::vlc::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("пакет vlc пропущен: нет {} — собрать: cargo xtask thirdparty --only vlc", path.display());
+            wanted_missing.push(format!("vlc (FOSSAI_WITH_VLC=1): no {}", path.display()));
         }
         // Rupor (24.11) — half a gigabyte, only with `FOSSAI_WITH_RUPOR=1`.
         let path = crate::rupor::package_path();
@@ -233,6 +252,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             samples.push((crate::rupor::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("rupor package skipped: no {} — build: cargo xtask thirdparty --only rupor", path.display());
+            wanted_missing.push(format!("rupor (FOSSAI_WITH_RUPOR=1): no {}", path.display()));
         }
         // Node.js for AI agents (29.11) - 150 MB, only with `FOSSAI_WITH_NODE=1`.
         let path = crate::nodejs::package_path();
@@ -242,7 +262,14 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             samples.push((crate::nodejs::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("nodejs package skipped: no {} — build: cargo xtask thirdparty --only nodejs", path.display());
+            wanted_missing.push(format!("nodejs (FOSSAI_WITH_NODE=1): no {}", path.display()));
         }
+    }
+    if !wanted_missing.is_empty() {
+        bail!(
+            "packages asked for by FOSSAI_WITH_* / FOSSAI_OBSOS_DIR are not built (build them with cargo xtask thirdparty, or unset the flag):\n  {}",
+            wanted_missing.join("\n  ")
+        );
     }
 
     let mut built = Vec::new();
