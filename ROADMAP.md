@@ -2748,6 +2748,124 @@ Intel-ПК и ноутбука со Skylake, I211/I210 — на многих п�
 - I211/I210/I350: `igb         : I211 at … (i211 MAC), function 0`, `igb         : PHY … at address 1`, `MSI …`, `started …`;
 - проверить: DHCP, большая загрузка (OBSOS/Chromium), выдернуть/воткнуть кабель (строки `link`), запуск после Windows (ULP) и холодный старт, ноутбук с I219-LM (vPro, ME).
 
+### 5. Intel I225/I226 (igc), Qualcomm Atheros/Killer (alx), Atheros atl1c (03.12) — **сделано в коде; в QEMU этих карт нет — проверить на железе**
+
+Роман: «драйвера LAN и Wi-Fi, чтобы было несколько линеек». Три линейки
+сверх Realtek и Intel e1000e/igb: **I225/I226** (2.5G, встроенная сеть почти
+всех плат Intel с Z490 и многих AMD B550/X570S/AM5, мини-ПК, NUC),
+**Atheros/Killer alx** (игровые платы и ноутбуки 2012–2020) и **atl1c**
+(ноутбуки 2009–2013, в том числе ASUS K53SD Романа, `1969:1083`). Порядок
+проб: … `r8169`, затем igc, затем alx (неудача этих двух не прячет
+остальные семейства); atl1c — на своём прежнем месте.
+
+- **Крейт `intel-nic`, модуль `igc/`** (17 новых тестов, всего 46): таблица
+  `igc_pci_tbl` Linux 6.12 (16 ID: I225-LM/V/I/K/K2/LMvP/IT, I226-LM/V/K/
+  LMvP/IT, I220-V, I221-V, пустые NVM) с именами как в Windows («Intel(R)
+  Ethernet Controller I225-V»), наибольшей скоростью (I220-V/I221-V — 1G);
+  карта регистров igc (`ICR` 0x1500, `EERD` 0x12014, PTM, LTR, EEE); слова
+  MDIC (PHY адрес 0) и доступ к MMD через `MMDAC/MMDAAD`; объявление
+  10/100/1000/2500 (MMD 7.32 `CR_2500T_FD`) и пауз; разбор `STATUS` с битом
+  2.5G; LTR и пороги паузы как в Linux; ранние ревизии I225 (PCI rev 1/2) и
+  «сторож» срывов 2.5G. Дескрипторы — те же advanced, что у igb (тест
+  кольца I225).
+- **Ядро, `net/igc.rs`**: маски прерываний, **PTM выключен** (I225 виснет на
+  тайм-ауте PTM; Linux 2023 — блокировки, у нас PTM не включается никогда),
+  `igc_reset_hw_base` (`CTRL.RST`, ожидание автозагрузки NVM — у пустых NVM
+  её нет), адрес из `RAL0/RAH0`, буферы пакетов, **EEE выключен**
+  (`IPCNFG/EEER`; Linux 6.x тоже по умолчанию, на ранних I225 EEE рвал
+  линк), сброс PHY (`CTRL.PHY_RST` + `PHPM.RST_COMP`, если прошивка не
+  запрещает), семафор `SW_FW_SYNC` на каждый доступ к PHY (застрявший `SMBI`
+  снимается один раз, как в Linux), автосогласование с 2.5G; кольца 256×2 КиБ
+  (64) / 64; MSI → MSI-X (вектор 0) → INTx → опрос; на смене линка — пауза в
+  `CTRL.RFCE/TFCE` и LTR; **ранний I225 (rev 1/2): три срыва линка 2.5G за
+  минуту — объявляется только до 1000M** (известная ошибка I225-V B1/B2 со
+  многими коммутаторами).
+- **Крейт `atheros-nic`** (новый, 31 тест, входит в `cargo xtask check`):
+  таблица ID обоих драйверов Linux (`atl1c_pci_tbl`, `alx_pci_tbl`: 13 ID) с
+  именами Windows; **`alx`** — карта регистров `reg.h`, ревизии (A0/A1/B0/
+  C0, «with CR»), quirk MSI/INTx, слова MDIO (core/ext/dbg), значения PHY
+  `alx_reset_phy`, разбор `GIGA_PSSR`, слова MAC/очередей/питания/DMA,
+  адрес (STAD → eFuse/OTP → EEPROM/флеш), дескрипторы TPD/RFD/RRD с моделью
+  колец; **`l1c`** — регистры `atl1c_hw.h`, MDIO (медленный такт 25/128 у
+  L1d v2.0/L2cb v2.0, пока PHY в спячке), последовательности PHY по чипам
+  (`atl1c_phy_reset`), `GPHY_CTRL`, объявление (1000 только у гигабитных),
+  `post_phy_linkchg` (AZ по длине кабеля у L1d v2.0, таблица плат
+  link-patch), `MAC_CTRL`/`TXQ`/`RXQ`/`DMA_CTRL`, блок чтения DMA по MRRS,
+  слово `PM_CTRL` (`atl1c_set_aspm`), адрес станции, EEPROM/OTP, модели
+  колец RFD/RRD (индекс производителя) и TPD (16-битный индекс потребителя).
+- **Ядро, `net/alx.rs`**: порядок `alx_probe` + `__alx_open`:
+  `alx_reset_pcie` (WoL выкл, ошибки PCIe, такт 25 МГц, `PMCTRL`: L1 как в
+  Linux, **L0s выкл**), PHY — оставляется, если его уже настроил прежний
+  драйвер (метка `ALX_DRV`, как Linux при тёплой перезагрузке), иначе
+  `alx_reset_phy` (DSP, аналоговые значения, EEE выкл, link-patch одной
+  ранней платы AR8161); `alx_reset_mac` (обход производителя RFD,
+  `DMA_MAC_RST`, rev A с CR); скорость/дуплекс (1000 только у гигабитных:
+  нечётный ID); адрес; кольца 64 / 256×2 КиБ; MSI → MSI-X → INTx (бит
+  INTx-disable по quirk Linux) → опрос; MAC запускается по разрешённой
+  скорости, потеря линка — полный сброс MAC и колец, как в Linux. Отличия:
+  L0s выкл; пауза объявляется настоящим битом MII 0x0400 (Linux ставит
+  бит 13 — remote fault); пачка DMA 512 (у Linux поле переполняется).
+- **Ядро, `net/atl1c.rs` — доделан** (фаза 51a): все шесть чипов
+  (AR8131/AR8132/AR8152 v1.1/v2.0/AR8151 v1.0/v2.0, MikroTik-вариант
+  `1969:1083` отвергается), порядок Linux: `atl1c_reset_pcie` + патч PCIe
+  по чипу (`WAKEN_25M`, `FORCE_RCV_DET`, L2cb v1.0/v2.1), **ASPM-обход**:
+  L0s/L1 запрещены в `PM_CTRL` карты на каждой смене линка (таймеры и биты
+  SerDes — как в Linux) и выключены в PCIe Link Control; сброс PHY и
+  значения отладочного порта по чипу; мягкий сброс MAC; PHY ID и
+  автосогласование; **адрес: регистр (BIOS) → перезагрузка из EEPROM/OTP**
+  (`TWSI_CTRL.SW_LDSTART`, такт OTP у L1c/L2c, поднятое питание PHY у L2cb)
+  → местный; блок чтения DMA по MRRS (раньше было зашито 1024 — больше
+  обычного MRRS 512); все кольца одним блоком (один регистр старших
+  адресов), второе кольцо передачи — как в Linux; **прерывания MSI** (без
+  него INTx, без линии — опрос), прерывание PHY маскируется до чтения
+  `MII_ISR` задачей; MAC запускается только при разрешённой скорости,
+  потеря линка и аппаратные ошибки (`ISR_ERROR`) — сброс MAC и колец.
+  Исправлено против первой версии: `SYSMODCTRL` при сбросе PHY — значение
+  по умолчанию 0x88BB (0x4FBB Linux пишет только после линка 100M на
+  платах из таблицы), бит `SPRES_PRMBL` в каждом MDIO, `TST100BTCFG` с
+  битом 7, объявление без бита селектора (как Linux 0x0DE0), MAC до линка
+  не включается.
+- **Диспетчер устройств и «Сетевые подключения»**: имя карты по ID из таблиц
+  драйверов (igc, e1000e/igb, Atheros/Killer — «Killer E2400 Gigabit
+  Ethernet Controller»), производитель `1969` — Qualcomm Atheros; в
+  журнале строка `devmgr: name <адрес> <ID> '<имя>'`. В переписи `pci`:
+  `igc`/`alx`/`atl1c, working` или `… is in this kernel, but not on this
+  device`.
+- **Не сделано (названо):** разгрузки, jumbo, RSS, WoL, сон, PTP/TSN (igc),
+  чтение NVM/контрольной суммы (igc), счётчики статистики, `athr_mt`
+  (MikroTik); ASPM у atl1c и L0s у alx выключены сознательно.
+- **QEMU:** карт нет. Проверено, что ядро с тремя драйверами не ломает
+  остальную сеть: сценарии `net`, `e1000`, `e1000e`, `igb`, `devices` —
+  пройдены (x86_64 release, 03.12); `e1000e`/`igb` теперь ещё открывают
+  Диспетчер устройств, ждут строку `devmgr: name … 'Intel(R) 82574L
+  Gigabit Network Connection'` / `'Intel(R) 82576 Gigabit Dual Port Network
+  Connection'` и ищут карту по ID (снимки `e1000e-devmgr`, `igb-devmgr`:
+  «Сетевые адаптеры → Intel(R) 82576 Gigabit Dual P…, Работает») — тот же
+  путь именует I225/I226 и Atheros/Killer.
+
+**Что смотреть на железе (LOG.TXT):**
+- **ASUS K53SD (AR8151 v2.0):**
+  - `atl1c       : AR8151 v2.0 at 0000:05:00.0 1969:1083 rev 0xc0, subsystem 1043:…, gigabit` — карта и ревизия;
+  - `atl1c       : PHY 004d:…, address … (left by the firmware), DMA read block 512 bytes (MRRS 512), ASPM L0s/L1 off` — PHY отвечает по MDIO, откуда адрес (`loaded from the EEPROM/OTP` тоже хорошо);
+  - `atl1c       : MSI -> 0x… data 0x…, frames arrive by interrupt` (или `INTx on GSI …`, или `frames will be polled for`);
+  - `atl1c       : started, link down, 128 receive descriptors, interrupts`, через 2–4 с — `atl1c       : link 1000M, full duplex, cable length code 0x…`;
+  - `network     : atl1c, hardware address …`, затем `dhcp: lease …`;
+  - плохо — прислать: `the PHY does not answer over MDIO`, `the MAC did not become idle after its soft reset` / `MAC soft reset: idle status 0x…`, `PHY reset: an MDIO write did not complete`, `no factory address (…), using a local one`, `hardware error (ISR 0x…)`, `receive ring overflowed`, `network     : the card did not come up: …`;
+  - проверить: DHCP, большая загрузка, выдернуть/воткнуть кабель (`link down` → `link …`), холодный старт и после Windows.
+- **I225/I226:**
+  - `igc         : I225-V at 0000:05:00.0 8086:15f3, PCI revision 3 (I225 B3 stepping), function 0, NVM in flash`;
+  - `igc         : reset done, NVM auto-read done`;
+  - `igc         : PHY 67c9:dc…, BMCR … BMSR …, advertising 10/100/1000/2500 with pause, auto-negotiation restarted`;
+  - `igc         : MSI -> … , frames arrive by interrupt` (или `MSI-X`, `INTx`);
+  - `igc         : started, address …, link 2500M, full duplex, 256 receive descriptors, EEE off, …`, при смене линка `igc         : link 2500M, full duplex, flow control rx/tx` / `link down`;
+  - плохо — прислать: `early I225 stepping: …` (справка), `dropped the 2.5G link 3 times within 60 s: advertising 10/100/1000`, `PTM was left enabled`, `NVM auto-read did not complete`, `PHY reset: no completion in PHPM`, `the SW/FW semaphore was not granted`, `the PHY did not answer over MDIC`, `the management firmware blocks PHY resets`, `no factory address in RAL0/RAH0`, `receive queue 0 did not report enabled`, `network     : the Intel I225/I226 card did not come up: …`.
+- **Atheros/Killer alx:**
+  - `alx         : Killer E2400 at 0000:03:00.0 1969:e0a1, PCI revision 0x10 (chip rev B0[, with CR]), subsystem …`;
+  - `alx         : PHY 004d:d0…, reset and auto-negotiation restarted, address from registers` (или `configured by an earlier driver (kept)`, `eFuse (OTP) reload`, `EEPROM/flash reload`);
+  - `alx         : MSI -> …` / `MSI-X` / `INTx on GSI n`;
+  - `alx         : started, address …, link down, 256 receive descriptors, ASPM L1 (L0s off)`, затем `alx         : link 1000M, full duplex`;
+  - плохо — прислать: `the PHY does not answer over MDIO`, `PHY reset: some MDIO writes timed out`, `no factory address in the registers, eFuse or EEPROM`, `the queues did not stop (MAC_STS 0x…)`, `invalid PHY speed/duplex`, `receive result names RFD …, expected …`, `restarting the card (…)`, `FIFO overflow/underrun alert`, `network     : the Atheros/Killer card did not come up: …`.
+
 ### Проверено
 
 `cargo test -p rtl-nic` 20/20, `-p hda-quirks` 7/7, `-p intel-disp` 15/15;
@@ -2994,6 +3112,10 @@ Intel-ПК и ноутбука со Skylake, I211/I210 — на многих п�
 **Размер.** XL целиком; Д1–Д5 проверяются на стенде.
 
 ## Фаза 51a — Atheros AR8151: карта ноутбука — **написано, проверить можно только на ноутбуке**
+
+**03.12 — доделан:** все шесть чипов atl1c, адрес из EEPROM/OTP, прерывания
+MSI, ASPM-обход, порядок и значения Linux; ниже — история первой версии.
+Что сделано и какие строки LOG.TXT прислать — «Веха: драйверы», раздел 5.
 
 **Откуда взялась.** Из переписи шины, которую принесла фаза 51: на ноутбуке
 Романа `0000:05:00.0 1969:1083 class 02:00:00 ethernet controller -- NO DRIVER
