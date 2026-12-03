@@ -410,9 +410,11 @@ fn run(bar: &hw::Bar, mhi: &mut mhi::Mhi, files: &fw::Files, ids: &fw::Ids, card
 
 /// Hand the card to the common Wi-Fi layer.
 fn register_radio() {
-    // The kernel side of the common layer (`crate::wifi::pc::register`) is
-    // being merged; until then the card is reachable through `ath12k scan`.
     log(String::from("radio ready for the common Wi-Fi layer (ath12k, offload: firmware scan, hardware keys)"));
+    // The station, the tray and «Параметры» take the card from here
+    // (`crate::wifi::pc`, 03.12). 6 GHz stays off (`Radio::band_6ghz`)
+    // until the WMI scan here is checked with 6 GHz channels.
+    crate::wifi::pc::register(alloc::boxed::Box::new(radio::Ath12kRadio));
 }
 
 /// `ath12k scan`: a firmware scan straight from the shell, networks listed

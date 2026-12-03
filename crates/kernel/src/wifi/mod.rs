@@ -105,7 +105,10 @@ pub struct NetworkView {
     /// We can join it (not WEP, not 802.1X).
     pub supported: bool,
     pub channel: u8,
+    /// Not 2.4 GHz (5 or 6 GHz): the band is named in the list.
     pub five_ghz: bool,
+    /// «2,4 ГГц» / «5 ГГц» / «6 ГГц».
+    pub band: &'static str,
     pub connected: bool,
     /// A password is saved for it.
     pub known: bool,
@@ -121,7 +124,7 @@ pub struct LinkView {
     /// «Wi-Fi 4 (802.11n)».
     pub protocol: &'static str,
     pub channel: u8,
-    /// «2,4 ГГц» / «5 ГГц».
+    /// «2,4 ГГц» / «5 ГГц» / «6 ГГц».
     pub band: &'static str,
     pub bssid: [u8; 6],
     pub signal_dbm: i8,
@@ -169,6 +172,7 @@ pub fn available() -> Vec<NetworkView> {
                 supported: security.supported(),
                 channel: bss.channel.number,
                 five_ghz: bss.channel.is_5ghz(),
+                band: band_name(bss.channel),
                 connected: connected.as_deref() == Some(ssid.as_str()),
                 known: known.is_some(),
                 auto: known.is_some_and(|k| k.auto),
@@ -190,6 +194,7 @@ pub fn available() -> Vec<NetworkView> {
                 supported: true,
                 channel,
                 five_ghz: channel > 14,
+                band: if channel > 14 { "5 ГГц" } else { "2,4 ГГц" },
                 connected: connected.as_deref() == Some(ssid.as_str()),
                 known: known.is_some(),
                 auto: known.is_some_and(|k| k.auto),
@@ -199,6 +204,15 @@ pub fn available() -> Vec<NetworkView> {
     }
     out.sort_by_key(|n| (!n.connected, core::cmp::Reverse(n.signal_dbm)));
     out
+}
+
+/// The band in words.
+fn band_name(channel: wifi::radio::Channel) -> &'static str {
+    match channel.band {
+        wifi::radio::Band::Ghz2 => "2,4 ГГц",
+        wifi::radio::Band::Ghz5 => "5 ГГц",
+        wifi::radio::Band::Ghz6 => "6 ГГц",
+    }
 }
 
 /// The connection, if any.
@@ -211,7 +225,7 @@ pub fn link_view() -> Option<LinkView> {
             security: link.security.text(),
             protocol: link.protocol(),
             channel: link.channel.number,
-            band: if link.channel.is_5ghz() { "5 ГГц" } else { "2,4 ГГц" },
+            band: band_name(link.channel),
             bssid: link.bssid,
             signal_dbm: link.signal_dbm,
             bars: wifi::bss::bars(link.signal_dbm),

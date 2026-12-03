@@ -26,6 +26,9 @@ use alloc::vec::Vec;
 pub enum Band {
     Ghz2,
     Ghz5,
+    /// 6 GHz (Wi-Fi 6E/7, 5925–7125 MHz): channel numbers 1–233 repeat the
+    /// 2.4 GHz ones, so the band is always given ([`Channel::new6`]).
+    Ghz6,
 }
 
 /// A 20 MHz channel by its number.
@@ -42,6 +45,12 @@ impl Channel {
         Self { band: if number <= 14 { Band::Ghz2 } else { Band::Ghz5 }, number }
     }
 
+    /// A 6 GHz channel by its number (1, 5, … 233; 2 is the 5935 MHz one).
+    #[must_use]
+    pub const fn new6(number: u8) -> Self {
+        Self { band: Band::Ghz6, number }
+    }
+
     /// Centre frequency in MHz.
     #[must_use]
     pub const fn mhz(self) -> u16 {
@@ -49,6 +58,8 @@ impl Channel {
             Band::Ghz2 if self.number == 14 => 2484,
             Band::Ghz2 => 2407 + 5 * self.number as u16,
             Band::Ghz5 => 5000 + 5 * self.number as u16,
+            Band::Ghz6 if self.number == 2 => 5935,
+            Band::Ghz6 => 5950 + 5 * self.number as u16,
         }
     }
 
@@ -59,13 +70,23 @@ impl Channel {
             2484 => Some(Self::new(14)),
             2412..=2472 if (mhz - 2407) % 5 == 0 => Some(Self::new(((mhz - 2407) / 5) as u8)),
             5180..=5885 if mhz % 5 == 0 => Some(Self { band: Band::Ghz5, number: ((mhz - 5000) / 5) as u8 }),
+            5935 => Some(Self::new6(2)),
+            5955..=7115 if (mhz - 5950) % 5 == 0 => Some(Self::new6(((mhz - 5950) / 5) as u8)),
             _ => None,
         }
     }
 
+    /// 5 GHz **or 6 GHz**: OFDM only, no 802.11b rates, no DS element — what
+    /// rate sets and PHY modes are chosen by (6 GHz is OFDM like 5 GHz).
     #[must_use]
     pub const fn is_5ghz(self) -> bool {
-        matches!(self.band, Band::Ghz5)
+        matches!(self.band, Band::Ghz5 | Band::Ghz6)
+    }
+
+    /// 6 GHz.
+    #[must_use]
+    pub const fn is_6ghz(self) -> bool {
+        matches!(self.band, Band::Ghz6)
     }
 }
 
@@ -215,6 +236,12 @@ pub trait Radio: Send {
     /// The firmware scan has finished.
     fn hw_scan_done(&mut self) -> bool {
         true
+    }
+    /// The card hears 6 GHz (Wi-Fi 6E/7): its channels join the scan. A
+    /// method with a default rather than a field of [`Caps`], so drivers
+    /// written before 6 GHz stay as they are.
+    fn band_6ghz(&self) -> bool {
+        false
     }
     /// Periodic work: calibration, noise immunity, watchdogs. Called every
     /// few milliseconds from the Wi-Fi task.

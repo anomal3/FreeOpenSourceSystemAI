@@ -64,6 +64,8 @@ pub enum Failure {
     Handshake(&'static str),
     Sae(&'static str),
     Radio(&'static str),
+    /// A 6 GHz network: WPA3 with SAE hash-to-element only (not done yet).
+    SixGhz,
 }
 
 impl Failure {
@@ -84,6 +86,7 @@ impl Failure {
             Self::Handshake(why) => alloc::format!("Ошибка обмена ключами: {why}"),
             Self::Sae(why) => alloc::format!("Ошибка входа WPA3 (SAE): {why}"),
             Self::Radio(why) => alloc::format!("Ошибка адаптера Wi-Fi: {why}"),
+            Self::SixGhz => String::from("Сети 6 ГГц нужен WPA3 с H2E, которого у нас пока нет — подключитесь к 2,4 или 5 ГГц"),
         }
     }
 }
@@ -214,6 +217,8 @@ pub const REASON_LEAVING: u16 = 3;
 pub struct Station {
     own: [u8; 6],
     caps: Caps,
+    /// The card hears 6 GHz.
+    six: bool,
     /// Regulatory domain (00 by default, RU by setting or by the access points).
     pub country: Country,
     /// The country was set by the user, not to be changed by beacons.
@@ -237,6 +242,7 @@ impl Station {
         Self {
             own: radio.address(),
             caps: radio.caps(),
+            six: radio.band_6ghz(),
             country: Country::World,
             country_fixed: false,
             table: Table::default(),
@@ -332,7 +338,10 @@ impl Station {
         if matches!(self.phase, Phase::Authenticating | Phase::Associating | Phase::Handshake) {
             return;
         }
-        let rules = regdom::channels(self.country, &self.caps);
+        let mut rules = regdom::channels(self.country, &self.caps);
+        if self.six {
+            rules.extend(regdom::channels_6ghz(self.country));
+        }
         let connected = self.phase == Phase::Connected;
         if connected {
             // Tell the access point we sleep: it keeps our frames meanwhile.
@@ -479,6 +488,9 @@ impl Station {
     /// Choose the key management for this access point.
     fn prepare(&self, bss: Bss, req: &ConnectRequest) -> Result<Link, Failure> {
         let security = bss.security();
+        if bss.channel.is_6ghz() {
+            return Err(Failure::SixGhz);
+        }
         if !security.supported() {
             return Err(Failure::Unsupported(security));
         }

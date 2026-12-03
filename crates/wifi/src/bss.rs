@@ -105,7 +105,7 @@ impl Bss {
                 }
                 ie::id::HT_OPERATION if !body.is_empty() => {
                     bss.ht = true;
-                    if heard_on.is_5ghz() {
+                    if heard_on.band == crate::radio::Band::Ghz5 {
                         bss.channel = Channel::new(body[0]);
                     }
                 }

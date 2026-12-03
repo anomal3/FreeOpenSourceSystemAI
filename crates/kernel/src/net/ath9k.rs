@@ -602,6 +602,8 @@ impl Ath9k {
         let supported = match channel.band {
             Band::Ghz2 => self.chip.band_2ghz,
             Band::Ghz5 => self.chip.band_5ghz,
+            // AR9002 has no 6 GHz radio.
+            Band::Ghz6 => false,
         };
         if !supported {
             return Err(RadioError::Failed("band not supported by this card"));

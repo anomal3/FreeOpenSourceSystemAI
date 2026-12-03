@@ -955,7 +955,8 @@ fn wifi_list(ctx: Ctx, s: &mut Surface, part: &WifiPart, (ox, oy): (i32, i32), r
                 String::from(net.security)
             };
             if net.five_ghz {
-                caption.push_str(" · 5 ГГц");
+                caption.push_str(" · ");
+                caption.push_str(net.band);
             }
             paint::text_clipped(rctx, s, Role::Caption, tx, head.y + px(28) as i32, room, &caption, p.ink3);
             if !open || busy {

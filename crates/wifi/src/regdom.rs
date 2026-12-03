@@ -87,6 +87,21 @@ pub fn channels(country: Country, caps: &Caps) -> Vec<Rule> {
     out
 }
 
+/// 6 GHz channels to listen on (cards with [`crate::radio::Radio::band_6ghz`]).
+///
+/// Only the preferred scanning channels (PSC: 5, 21, 37 … 229 — every
+/// fourth 20 MHz channel, where 6 GHz access points put their beacons) and
+/// only passively: world 00 of regdb has no 6 GHz rule at all, and RU
+/// allows 5925–6425 MHz indoors at low power (channels 1–93); a station that
+/// only listens and follows its access point stays within both. Joining a
+/// 6 GHz network needs WPA3 with SAE hash-to-element, which the station does
+/// not have yet ([`crate::station::Failure::SixGhz`]).
+#[must_use]
+pub fn channels_6ghz(country: Country) -> Vec<Rule> {
+    let last = if country == Country::Ru { 93 } else { 233 };
+    (5..=last).step_by(16).map(|n| Rule { channel: Channel::new6(n as u8), passive: true, dfs: false, max_dbm: 14 }).collect()
+}
+
 /// Is `channel` usable at all in `country`.
 #[must_use]
 pub fn allowed(country: Country, caps: &Caps, channel: Channel) -> bool {
@@ -127,5 +142,19 @@ mod tests {
         assert_eq!(Channel::new(13).mhz(), 2472);
         assert_eq!(Channel::new(36).mhz(), 5180);
         assert_eq!(Channel::from_mhz(5745), Some(Channel::new(149)));
+        // 6 GHz: channel 1 is 5955 MHz, 2 is 5935, 233 is 7115.
+        assert_eq!(Channel::new6(1).mhz(), 5955);
+        assert_eq!(Channel::new6(2).mhz(), 5935);
+        assert_eq!(Channel::from_mhz(7115), Some(Channel::new6(233)));
+        assert_eq!(Channel::from_mhz(6135), Some(Channel::new6(37)));
+        assert!(Channel::new6(37).is_6ghz() && Channel::new6(37).is_5ghz());
+    }
+
+    #[test]
+    fn six_ghz_psc_only_and_passive() {
+        let world = channels_6ghz(Country::World);
+        assert_eq!(world.len(), 15);
+        assert!(world.iter().all(|r| r.passive && r.channel.number % 16 == 5));
+        assert_eq!(channels_6ghz(Country::Ru).last().unwrap().channel.number, 85);
     }
 }

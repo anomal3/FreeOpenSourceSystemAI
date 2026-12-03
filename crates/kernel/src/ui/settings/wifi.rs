@@ -361,7 +361,7 @@ fn net_row(pass: &mut Pass, x: i32, y: i32, w: u32, net: &NetworkView, busy: boo
         pass.on(|s| paint::chip(inner, s, at, label, tone));
         right = at.x - ctx.px(14) as i32;
     } else {
-        let band = if net.five_ghz { "5 ГГц" } else { "2,4 ГГц" };
+        let band = net.band;
         let bw = ctx.face(Role::Body).width(band);
         pass.text(Role::Body, right - bw as i32, paint::baseline(ctx, Role::Body, rect), bw, band, p.ink4);
         right -= (bw + ctx.px(16)) as i32;
