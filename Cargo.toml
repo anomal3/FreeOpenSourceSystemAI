@@ -4,6 +4,7 @@ members = [
     "xtask",
     "crates/aml",
     "crates/aq-nic",
+    "crates/ath12k",
     "crates/atheros-nic",
     "crates/boot-bare",
     "crates/boot-info",

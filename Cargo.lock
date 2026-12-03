@@ -108,6 +108,10 @@ name = "aq-nic"
 version = "0.9.0"
 
 [[package]]
+name = "ath12k"
+version = "0.9.0"
+
+[[package]]
 name = "atheros-nic"
 version = "0.9.0"
 
