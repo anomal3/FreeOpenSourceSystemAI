@@ -49,6 +49,12 @@
 //! с несколькими отчётами (тач-панели, комбайны «мышь плюс медиаклавиши») от
 //! этого теряют вторую половину, но не первую.
 //!
+//! С 03.12 карт четыре — указатель, клавиатура, геймпад и медиаклавиши
+//! (Consumer Control), — по одной каждого вида, и у комбайна, где они идут под
+//! разными `Report ID` по одной точке ([`Descriptor::functions_apart`]), ядро
+//! читает их все. Разбор конфигурации (какие интерфейсы HID у устройства) —
+//! модуль [`config`].
+//!
 //! # Почему это отдельный крейт, а не модуль ядра
 //!
 //! Потому что здесь ошибаются в битах, а не в железе. Смещение поля, сдвинутое
@@ -72,6 +78,7 @@ extern crate std;
 #[cfg(test)]
 mod tests;
 
+pub mod config;
 pub mod pad;
 
 pub use pad::PadState;
@@ -83,6 +90,15 @@ const PAGE_SIMULATION: u16 = 0x02;
 const PAGE_KEYBOARD: u16 = 0x07;
 const PAGE_BUTTON: u16 = 0x09;
 const PAGE_DIGITIZER: u16 = 0x0D;
+/// Consumer page: multimedia keys (volume, play/pause, mail, calculator).
+const PAGE_CONSUMER: u16 = 0x0C;
+/// Consumer page, usage 1: the application collection "Consumer Control".
+const USAGE_CONSUMER_CONTROL: u16 = 0x01;
+/// How many single-bit consumer keys a map remembers (a keyboard's media row
+/// declares 8-16 of them as one bit each).
+const CONSUMER_BITS: usize = 24;
+/// How many keys one consumer report can name at once.
+pub const CONSUMER_KEYS: usize = 4;
 
 /// Usage страницы Generic Desktop.
 const USAGE_POINTER: u16 = 0x01;
@@ -457,6 +473,103 @@ impl KeyboardMap {
     }
 }
 
+/// Multimedia keys (03.12): the fields of an application collection Consumer
+/// Control (page 0x0C, usage 1).
+///
+/// Wireless receivers and keyboards send them on a second interface, or in
+/// the same one under their own `Report ID`; before this map such a report
+/// was "nothing the kernel can use" and the interface was not brought up.
+/// Two layouts exist and both are common: an **array** (a 16-bit field
+/// holding the usage of the pressed key, `0` = none) and **bits** (one bit
+/// per named usage: volume up, volume down, mute, ...).
+#[derive(Clone, Copy, Debug)]
+pub struct ConsumerMap {
+    pub report_id: u8,
+    /// Array field: where it is, how many slots of how many bits, its
+    /// logical range and the usage of its logical minimum.
+    array: Option<(u16, u8, u8, i32, i32, u16)>,
+    /// One-bit fields: offset and usage.
+    bits: [(u16, u16); CONSUMER_BITS],
+    bit_count: u8,
+}
+
+/// The consumer keys held down in one report: usages on page 0x0C, `0` in
+/// the unused slots.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ConsumerReport {
+    pub keys: [u16; CONSUMER_KEYS],
+}
+
+impl ConsumerReport {
+    /// Is `usage` among the held keys.
+    #[must_use]
+    pub fn holds(&self, usage: u16) -> bool {
+        usage != 0 && self.keys.contains(&usage)
+    }
+}
+
+impl ConsumerMap {
+    const fn empty() -> Self {
+        Self { report_id: 0, array: None, bits: [(0, 0); CONSUMER_BITS], bit_count: 0 }
+    }
+
+    /// Does the map name anything at all.
+    const fn is_empty(&self) -> bool {
+        self.array.is_none() && self.bit_count == 0
+    }
+
+    /// How many keys the map knows by name (bits) or by range (array slots).
+    #[must_use]
+    pub fn key_count(&self) -> usize {
+        usize::from(self.bit_count) + self.array.map_or(0, |(_, count, ..)| usize::from(count))
+    }
+
+    /// Is the layout an array (usage numbers) rather than bits.
+    #[must_use]
+    pub const fn is_array(&self) -> bool {
+        self.array.is_some()
+    }
+
+    /// The keys held in `report`; `None` - the report is not this map's.
+    #[must_use]
+    pub fn decode(&self, report: &[u8]) -> Option<ConsumerReport> {
+        let data = strip_report_id(self.report_id, report)?;
+        let mut out = ConsumerReport::default();
+        let mut next = 0usize;
+        let mut push = |usage: u16| {
+            if usage != 0 && next < CONSUMER_KEYS && !out.keys.contains(&usage) {
+                out.keys[next] = usage;
+                next += 1;
+            }
+        };
+        if let Some((offset, count, size, min, max, usage_min)) = self.array {
+            for index in 0..count {
+                let field = Field {
+                    offset: offset.saturating_add(u16::from(index).saturating_mul(u16::from(size))),
+                    size,
+                    logical_min: min,
+                    logical_max: max,
+                    relative: false,
+                };
+                let value = field.read(data);
+                // Out of the logical range is the "nothing pressed" state.
+                if value < min || value > max {
+                    continue;
+                }
+                let usage = i64::from(usage_min) + i64::from(value) - i64::from(min);
+                push(u16::try_from(usage).unwrap_or(0));
+            }
+        }
+        for &(offset, usage) in &self.bits[..usize::from(self.bit_count)] {
+            let bit = usize::from(offset);
+            if data.get(bit / 8).is_some_and(|byte| byte >> (bit % 8) & 1 != 0) {
+                push(usage);
+            }
+        }
+        Some(out)
+    }
+}
+
 /// Gamepad or joystick report map (24.11): the axes X..Dial, accelerator and
 /// brake, the hat switch and up to 32 buttons of an application collection
 /// Joystick, Gamepad or Multi-axis Controller.
@@ -649,6 +762,38 @@ pub struct Descriptor {
     pub keyboard: Option<KeyboardMap>,
     /// Gamepad, joystick or multi-axis controller (24.11).
     pub gamepad: Option<GamepadMap>,
+    /// Multimedia keys: the first Consumer Control collection (03.12).
+    pub consumer: Option<ConsumerMap>,
+}
+
+impl Descriptor {
+    /// Several functions in one interface, each under its own `Report ID`
+    /// (03.12): a receiver "keyboard + touchpad + media keys" on one endpoint.
+    /// Only such maps can be read side by side - reports without a number
+    /// would all look like each one's.
+    #[must_use]
+    pub fn functions_apart(&self) -> bool {
+        let ids = [
+            self.keyboard.map(|m| m.report_id),
+            self.pointer.map(|m| m.report_id),
+            self.consumer.map(|m| m.report_id),
+            self.gamepad.map(|m| m.report_id),
+        ];
+        let present: usize = ids.iter().flatten().count();
+        if present < 2 {
+            return false;
+        }
+        let mut seen = [0u8; 4];
+        let mut count = 0;
+        for id in ids.iter().flatten() {
+            if *id == 0 || seen[..count].contains(id) {
+                return false;
+            }
+            seen[count] = *id;
+            count += 1;
+        }
+        true
+    }
 }
 
 /// Состояние Global-элементов: действует до следующего такого же.
@@ -741,6 +886,9 @@ struct Parser {
     /// fields so far.
     pad_report: Option<u8>,
     pad: GamepadMap,
+    /// Unfinished consumer map: the report of its first field and the fields.
+    consumer_report: Option<u8>,
+    consumer: ConsumerMap,
 }
 
 impl Parser {
@@ -754,7 +902,7 @@ impl Parser {
             collections: 0,
             bits: 0,
             current_report: 0,
-            found: Descriptor { pointer: None, keyboard: None, gamepad: None },
+            found: Descriptor { pointer: None, keyboard: None, gamepad: None, consumer: None },
             x: None,
             y: None,
             wheel: None,
@@ -765,6 +913,58 @@ impl Parser {
             keyboard_report: 0,
             pad_report: None,
             pad: GamepadMap::empty(),
+            consumer_report: None,
+            consumer: ConsumerMap::empty(),
+        }
+    }
+
+    /// Whether the top-level collection is Consumer Control (multimedia keys).
+    const fn is_consumer_collection(&self) -> bool {
+        self.top_usage == (((PAGE_CONSUMER as u32) << 16) | USAGE_CONSUMER_CONTROL as u32)
+    }
+
+    /// A field of a Consumer Control collection (03.12): an array of usage
+    /// numbers or single-bit keys. Fields of a second report of the same
+    /// collection are not mixed in.
+    fn consumer_field(&mut self, flags: u32, start: u16, size: u8, count: u8) {
+        let report = self.global.report_id;
+        if self.consumer_report.is_some_and(|first| first != report) {
+            return;
+        }
+        if flags & INPUT_VARIABLE == 0 {
+            if self.global.usage_page != PAGE_CONSUMER || self.consumer.array.is_some() {
+                return;
+            }
+            let usage_min = match self.local.minimum {
+                Some(min) if min <= 0xFFFF => min as u16,
+                Some(min) if min >> 16 == u32::from(PAGE_CONSUMER) => min as u16,
+                Some(_) => return,
+                None => self.local.usage(0) as u16,
+            };
+            self.consumer.array =
+                Some((start, count, size, self.global.logical_min, self.global.logical_max, usage_min));
+        } else {
+            for index in 0..count {
+                let usage = self.local.usage(index);
+                let (page, usage) = if usage > 0xFFFF {
+                    ((usage >> 16) as u16, usage as u16)
+                } else {
+                    (self.global.usage_page, usage as u16)
+                };
+                if page != PAGE_CONSUMER || usage == 0 || size != 1 {
+                    continue;
+                }
+                let at = usize::from(self.consumer.bit_count);
+                if at >= CONSUMER_BITS {
+                    break;
+                }
+                self.consumer.bits[at] = (start.saturating_add(u16::from(index)), usage);
+                self.consumer.bit_count += 1;
+            }
+        }
+        if !self.consumer.is_empty() {
+            self.consumer_report = Some(report);
+            self.consumer.report_id = report;
         }
     }
 
@@ -884,6 +1084,11 @@ impl Parser {
             map.usage = self.top_usage as u16;
             self.found.gamepad = Some(map);
         }
+        if self.found.consumer.is_none() && !self.consumer.is_empty() {
+            self.found.consumer = Some(self.consumer);
+        }
+        self.consumer = ConsumerMap::empty();
+        self.consumer_report = None;
         self.x = None;
         self.y = None;
         self.wheel = None;
@@ -917,6 +1122,11 @@ impl Parser {
         }
 
         let relative = flags & INPUT_RELATIVE != 0;
+
+        if self.is_consumer_collection() {
+            self.consumer_field(flags, start, size, count);
+            return;
+        }
 
         if flags & INPUT_VARIABLE == 0 {
             // Массив: поле несёт не состояние одного usage, а **номер** того,
