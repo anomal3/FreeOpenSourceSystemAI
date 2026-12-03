@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 
 use mini_ui::glyphicon::{self, Icon};
 use mini_ui::iconset::{self, Fi};
-use mini_ui::paint::{self, Ctx};
+use mini_ui::paint::{self, Ctx, Weight};
 use mini_ui::typeface::Role;
 use mini_ui::{Color, Rect, Surface, draw, theme};
 
@@ -50,6 +50,45 @@ pub enum Action {
     /// An icon in the chevron's popup — what a click on it on the taskbar
     /// does.
     Item(super::panel::TrayItem),
+    /// Wi-Fi (03.12): the switch of «Доступные сети» and of the quick tile.
+    WifiSwitch,
+    /// A network of the list (number in the drawn list): open or fold it.
+    WifiNet(u8),
+    /// «Подключиться», and «Далее» under the password.
+    WifiConnect,
+    /// «Отмена» under the password.
+    WifiCancel,
+    /// «Отключиться».
+    WifiDisconnect,
+    /// «Подключаться автоматически».
+    WifiAuto,
+    /// The password field.
+    WifiField,
+    /// «Забыть» of a saved network.
+    WifiForget,
+    /// «Свойства» of the connection — «Параметры», Wi-Fi properties.
+    WifiProps,
+    /// «Обновить»: look for networks again.
+    WifiRescan,
+}
+
+impl Action {
+    /// Done inside the popup, which stays open (03.12).
+    #[must_use]
+    pub const fn stays(self) -> bool {
+        matches!(
+            self,
+            Action::WifiSwitch
+                | Action::WifiNet(_)
+                | Action::WifiConnect
+                | Action::WifiCancel
+                | Action::WifiDisconnect
+                | Action::WifiAuto
+                | Action::WifiField
+                | Action::WifiForget
+                | Action::WifiRescan
+        )
+    }
 }
 
 /// Cell of the chevron's popup (points at scale 1) and columns at most.
@@ -65,6 +104,150 @@ pub struct TrayPop {
     rows: Vec<(Rect, Action)>,
     /// Дорожка ползунка громкости в координатах экрана: щелчок — значение по x.
     slider: Option<Rect>,
+    /// «Доступные сети» (03.12): what is open and typed there.
+    wifi: WifiPart,
+    /// The main monitor's place: the Wi-Fi popup grows and shrinks inside it.
+    area: Rect,
+}
+
+/// The Wi-Fi part of «Доступные сети» (03.12): the list as drawn, the open
+/// network, the password being typed. Lives as long as the popup.
+#[derive(Default)]
+struct WifiPart {
+    /// Networks as drawn: actions name them by number.
+    nets: Vec<crate::wifi::NetworkView>,
+    /// The open (expanded) network.
+    open: Option<String>,
+    /// The password field is shown under the open network and takes keys.
+    asking: bool,
+    password: String,
+    /// «Подключаться автоматически» of the open network.
+    auto: bool,
+    /// The network joined from here, until it connects or fails; when it was
+    /// asked and whether the snapshot has shown it joining since.
+    asked: Option<String>,
+    asked_at: u64,
+    seen_joining: bool,
+    /// Why joining a network failed: its name and the words.
+    error: Option<(String, String)>,
+    /// First network shown (the wheel scrolls the list) and how many fit.
+    first: usize,
+    room: usize,
+}
+
+/// Height of a network row of «Доступные сети», points.
+const NET_ROW: u32 = 52;
+/// Width of «Доступные сети».
+const NET_W: u32 = 360;
+/// A WPA password: up to 63 characters.
+const KEY_LIMIT: usize = 63;
+
+impl WifiPart {
+    /// Take the list again; settle a join asked from here.
+    fn reload(&mut self) {
+        self.nets = crate::wifi::available();
+        if let Some(ssid) = self.asked.clone() {
+            let connected = self.nets.iter().any(|n| n.connected && n.ssid == ssid);
+            let joining = crate::wifi::joining_ssid().as_deref() == Some(ssid.as_str());
+            // The join is a command to the Wi-Fi task: the snapshot shows it
+            // a few ms later. Failed — once it was seen joining and is not
+            // any more, or when nothing came of it for seconds.
+            let waited = crate::time::uptime_ms().saturating_sub(self.asked_at);
+            let gave_up = waited > 90_000 || (waited > 4_000 && crate::wifi::last_error().is_some());
+            if joining {
+                self.seen_joining = true;
+            }
+            if connected {
+                self.asked = None;
+                self.error = None;
+            } else if !joining && (self.seen_joining || gave_up) {
+                // It failed: the words under the network, and a secured one
+                // asks for the key again (as Windows after a wrong one).
+                let text = crate::wifi::last_error().unwrap_or_else(|| String::from("Не удалось подключиться к этой сети"));
+                crate::kprintln!("  desktop     : wi-fi flyout: '{ssid}' failed: {text}");
+                let secured = self.nets.iter().find(|n| n.ssid == ssid).is_none_or(|n| n.secured);
+                self.asked = None;
+                self.open = Some(ssid.clone());
+                self.asking = secured;
+                self.password.clear();
+                self.error = Some((ssid, text));
+            }
+        }
+        // The open network went out of range: fold it.
+        if self.open.as_ref().is_some_and(|open| !self.nets.iter().any(|n| n.ssid == *open)) {
+            self.open = None;
+            self.asking = false;
+        }
+    }
+
+    fn open_index(&self) -> Option<usize> {
+        let open = self.open.as_ref()?;
+        self.nets.iter().position(|n| n.ssid == *open)
+    }
+
+    /// Being joined: asked from here, or joining by itself.
+    fn busy(&self, ssid: &str) -> bool {
+        self.asked.as_deref() == Some(ssid) || crate::wifi::joining_ssid().as_deref() == Some(ssid)
+    }
+
+    fn error_of(&self, ssid: &str) -> Option<&str> {
+        self.error.as_ref().filter(|(name, _)| name == ssid).map(|(_, text)| text.as_str())
+    }
+
+    /// Extra height under the open network, points.
+    fn extra(&self) -> u32 {
+        let Some(index) = self.open_index() else { return 0 };
+        let net = &self.nets[index];
+        if self.busy(&net.ssid) {
+            return 0;
+        }
+        let error = if self.error_of(&net.ssid).is_some() { 22 } else { 0 };
+        if net.connected {
+            44
+        } else if self.asking {
+            18 + 4 + 34 + error + 10 + 32 + 10
+        } else if !net.supported {
+            26
+        } else {
+            30 + error + 6 + 32 + 10
+        }
+    }
+
+    /// Height of the whole popup at scale 1, fitting into `max_h`; sets how
+    /// many networks fit and keeps the open one in view.
+    fn height(&mut self, max_h: u32, wired: bool) -> u32 {
+        let fixed = PAD + 32 + 8 + if wired { 52 + 8 } else { 0 } + 8 + 1 + 44 + 4;
+        let body = if !crate::wifi::enabled() || self.nets.is_empty() {
+            self.room = 0;
+            52
+        } else {
+            let extra = self.extra();
+            let free = max_h.saturating_sub(fixed + extra);
+            self.room = ((free / NET_ROW) as usize).clamp(1, self.nets.len());
+            let most = self.nets.len() - self.room;
+            if let Some(open) = self.open_index() {
+                if open < self.first {
+                    self.first = open;
+                } else if open >= self.first + self.room {
+                    self.first = open + 1 - self.room;
+                }
+            }
+            self.first = self.first.min(most);
+            self.room as u32 * NET_ROW + extra
+        };
+        fixed + body
+    }
+}
+
+/// A wired card carries the network beside the Wi-Fi adapter (its card in
+/// «Доступные сети» above the list).
+fn wired_carries() -> bool {
+    crate::net::has_address() && !crate::net::on_wifi()
+}
+
+/// Tallest «Доступные сети» on this monitor, scale-1 points.
+fn wifi_max_h(area: Rect, scale: mini_ui::Scale) -> u32 {
+    (area.h * 100 / scale.pct().max(1)).saturating_sub(140).clamp(240, 640)
 }
 
 const PAD: u32 = 16;
@@ -98,7 +281,13 @@ impl TrayPop {
     pub fn new(kind: Kind, anchor: Rect, area: Rect, panel_top: i32, scale: mini_ui::Scale) -> Option<Self> {
         let ctx = Ctx::scaled(scale);
         let px = |value: u32| value * scale;
+        let mut wifi = WifiPart::default();
         let (w, h) = match kind {
+            // «Доступные сети» (03.12): the height follows the list.
+            Kind::Network if crate::wifi::has_adapter() => {
+                wifi.reload();
+                (px(NET_W), px(wifi.height(wifi_max_h(area, scale), wired_carries())))
+            }
             Kind::Layout => (px(180), px(PAD + 24 + 32 * 2 + 9 + 32 + 12)),
             Kind::Volume => (px(300), px(PAD + 28 + 8 + 36 + 22 + PAD)),
             Kind::Quick => {
@@ -123,9 +312,170 @@ impl TrayPop {
         let p = ctx.palette;
         let fill = p.tb1.over(p.tb2.color);
         let surface = Surface::new(w, h, fill)?;
-        let mut pop = Self { kind, rect: Rect::new(x, y, w, h), surface, rows: Vec::new(), slider: None };
+        let mut pop = Self { kind, rect: Rect::new(x, y, w, h), surface, rows: Vec::new(), slider: None, wifi, area };
         pop.redraw(scale);
         Some(pop)
+    }
+
+    /// Is this «Доступные сети» with the Wi-Fi list.
+    fn wifi_list(&self) -> bool {
+        self.kind == Kind::Network && crate::wifi::has_adapter()
+    }
+
+    /// A join asked from here is not settled yet: the desktop redraws the
+    /// popup every tick until it connects or fails (03.12).
+    #[must_use]
+    pub fn waiting(&self) -> bool {
+        self.wifi_list() && self.wifi.asked.is_some()
+    }
+
+    /// The password field has the keys (03.12).
+    #[must_use]
+    pub fn typing(&self) -> bool {
+        self.wifi_list() && self.wifi.asking
+    }
+
+    /// A key while [`Self::typing`]: the password, Enter — «Далее», Esc —
+    /// «Отмена». `true` — the popup changed.
+    pub fn key(&mut self, code: crate::input::KeyCode, ch: Option<char>) -> bool {
+        use crate::input::KeyCode;
+        match code {
+            KeyCode::Enter => self.act(Action::WifiConnect),
+            KeyCode::Escape => self.act(Action::WifiCancel),
+            KeyCode::Backspace => {
+                self.wifi.password.pop();
+                true
+            }
+            _ => match ch {
+                Some(ch) if !ch.is_control() && self.wifi.password.chars().count() < KEY_LIMIT => {
+                    self.wifi.password.push(ch);
+                    true
+                }
+                _ => false,
+            },
+        }
+    }
+
+    /// The wheel over the popup: the network list scrolls. `true` — moved.
+    pub fn wheel(&mut self, clicks: i32) -> bool {
+        if !self.wifi_list() || self.wifi.room == 0 {
+            return false;
+        }
+        let most = self.wifi.nets.len().saturating_sub(self.wifi.room);
+        let before = self.wifi.first;
+        // Positive — away from you: the list goes up, to its start.
+        self.wifi.first = if clicks > 0 { before.saturating_sub(clicks as usize) } else { (before + clicks.unsigned_abs() as usize).min(most) };
+        // A scrolled-away open network folds (its place is gone).
+        if self.wifi.first != before {
+            if let Some(open) = self.wifi.open_index() {
+                if open < self.wifi.first || open >= self.wifi.first + self.wifi.room {
+                    self.wifi.open = None;
+                    self.wifi.asking = false;
+                }
+            }
+        }
+        self.wifi.first != before
+    }
+
+    /// Do a Wi-Fi action of the popup (03.12). `true` — done here, the popup
+    /// stays open and is redrawn by the caller.
+    pub fn act(&mut self, action: Action) -> bool {
+        let part = &mut self.wifi;
+        let net = part.open_index().map(|index| part.nets[index].clone());
+        match action {
+            Action::WifiSwitch => {
+                let on = !crate::wifi::enabled();
+                crate::wifi::set_enabled(on);
+                crate::kprintln!("  desktop     : wi-fi switched {} from the tray", if on { "on" } else { "off" });
+            }
+            Action::WifiNet(index) => {
+                let Some(net) = part.nets.get(usize::from(index)) else { return true };
+                if part.open.as_deref() == Some(net.ssid.as_str()) {
+                    part.open = None;
+                } else {
+                    part.open = Some(net.ssid.clone());
+                    // Windows ticks «Подключаться автоматически» for a new
+                    // network; a saved one shows its own choice.
+                    part.auto = if net.known { net.auto } else { true };
+                    crate::kprintln!("  desktop     : wi-fi flyout: '{}' opened", net.ssid);
+                }
+                part.asking = false;
+                part.password.clear();
+                part.error = None;
+            }
+            Action::WifiAuto => part.auto = !part.auto,
+            Action::WifiField => {}
+            Action::WifiCancel => {
+                part.asking = false;
+                part.password.clear();
+                part.error = None;
+            }
+            Action::WifiConnect => {
+                let Some(net) = net else { return true };
+                if net.secured && !net.known && !part.asking {
+                    // A new secured network: ask for its key first.
+                    part.asking = true;
+                    part.password.clear();
+                    part.error = None;
+                    crate::kprintln!("  desktop     : wi-fi flyout: key asked for '{}'", net.ssid);
+                    return true;
+                }
+                if part.asking && part.password.chars().count() < 8 {
+                    part.error = Some((net.ssid.clone(), String::from("Ключ безопасности — не короче 8 знаков")));
+                    return true;
+                }
+                let password = part.asking.then(|| core::mem::take(&mut part.password));
+                match crate::wifi::connect_with(&net.ssid, password.as_deref(), part.auto) {
+                    Ok(()) => {
+                        crate::kprintln!("  desktop     : wi-fi flyout: joining '{}' (auto {})", net.ssid, u8::from(part.auto));
+                        part.asked = Some(net.ssid.clone());
+                        part.asked_at = crate::time::uptime_ms();
+                        part.seen_joining = false;
+                        part.asking = false;
+                        part.error = None;
+                    }
+                    Err(err) => part.error = Some((net.ssid.clone(), String::from(err))),
+                }
+            }
+            Action::WifiDisconnect => {
+                crate::wifi::disconnect();
+                crate::wifi::bump();
+                crate::kprintln!("  desktop     : wi-fi flyout: disconnect");
+            }
+            Action::WifiForget => {
+                if let Some(net) = net {
+                    crate::wifi::forget(&net.ssid);
+                    part.open = None;
+                    part.asking = false;
+                }
+            }
+            Action::WifiRescan => {
+                crate::wifi::rescan();
+                crate::kprintln!("  desktop     : wi-fi flyout: rescan");
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// The Wi-Fi spots with names (`wifi:net:<ssid>`, `wifi:connect`, …) —
+    /// the bench aims at them by name, not by number.
+    fn spot_name(&self, action: Action) -> Option<String> {
+        let name = match action {
+            Action::WifiSwitch => "switch",
+            Action::WifiNet(index) => return self.wifi.nets.get(usize::from(index)).map(|n| alloc::format!("wifi:net:{}", n.ssid)),
+            Action::WifiConnect => "connect",
+            Action::WifiCancel => "cancel",
+            Action::WifiDisconnect => "disconnect",
+            Action::WifiAuto => "auto",
+            Action::WifiField => "field",
+            Action::WifiForget => "forget",
+            Action::WifiProps => "props",
+            Action::WifiRescan => "rescan",
+            Action::NetworkSettings if self.wifi_list() => "settings",
+            _ => return None,
+        };
+        Some(alloc::format!("wifi:{name}"))
     }
 
     #[must_use]
@@ -150,7 +500,14 @@ impl TrayPop {
     /// Rows and cells as `traypop:<n> at X,Y WxH` (24.11, for the bench).
     #[must_use]
     pub fn spots(&self) -> Vec<String> {
-        self.rows.iter().enumerate().map(|(n, (rect, _))| alloc::format!("traypop:{n} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h)).collect()
+        let mut out: Vec<String> =
+            self.rows.iter().enumerate().map(|(n, (rect, _))| alloc::format!("traypop:{n} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h)).collect();
+        for (rect, action) in &self.rows {
+            if let Some(name) = self.spot_name(*action) {
+                out.push(alloc::format!("{name} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h));
+            }
+        }
+        out
     }
 
     /// Громкость под точкой `x` экрана — для ползунка, который тянут.
@@ -171,6 +528,22 @@ impl TrayPop {
         let px = |value: u32| value * scale;
         let fill = p.tb1.over(p.tb2.color);
         let ctx = ctx.on(fill);
+        // «Доступные сети» (03.12) grows and shrinks with the list: the edge
+        // at the taskbar stays where it is.
+        if self.wifi_list() {
+            self.wifi.reload();
+            let h = px(self.wifi.height(wifi_max_h(self.area, scale), wired_carries()));
+            if h != self.surface.height() {
+                if let Some(surface) = Surface::new(self.rect.w, h, fill) {
+                    let keep_bottom = self.rect.y + self.rect.h as i32 / 2 > self.area.y + self.area.h as i32 / 2;
+                    if keep_bottom {
+                        self.rect.y = self.rect.bottom() - h as i32;
+                    }
+                    self.rect.h = h;
+                    self.surface = surface;
+                }
+            }
+        }
         let bounds = self.surface.bounds();
         self.surface.fill(bounds, fill);
         draw::rounded_stroke(&mut self.surface, bounds, px(theme::R_WINDOW), p.line3.color, p.line3.alpha);
@@ -282,6 +655,22 @@ impl TrayPop {
                 let tile_w = (inner_w - gap * 2) / 3;
                 for (index, (icon, label)) in tiles.iter().enumerate() {
                     let tile = Rect::new(left + ((index as u32 % 3) * (tile_w + gap)) as i32, y + ((index as u32 / 3) * (px(64) + gap)) as i32, tile_w, px(64));
+                    // Wi-Fi is real when there is an adapter (03.12): the
+                    // accent tile switches it, the network's name under it.
+                    if index == 0 && crate::wifi::has_adapter() {
+                        let on = crate::wifi::enabled();
+                        let (back, ink) = if on { (p.acc, Color::rgb(0xFF, 0xFF, 0xFF)) } else { (p.btn.over(fill), p.ink2) };
+                        draw::rounded(s, tile, px(6), back, 255);
+                        if !on {
+                            draw::rounded_stroke(s, tile, px(6), p.btnline.color, p.btnline.alpha);
+                        }
+                        let look = super::wifiart::Look::of(crate::wifi::tray());
+                        super::wifiart::draw(s, tile.x + px(8) as i32, tile.y + px(8) as i32, px(22), look, ink);
+                        let name = crate::wifi::connected().unwrap_or_else(|| String::from(*label));
+                        paint::text_clipped(ctx.on(back), s, Role::Label, tile.x + px(10) as i32, tile.bottom() - px(24) as i32, tile.w - px(14), &name, ink);
+                        rows.push((tile.translate(ox, oy), Action::WifiSwitch));
+                        continue;
+                    }
                     draw::rounded(s, tile, px(6), p.btn.over(fill), 255);
                     draw::rounded_stroke(s, tile, px(6), p.btnline.color, p.btnline.alpha);
                     let g = px(18);
@@ -348,6 +737,9 @@ impl TrayPop {
                 let row = Rect::new(px(8) as i32, y, bounds.w - px(16), px(32));
                 paint::text(ctx, s, Role::Body, left, paint::baseline(ctx, Role::Body, row), "Параметры языка", p.ink3);
                 rows.push((row.translate(ox, oy), Action::LanguageSettings));
+            }
+            Kind::Network if crate::wifi::has_adapter() => {
+                wifi_list(ctx, s, &self.wifi, (ox, oy), &mut rows);
             }
             Kind::Network => {
                 let mut y = px(PAD) as i32;
@@ -434,6 +826,266 @@ impl TrayPop {
         }
         self.rows = rows;
         self.slider = slider;
+    }
+}
+
+/// «Доступные сети» with a Wi-Fi adapter (03.12, the flyout of Windows 11 in
+/// our style): «Wi-Fi» and its switch; the wired card when a cable carries
+/// the network; the networks, the connected one first, with bars and a lock;
+/// the open one with «Подключаться автоматически» and «Подключиться», the
+/// key field with «Далее»/«Отмена», or «Свойства»/«Отключиться»; at the
+/// bottom «Параметры сети и Интернета» and «Обновить».
+#[allow(clippy::too_many_lines)]
+fn wifi_list(ctx: Ctx, s: &mut Surface, part: &WifiPart, (ox, oy): (i32, i32), rows: &mut Vec<(Rect, Action)>) {
+    let p = ctx.palette;
+    let px = |value: u32| ctx.px(value);
+    let fill = p.tb1.over(p.tb2.color);
+    let bounds = s.bounds();
+    let left = px(PAD) as i32;
+    let inner_w = bounds.w - px(PAD * 2);
+    let mut push = |rect: Rect, action: Action| rows.push((rect.translate(ox, oy), action));
+    let body = ctx.face(Role::Body);
+
+    // ── «Wi-Fi» and its switch ───────────────────────────────────────────
+    let mut y = px(PAD) as i32;
+    let head = Rect::new(left, y, inner_w, px(32));
+    paint::text(ctx, s, Role::Title, left, paint::baseline(ctx, Role::Title, head), "Wi-Fi", p.ink);
+    let on = crate::wifi::enabled();
+    let scanning = crate::wifi::state() == crate::wifi::State::Scanning;
+    let switch = Rect::new(head.right() - px(40) as i32, head.y + px(6) as i32, px(40), px(20));
+    toggle(ctx, s, switch, on);
+    let note = if !on {
+        "Откл."
+    } else if scanning {
+        "Поиск сетей…"
+    } else {
+        "Вкл."
+    };
+    paint::text_right(ctx, s, Role::Caption, switch.x - px(10) as i32, paint::baseline(ctx, Role::Caption, head), note, p.ink4);
+    push(Rect::new(switch.x - px(8) as i32, head.y, switch.w + px(16), head.h), Action::WifiSwitch);
+    y += px(32 + 8) as i32;
+
+    // ── The cable carries the network ─────────────────────────────────────
+    if wired_carries() {
+        let card = Rect::new(px(8) as i32, y, bounds.w - px(16), px(52));
+        draw::rounded(s, card, px(theme::R_ROW), p.sel1.over(fill), 255);
+        let glyph = px(18);
+        glyphicon::draw(s, Icon::Display, left, card.y + (card.h as i32 - glyph as i32) / 2, glyph, p.ink, 255);
+        let tx = left + px(30) as i32;
+        let room = (card.right() - tx - px(8) as i32).max(0) as u32;
+        let note = crate::net::status().map_or_else(|| String::from("Подключено"), |status| alloc::format!("Подключено, адрес {}", status.address));
+        let cctx = ctx.on(p.sel1.over(fill));
+        paint::text_clipped(cctx, s, Role::Body, tx, card.y + px(8) as i32, room, "Проводное подключение", p.ink);
+        paint::text_clipped(cctx, s, Role::Caption, tx, card.y + px(28) as i32, room, &note, p.ink3);
+        push(card, Action::NetworkSettings);
+        y += px(52 + 8) as i32;
+    }
+
+    // ── The networks ──────────────────────────────────────────────────────
+    let message = |s: &mut Surface, y: i32, title: &str, note: &str| {
+        paint::text_clipped(ctx, s, Role::Body, left, y + px(6) as i32, inner_w, title, p.ink2);
+        paint::text_clipped(ctx, s, Role::Caption, left, y + px(28) as i32, inner_w, note, p.ink4);
+    };
+    if !on {
+        message(s, y, "Wi-Fi выключен", "Включите его, чтобы увидеть сети поблизости");
+    } else if part.nets.is_empty() {
+        if scanning {
+            message(s, y, "Поиск сетей…", "Список появится через несколько секунд");
+        } else {
+            message(s, y, "Сетей не найдено", "Нажмите «Обновить», чтобы поискать ещё раз");
+        }
+    } else {
+        let has_ip = crate::net::has_address() && crate::net::on_wifi();
+        let list_top = y;
+        let end = (part.first + part.room).min(part.nets.len());
+        for index in part.first..end {
+            let net = &part.nets[index];
+            let open = part.open.as_deref() == Some(net.ssid.as_str());
+            let busy = !net.connected && part.busy(&net.ssid);
+            let extra = if open { part.extra() } else { 0 };
+            let row = Rect::new(px(8) as i32, y, bounds.w - px(16), px(NET_ROW + extra));
+            y = row.bottom();
+            let back = if net.connected {
+                Some(p.sel1.over(fill))
+            } else if open {
+                Some(p.btnhov.over(fill))
+            } else {
+                None
+            };
+            let row_fill = back.unwrap_or(fill);
+            if let Some(back) = back {
+                draw::rounded(s, row, px(theme::R_ROW), back, 255);
+            }
+            let rctx = ctx.on(row_fill);
+            let head = Rect::new(row.x, row.y, row.w, px(NET_ROW));
+            push(head, Action::WifiNet(index.min(255) as u8));
+
+            // Bars and the lock of a secured network.
+            let icon = px(22);
+            let (ix, iy) = (row.x + px(12) as i32, head.y + (head.h as i32 - icon as i32) / 2);
+            let bars = if net.bars == 0 { 4 } else { net.bars };
+            super::wifiart::draw(s, ix, iy, icon, super::wifiart::Look::Bars(bars), p.ink);
+            if net.secured {
+                let lock = px(11);
+                let (lx, ly) = (ix + icon as i32 - lock as i32 + px(3) as i32, iy + icon as i32 - lock as i32 + px(1) as i32);
+                draw::circle(s, lx + lock as i32 / 2, ly + lock as i32 / 2, lock / 2 + px(2), row_fill, 255);
+                iconset::draw(s, Fi::Lock, lx, ly, lock, p.ink, 255);
+            }
+
+            // Name and what it is.
+            let tx = row.x + px(48) as i32;
+            let right = row.right() - px(12) as i32;
+            let room = (right - tx).max(0) as u32;
+            paint::text_clipped(rctx, s, Role::Body, tx, head.y + px(8) as i32, room, &net.ssid, p.ink);
+            let mut caption = if busy {
+                String::from("Подключение…")
+            } else if net.connected {
+                String::from(if !has_ip {
+                    "Подключено, получение адреса…"
+                } else if net.secured {
+                    "Подключено, защищено"
+                } else {
+                    "Подключено, открытая сеть"
+                })
+            } else if !net.supported {
+                alloc::format!("Не поддерживается: {}", net.security)
+            } else if net.known {
+                alloc::format!("Сохранена · {}", net.security)
+            } else {
+                String::from(net.security)
+            };
+            if net.five_ghz {
+                caption.push_str(" · 5 ГГц");
+            }
+            paint::text_clipped(rctx, s, Role::Caption, tx, head.y + px(28) as i32, room, &caption, p.ink3);
+            if !open || busy {
+                continue;
+            }
+
+            // ── The open network ──────────────────────────────────────────
+            let width = room;
+            let mut cy = head.bottom();
+            let error = part.error_of(&net.ssid);
+            if net.connected {
+                let label = "Отключиться";
+                let bw = body.width(label) + px(32);
+                let button = Rect::new(right - bw as i32, cy + px(4) as i32, bw, px(32));
+                paint::button(rctx, s, button, Weight::Normal, label, false);
+                push(button, Action::WifiDisconnect);
+                let link = "Свойства";
+                let link_rect = Rect::new(tx, button.y, body.width(link) + px(4), px(32));
+                paint::text(rctx, s, Role::Body, tx, paint::baseline(rctx, Role::Body, link_rect), link, p.acc_ink);
+                push(link_rect, Action::WifiProps);
+            } else if part.asking {
+                paint::text_clipped(rctx, s, Role::Caption, tx, cy, width, "Введите ключ безопасности сети", p.ink2);
+                cy += px(18 + 4) as i32;
+                let field = Rect::new(tx, cy, width, px(34));
+                let field_fill = rctx.flat(p.btn);
+                draw::rounded(s, field, px(theme::R_ROW), field_fill, 255);
+                draw::rounded_stroke(s, field, px(theme::R_ROW), p.btnline.color, p.btnline.alpha);
+                s.fill(Rect::new(field.x + px(2) as i32, field.bottom() - px(2) as i32, field.w - px(4), px(2)), p.acc);
+                // Stars, one a character (no «•» in the font, as in
+                // «Параметры»); the tail when they do not fit.
+                let star = body.width("*").max(1);
+                let fit = (field.w.saturating_sub(px(24)) / star) as usize;
+                let shown = "*".repeat(part.password.chars().count().min(fit));
+                let fctx = ctx.on(field_fill);
+                let text_x = field.x + px(10) as i32;
+                paint::text(fctx, s, Role::Body, text_x, paint::baseline(fctx, Role::Body, field), &shown, p.ink);
+                let caret_x = text_x + body.width(&shown) as i32 + px(1) as i32;
+                s.fill(Rect::new(caret_x, field.y + px(8) as i32, px(1).max(2), field.h - px(16)), p.acc);
+                push(field, Action::WifiField);
+                cy += px(34) as i32;
+                if let Some(error) = error {
+                    paint::text_clipped(rctx, s, Role::Caption, tx, cy + px(4) as i32, width, error, p.bad_ink);
+                    cy += px(22) as i32;
+                }
+                cy += px(10) as i32;
+                let bw = (width - px(8)) / 2;
+                let next = Rect::new(tx, cy, bw, px(32));
+                let cancel = Rect::new(tx + (bw + px(8)) as i32, cy, bw, px(32));
+                paint::button(rctx, s, next, Weight::Primary, "Далее", false);
+                paint::button(rctx, s, cancel, Weight::Normal, "Отмена", false);
+                push(next, Action::WifiConnect);
+                push(cancel, Action::WifiCancel);
+            } else if !net.supported {
+                paint::text_clipped(rctx, s, Role::Caption, tx, cy + px(2) as i32, width, "Этот тип защиты пока не поддерживается", p.ink4);
+            } else {
+                let line = Rect::new(tx, cy, width, px(30));
+                check(rctx, s, Rect::new(tx, cy + px(6) as i32, px(18), px(18)), part.auto);
+                let label_x = tx + px(26) as i32;
+                paint::text_clipped(rctx, s, Role::Body, label_x, paint::baseline(rctx, Role::Body, line), (right - label_x).max(0) as u32, "Подключаться автоматически", p.ink);
+                push(line, Action::WifiAuto);
+                cy += px(30) as i32;
+                if let Some(error) = error {
+                    paint::text_clipped(rctx, s, Role::Caption, tx, cy + px(4) as i32, width, error, p.bad_ink);
+                    cy += px(22) as i32;
+                }
+                cy += px(6) as i32;
+                let label = "Подключиться";
+                let bw = (body.width(label) + px(48)).max(width / 2).min(width);
+                let connect = Rect::new(right - bw as i32, cy, bw, px(32));
+                paint::button(rctx, s, connect, Weight::Primary, label, false);
+                push(connect, Action::WifiConnect);
+                if net.known {
+                    let label = "Забыть";
+                    let fw = body.width(label) + px(32);
+                    if tx + fw as i32 + px(8) as i32 <= connect.x {
+                        let forget = Rect::new(tx, cy, fw, px(32));
+                        paint::button(rctx, s, forget, Weight::Normal, label, false);
+                        push(forget, Action::WifiForget);
+                    }
+                }
+            }
+        }
+        // A thin scroll bar when not every network fits.
+        if part.nets.len() > part.room && part.room > 0 {
+            let track = (y - list_top).max(0) as u32;
+            let thumb = (track * part.room as u32 / part.nets.len() as u32).max(px(16)).min(track);
+            let most = (part.nets.len() - part.room) as u32;
+            let at = list_top + ((track - thumb) * part.first as u32 / most.max(1)) as i32;
+            draw::rounded(s, Rect::new(bounds.right() - px(5) as i32, at, px(3), thumb), px(1), p.line3.color, p.line3.alpha);
+        }
+    }
+
+    // ── «Параметры сети и Интернета», «Обновить» ──────────────────────────
+    let foot = Rect::new(left, bounds.bottom() - px(4 + 44) as i32, inner_w, px(44));
+    draw::hline(s, px(1) as i32, foot.y - px(1) as i32, bounds.w - px(2), p.line2.color, p.line2.alpha);
+    let label = "Параметры сети и Интернета";
+    let link = Rect::new(left - px(4) as i32, foot.y + px(6) as i32, body.width(label) + px(8), px(32));
+    paint::text(ctx, s, Role::Body, left, paint::baseline(ctx, Role::Body, link), label, p.acc_ink);
+    push(link, Action::NetworkSettings);
+    let button = Rect::new(foot.right() - px(32) as i32, foot.y + px(6) as i32, px(32), px(32));
+    draw::rounded(s, button, px(theme::R_ROW), p.btn.over(fill), 255);
+    draw::rounded_stroke(s, button, px(theme::R_ROW), p.btnline.color, p.btnline.alpha);
+    iconset::draw(s, Fi::Refresh, button.x + px(8) as i32, button.y + px(8) as i32, px(16), p.ink2, 255);
+    push(button, Action::WifiRescan);
+}
+
+/// The switch of the flyout: a pill 40×20, accent when on (as «Параметры»).
+fn toggle(ctx: Ctx, s: &mut Surface, area: Rect, on: bool) {
+    let p = ctx.palette;
+    let r = area.h / 2;
+    let knob = area.h.saturating_sub(ctx.px(10)) / 2;
+    let cy = area.y + area.h as i32 / 2;
+    if on {
+        draw::rounded(s, area, r, p.acc, 255);
+        draw::circle(s, area.right() - r as i32, cy, knob, Color::rgb(0x0F, 0x12, 0x18), 255);
+    } else {
+        draw::rounded_stroke(s, area, r, p.ink4, 255);
+        draw::circle(s, area.x + r as i32, cy, knob, p.ink3, 255);
+    }
+}
+
+/// A check box 18×18 (as «Параметры»).
+fn check(ctx: Ctx, s: &mut Surface, area: Rect, on: bool) {
+    let p = ctx.palette;
+    if on {
+        draw::rounded(s, area, ctx.px(4), p.acc, 255);
+        let glyph = area.w * 3 / 4;
+        iconset::draw(s, Fi::Check, area.x + (area.w - glyph) as i32 / 2, area.y + (area.h - glyph) as i32 / 2, glyph, Color::rgb(0x0F, 0x12, 0x18), 255);
+    } else {
+        draw::rounded_stroke(s, area, ctx.px(4), p.ink4, 255);
     }
 }
 

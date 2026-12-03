@@ -249,6 +249,40 @@ pub fn bars() -> Option<u8> {
     connected().map(|_| 4)
 }
 
+/// What the tray icon shows (03.12, the desktop's Wi-Fi UI).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tray {
+    /// No adapter: the wired icon.
+    Absent,
+    /// Switched off.
+    Off,
+    /// On, not connected (searching or joining).
+    Idle,
+    /// Connected: bars 1–4.
+    Bars(u8),
+}
+
+/// The tray icon's state, cheap: no copy of the network list.
+#[must_use]
+pub fn tray() -> Tray {
+    if pc::present() {
+        return pc::peek(|snap| {
+            if !snap.enabled {
+                Tray::Off
+            } else {
+                snap.link.as_ref().map_or(Tray::Idle, |link| Tray::Bars(wifi::bss::bars(link.signal_dbm).clamp(1, 4)))
+            }
+        })
+        .unwrap_or(Tray::Idle);
+    }
+    match state() {
+        State::Absent => Tray::Absent,
+        State::Off | State::Failed => Tray::Off,
+        _ if connected().is_some() => Tray::Bars(4),
+        _ => Tray::Idle,
+    }
+}
+
 /// The adapter: driver, product, MAC.
 #[must_use]
 pub fn adapter() -> Option<(&'static str, &'static str, [u8; 6])> {

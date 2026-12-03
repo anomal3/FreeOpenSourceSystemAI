@@ -5380,14 +5380,45 @@ impl Compositor {
     /// Перерисовать открытое окно трея.
     pub fn tray_pop_refresh(&mut self) {
         let scale = self.scale;
-        let rect = match self.tray_pop.as_mut() {
+        let (before, rect) = match self.tray_pop.as_mut() {
             Some(pop) => {
+                let before = pop.rect;
                 pop.refresh(scale);
-                pop.rect
+                (before, pop.rect)
             }
             None => return,
         };
-        self.mark(rect);
+        // «Доступные сети» (03.12) grows and shrinks with its list: the old
+        // place and its shadow go too.
+        if before == rect {
+            self.mark(rect);
+        } else {
+            self.mark_layer(before);
+            self.mark_layer(rect);
+        }
+    }
+
+    /// Work on the open tray popup (03.12, the Wi-Fi flyout: actions, keys,
+    /// the wheel); redrawn when `work` answers `true`.
+    pub fn with_tray_pop(&mut self, work: impl FnOnce(&mut super::traypop::TrayPop) -> bool) -> bool {
+        let Some(pop) = self.tray_pop.as_mut() else { return false };
+        let changed = work(pop);
+        if changed {
+            self.tray_pop_refresh();
+        }
+        changed
+    }
+
+    /// The Wi-Fi flyout waits for a join it asked (03.12).
+    #[must_use]
+    pub fn tray_pop_waiting(&self) -> bool {
+        self.tray_pop.as_ref().is_some_and(super::traypop::TrayPop::waiting)
+    }
+
+    /// The tray popup takes the keys (the Wi-Fi key field, 03.12).
+    #[must_use]
+    pub fn tray_pop_typing(&self) -> bool {
+        self.tray_pop.as_ref().is_some_and(super::traypop::TrayPop::typing)
     }
 
     /// Tray icons of the main panel as `tray:<item> at X,Y WxH` (24.11).

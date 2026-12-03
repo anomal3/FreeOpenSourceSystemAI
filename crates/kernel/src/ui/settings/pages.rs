@@ -49,6 +49,9 @@ impl SettingsView {
             Section::Usb => self.usb(pass, x, y, w),
             Section::Network => self.network(pass, x, y, w),
             Section::Sharing => sharing(pass, x, y, w),
+            Section::Wifi => self.wifi_page(pass, x, y, w),
+            Section::WifiKnown => self.wifi_known(pass, x, y, w),
+            Section::WifiProps => self.wifi_props(pass, x, y, w),
             Section::Personal => personal(pass, x, y, w),
             Section::Wallpaper => super::background::page(pass, x, y, w),
             Section::LockScreen => {
@@ -395,8 +398,13 @@ impl SettingsView {
         let wifi = crate::wifi::state();
         // «Параметры общего доступа» (24.11) — первой строкой, как ссылка
         // «Дополнительные параметры общего доступа» в Windows.
-        let mut y = nav_row(pass, x, y, w, Section::Sharing);
-        if wifi != crate::wifi::State::Absent {
+        let mut y = y;
+        // The PC (03.12): «Wi-Fi» first, as in Windows 11, its own page.
+        if wifi != crate::wifi::State::Absent && !theme::is_mobile() {
+            y = self.wifi_entry(pass, x, y, w);
+        }
+        y = nav_row(pass, x, y, w, Section::Sharing);
+        if wifi != crate::wifi::State::Absent && theme::is_mobile() {
             y = pass.group(x, y, w, "Wi-Fi");
             // Тумблер — как у телефонов: включён, пока блок не выключен.
             let (desc, on, deed) = match wifi {

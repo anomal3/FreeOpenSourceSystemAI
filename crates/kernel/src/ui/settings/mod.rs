@@ -31,6 +31,8 @@ mod background;
 mod displays;
 mod kit;
 mod pages;
+// 03.12: «Wi-Fi», «Управление известными сетями», «Свойства оборудования».
+mod wifi;
 // 29.11: «Удалённый рабочий стол» (RDP, `/bin/rdpd`).
 pub mod remote;
 // 29.11: «Параметры входа» (ПИН, пароль), имя компьютера, диагностика.
@@ -74,6 +76,12 @@ pub enum Section {
     Network,
     /// «Параметры общего доступа» (24.11): network discovery, sharing.
     Sharing,
+    /// «Wi-Fi» (03.12): the switch, networks around, joining.
+    Wifi,
+    /// «Управление известными сетями» (03.12).
+    WifiKnown,
+    /// «Свойства оборудования» of Wi-Fi (03.12): the connection and the adapter.
+    WifiProps,
     Personal,
     Wallpaper,
     Colors,
@@ -117,7 +125,7 @@ const NAV: [Section; 13] = [
 ];
 
 /// Все страницы — для поиска.
-const ALL: [Section; 30] = [
+const ALL: [Section; 33] = [
     Section::Home,
     Section::System,
     Section::Display,
@@ -131,6 +139,9 @@ const ALL: [Section; 30] = [
     Section::Usb,
     Section::Network,
     Section::Sharing,
+    Section::Wifi,
+    Section::WifiKnown,
+    Section::WifiProps,
     Section::Personal,
     Section::Wallpaper,
     Section::Colors,
@@ -167,6 +178,9 @@ impl Section {
             Section::Usb => "USB-устройства",
             Section::Network => "Сеть",
             Section::Sharing => "Параметры общего доступа",
+            Section::Wifi => "Wi-Fi",
+            Section::WifiKnown => "Управление известными сетями",
+            Section::WifiProps => "Свойства оборудования",
             Section::Personal => "Персонализация",
             Section::Wallpaper => "Фон",
             Section::Colors => "Цвета",
@@ -203,7 +217,8 @@ impl Section {
                 Some(Section::System)
             }
             Section::Keyboard | Section::Usb => Some(Section::Devices),
-            Section::Sharing => Some(Section::Network),
+            Section::Sharing | Section::Wifi => Some(Section::Network),
+            Section::WifiKnown | Section::WifiProps => Some(Section::Wifi),
             Section::Wallpaper | Section::Colors | Section::Appearance | Section::LockScreen => Some(Section::Personal),
             Section::Start => Some(Section::Dock),
             Section::Packages | Section::Services | Section::DefaultApps => Some(Section::Apps),
@@ -211,12 +226,14 @@ impl Section {
         }
     }
 
-    /// Раздел бокового списка, к которому относится страница.
+    /// Раздел бокового списка, к которому относится страница (03.12: a
+    /// page of a subpage — «Wi-Fi › Управление известными сетями»).
     const fn top(self) -> Section {
-        match self.parent() {
-            Some(parent) => parent,
-            None => self,
+        let mut section = self;
+        while let Some(parent) = section.parent() {
+            section = parent;
         }
+        section
     }
 
     pub const fn icon(self) -> Fi {
@@ -233,6 +250,7 @@ impl Section {
             Section::Usb => Fi::Usb,
             Section::Network => Fi::Globe,
             Section::Sharing => Fi::Server,
+            Section::Wifi | Section::WifiKnown | Section::WifiProps => Fi::Wifi,
             Section::Personal | Section::Colors => Fi::Palette,
             Section::Wallpaper => Fi::Image,
             Section::Appearance => Fi::Sliders,
@@ -291,6 +309,9 @@ impl Section {
             Section::Usb => "Подключённые устройства и контроллеры",
             Section::Network => "Адрес: по DHCP или постоянный",
             Section::Sharing => "Сетевое обнаружение, общий доступ к файлам, парольная защита",
+            Section::Wifi => "Сети поблизости, подключение, известные сети",
+            Section::WifiKnown => "Сохранённые сети: автоподключение, забыть",
+            Section::WifiProps => "SSID, протокол, защита, диапазон, канал, IP и MAC-адрес",
             Section::Personal => "Тема, фон, цвета, экран блокировки, панель задач",
             Section::Wallpaper => "Картинка, цвет и расположение",
             Section::Colors => "Тема, акцентный цвет, заголовок окна",
@@ -327,6 +348,9 @@ impl Section {
             Section::Usb => "usb xhci ehci ohci контроллер мышь планшет",
             Section::Network => "сеть адрес dhcp шлюз ip mac dns",
             Section::Sharing => "общий доступ сетевое обнаружение компьютеры сети smb общие папки парольная защита netbios",
+            Section::Wifi => "wi-fi wifi вайфай беспроводная сеть сети поблизости подключиться пароль ключ безопасности ssid",
+            Section::WifiKnown => "известные сети сохранённые забыть подключаться автоматически wi-fi wifi",
+            Section::WifiProps => "свойства оборудования wi-fi wifi протокол канал диапазон тип безопасности mac ip ssid адаптер",
             Section::Personal => "персонализация оформление тема темы",
             Section::Wallpaper => "фон обои градиент картинка цвет",
             Section::Colors => "цвета тема тёмная светлая акцент заголовок",
@@ -466,6 +490,14 @@ enum Deed {
     WifiConnect,
     /// Забыть сеть: пароль стереть, подключение разорвать.
     WifiForget(String),
+    /// «Показать доступные сети» (03.12): open or fold the list.
+    WifiList,
+    /// «Подключаться автоматически» of the chosen network, before joining.
+    WifiAutoDraft,
+    /// «Подключаться автоматически» of a saved network.
+    WifiAuto(String, bool),
+    /// «Отключиться».
+    WifiDisconnect,
     NetEdit(Field),
     NetApply,
     CheckDisks,
@@ -562,6 +594,12 @@ struct NetDraft {
     /// Выбранная сеть Wi-Fi и набираемый к ней пароль.
     wifi_ssid: Option<String>,
     wifi_password: String,
+    /// «Показать доступные сети» is open (03.12, the PC's Wi-Fi page).
+    wifi_list: bool,
+    /// «Подключаться автоматически» for the chosen network.
+    wifi_auto: bool,
+    /// The network joined from this window, until it connects or fails.
+    wifi_asked: Option<String>,
     /// «Параметры входа» (29.11): открытая форма и её поля.
     sign: Option<signin::Form>,
     sign_current: String,
@@ -587,6 +625,9 @@ impl NetDraft {
             editing: None,
             wifi_ssid: None,
             wifi_password: String::new(),
+            wifi_list: false,
+            wifi_auto: true,
+            wifi_asked: None,
             sign: None,
             sign_current: String::new(),
             sign_new: String::new(),
@@ -1193,6 +1234,10 @@ impl SettingsView {
 
     /// «Подключиться» к выбранной сети с набранным паролем.
     fn wifi_connect(&mut self) {
+        if !theme::is_mobile() {
+            self.wifi_join();
+            return;
+        }
         let Some(ssid) = self.net.wifi_ssid.clone() else { return };
         let password = core::mem::take(&mut self.net.wifi_password);
         if !password.is_empty() && password.len() < 8 {
@@ -1607,6 +1652,30 @@ impl SettingsView {
                 });
                 self.request = Some(Request::Panel);
             }
+            // The PC (03.12): a network opens under its row as in Windows —
+            // «Подключаться автоматически», the key of a new secured one,
+            // «Подключиться» or «Отключиться».
+            Deed::WifiPick(ssid) if !theme::is_mobile() => self.wifi_pick(&ssid),
+            Deed::WifiList => {
+                self.net.wifi_list = !self.net.wifi_list;
+                kprintln!("  settings    : wi-fi list {}", if self.net.wifi_list { "shown" } else { "folded" });
+                if self.net.wifi_list {
+                    crate::wifi::rescan();
+                }
+            }
+            Deed::WifiAutoDraft => self.net.wifi_auto = !self.net.wifi_auto,
+            Deed::WifiAuto(ssid, on) => {
+                crate::wifi::set_auto(&ssid, on);
+                kprintln!("  settings    : wi-fi '{ssid}' auto {}", u8::from(on));
+                let what = if on { "подключаться автоматически" } else { "подключаться только вручную" };
+                self.report = Some(Report::ok(format!("«{ssid}»: {what}")));
+            }
+            Deed::WifiDisconnect => {
+                crate::wifi::disconnect();
+                crate::wifi::bump();
+                kprintln!("  settings    : wi-fi disconnect");
+                self.report = Some(Report::ok(String::from("Wi-Fi отключён от сети")));
+            }
             Deed::WifiPick(ssid) if crate::wifi::connected().as_deref() == Some(ssid.as_str()) => {
                 self.report = Some(Report::ok(format!("уже подключено к «{ssid}»")));
             }
@@ -1623,6 +1692,7 @@ impl SettingsView {
             }
             Deed::WifiForget(ssid) => {
                 crate::wifi::forget(&ssid);
+                kprintln!("  settings    : wi-fi forget '{ssid}'");
                 self.report = Some(Report::ok(format!("сеть «{ssid}» забыта")));
             }
             Deed::WifiPick(ssid) => {

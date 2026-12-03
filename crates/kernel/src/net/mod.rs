@@ -283,6 +283,15 @@ pub fn has_address() -> bool {
     HAS_ADDRESS.load(core::sync::atomic::Ordering::Acquire)
 }
 
+/// The interface's card is Wi-Fi (03.12) — without the lock, for the tray:
+/// a wired card with its cable keeps the wired icon even with Wi-Fi joined.
+static WIRELESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Does Wi-Fi carry the interface now.
+pub fn on_wifi() -> bool {
+    WIRELESS.load(core::sync::atomic::Ordering::Acquire)
+}
+
 /// Найти сетевую карту и поднять её.
 ///
 /// # Safety
@@ -620,6 +629,7 @@ fn start(device: alloc::boxed::Box<dyn Card>) {
     crate::kprintln!("  network     : {}, hardware address {}", device.name(), eth::Display(mac));
 
     PRESENT.store(true, core::sync::atomic::Ordering::Release);
+    WIRELESS.store(device.wireless(), core::sync::atomic::Ordering::Release);
     *INTERFACE.lock() = Some(Interface {
         device,
         mac,
@@ -729,6 +739,7 @@ fn wired_down(card: &dyn Card) -> bool {
 fn replace_card(iface: &mut Interface, card: alloc::boxed::Box<dyn Card>) -> alloc::boxed::Box<dyn Card> {
     crate::kprintln!("  network     : {}, hardware address {}", card.name(), eth::Display(card.mac()));
     iface.mac = card.mac();
+    WIRELESS.store(card.wireless(), core::sync::atomic::Ordering::Release);
     let old = core::mem::replace(&mut iface.device, card);
     iface.address = Ipv4::UNSPECIFIED;
     iface.netmask = Ipv4::UNSPECIFIED;

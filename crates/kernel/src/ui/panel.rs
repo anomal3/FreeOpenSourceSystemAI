@@ -345,6 +345,9 @@ pub struct Status {
     /// Есть ли сеть. Считается снаружи, до захвата замка стола: у сети свой
     /// замок, и брать его под замком стола нельзя — см. [`super::status_now`].
     pub net: NetState,
+    /// The Wi-Fi icon instead of the wired one (03.12): `Absent` — no
+    /// adapter, or a wired card with its cable carries the network.
+    pub wifi: crate::wifi::Tray,
     /// Сведения для карточки «Система» домашнего экрана телефона.
     pub home: super::home::Facts,
 }
@@ -394,6 +397,20 @@ impl TrayItem {
             TrayItem::Clock | TrayItem::Bell | TrayItem::Overflow => None,
         }
     }
+}
+
+/// The network icon of the tray in the square `glyph` at `(x, y)`: the wired
+/// monitor in `wired_ink`, or the Wi-Fi fan (03.12) in `ink` — its dim bands
+/// say «no signal» themselves. The fan is a little wider than tall: drawn
+/// one step larger, centred on the same spot.
+pub fn net_icon(surface: &mut Surface, status: &Status, x: i32, y: i32, glyph: u32, wired_ink: Color, ink: Color) {
+    if status.wifi == crate::wifi::Tray::Absent {
+        glyphicon::draw(surface, Icon::Network, x, y, glyph, wired_ink, 255);
+        return;
+    }
+    let grow = (glyph / 7).max(1);
+    let size = glyph + grow * 2;
+    super::wifiart::draw(surface, x - grow as i32, y - grow as i32, size, super::wifiart::Look::of(status.wifi), ink);
 }
 
 /// Tray icons that exist now but live under the chevron (24.11), in tray
@@ -1439,7 +1456,8 @@ impl Panel {
                 };
                 // Проводная сеть — монитор, как значок Ethernet в Windows (24.10:
                 // глобус с крестом читался как «нет сети» и при сети).
-                glyphicon::draw(&mut self.surface, Icon::Network, x, plate.y + (plate.h as i32 - glyph as i32) / 2, glyph, net_ink, 255);
+                // Wi-Fi (03.12) — the fan with its bars.
+                net_icon(&mut self.surface, status, x, plate.y + (plate.h as i32 - glyph as i32) / 2, glyph, net_ink, p.ink);
                 // Область попадания шире значка на полшага в обе стороны: значок в
                 // четырнадцать точек — цель для меткого, а трей должен нажиматься
                 // с первого раза.
@@ -1804,7 +1822,7 @@ impl Panel {
                 TrayItem::Network => {
                     let ink = if status.net == NetState::Up { p.ink } else { p.ink3 };
                     let (x, y) = center(glyph);
-                    glyphicon::draw(&mut self.surface, Icon::Network, x, y, glyph, ink, 255);
+                    net_icon(&mut self.surface, status, x, y, glyph, ink, p.ink);
                 }
                 TrayItem::Volume => {
                     let quiet = !crate::sound::present() || crate::sound::volume() == 0;
@@ -5014,6 +5032,8 @@ struct Fingerprint {
     clock: u64,
     /// Состояние сети и раскладка — остальные значки трея.
     net: u8,
+    /// The Wi-Fi icon and its bars (03.12).
+    wifi: crate::wifi::Tray,
     layout: u8,
     /// Тема могла смениться, а вместе с ней все цвета плашки.
     dark: bool,
@@ -5069,6 +5089,7 @@ impl Fingerprint {
             menu_open,
             clock,
             net: status.net as u8,
+            wifi: status.wifi,
             layout: crate::input::keymap::layout() as u8,
             dark: theme::is_dark(),
             tray: u16::from(deskcfg::taskbar().tray_hidden) | (u16::from(OVERFLOW_OPEN.load(Ordering::Relaxed)) << 8) | (u16::from(deskcfg::taskbar().mode == deskcfg::Mode::Dock) << 9),

@@ -103,6 +103,12 @@ pub fn snapshot() -> Option<Snapshot> {
     SNAPSHOT.lock().clone()
 }
 
+/// A look at the snapshot without copying its network list (the tray asks
+/// on every input event).
+pub fn peek<R>(look: impl FnOnce(&Snapshot) -> R) -> Option<R> {
+    SNAPSHOT.lock().as_ref().map(look)
+}
+
 /// Find Wi-Fi cards we drive on the PCI bus (after the wired card was
 /// chosen in `net::init`).
 ///

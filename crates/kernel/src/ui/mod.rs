@@ -90,6 +90,7 @@ pub mod traypop;
 pub mod trash;
 pub mod wallart;
 pub mod wallpaper;
+pub mod wifiart;
 pub mod window;
 pub mod winapps;
 pub mod openwith;
@@ -1501,6 +1502,7 @@ fn status_now() -> Status {
         clock: crate::time::clock_text(),
         uptime_ms,
         net: net_state(),
+        wifi: wifi_tray(),
         home: home::Facts {
             // С шагом в 4 МиБ: карточка входит в картинку под окнами, и память,
             // гуляющая на мебибайт при каждой команде, пересобирала бы её на
@@ -1535,6 +1537,21 @@ fn net_state() -> NetState {
     } else {
         NetState::NoAddress
     }
+}
+
+/// The Wi-Fi icon of the tray (03.12): there is an adapter, and Wi-Fi
+/// carries the network or nothing does. A wired card with an address keeps
+/// the wired icon, as in Windows. Atomics and a short look at the Wi-Fi
+/// snapshot — no network lock (see [`net_state`]).
+fn wifi_tray() -> crate::wifi::Tray {
+    if theme::is_mobile() {
+        return crate::wifi::Tray::Absent;
+    }
+    let look = crate::wifi::tray();
+    if look != crate::wifi::Tray::Absent && crate::net::has_address() && !crate::net::on_wifi() {
+        return crate::wifi::Tray::Absent;
+    }
+    look
 }
 
 /// Клавиша с логотипом нажата, и с тех пор не нажимали ничего другого.
@@ -2604,6 +2621,19 @@ pub fn tick() {
             if let Some(window) = desktop.find(App::Settings) {
                 window.refresh_settings();
             }
+            // «Доступные сети» and the Wi-Fi tile (03.12) follow the list,
+            // the join and the switch.
+            if matches!(desktop.tray_pop_kind(), Some(traypop::Kind::Network | traypop::Kind::Quick)) {
+                desktop.tray_pop_refresh();
+                log_tray_spots(desktop);
+            }
+        } else if desktop.tray_pop_waiting() {
+            // A join asked from the flyout: looked at every tick until it
+            // settles (the snapshot may show it a moment later).
+            desktop.tray_pop_refresh();
+            if !desktop.tray_pop_waiting() {
+                log_tray_spots(desktop);
+            }
         }
         framegap::step(&"present", || desktop.present());
     });
@@ -2846,6 +2876,21 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
     if keymap::observe(event) {
         desktop.refresh_panel(status);
         desktop.present();
+        return None;
+    }
+
+    // The key field of «Доступные сети» (03.12) has the keyboard while it is
+    // shown: the key, Enter — «Далее», Esc — «Отмена». The serial line stays
+    // the shell's.
+    if desktop.tray_pop_typing() && !event.mods.contains(Modifiers::SERIAL) {
+        if event.pressed {
+            let ch = keymap::char_for(event);
+            let code = event.code;
+            if desktop.with_tray_pop(|pop| pop.key(code, ch)) && matches!(code, KeyCode::Enter | KeyCode::Escape) {
+                log_tray_spots(desktop);
+            }
+        }
+        META_ARMED.store(false, Ordering::Relaxed);
         return None;
     }
 
@@ -3309,6 +3354,14 @@ fn resize_shape(edges: u8) -> pointer::Shape {
 /// окном, держится, — ему (фаза 68c, `user_abi::WIN_WHEEL`). Окнам стола
 /// колесо пока ничего не делает.
 fn wheel(desktop: &mut Compositor, x: i32, y: i32, clicks: i32) {
+    // The Wi-Fi flyout's list (03.12) scrolls under the pointer.
+    if desktop.tray_pop_contains(x, y) {
+        if desktop.with_tray_pop(|pop| pop.wheel(clicks)) {
+            log_tray_spots(desktop);
+            desktop.present();
+        }
+        return;
+    }
     // Открытый «Пуск» прокручивает колонку под указателем (20.11).
     if desktop.menu_open() && !desktop.context_open() {
         if desktop.menu_mut().is_some_and(|menu| menu.wheel(x, y, clicks)) {
@@ -5834,7 +5887,12 @@ fn section_named(name: &str) -> Option<Section> {
         "devices" | "mousetouchpad" | "mouse" | "bluetooth" | "printers" => Section::Devices,
         "keyboard" | "typing" | "regionlanguage" | "language" => Section::Keyboard,
         "usb" | "autoplay" => Section::Usb,
-        "network" | "network-status" | "network-ethernet" | "network-wifi" | "network-proxy" => Section::Network,
+        "network" | "network-status" | "network-ethernet" | "network-proxy" => Section::Network,
+        // 03.12: Wi-Fi of the PC; on the phone it stays on «Сеть».
+        "network-wifi" | "wifi" if !theme::is_mobile() => Section::Wifi,
+        "network-wifi" | "wifi" => Section::Network,
+        "network-wifisettings" | "wifi-known" => Section::WifiKnown,
+        "wifi-properties" | "wifi-hardware" => Section::WifiProps,
         "sharing" | "advancedsharing" | "network-advancedsharing" | "network-advancedsettings" => Section::Sharing,
         "personal" | "personalization" => Section::Personal,
         "wallpaper" | "personalization-background" | "background" => Section::Wallpaper,
@@ -6703,11 +6761,17 @@ fn tray_click(desktop: &mut Compositor, item: TrayItem, status: &Status) {
     desktop.close_tray_pop();
     if was != Some(kind) && desktop.open_tray_pop(kind, item) {
         kprintln!("  desktop     : tray popup {kind:?} opened");
-        for spot in desktop.tray_pop_spots() {
-            kprintln!("  desktop     : start spot {spot}");
-        }
+        log_tray_spots(desktop);
     }
     desktop.refresh_panel(status);
+}
+
+/// Where the rows of the open tray popup are (`start spot traypop:N at …`,
+/// and the Wi-Fi flyout's by name, `start spot wifi:connect at …`, 03.12).
+fn log_tray_spots(desktop: &Compositor) {
+    for spot in desktop.tray_pop_spots() {
+        kprintln!("  desktop     : start spot {spot}");
+    }
 }
 
 /// Ползунок громкости тянут: левую кнопку нажали на нём и держат.
@@ -6765,6 +6829,13 @@ fn press_tray_pop(desktop: &mut Compositor, x: i32, y: i32, status: &Status) -> 
             desktop.repaint_panel(status);
             return true;
         }
+        // Wi-Fi (03.12): the flyout does it and stays open, redrawn.
+        if action.stays() {
+            desktop.with_tray_pop(|pop| pop.act(action));
+            log_tray_spots(desktop);
+            desktop.refresh_panel(status);
+            return true;
+        }
         desktop.close_tray_pop();
         match action {
             // An icon of the chevron's popup (24.11): as its click on the
@@ -6779,12 +6850,23 @@ fn press_tray_pop(desktop: &mut Compositor, x: i32, y: i32, status: &Status) -> 
             }
             traypop::Action::LanguageSettings | traypop::Action::ClockSettings => open_settings(desktop, Section::Time, status),
             traypop::Action::NetworkSettings => open_settings(desktop, Section::Network, status),
+            traypop::Action::WifiProps => open_settings(desktop, Section::WifiProps, status),
             traypop::Action::Settings => open_settings(desktop, Section::Home, status),
             traypop::Action::ClearNotes => {
                 toast::clear_notes();
                 kprintln!("  desktop     : notifications cleared");
             }
-            traypop::Action::Volume(_) | traypop::Action::Mute => {}
+            traypop::Action::Volume(_)
+            | traypop::Action::Mute
+            | traypop::Action::WifiSwitch
+            | traypop::Action::WifiNet(_)
+            | traypop::Action::WifiConnect
+            | traypop::Action::WifiCancel
+            | traypop::Action::WifiDisconnect
+            | traypop::Action::WifiAuto
+            | traypop::Action::WifiField
+            | traypop::Action::WifiForget
+            | traypop::Action::WifiRescan => {}
         }
         return true;
     }
