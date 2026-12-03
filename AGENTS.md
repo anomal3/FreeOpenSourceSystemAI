@@ -1,0 +1,67 @@
+# AGENTS.md — прочитать перед любой работой
+
+Для ИИ-агентов (Claude Code, Codex, Gemini CLI, OpenCode и других). Здесь перечислено, **что в FossAi уже сделано** и где это лежит. Прежде чем что-то писать, найдите свою тему в списке и откройте указанный код: не делайте второй раз то, что уже есть.
+
+## Правила
+
+1. Прочитать этот файл и [ROADMAP.md](ROADMAP.md) (план, TODO, известные проблемы — в конце файла самое свежее).
+2. Изменения проверять в QEMU: `cargo xtask check`, `cargo xtask test -a x86_64 -s <сценарий>` (сценарии — `xtask/src/harness/scenarios.rs`).
+3. Всё собирается в `build/`; снимки сценариев — в `photos/tests/`. Ключи из `build/keys` не трогать и не коммитить.
+4. AMD (`crates/kernel/src/display/amd*`, `linux/drm/amdgpu.rs`) ведёт соавтор — без договорённости не менять.
+5. Сделали новое — допишите сюда одну строку.
+
+## Что сделано
+
+### Загрузка и установка
+- Загрузчик UEFI — `crates/boot-uefi`; загрузка без UEFI (телефон) — `crates/boot-bare`; общие структуры — `crates/boot-info`.
+- A/B-слоты с откатом после неудачных загрузок — `crates/slots`, `crates/kernel/src/slot.rs`.
+- Установщик в стиле Windows 11 с выбором компонентов — `crates/installer`.
+- Первая настройка (OOBE), экран блокировки, вход по паролю и ПИН-коду — `crates/kernel/src/ui/{oobe,lock}.rs`, `user/signin.rs`.
+
+### Обновление и пакеты
+- Подписанные обновления по сети, установка при перезагрузке с процентами — `crates/osupdate`, `crates/user-progs/src/bin/sysupdate.rs`, `xtask/src/repo.rs`, `tools/update-server`.
+- Пакеты `.fpk` с подписью и разрешениями — `crates/fpk`, `bin/pkg.rs`.
+- Необязательные пакеты драйверов и служба `drvd` (горячее подключение) — `bin/drvd.rs`, `bin/devmgr.rs`.
+
+### Ядро и диски
+- Свое ядро x86-64 и aarch64, SMP, вытесняющий планировщик — `crates/kernel/src/{arch,sched,mm,irq}`.
+- ACPI/AML — `crates/aml`; PCI — `kernel/src/pci.rs`.
+- AHCI, NVMe, virtio; FAT32, ext2, btrfs, exFAT — `kernel/src/{block,fs}`, `crates/{ext2,btrfs}`.
+- Права `uid`/`gid`/`mode`; подтверждение действий администратора (UAC, пока только сеть) — `kernel/src/ui/uac.rs`.
+- Экран паники с дампом, отчёты об ошибках — `panicdump.rs`, `bin/bugreport.rs`, `tools/bugtracker`.
+
+### Рабочий стол
+- Свой композитор, окна, Snap, «Пуск», панель задач, трей, уведомления, темы — `kernel/src/ui`.
+- **Значки рабочего стола** (в том числе системные) — `ui/deskicons.rs`, `bin/deskicon.rs`; «Открыть с помощью», корзина, перетаскивание — `ui/{openwith,trash,dragdrop}.rs`.
+- Обои, заставка, звуки, «Ножницы», запись экрана — `ui/{wallpaper,saver,sounds,snip,capture}.rs`, `crates/screencast`.
+- «Параметры» — `ui/settings`.
+- Программы: «Файлы», Блокнот, фото, архиватор (7-Zip), `mc`, Диспетчер задач, Диспетчер устройств, «Сетевые подключения», средства администрирования — `crates/user-progs/src/bin`.
+- Офисные программы Craft — `ports/craft`.
+- Мобильный режим и телефон — [docs/PHONE.md](docs/PHONE.md).
+
+### Сеть
+- Свой стек (Ethernet, IPv4, TCP, UDP, DHCP, DNS) — `kernel/src/net`, `bin/dhcp.rs`; TLS 1.3 и HTTP — `crates/{tls,x509,http}`.
+- LAN: Realtek (`crates/rtl-nic`), Intel e1000e/igb/igc (`crates/intel-nic`), Killer/Atheros (`crates/atheros-nic`), Broadcom (`crates/bcm-nic`), Marvell (`crates/yukon-nic`), Aquantia (`crates/aq-nic`).
+- Wi-Fi: общий слой и WPA2/WPA3 (`crates/{wifi,wpa}`), Atheros AR92xx (`crates/ath9k-hw`), Qualcomm WCN7850 (`crates/ath12k`) — на железе не проверены; Intel Wi-Fi — не в main (ветка `iwl`).
+- **RDP-сервер** (вход из Windows через `mstsc`) — `crates/rdp`, `bin/rdpd.rs`. RDP-клиент — не в main (ветка `rdpc`).
+- SMB — `crates/smb`; SSH/SFTP — `crates/ssh`, `bin/{sshd,sftp-server}.rs`.
+
+### Видео, звук, USB
+- **NVIDIA:** GSP-RM, вывод на мониторы, Vulkan через Mesa NVK — `display/nvidia*.rs`, `crates/nvgpu`, `linux/drm/nouveau.rs`, [docs/NVK.md](docs/NVK.md).
+- **AMD:** в работе у соавтора — `display/amd*`, `linux/drm/amdgpu.rs`, [docs/AMD_PLAN.md](docs/AMD_PLAN.md), [docs/AMD_DRM_PLAN.md](docs/AMD_DRM_PLAN.md).
+- **Intel:** выходы и мониторы встроенной графики — `display/intel*.rs`, `crates/intel-disp`.
+- Несколько мониторов, EDID — `kernel/src/display`, `crates/edid`.
+- Звук HDA и микрофон — `kernel/src/sound`, `crates/hda-quirks`.
+- USB xHCI/EHCI/OHCI: клавиатуры, мыши, флешки, геймпады — `kernel/src/usb`, `crates/usb-hid`.
+
+### Программы Linux, Windows и .NET
+- Слой Linux (системные вызовы, DRM, программы Debian без пересборки) — `kernel/src/linux`, `xtask/src/debian.rs`.
+- **Wine и Proton**, DXVK — `xtask/src/{wine,proton}.rs`, `xtask/src/mesa.rs`.
+- Chromium (демонстрация экрана, микрофон), OBS Studio, VLC, Node.js, Java — `xtask/src/{chromium,obs,vlc,nodejs,java}.rs`.
+- Свой .NET-рантайм и Mono, C# и WinForms — `crates/{clr-meta,clr-vm}`, `ports/mono`, `tools/dotnet`.
+- Браузер OBSOS на Servo — `ports/servo`, отдельный репозиторий [anomal3/OBSOS](https://github.com/anomal3/OBSOS).
+- Своя libc и порты (7-Zip, SDL2, NetSurf, mbedTLS, Rust std) — `libc`, `ports`, `crates/freeos-cc`.
+
+## Известные проблемы
+
+OBS на видеокарте не работает; VLC падает при воспроизведении; к Wi-Fi 6 ГГц подключиться нельзя; образы aarch64 сейчас не собираются; интерфейс только на русском. Подробности — в [ROADMAP.md](ROADMAP.md).
