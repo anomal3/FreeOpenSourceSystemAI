@@ -289,7 +289,6 @@ fn delay_us(us: u64) {
 
 pub struct Sky2 {
     regs: Regs,
-    model: &'static Model,
     info: ChipInfo,
     mac_cfg: u8,
     device: Device,
@@ -396,7 +395,6 @@ impl Sky2 {
         let mac = read_mac(r);
         let mut card = Self {
             regs: r,
-            model,
             info,
             mac_cfg,
             device,

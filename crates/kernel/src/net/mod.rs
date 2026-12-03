@@ -47,6 +47,7 @@ pub mod persist;
 pub mod socket;
 pub mod stream;
 pub mod tcp;
+pub mod tg3;
 pub mod udp;
 
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -456,6 +457,18 @@ unsafe fn probe(rsdp: u64) {
                         }
                     }
                     Err(r8169::R8169Error::NoCard) => {
+                    // Broadcom tg3, Marvell sky2, Aquantia atlantic (03.12):
+                    // asked only when such a card is on the bus; one that
+                    // did not come up has said why already.
+                    //
+                    // SAFETY: see above.
+                    if unsafe { more_present(&root) } {
+                        // SAFETY: see above.
+                        if let Some(card) = unsafe { probe_more(&root) } {
+                            start(card);
+                        }
+                        return;
+                    }
                     // Ни одной карты, которую мы умеем. Машина без сети — это
                     // законное состояние, а вот машина с картой, к которой нет
                     // драйвера, — повод назвать её идентификаторы вслух: по ним
@@ -472,7 +485,7 @@ unsafe fn probe(rsdp: u64) {
                             );
                         }
                         crate::kprintln!(
-                            "  network     : drivers in this kernel: virtio-net, e1000, Intel e1000e/igb (82574, 82579, I217/I218/I219, 82576, I350, I210/I211), Intel igc (I225/I226), Atheros atl1c (AR8131/8132/8151/8152), Qualcomm Atheros/Killer alx (AR8161/8162/8171/8172, E2200/E2400/E2500), Realtek r8169 (RTL8101/8168/8125/8126), and USB RNDIS/CDC ECM"
+                            "  network     : drivers in this kernel: virtio-net, e1000, Intel e1000e/igb (82574, 82579, I217/I218/I219, 82576, I350, I210/I211), Intel igc (I225/I226), Atheros atl1c (AR8131/8132/8151/8152), Qualcomm Atheros/Killer alx (AR8161/8162/8171/8172, E2200/E2400/E2500), Realtek r8169 (RTL8101/8168/8125/8126), Broadcom tg3 (BCM5705-5762, 5717-5720), Marvell sky2 (Yukon-2), Aquantia atlantic (AQC107-AQC116), and USB RNDIS/CDC ECM"
                         );
                     }
                     return;
@@ -537,6 +550,42 @@ unsafe fn probe_igc_alx(root: &crate::pci::Root) -> Option<alloc::boxed::Box<dyn
         }
     }
     None
+}
+
+/// A driven Broadcom tg3, Marvell sky2 or Aquantia atlantic card is on the
+/// bus (03.12).
+///
+/// # Safety
+///
+/// As [`crate::pci::for_each`].
+unsafe fn more_present(root: &crate::pci::Root) -> bool {
+    let mut found = false;
+    // SAFETY: contract of the function.
+    unsafe {
+        crate::pci::for_each(root, |device| {
+            let (vendor, model) = (device.vendor, device.device);
+            found = bcm_nic::ids::supports(vendor, model)
+                || yukon_nic::ids::supports(vendor, model)
+                || aq_nic::ids::supports(vendor, model);
+            !found
+        });
+    }
+    found
+}
+
+/// Start the first of them that comes up (each driver claims its card and
+/// says why it did not).
+///
+/// # Safety
+///
+/// As [`probe`].
+unsafe fn probe_more(root: &crate::pci::Root) -> Option<alloc::boxed::Box<dyn Card>> {
+    // SAFETY: contract of the function.
+    unsafe { tg3::probe_card(root) }
+        // SAFETY: as above.
+        .or_else(|| unsafe { sky2::probe_card(root) })
+        // SAFETY: as above.
+        .or_else(|| unsafe { atlantic::probe_card(root) })
 }
 
 /// Подключить карту к стеку и завести задачу-приёмник.

@@ -486,6 +486,10 @@ fn describe(driver: &str) -> (&'static str, &'static str, &'static str) {
         "atl1c" => ("Ethernet", "wired", super::atl1c::product()),
         "igc" => ("Ethernet", "wired", super::igc::product("igc").unwrap_or("Intel(R) Ethernet Controller I225-V")),
         "alx" => ("Ethernet", "wired", super::alx::product("alx").unwrap_or("Qualcomm Atheros PCI-E Ethernet Controller")),
+        // Broadcom tg3, Marvell sky2, Aquantia atlantic (03.12).
+        "tg3" => ("Ethernet", "wired", super::tg3::product("tg3").unwrap_or("Broadcom NetXtreme Gigabit Ethernet")),
+        "sky2" => ("Ethernet", "wired", super::sky2::product("sky2").unwrap_or("Marvell Yukon Gigabit Ethernet Controller")),
+        "atlantic" => ("Ethernet", "wired", super::atlantic::product("atlantic").unwrap_or("Marvell AQtion Network Adapter")),
         "virtio-net" => ("Ethernet", "wired", "Red Hat VirtIO Ethernet Adapter"),
         "wifi" => ("Беспроводная сеть", "wireless", "MediaTek Wi-Fi"),
         name if name.starts_with("usb-") => ("Ethernet 2", "usb", "USB Ethernet / RNDIS (USB-модем)"),
