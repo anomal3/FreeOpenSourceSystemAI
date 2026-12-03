@@ -3,46 +3,107 @@
 // Программа распространяется на условиях GNU General Public License v3.
 
 //! `drvd` — служба, которая находит драйвер устройству, которого ядро не знает
-//! (веха «драйверы по VID:PID», часть Д3).
+//! (веха «драйверы по VID:PID», часть Д3; с 03.12 — горячее подключение,
+//! перезапуск упавшего драйвера, память отказов каталога, просьбы человека).
 //!
-//! # Что делает
+//! ```text
+//!   drvd                    служба init: проход по шине при загрузке, затем
+//!                           запуск наблюдателя (`drvd watch`) и выход с нулём
+//!   drvd watch              наблюдатель: новые устройства, упавшие драйверы,
+//!                           просьбы, каталог драйверов в сети
+//!   drvd scan               попросить наблюдателя обойти шину сейчас
+//!   drvd find vvvv:dddd     найти драйвер устройству сейчас (мимо памяти
+//!                           отказов и мимо «человек его удалил»)
+//!   drvd update vvvv:dddd   поставить версию из каталога вместо установленной
+//!   drvd remove <пакет>     убрать пакет-драйвер; устройству больше не искать
+//!   drvd check              обновить каталог драйверов из сети сейчас
+//!   drvd status             что служба знает (файл /var/lib/drvd/status)
+//! ```
 //!
-//! Один проход при запуске системы (служба `init`, кончается с кодом 0 и не
-//! перезапускается):
+//! # Где ищется драйвер
 //!
-//! 1. Берёт перепись шины у ядра (`SYS_DEVICES`) и выбирает устройства, у
-//!    которых нет драйвера (`-` и `none`) — то, что оболочка показывает словами
-//!    `NO DRIVER IN THIS KERNEL`.
-//! 2. Ищет среди установленных пакетов (`/var/lib/pkg`) тот, что называет это
-//!    устройство в поле `drives`, и запускает его программу (поле `driver`).
-//! 3. Не нашёл — ищет пакет на `/media` и ставит его обычным `pkg install`:
-//!    подпись, права и файлы проверяет установщик, а не эта служба, — и тоже
-//!    запускает.
-//! 4. Нет и там — спрашивает репозиторий (Д4): `sysupdate driver vvvv:dddd`
-//!    проверяет подпись каталога драйверов, качает пакет в
-//!    `/var/cache/drivers/driver.fpk` и сверяет SHA-256, а ставит его снова
-//!    `pkg`. Серверы — те же, что для обновлений (`update.cfg`).
+//! 1. Среди установленных пакетов (`/var/lib/pkg`) — тот, что называет
+//!    устройство в поле `drives`; запускается его программа (поле `driver`)
+//!    с двумя аргументами: `vendor:device` и место на шине.
+//! 2. Пакет на `/media`, который его называет: ставит обычный `pkg install`
+//!    (подпись, права и файлы проверяет установщик, а не служба).
+//! 3. Репозиторий (Д4): `sysupdate driver vvvv:dddd` проверяет подпись
+//!    каталога драйверов, качает пакет и сверяет SHA-256; ставит снова `pkg`.
+//!    Серверы — те же, что для обновлений (`update.cfg`).
 //!
-//! # Почему сеть последней
+//! Сеть последней: установленный пакет и носитель в руках человека не требуют
+//! ничего, а сеть требует карты, аренды DHCP и ответа сервера.
 //!
-//! Установленный пакет и носитель в руках человека не требуют ничего, а сеть
-//! требует карты, аренды DHCP и ответа сервера. Служба стартует вместе с
-//! клиентом DHCP, поэтому адреса ждёт — но только когда до сети дошло дело:
-//! машина, у которой всё нашлось локально, сеть не ждёт вовсе.
+//! # Наблюдатель (03.12)
 //!
-//! # Чего не делает
+//! Служба `init` — один проход: строка `init: 'drvd' finished` — то, чего ждёт
+//! стенд в сотне сценариев и что значит «загрузка кончилась». Поэтому всё, что
+//! длится, делает вторая программа, `drvd watch`, запущенная проходом на
+//! выходе. Что делал проход, он передаёт ей файлом состояния (номера задач
+//! запущенных драйверов в том числе). Наблюдатель:
 //!
-//! Не следит за горячим подключением: устройство, воткнутое после загрузки,
-//! заметит только следующий запуск. Не перезапускает упавший драйвер — это
-//! дело `init`, когда драйверы станут службами.
+//! * **горячее подключение** — ждёт изменения переписи ядра
+//!   (`SYS_DEVICES`, поколение; его двигает ядро, когда драйвер берёт или
+//!   отдаёт устройство, и драйвер USB на подключении) не дольше секунды, а
+//!   шину обходит заново на каждом изменении и раз в пять секунд: горячее
+//!   подключение PCI ядро само не замечает. Новое устройство без драйвера
+//!   обслуживается тем же порядком, что при загрузке.
+//! * **перезапуск** — драйвер, кончившийся не нулём (упал, снят), запускается
+//!   снова через 1, 2, 4 с; четвёртое падение за пять минут — больше не
+//!   запускается до следующей загрузки или просьбы человека. Кончившийся нулём
+//!   сделал своё дело — его не трогают.
+//! * **просьбы** — файлы в `/var/lib/drvd/ask` (каталог `1777`): их кладут
+//!   диспетчер устройств и «Параметры» от имени человека, а `drvd <просьба>` —
+//!   из оболочки. Имя файла и есть просьба: `scan`, `find-1234_11e8`,
+//!   `update-1234_11e8`, `remove-edu`, `check`.
+//! * **каталог** — раз в сутки (и по просьбе), если в машине есть устройство,
+//!   которому пакет вообще мог бы пригодиться, и есть сеть: `sysupdate drivers`
+//!   кладёт проверенный каталог в `/var/cache/drivers/catalogue`, а служба
+//!   считает по нему предложения: «есть драйвер» для устройства без драйвера и
+//!   «есть новее» для поставленного пакета. Их показывают «Параметры →
+//!   Обновление → Необязательные обновления драйверов» и диспетчер устройств.
+//!
+//! # Память отказов
+//!
+//! Ответ «в репозитории такого нет» запоминается на сутки
+//! (`/var/lib/drvd/negative`, `vvvv:dddd время`): раньше устройство без
+//! драйвера спрашивалось на каждой загрузке. Просьба человека («Найти
+//! драйвер») идёт мимо памяти. Удалённый человеком пакет-драйвер записывается в
+//! `/var/lib/drvd/declined`: такому устройству служба ничего не ищет сама —
+//! иначе удаление сломанного драйвера отменяла бы следующая загрузка.
+//!
+//! # Файл состояния
+//!
+//! `/var/lib/drvd/status`, `0644`, переписывается целиком (через `.new` и
+//! переименование), строки через табуляцию:
+//!
+//! ```text
+//!   device  <место> <vvvv:dddd> <состояние> <задача> <пакет> <версия> <программа> <пояснение>
+//!   offer   <vvvv:dddd> <пакет> <версия> install|update
+//!   catalogue <время проверки, Unix> <записей для этой архитектуры>
+//! ```
+//!
+//! Состояния: `running`, `restarting`, `ended`, `failed`, `missing` (нет нигде),
+//! `not-asked` (память отказов), `no-network`, `refused` (`pkg` отказал),
+//! `unreachable` (загрузка не удалась), `declined`, `searching`.
 
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
 use fpk::{Header, Kind, Manifest, parse_drive};
+use osupdate::drivers::Catalogue;
+use user_abi::ERR_AGAIN;
 use user_progs::{
-    Dirent, Line, NetInfo, close, devices, exit, netinfo, open, read, read_at, readdir, remove,
-    sleep_ms, spawn, uptime_ms, wait,
+    Args, Dirent, NetInfo, chmod, close, create, devices, devices_changed, exit, kill, mkdir, netinfo, open,
+    println, read, read_at, readdir, remove, rename, sleep_ms, spawn, time_now, uid, uptime_ms, wait, wait_now,
+    write,
 };
 
 const REGISTRY: &str = "/var/lib/pkg";
@@ -50,189 +111,955 @@ const MEDIA: &str = "/media";
 
 /// Куда `sysupdate driver` кладёт скачанный пакет.
 const DOWNLOADED: &str = "/var/cache/drivers/driver.fpk";
+/// Куда `sysupdate drivers` кладёт проверенный каталог.
+const CATALOGUE: &str = "/var/cache/drivers/catalogue";
 
-/// Сколько ждать адреса от DHCP, прежде чем сказать «сети нет».
+const STATE_DIR: &str = "/var/lib/drvd";
+const ASK_DIR: &str = "/var/lib/drvd/ask";
+const STATUS: &str = "/var/lib/drvd/status";
+const NEGATIVE: &str = "/var/lib/drvd/negative";
+const DECLINED: &str = "/var/lib/drvd/declined";
+
+/// Сколько ждать адреса от DHCP при загрузке, прежде чем сказать «сети нет».
 ///
 /// Минута: на отладочном ядре под эмуляцией аренда приходит за десятки
-/// секунд после старта служб.
+/// секунд после старта служб. Наблюдатель ждёт меньше — он однопоточный, и
+/// минута ожидания задержала бы перезапуск упавшего драйвера.
 const NETWORK_WAIT_MS: u64 = 60_000;
+const NETWORK_WAIT_LATER_MS: u64 = 5_000;
 
-static mut CENSUS: [u8; 8192] = [0; 8192];
-static mut MANIFEST: [u8; fpk::MAX_MANIFEST] = [0; fpk::MAX_MANIFEST];
+/// Сколько помнить «в репозитории нет».
+const NEGATIVE_TTL_S: u64 = 24 * 3600;
+/// Как часто освежать каталог драйверов.
+const CATALOGUE_TTL_S: u64 = 24 * 3600;
+/// Не чаще, чем раз в столько, если сеть не ответила.
+const CATALOGUE_RETRY_MS: u64 = 10 * 60_000;
 
-/// Строка ограниченной длины без кучи: имена пакетов и пути короткие.
-struct Text {
-    bytes: [u8; 128],
-    len: usize,
-}
+/// Шаг наблюдателя: столько ждёт изменения переписи.
+const TICK_MS: u32 = 1_000;
+/// Обход шины — каждые столько шагов (горячее подключение PCI).
+const SCAN_TICKS: u32 = 5;
+/// Каталог — не чаще раза в столько шагов.
+const CATALOGUE_TICKS: u32 = 10;
 
-impl Text {
-    const fn new() -> Self {
-        Self { bytes: [0; 128], len: 0 }
-    }
+/// Перезапусков упавшего драйвера за окно — дальше служба сдаётся.
+const RESTART_LIMIT: usize = 3;
+const RESTART_WINDOW_MS: u64 = 5 * 60_000;
 
-    fn push(&mut self, text: &str) -> &mut Self {
-        let take = text.len().min(self.bytes.len() - self.len);
-        self.bytes[self.len..self.len + take].copy_from_slice(&text.as_bytes()[..take]);
-        self.len += take;
-        self
-    }
+const CENSUS_LIMIT: usize = 16 * 1024;
 
-    /// Дописать `vendor:device` тем же видом, что в манифесте (`1234:11e8`).
-    fn push_id(&mut self, vendor: u16, device: u16) -> &mut Self {
-        let digits = b"0123456789abcdef";
-        for (at, value) in [vendor, device].into_iter().enumerate() {
-            if at == 1 {
-                self.push(":");
-            }
-            for shift in [12u16, 8, 4, 0] {
-                let digit = [digits[usize::from((value >> shift) & 0xf)]];
-                // SAFETY: цифра ASCII.
-                self.push(unsafe { core::str::from_utf8_unchecked(&digit) });
-            }
-        }
-        self
-    }
-
-    fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.len]).unwrap_or("")
-    }
-}
-
-/// Найденный драйвер: имя пакета и путь программы внутри него.
-struct Found {
-    package: Text,
-    driver: Text,
-}
+#[cfg(target_arch = "x86_64")]
+const ARCH: &str = "x86_64";
+#[cfg(target_arch = "aarch64")]
+const ARCH: &str = "aarch64";
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
-    // SAFETY: программа однопоточна.
-    let census = unsafe { &mut *core::ptr::addr_of_mut!(CENSUS) };
-    let got = devices(census);
-    let text = core::str::from_utf8(&census[..got.max(0) as usize]).unwrap_or("");
+pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+    // SAFETY: (argc, argv) приходят от ядра как есть.
+    let args = unsafe { Args::new(argc, argv) };
+    let code = match args.get(1) {
+        None => service(),
+        Some("watch") => watch(),
+        Some("status") => status(),
+        Some("scan") => ask("scan", None),
+        Some("check") => ask("check", None),
+        Some(verb @ ("find" | "install" | "update")) => match args.get(2).filter(|id| parse_drive(id).is_some()) {
+            Some(id) => ask(if verb == "install" { "find" } else { verb }, Some(id)),
+            None => usage(),
+        },
+        Some("remove") => match args.get(2).filter(|name| fpk::is_safe_component(name)) {
+            Some(name) => ask("remove", Some(name)),
+            None => usage(),
+        },
+        Some(_) => usage(),
+    };
+    exit(code)
+}
 
+fn usage() -> i64 {
+    println("usage: drvd [watch | status | scan | check | find vvvv:dddd | update vvvv:dddd | remove <package>]");
+    println("  without arguments: the boot pass of the service (run by init)");
+    2
+}
+
+// ---------------------------------------------------------------------------
+// Проход при загрузке
+// ---------------------------------------------------------------------------
+
+fn service() -> i64 {
+    if uid() != 0 {
+        println("drvd: the service runs as root; for a person there are 'drvd find', 'drvd scan', 'drvd status'");
+        return 1;
+    }
+    prepare_dirs();
+    // Состояние прошлой загрузки не годится: номера задач и места на шине —
+    // этой. Память отказов и «удалённые человеком» живут в своих файлах.
+    let mut book = Book::default();
     let mut missing = 0u64;
-    for line in text.lines() {
-        let mut fields = line.split('\t');
-        if fields.next() != Some("pci") {
+    for found in census() {
+        if found.driver != "-" || found.state != "none" {
             continue;
         }
-        let (_address, id, _class, driver, state) =
-            (fields.next(), fields.next(), fields.next(), fields.next(), fields.next());
-        if driver != Some("-") || state != Some("none") {
-            continue;
-        }
-        let Some((vendor, device)) = id.and_then(parse_drive) else {
-            continue;
-        };
         missing += 1;
-        serve(vendor, device);
+        book.serve(&found.place, found.vendor, found.device, Why::Boot);
     }
     if missing == 0 {
-        user_progs::println("drvd: every device on the bus has a driver");
+        println("drvd: every device on the bus has a driver");
     }
-    exit(0)
+    book.save();
+    let task = spawn("/bin/drvd watch");
+    if task < 0 {
+        println(&format!("drvd: cannot start the watcher ({task}); new devices wait for the next boot"));
+    } else {
+        println(&format!("drvd: watching for new devices and for drivers that stop (#{task})"));
+    }
+    0
 }
 
-/// Найти драйвер устройству и запустить его.
-fn serve(vendor: u16, device: u16) {
-    if let Some(found) = installed(vendor, device) {
-        start(&found, vendor, device);
-        return;
+/// Каталоги службы. Каталог просьб открыт всем на запись (`1777`): просьбу
+/// оставляет человек, а исполняет её служба от root.
+fn prepare_dirs() {
+    let _ = mkdir(STATE_DIR, 0o755);
+    let _ = mkdir(ASK_DIR, 0o1777);
+    let _ = chmod(ASK_DIR, 0o1777);
+    let _ = mkdir("/var/cache", 0o755);
+    let _ = mkdir("/var/cache/drivers", 0o755);
+}
+
+// ---------------------------------------------------------------------------
+// Наблюдатель
+// ---------------------------------------------------------------------------
+
+fn watch() -> i64 {
+    if uid() != 0 {
+        println("drvd: only root watches the devices");
+        return 1;
     }
-    let Some(file) = on_media(vendor, device) else {
-        from_repository(vendor, device);
-        return;
+    prepare_dirs();
+    let mut book = Book::load();
+    book.rescan();
+    let mut generation = 1u32;
+    let mut tick = 0u32;
+    loop {
+        let next = devices_changed(generation, TICK_MS);
+        let changed = next != generation;
+        generation = next;
+        tick = tick.wrapping_add(1);
+
+        book.requests();
+        book.reap();
+        book.restart_due();
+        if changed || tick % SCAN_TICKS == 0 {
+            book.rescan();
+            book.retry_offline();
+        }
+        if tick % CATALOGUE_TICKS == 3 {
+            book.refresh_catalogue(false);
+        }
+        if book.dirty {
+            book.save();
+        }
+    }
+}
+
+/// Почему служба ищет драйвер — от этого зависит, верить ли памяти отказов.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Why {
+    /// Проход при загрузке.
+    Boot,
+    /// Устройство появилось после загрузки.
+    Plugged,
+    /// Просьба обойти шину заново.
+    Scan,
+    /// Человек попросил найти драйвер именно этому устройству.
+    Asked,
+    /// Человек попросил версию из каталога вместо установленной.
+    Update,
+}
+
+impl Why {
+    /// Сама ли служба решила искать (тогда — с памятью отказов).
+    const fn on_its_own(self) -> bool {
+        matches!(self, Self::Boot | Self::Plugged | Self::Scan)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum State {
+    Running,
+    Restarting,
+    Ended,
+    Failed,
+    Missing,
+    NotAsked,
+    NoNetwork,
+    Refused,
+    Unreachable,
+    Declined,
+    Searching,
+}
+
+impl State {
+    const ALL: [Self; 11] = [
+        Self::Running,
+        Self::Restarting,
+        Self::Ended,
+        Self::Failed,
+        Self::Missing,
+        Self::NotAsked,
+        Self::NoNetwork,
+        Self::Refused,
+        Self::Unreachable,
+        Self::Declined,
+        Self::Searching,
+    ];
+
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Restarting => "restarting",
+            Self::Ended => "ended",
+            Self::Failed => "failed",
+            Self::Missing => "missing",
+            Self::NotAsked => "not-asked",
+            Self::NoNetwork => "no-network",
+            Self::Refused => "refused",
+            Self::Unreachable => "unreachable",
+            Self::Declined => "declined",
+            Self::Searching => "searching",
+        }
+    }
+
+    fn parse(text: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|state| state.tag() == text)
+    }
+}
+
+/// Устройство без встроенного драйвера, которое служба взяла на себя.
+struct Entry {
+    place: String,
+    vendor: u16,
+    device: u16,
+    state: State,
+    /// Задача драйвера, пока `Running`.
+    task: i64,
+    package: String,
+    version: String,
+    driver: String,
+    note: String,
+    /// Когда драйвер падал (время работы системы, мс) — для предела.
+    stops: Vec<u64>,
+    /// Когда запускать снова (`Restarting`).
+    retry_at: u64,
+    seen: bool,
+}
+
+impl Entry {
+    fn id(&self) -> String {
+        hex_id(self.vendor, self.device)
+    }
+
+    fn program(&self) -> String {
+        format!("/opt/{}/{}", self.package, self.driver)
+    }
+}
+
+/// Предложение каталога для устройства этой машины.
+struct Offer {
+    vendor: u16,
+    device: u16,
+    package: String,
+    version: String,
+    /// `install` — драйвера нет, `update` — в каталоге новее поставленного.
+    kind: &'static str,
+}
+
+#[derive(Default)]
+struct Book {
+    entries: Vec<Entry>,
+    offers: Vec<Offer>,
+    catalogue_time: u64,
+    catalogue_count: usize,
+    /// Когда наблюдатель последний раз ходил за каталогом (время работы).
+    catalogue_tried_ms: u64,
+    dirty: bool,
+}
+
+impl Book {
+    /// Прочитать файл состояния, оставленный проходом при загрузке (или
+    /// прошлым наблюдателем этой же загрузки).
+    fn load() -> Self {
+        let mut book = Self::default();
+        let Some(text) = read_text(STATUS, 64 * 1024) else {
+            return book;
+        };
+        for line in text.lines() {
+            let fields: Vec<&str> = line.split('\t').collect();
+            match fields.first().copied() {
+                Some("device") if fields.len() >= 9 => {
+                    let (Some((vendor, device)), Some(state)) = (parse_drive(fields[2]), State::parse(fields[3])) else {
+                        continue;
+                    };
+                    book.entries.push(Entry {
+                        place: fields[1].to_string(),
+                        vendor,
+                        device,
+                        state,
+                        task: fields[4].parse().unwrap_or(0),
+                        package: fields[5].to_string(),
+                        version: fields[6].to_string(),
+                        driver: fields[7].to_string(),
+                        note: fields[8].to_string(),
+                        stops: Vec::new(),
+                        retry_at: 0,
+                        seen: true,
+                    });
+                }
+                Some("catalogue") if fields.len() >= 3 => {
+                    book.catalogue_time = fields[1].parse().unwrap_or(0);
+                    book.catalogue_count = fields[2].parse().unwrap_or(0);
+                }
+                _ => {}
+            }
+        }
+        // Предложения — заново по каталогу на диске: установленное могло
+        // измениться с тех пор, как их считали.
+        book.compute_offers(false);
+        book
+    }
+
+    fn save(&mut self) {
+        let mut text = String::from(
+            "# drvd status: devices without a driver in the kernel, as the service sees them (see /bin/drvd)\n",
+        );
+        for entry in &self.entries {
+            text.push_str(&format!(
+                "device\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                entry.place,
+                entry.id(),
+                entry.state.tag(),
+                if entry.state == State::Running { entry.task } else { 0 },
+                entry.package,
+                entry.version,
+                entry.driver,
+                entry.note.replace(['\t', '\n'], " ")
+            ));
+        }
+        for offer in &self.offers {
+            text.push_str(&format!(
+                "offer\t{}\t{}\t{}\t{}\n",
+                hex_id(offer.vendor, offer.device),
+                offer.package,
+                offer.version,
+                offer.kind
+            ));
+        }
+        text.push_str(&format!("catalogue\t{}\t{}\n", self.catalogue_time, self.catalogue_count));
+        if !write_text(STATUS, &text) {
+            println("drvd: cannot write /var/lib/drvd/status");
+        }
+        self.dirty = false;
+    }
+
+    fn find(&self, place: &str, vendor: u16, device: u16) -> Option<usize> {
+        self.entries
+            .iter()
+            .position(|entry| entry.place == place && entry.vendor == vendor && entry.device == device)
+    }
+
+    fn entry(&mut self, place: &str, vendor: u16, device: u16) -> usize {
+        if let Some(at) = self.find(place, vendor, device) {
+            return at;
+        }
+        self.entries.push(Entry {
+            place: place.to_string(),
+            vendor,
+            device,
+            state: State::Missing,
+            task: 0,
+            package: String::new(),
+            version: String::new(),
+            driver: String::new(),
+            note: String::new(),
+            stops: Vec::new(),
+            retry_at: 0,
+            seen: true,
+        });
+        self.entries.len() - 1
+    }
+
+    fn set(&mut self, at: usize, state: State, note: &str) {
+        let entry = &mut self.entries[at];
+        entry.state = state;
+        entry.note = note.to_string();
+        if state != State::Running {
+            entry.task = 0;
+        }
+        self.dirty = true;
+    }
+
+    /// Найти драйвер устройству и запустить его.
+    fn serve(&mut self, place: &str, vendor: u16, device: u16, why: Why) {
+        let id = hex_id(vendor, device);
+        let at = self.entry(place, vendor, device);
+        if why.on_its_own() && listed(DECLINED, &id).is_some() {
+            println(&format!(
+                "drvd: {id}: the person removed its driver; not looking for another (Device Manager can)"
+            ));
+            self.set(at, State::Declined, "the person removed its driver");
+            return;
+        }
+        if why != Why::Update {
+            if let Some(found) = installed(vendor, device) {
+                self.start(at, found);
+                return;
+            }
+            if let Some(file) = on_media(vendor, device) {
+                println(&format!("drvd: {id} is driven by {MEDIA}/{file}; installing it"));
+                let code = wait(spawn(&format!("/bin/pkg install {MEDIA}/{file}")));
+                if code != 0 {
+                    println(&format!("drvd: pkg refused the package ({code})"));
+                    self.set(at, State::Refused, &format!("pkg refused {file} ({code})"));
+                    return;
+                }
+                match installed(vendor, device) {
+                    Some(found) => self.start(at, found),
+                    None => {
+                        println("drvd: the package installed, but does not name a driver program");
+                        self.set(at, State::Refused, "the package names no driver program");
+                    }
+                }
+                return;
+            }
+        }
+        self.from_repository(at, why);
+    }
+
+    /// Спросить репозиторий (Д4): скачать, поставить, запустить.
+    fn from_repository(&mut self, at: usize, why: Why) {
+        let (vendor, device) = (self.entries[at].vendor, self.entries[at].device);
+        let id = hex_id(vendor, device);
+        if why.on_its_own() {
+            if let Some(when) = listed(NEGATIVE, &id) {
+                let now = time_now();
+                if when != 0 && now >= when && now - when < NEGATIVE_TTL_S {
+                    println(&format!(
+                        "drvd: {id} was not in the repository {} ago; not asking again for {} (Device Manager asks at once)",
+                        span(now - when),
+                        span(NEGATIVE_TTL_S - (now - when))
+                    ));
+                    self.set(at, State::NotAsked, "not in the repository a short while ago");
+                    return;
+                }
+            }
+        }
+        if why == Why::Update {
+            // Новее ли то, что в каталоге, — по каталогу на диске; не знаем —
+            // спросим сеть, и `pkg` не даст поставить то же самое второй раз.
+            if let (Some(have), Some(offer)) = (installed(vendor, device), catalogue_entry(vendor, device)) {
+                if !osupdate::newer(&offer.1, &have.version) {
+                    println(&format!(
+                        "drvd: {id}: {} {} is already the newest the catalogue knows",
+                        have.package, have.version
+                    ));
+                    return;
+                }
+            }
+        }
+        let wait_ms = if why == Why::Boot { NETWORK_WAIT_MS } else { NETWORK_WAIT_LATER_MS };
+        if !network_ready(wait_ms) {
+            println(&format!(
+                "drvd: no driver for {id}, neither installed nor on /media, and there is no network to ask"
+            ));
+            self.set(at, State::NoNetwork, "");
+            return;
+        }
+        if why == Why::Update {
+            println(&format!("drvd: asking the repository for a newer driver for {id}"));
+        } else {
+            println(&format!("drvd: {id} is neither installed nor on /media; asking the repository"));
+        }
+        self.set(at, State::Searching, "");
+        self.save();
+
+        match wait(spawn(&format!("/bin/sysupdate driver {id}"))) {
+            0 => {}
+            3 => {
+                println(&format!(
+                    "drvd: no driver for {id} anywhere: not installed, not on /media, not in the repository"
+                ));
+                remember(NEGATIVE, &id);
+                self.set(at, State::Missing, "not in the repository");
+                return;
+            }
+            code => {
+                println(&format!("drvd: the download failed ({code})"));
+                self.set(at, State::Unreachable, &format!("the download failed ({code})"));
+                return;
+            }
+        }
+        forget(NEGATIVE, &id);
+
+        if why == Why::Update {
+            // `pkg` не ставит пакет поверх поставленного: старый драйвер
+            // останавливается и снимается, потом ставится новый.
+            if let Some(old) = installed(vendor, device) {
+                self.stop_driver(at);
+                let code = wait(spawn(&format!("/bin/pkg remove {}", old.package)));
+                if code != 0 {
+                    println(&format!("drvd: pkg could not remove {} {} ({code})", old.package, old.version));
+                }
+            }
+        }
+        // Ставит `pkg`, как с носителя: подпись пакета и право `devices` —
+        // его дело (Д2), а не этой службы и не качавшей программы.
+        let code = wait(spawn(&format!("/bin/pkg install {DOWNLOADED}")));
+        // Скачанный файл больше не нужен: установленное лежит в `/opt`.
+        let _ = remove(DOWNLOADED);
+        if code != 0 {
+            println(&format!("drvd: pkg refused the downloaded package ({code})"));
+            self.set(at, State::Refused, &format!("pkg refused the downloaded package ({code})"));
+            return;
+        }
+        match installed(vendor, device) {
+            Some(found) => self.start(at, found),
+            None => {
+                println("drvd: the package installed, but does not name a driver program");
+                self.set(at, State::Refused, "the package names no driver program");
+            }
+        }
+        self.compute_offers(true);
+    }
+
+    /// Запустить драйвер. Не ждём: драйвер живёт столько, сколько устройство.
+    fn start(&mut self, at: usize, found: Found) {
+        let entry = &mut self.entries[at];
+        entry.package = found.package;
+        entry.version = found.version;
+        entry.driver = found.driver;
+        let program = entry.program();
+        let id = entry.id();
+        let task = spawn(&format!("{program} {id} {}", entry.place));
+        println(&format!("drvd: started {program} for {id} as #{task}"));
+        if task < 0 {
+            self.set(at, State::Failed, &format!("cannot start {program} ({task})"));
+            return;
+        }
+        self.set(at, State::Running, "");
+        self.entries[at].task = task;
+    }
+
+    /// Остановить свой драйвер устройства и дождаться его конца.
+    fn stop_driver(&mut self, at: usize) {
+        let task = self.entries[at].task;
+        if self.entries[at].state == State::Running && task > 0 {
+            let _ = kill(task as u32);
+            let _ = wait(task);
+        }
+        // Не «упал»: остановили мы.
+        self.set(at, State::Ended, "stopped by the service");
+    }
+
+    /// Кто из драйверов кончился.
+    fn reap(&mut self) {
+        let now = uptime_ms();
+        for at in 0..self.entries.len() {
+            if self.entries[at].state != State::Running || self.entries[at].task <= 0 {
+                continue;
+            }
+            let code = wait_now(self.entries[at].task);
+            if code == ERR_AGAIN {
+                continue;
+            }
+            let (program, id) = (self.entries[at].program(), self.entries[at].id());
+            if code == 0 {
+                println(&format!("drvd: {program} for {id} finished (code 0)"));
+                self.set(at, State::Ended, "the driver finished");
+                continue;
+            }
+            let entry = &mut self.entries[at];
+            entry.stops.retain(|when| now.saturating_sub(*when) < RESTART_WINDOW_MS);
+            entry.stops.push(now);
+            let stops = entry.stops.len();
+            if stops > RESTART_LIMIT {
+                println(&format!(
+                    "drvd: {program} for {id} stopped {stops} times in 5 min (code {code}); not starting it again until the next boot (Device Manager can)"
+                ));
+                self.set(at, State::Failed, &format!("stopped {stops} times in 5 min, last code {code}"));
+            } else {
+                let delay = 1_000u64 << (stops - 1);
+                println(&format!(
+                    "drvd: {program} for {id} stopped (code {code}); starting it again in {} s ({stops} of {RESTART_LIMIT})",
+                    delay / 1_000
+                ));
+                self.set(at, State::Restarting, &format!("stopped with code {code}"));
+                self.entries[at].retry_at = now + delay;
+            }
+        }
+    }
+
+    /// Перезапустить тех, чей срок подошёл.
+    fn restart_due(&mut self) {
+        let now = uptime_ms();
+        for at in 0..self.entries.len() {
+            if self.entries[at].state != State::Restarting || self.entries[at].retry_at > now {
+                continue;
+            }
+            let (vendor, device) = (self.entries[at].vendor, self.entries[at].device);
+            match installed(vendor, device) {
+                Some(found) => self.start(at, found),
+                None => self.set(at, State::Missing, "the package is gone"),
+            }
+        }
+    }
+
+    /// Сверить книгу с шиной: новые устройства без драйвера — обслужить,
+    /// ушедшие — забыть.
+    fn rescan(&mut self) {
+        for entry in &mut self.entries {
+            entry.seen = false;
+        }
+        let bus = census();
+        for found in &bus {
+            if let Some(at) = self.find(&found.place, found.vendor, found.device) {
+                self.entries[at].seen = true;
+                continue;
+            }
+            if found.driver != "-" || found.state != "none" {
+                // Встроенный драйвер, мост — или драйвер-программа, которую
+                // запустил человек: это не дело службы.
+                continue;
+            }
+            println(&format!(
+                "drvd: {} appeared at {} after boot; looking for its driver",
+                hex_id(found.vendor, found.device),
+                found.place
+            ));
+            self.serve(&found.place, found.vendor, found.device, Why::Plugged);
+            if let Some(at) = self.find(&found.place, found.vendor, found.device) {
+                self.entries[at].seen = true;
+            }
+        }
+        let before = self.entries.len();
+        self.entries.retain(|entry| {
+            if !entry.seen {
+                println(&format!("drvd: {} at {} is gone", entry.id(), entry.place));
+            }
+            entry.seen
+        });
+        if self.entries.len() != before {
+            self.dirty = true;
+        }
+    }
+
+    /// Устройства, которым не нашлось драйвера без сети, — когда сеть пришла.
+    fn retry_offline(&mut self) {
+        if !self.entries.iter().any(|entry| entry.state == State::NoNetwork) || !network_up() {
+            return;
+        }
+        for at in 0..self.entries.len() {
+            if self.entries[at].state == State::NoNetwork {
+                let (place, vendor, device) =
+                    (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device);
+                self.serve(&place, vendor, device, Why::Scan);
+            }
+        }
+    }
+
+    // -- Просьбы ------------------------------------------------------------
+
+    fn requests(&mut self) {
+        let dir = open(ASK_DIR);
+        if dir < 0 {
+            return;
+        }
+        let mut names = Vec::new();
+        let mut entry = Dirent::default();
+        while readdir(dir, &mut entry) {
+            if let Some(name) = entry.name().filter(|name| !name.starts_with('.')) {
+                names.push(name.to_string());
+            }
+        }
+        close(dir);
+        for name in names {
+            let _ = remove(&format!("{ASK_DIR}/{name}"));
+            self.handle(&name);
+        }
+    }
+
+    fn handle(&mut self, name: &str) {
+        let (verb, argument) = name.split_once('-').unwrap_or((name, ""));
+        let argument = argument.replace('_', ":");
+        match verb {
+            "scan" => {
+                println("drvd: asked to look at the bus again");
+                self.rescan();
+                for at in 0..self.entries.len() {
+                    if matches!(
+                        self.entries[at].state,
+                        State::Missing | State::NotAsked | State::NoNetwork | State::Refused | State::Unreachable
+                    ) {
+                        let (place, vendor, device) =
+                            (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device);
+                        self.serve(&place, vendor, device, Why::Scan);
+                    }
+                }
+            }
+            "find" | "update" => {
+                let Some((vendor, device)) = parse_drive(&argument) else {
+                    println(&format!("drvd: '{argument}' is not vendor:device"));
+                    return;
+                };
+                let Some(place) = self.place_of(vendor, device) else {
+                    println(&format!("drvd: there is no {argument} on the bus without a driver of the kernel"));
+                    return;
+                };
+                forget(DECLINED, &argument);
+                if verb == "find" {
+                    println(&format!("drvd: asked to find a driver for {argument}"));
+                    // Драйвер уже работает — искать нечего.
+                    if let Some(at) = self.find(&place, vendor, device) {
+                        if self.entries[at].state == State::Running {
+                            println(&format!("drvd: {argument} already has its driver running"));
+                            return;
+                        }
+                        self.entries[at].stops.clear();
+                    }
+                    self.serve(&place, vendor, device, Why::Asked);
+                } else {
+                    println(&format!("drvd: asked to update the driver of {argument}"));
+                    self.serve(&place, vendor, device, Why::Update);
+                }
+            }
+            "remove" => self.remove_package(&argument),
+            "check" => {
+                println("drvd: asked to check the driver catalogue");
+                self.refresh_catalogue(true);
+            }
+            _ => println(&format!("drvd: unknown request '{name}'")),
+        }
+        self.dirty = true;
+    }
+
+    /// Где на шине стоит устройство без встроенного драйвера.
+    fn place_of(&self, vendor: u16, device: u16) -> Option<String> {
+        census()
+            .into_iter()
+            .find(|found| {
+                found.vendor == vendor
+                    && found.device == device
+                    && (found.driver == "-" || found.driver == "a driver program")
+                    && found.state != "not-needed"
+            })
+            .map(|found| found.place)
+    }
+
+    /// Убрать пакет-драйвер по просьбе человека.
+    fn remove_package(&mut self, name: &str) {
+        if !fpk::is_safe_component(name) {
+            return;
+        }
+        let Some(ids) = package_drives(name) else {
+            println(&format!("drvd: {name} is not an installed driver package; not removing it"));
+            return;
+        };
+        println(&format!("drvd: removing {name} at the person's request"));
+        for at in 0..self.entries.len() {
+            if self.entries[at].package == name {
+                self.stop_driver(at);
+            }
+        }
+        let code = wait(spawn(&format!("/bin/pkg remove {name}")));
+        if code != 0 {
+            println(&format!("drvd: pkg could not remove {name} ({code})"));
+            return;
+        }
+        for id in &ids {
+            remember(DECLINED, id);
+        }
+        for at in 0..self.entries.len() {
+            if ids.contains(&self.entries[at].id()) {
+                self.entries[at].package.clear();
+                self.entries[at].version.clear();
+                self.entries[at].driver.clear();
+                self.set(at, State::Declined, "the person removed its driver");
+            }
+        }
+        println(&format!(
+            "drvd: {name} removed; its devices stay without a driver until asked (Device Manager -> find a driver)"
+        ));
+        self.compute_offers(true);
+    }
+
+    // -- Каталог ------------------------------------------------------------
+
+    /// Освежить каталог драйверов, если пора (или если попросили).
+    fn refresh_catalogue(&mut self, forced: bool) {
+        let now_ms = uptime_ms();
+        if !forced {
+            // Ни одного устройства, которому пакет мог бы пригодиться, — в
+            // сеть не ходим вовсе (правило стенда: устройство без драйвера в
+            // сценарии с сетью отправляет `drvd` по адресам из `update.cfg`).
+            if !self.entries.iter().any(|entry| entry.state != State::Declined) {
+                return;
+            }
+            if self.catalogue_tried_ms != 0 && now_ms.saturating_sub(self.catalogue_tried_ms) < CATALOGUE_RETRY_MS {
+                return;
+            }
+            let now = time_now();
+            if self.catalogue_time != 0 && now >= self.catalogue_time && now - self.catalogue_time < CATALOGUE_TTL_S {
+                return;
+            }
+            if !network_up() {
+                return;
+            }
+        }
+        self.catalogue_tried_ms = now_ms.max(1);
+        println("drvd: asking the repository for the driver catalogue");
+        let code = wait(spawn("/bin/sysupdate drivers"));
+        if code == 0 {
+            self.catalogue_time = time_now().max(1);
+        } else {
+            println(&format!("drvd: the driver catalogue did not come ({code})"));
+        }
+        self.compute_offers(true);
+        self.dirty = true;
+    }
+
+    /// Предложения каталога для устройств книги.
+    fn compute_offers(&mut self, say: bool) {
+        self.offers.clear();
+        let Some(text) = read_text(CATALOGUE, osupdate::drivers::LIMIT) else {
+            return;
+        };
+        let Ok(catalogue) = Catalogue::parse(&text) else {
+            return;
+        };
+        let wanted = format!("arch={ARCH}");
+        self.catalogue_count = text.lines().filter(|line| line.trim() == wanted).count();
+        for entry in &self.entries {
+            if self.offers.iter().any(|offer| offer.vendor == entry.vendor && offer.device == entry.device) {
+                continue;
+            }
+            let Ok(record) = catalogue.find(entry.vendor, entry.device, ARCH) else {
+                continue;
+            };
+            let kind = match installed(entry.vendor, entry.device) {
+                Some(have) if !osupdate::newer(record.version, &have.version) => continue,
+                Some(_) => "update",
+                None => "install",
+            };
+            self.offers.push(Offer {
+                vendor: entry.vendor,
+                device: entry.device,
+                package: record.package.to_string(),
+                version: record.version.to_string(),
+                kind,
+            });
+        }
+        if say {
+            println(&format!(
+                "drvd: the driver catalogue offers {} driver(s) for the devices of this machine",
+                self.offers.len()
+            ));
+            for offer in &self.offers {
+                println(&format!(
+                    "drvd: offer {} {} {} for {}",
+                    offer.kind,
+                    offer.package,
+                    offer.version,
+                    hex_id(offer.vendor, offer.device)
+                ));
+            }
+        }
+        self.dirty = true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Просьба из оболочки и «что служба знает»
+// ---------------------------------------------------------------------------
+
+/// Оставить просьбу наблюдателю. Её исполнит служба от root; ответ — строки
+/// `drvd:` в журнале и файл состояния.
+fn ask(verb: &str, argument: Option<&str>) -> i64 {
+    let name = match argument {
+        Some(argument) => format!("{verb}-{}", argument.replace(':', "_")),
+        None => verb.to_string(),
     };
-    Line::new()
-        .str("drvd: ")
-        .hex4(vendor)
-        .str(":")
-        .hex4(device)
-        .str(" is driven by ")
-        .str(MEDIA)
-        .str("/")
-        .str(file.as_str())
-        .str("; installing it")
-        .end();
-    let mut command = Text::new();
-    command.push("/bin/pkg install ").push(MEDIA).push("/").push(file.as_str());
-    let code = wait(spawn(command.as_str()));
-    if code != 0 {
-        Line::new().str("drvd: pkg refused the package (").signed(code).str(")").end();
-        return;
+    let path = format!("{ASK_DIR}/{name}");
+    let fd = create(&path, 0o644);
+    if fd < 0 && open(&path) < 0 {
+        println(&format!("drvd: cannot leave the request in {ASK_DIR} ({fd}); is the service running?"));
+        return 1;
     }
-    match installed(vendor, device) {
-        Some(found) => start(&found, vendor, device),
-        None => user_progs::println("drvd: the package installed, but does not name a driver program"),
+    if fd >= 0 {
+        close(fd);
+    }
+    match argument {
+        Some(argument) => println(&format!("drvd: asked the service to {verb} {argument}")),
+        None => println(&format!("drvd: asked the service to {verb}")),
+    }
+    0
+}
+
+fn status() -> i64 {
+    match read_text(STATUS, 64 * 1024) {
+        Some(text) => {
+            for line in text.lines().filter(|line| !line.starts_with('#')) {
+                println(&format!("drvd: {}", line.replace('\t', " ")));
+            }
+            0
+        }
+        None => {
+            println("drvd: no status yet (/var/lib/drvd/status)");
+            1
+        }
     }
 }
 
-/// Спросить репозиторий (Д4): скачать, поставить, запустить.
-fn from_repository(vendor: u16, device: u16) {
-    if !network_ready() {
-        Line::new()
-            .str("drvd: no driver for ")
-            .hex4(vendor)
-            .str(":")
-            .hex4(device)
-            .str(", neither installed nor on /media, and there is no network to ask")
-            .end();
-        return;
-    }
-    Line::new()
-        .str("drvd: ")
-        .hex4(vendor)
-        .str(":")
-        .hex4(device)
-        .str(" is neither installed nor on /media; asking the repository")
-        .end();
+// ---------------------------------------------------------------------------
+// Шина, сеть, пакеты
+// ---------------------------------------------------------------------------
 
-    let mut command = Text::new();
-    command.push("/bin/sysupdate driver ").push_id(vendor, device);
-    match wait(spawn(command.as_str())) {
-        0 => {}
-        3 => {
-            Line::new()
-                .str("drvd: no driver for ")
-                .hex4(vendor)
-                .str(":")
-                .hex4(device)
-                .str(" anywhere: not installed, not on /media, not in the repository")
-                .end();
-            return;
-        }
-        code => {
-            Line::new().str("drvd: the download failed (").signed(code).str(")").end();
-            return;
-        }
-    }
-
-    // Ставит `pkg`, как с носителя: подпись пакета и право `devices` —
-    // его дело (Д2), а не этой службы и не качавшей программы.
-    let mut install = Text::new();
-    install.push("/bin/pkg install ").push(DOWNLOADED);
-    let code = wait(spawn(install.as_str()));
-    // Скачанный файл больше не нужен: установленное лежит в `/opt`, а
-    // оставленный, он занимал бы раздел состояния до следующей загрузки.
-    let _ = remove(DOWNLOADED);
-    if code != 0 {
-        Line::new().str("drvd: pkg refused the downloaded package (").signed(code).str(")").end();
-        return;
-    }
-    match installed(vendor, device) {
-        Some(found) => start(&found, vendor, device),
-        None => user_progs::println("drvd: the package installed, but does not name a driver program"),
-    }
+/// Строка переписи PCI.
+struct OnBus {
+    place: String,
+    vendor: u16,
+    device: u16,
+    driver: String,
+    state: String,
 }
 
-/// Есть ли сеть, у которой можно что-то спросить.
-///
-/// Карты нет — ответ сразу. Карта есть, а адреса ещё нет — ждём аренды: служба
-/// стартовала вместе с `dhcp`, и отказаться, не подождав, значило бы не найти
-/// драйвер на каждой загрузке.
-fn network_ready() -> bool {
+fn census() -> Vec<OnBus> {
+    let mut buffer = vec![0u8; CENSUS_LIMIT];
+    let got = devices(&mut buffer);
+    let text = core::str::from_utf8(&buffer[..(got.max(0) as usize).min(buffer.len())]).unwrap_or("");
+    text.lines()
+        .filter_map(|line| {
+            let mut fields = line.split('\t');
+            if fields.next()? != "pci" {
+                return None;
+            }
+            let place = fields.next()?;
+            let (vendor, device) = parse_drive(fields.next()?)?;
+            let _class = fields.next()?;
+            let driver = fields.next()?;
+            let state = fields.next()?;
+            Some(OnBus { place: place.to_string(), vendor, device, driver: driver.to_string(), state: state.to_string() })
+        })
+        .collect()
+}
+
+/// Есть ли у сети адрес прямо сейчас.
+fn network_up() -> bool {
+    let mut info = NetInfo::default();
+    netinfo(&mut info) >= 0 && info.present != 0 && info.address != 0
+}
+
+/// Есть ли сеть, у которой можно что-то спросить; карта есть, а адреса ещё
+/// нет — подождать аренды не дольше `wait_ms`.
+fn network_ready(wait_ms: u64) -> bool {
     let mut info = NetInfo::default();
     if netinfo(&mut info) < 0 || info.present == 0 {
         return false;
@@ -240,8 +1067,8 @@ fn network_ready() -> bool {
     if info.address != 0 {
         return true;
     }
-    user_progs::println("drvd: waiting for the network to get an address");
-    let deadline = uptime_ms() + NETWORK_WAIT_MS;
+    println("drvd: waiting for the network to get an address");
+    let deadline = uptime_ms() + wait_ms;
     while uptime_ms() < deadline {
         sleep_ms(500);
         if netinfo(&mut info) >= 0 && info.address != 0 {
@@ -251,89 +1078,112 @@ fn network_ready() -> bool {
     false
 }
 
-/// Запустить драйвер. Не ждём: драйвер живёт столько, сколько устройство.
-fn start(found: &Found, vendor: u16, device: u16) {
-    let mut path = Text::new();
-    path.push("/opt/").push(found.package.as_str()).push("/").push(found.driver.as_str());
-    let task = spawn(path.as_str());
-    Line::new()
-        .str("drvd: started ")
-        .str(path.as_str())
-        .str(" for ")
-        .hex4(vendor)
-        .str(":")
-        .hex4(device)
-        .str(" as #")
-        .signed(task)
-        .end();
+/// Найденный драйвер: пакет, его версия и путь программы внутри него.
+struct Found {
+    package: String,
+    version: String,
+    driver: String,
+}
+
+/// Разобрать запись реестра — сохранённый манифест без контейнера; заголовок
+/// здесь только ради разбора (так же читает реестр `pkg`).
+fn with_registry<T>(file: &str, body: impl FnOnce(&Manifest<'_>) -> Option<T>) -> Option<T> {
+    let path = format!("{REGISTRY}/{file}");
+    let fd = open(&path);
+    if fd < 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; fpk::MAX_MANIFEST];
+    let mut filled = 0usize;
+    while filled < buffer.len() {
+        let got = read(fd, &mut buffer[filled..]);
+        if got <= 0 {
+            break;
+        }
+        filled += got as usize;
+    }
+    close(fd);
+    let header = Header {
+        kind: Kind::Package,
+        manifest_len: filled as u32,
+        payload_len: 0,
+        manifest_crc: fpk::crc32(&buffer[..filled]),
+        payload_crc: 0,
+        signature_algorithm: 0,
+        signature_len: 0,
+        signature: [0u8; fpk::SIGNATURE_SIZE],
+    };
+    let manifest = Manifest::parse(&header, &buffer[..filled]).ok()?;
+    body(&manifest)
+}
+
+/// Имена файлов реестра.
+fn registry_files() -> Vec<String> {
+    let dir = open(REGISTRY);
+    if dir < 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut entry = Dirent::default();
+    while readdir(dir, &mut entry) {
+        if let Some(file) = entry.name().filter(|file| file.ends_with(".pkg")) {
+            out.push(file.to_string());
+        }
+    }
+    close(dir);
+    out
 }
 
 /// Установленный пакет, который обслуживает устройство.
 fn installed(vendor: u16, device: u16) -> Option<Found> {
-    let dir = open(REGISTRY);
-    if dir < 0 {
-        return None;
-    }
-    let mut entry = Dirent::default();
-    let mut result = None;
-    while readdir(dir, &mut entry) {
-        let Some(file) = entry.name() else { continue };
-        let Some(name) = file.strip_suffix(".pkg") else { continue };
-        let mut path = Text::new();
-        path.push(REGISTRY).push("/").push(file);
-        let fd = open(path.as_str());
-        if fd < 0 {
-            continue;
-        }
-        // SAFETY: программа однопоточна.
-        let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
-        let mut filled = 0usize;
-        while filled < buffer.len() {
-            let got = read(fd, &mut buffer[filled..]);
-            if got <= 0 {
-                break;
+    registry_files().into_iter().find_map(|file| {
+        let name = file.strip_suffix(".pkg")?.to_string();
+        with_registry(&file, |manifest| {
+            if !manifest.drives().any(|drive| drive == Some((vendor, device))) {
+                return None;
             }
-            filled += got as usize;
-        }
-        close(fd);
-        // Запись реестра — сохранённый манифест без контейнера; заголовок здесь
-        // только ради разбора (так же читает реестр `pkg`).
-        let header = Header {
-            kind: Kind::Package,
-            manifest_len: filled as u32,
-            payload_len: 0,
-            manifest_crc: fpk::crc32(&buffer[..filled]),
-            payload_crc: 0,
-            signature_algorithm: 0,
-            signature_len: 0,
-            signature: [0u8; fpk::SIGNATURE_SIZE],
-        };
-        let Ok(manifest) = Manifest::parse(&header, &buffer[..filled]) else { continue };
-        if let Some(found) = serves(&manifest, name, vendor, device) {
-            result = Some(found);
-            break;
-        }
-    }
-    close(dir);
-    result
+            let driver = manifest.field("driver")?;
+            Some(Found {
+                package: name,
+                version: manifest.version().unwrap_or("?").to_string(),
+                driver: driver.to_string(),
+            })
+        })
+    })
+}
+
+/// Какие устройства называет установленный пакет; `None` — пакета нет или он
+/// не драйвер (тогда служба его не трогает).
+fn package_drives(name: &str) -> Option<Vec<String>> {
+    let ids: Vec<String> = with_registry(&format!("{name}.pkg"), |manifest| {
+        Some(manifest.drives().flatten().map(|(vendor, device)| hex_id(vendor, device)).collect())
+    })?;
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Запись проверенного каталога на диске для устройства: пакет и версия.
+fn catalogue_entry(vendor: u16, device: u16) -> Option<(String, String)> {
+    let text = read_text(CATALOGUE, osupdate::drivers::LIMIT)?;
+    let catalogue = Catalogue::parse(&text).ok()?;
+    let record = catalogue.find(vendor, device, ARCH).ok()?;
+    Some((record.package.to_string(), record.version.to_string()))
 }
 
 /// Пакет на `/media`, который обслуживает устройство, — имя файла.
-fn on_media(vendor: u16, device: u16) -> Option<Text> {
+fn on_media(vendor: u16, device: u16) -> Option<String> {
     let dir = open(MEDIA);
     if dir < 0 {
         return None;
     }
     let mut entry = Dirent::default();
     let mut result = None;
+    let mut buffer = vec![0u8; fpk::MAX_MANIFEST];
     while readdir(dir, &mut entry) {
         let Some(file) = entry.name() else { continue };
         if !file.ends_with(".fpk") {
             continue;
         }
-        let mut path = Text::new();
-        path.push(MEDIA).push("/").push(file);
-        let fd = open(path.as_str());
+        let fd = open(&format!("{MEDIA}/{file}"));
         if fd < 0 {
             continue;
         }
@@ -342,8 +1192,6 @@ fn on_media(vendor: u16, device: u16) -> Option<Text> {
         let header = if ok { Header::parse(&head).ok() } else { None };
         let mut matched = false;
         if let Some(header) = header.filter(|header| header.kind == Kind::Package) {
-            // SAFETY: программа однопоточна.
-            let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
             let len = (header.manifest_len as usize).min(buffer.len());
             if read_at(fd, header.manifest_offset(), &mut buffer[..len]) == len as i64 {
                 if let Ok(manifest) = Manifest::parse(&header, &buffer[..len]) {
@@ -353,9 +1201,7 @@ fn on_media(vendor: u16, device: u16) -> Option<Text> {
         }
         close(fd);
         if matched {
-            let mut name = Text::new();
-            name.push(file);
-            result = Some(name);
+            result = Some(file.to_string());
             break;
         }
     }
@@ -363,14 +1209,97 @@ fn on_media(vendor: u16, device: u16) -> Option<Text> {
     result
 }
 
-/// Обслуживает ли пакет устройство, и какой программой.
-fn serves(manifest: &Manifest<'_>, name: &str, vendor: u16, device: u16) -> Option<Found> {
-    if !manifest.drives().any(|drive| drive == Some((vendor, device))) {
+// ---------------------------------------------------------------------------
+// Мелочи
+// ---------------------------------------------------------------------------
+
+fn hex_id(vendor: u16, device: u16) -> String {
+    format!("{vendor:04x}:{device:04x}")
+}
+
+/// «3 min», «2 h» — для строк журнала.
+fn span(seconds: u64) -> String {
+    match seconds {
+        0..120 => format!("{seconds} s"),
+        120..7200 => format!("{} min", seconds / 60),
+        _ => format!("{} h", seconds / 3600),
+    }
+}
+
+fn read_text(path: &str, limit: usize) -> Option<String> {
+    let fd = open(path);
+    if fd < 0 {
         return None;
     }
-    let driver = manifest.field("driver")?;
-    let mut found = Found { package: Text::new(), driver: Text::new() };
-    found.package.push(name);
-    found.driver.push(driver);
-    Some(found)
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while out.len() < limit {
+        let got = read(fd, &mut chunk);
+        if got <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..got as usize]);
+    }
+    close(fd);
+    out.truncate(limit);
+    String::from_utf8(out).ok()
+}
+
+/// Записать файл целиком: во временный рядом и переименовать — читающий
+/// (диспетчер устройств, «Параметры») не застанет половину.
+fn write_text(path: &str, text: &str) -> bool {
+    let fresh = format!("{path}.new");
+    let _ = remove(&fresh);
+    let fd = create(&fresh, 0o644);
+    if fd < 0 {
+        return false;
+    }
+    let bytes = text.as_bytes();
+    let mut done = 0usize;
+    while done < bytes.len() {
+        let wrote = write(fd, &bytes[done..]);
+        if wrote <= 0 {
+            close(fd);
+            let _ = remove(&fresh);
+            return false;
+        }
+        done += wrote as usize;
+    }
+    close(fd);
+    if rename(&fresh, path) >= 0 {
+        return true;
+    }
+    let _ = remove(path);
+    rename(&fresh, path) >= 0
+}
+
+/// Время записи `id` в списке (`vvvv:dddd время` построчно).
+fn listed(path: &str, id: &str) -> Option<u64> {
+    let text = read_text(path, 16 * 1024)?;
+    text.lines().find_map(|line| {
+        let (key, when) = line.trim().split_once(' ').unwrap_or((line.trim(), "0"));
+        (key == id).then(|| when.trim().parse().unwrap_or(0))
+    })
+}
+
+/// Записать `id` в список с нынешним временем (прежняя запись заменяется).
+fn remember(path: &str, id: &str) {
+    let mut lines: Vec<String> = read_text(path, 16 * 1024)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| !line.trim().is_empty() && line.split(' ').next() != Some(id))
+        .map(String::from)
+        .collect();
+    lines.push(format!("{id} {}", time_now()));
+    let _ = write_text(path, &(lines.join("\n") + "\n"));
+}
+
+/// Убрать `id` из списка.
+fn forget(path: &str, id: &str) {
+    let Some(text) = read_text(path, 16 * 1024) else { return };
+    let lines: Vec<&str> =
+        text.lines().filter(|line| !line.trim().is_empty() && line.split(' ').next() != Some(id)).collect();
+    if lines.len() != text.lines().filter(|line| !line.trim().is_empty()).count() {
+        let _ = write_text(path, &(lines.join("\n") + "\n"));
+    }
 }

@@ -5,13 +5,20 @@
 //! Драйвер учебного устройства QEMU `edu` (`1234:11e8`) — программой, а не в
 //! ядре (веха «драйверы по VID:PID», часть Д1).
 //!
+//! ```text
+//!   edudrv                      самопроверка карты и выход с нулём
+//!   edudrv intx                 то же, но прерывания линией INTx, а не MSI
+//!   edudrv 1234:11e8 <место>    так запускает служба drvd: самопроверка, затем
+//!                               драйвер живёт, пока его не остановят
+//! ```
+//!
 //! # Зачем именно `edu`
 //!
 //! Потому что у него есть ровно то, что нужно доказать, и ничего сверх:
-//! окно регистров, прерывание MSI и DMA. Встроенного драйвера у ядра для него
-//! нет и не будет — это и есть «устройство, которого система не знала в день
-//! выпуска». Едет драйвер только пакетом (`edu-1.0.fpk`, право `devices`), в
-//! `/bin` его нет.
+//! окно регистров, прерывание (MSI и линия INTx) и DMA. Встроенного драйвера у
+//! ядра для него нет и не будет — это и есть «устройство, которого система не
+//! знала в день выпуска». Едет драйвер только пакетом (`edu-1.0.fpk`, право
+//! `devices`), в `/bin` его нет.
 //!
 //! # Что делает
 //!
@@ -20,17 +27,19 @@
 //!    отвечает на записанное число его инверсией (`0x04`).
 //! 3. Считает 10! — пишет число в `0x08`, просит прерывание по готовности
 //!    (`0x20`, бит 7) и **спит до него**, а не опрашивает: так проверяется, что
-//!    MSI доходит до программы. Признак снимается записью в `0x64`.
+//!    прерывание доходит до программы. Признак снимается записью в `0x64`.
 //! 4. Гоняет 64 байта в карту и обратно по DMA (`0x80`–`0x98`, буфер карты с
 //!    `0x40000`) и сверяет — так проверяется, что физический адрес, выданный
 //!    ядром, верен и устройство пишет туда, куда сказано.
+//! 5. Запущенный службой (03.12), остаётся с картой: настоящий драйвер живёт
+//!    столько, сколько устройство, — и служба перезапускает его, если он упал.
 //!
 //! Регистры описаны в `hw/misc/edu.c` и `docs/specs/edu.rst` QEMU.
 
 #![no_std]
 #![no_main]
 
-use user_progs::{Line, device_map, device_open, device_wait, dma_alloc, exit, println};
+use user_progs::{Args, Line, device_map, device_open, device_wait, dma_alloc, exit, println};
 
 const VENDOR: u16 = 0x1234;
 const DEVICE: u16 = 0x11e8;
@@ -114,8 +123,18 @@ fn fail(what: &str, code: i64) -> ! {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _start() -> ! {
-    let handle = device_open(VENDOR, DEVICE, 0);
+pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+    // SAFETY: (argc, argv) приходят от ядра как есть.
+    let args = unsafe { Args::new(argc, argv) };
+    // Линия вместо MSI — по просьбе (так стенд проверяет INTx на карте, у
+    // которой есть и то и другое).
+    let line = args.get(1) == Some("intx");
+    // Служба `drvd` называет устройство и его место: значит, это не проверка
+    // руками, а драйвер, который должен жить, пока жива карта.
+    let resident = args.get(1).is_some_and(|word| fpk::parse_drive(word).is_some());
+
+    let flags = if line { user_abi::DEVICE_OPEN_INTX } else { 0 };
+    let handle = device_open(VENDOR, DEVICE, flags);
     if handle < 0 {
         fail("cannot take the edu card", handle);
     }
@@ -140,6 +159,9 @@ pub extern "C" fn _start() -> ! {
         .num(u64::from((id >> 16) & 0xff))
         .str(", registers answer")
         .end();
+    if line {
+        println("edudrv: interrupts come by the INTx line");
+    }
 
     // Факториал по прерыванию.
     card.write32(REG_STATUS, STATUS_IRQ_ON_DONE);
@@ -184,5 +206,21 @@ pub extern "C" fn _start() -> ! {
         }
     }
     println("edudrv: 64 bytes went to the card and back by DMA");
-    exit(0)
+    if !resident {
+        exit(0)
+    }
+
+    // Драйвер службы: карта наша, пока программу не остановят. Прерывания,
+    // если карта их поднимет, снимаются — иначе линия INTx так и стояла бы.
+    Line::new()
+        .str("edudrv: serving the card at ")
+        .str(args.get(2).unwrap_or("?"))
+        .str(" until stopped")
+        .end();
+    loop {
+        if device_wait(0, 60_000) > 0 {
+            let status = card.read32(REG_IRQ_STATUS);
+            card.write32(REG_IRQ_ACK, status);
+        }
+    }
 }

@@ -6,6 +6,8 @@
 //!   sysupdate apply [файл]   поставить скачанное в свободный слот
 //!   sysupdate driver vvvv:dddd [путь]
 //!                            скачать драйвер устройства из каталога
+//!   sysupdate drivers [путь] скачать каталог драйверов, проверить подпись и
+//!                            положить в /var/cache/drivers/catalogue (03.12)
 //! ```
 //!
 //! # Драйверы (веха «драйверы по VID:PID», Д4)
@@ -97,6 +99,10 @@ const CACHE_FILE: &str = "/var/cache/updates/system.fpk";
 const CACHE_DRIVERS: &str = "/var/cache/drivers";
 const DRIVER_FILE: &str = "/var/cache/drivers/driver.fpk";
 
+/// Куда `drivers` кладёт проверенный каталог драйверов (03.12): по нему служба
+/// `drvd` считает «необязательные обновления драйверов».
+const CATALOGUE_FILE: &str = "/var/cache/drivers/catalogue";
+
 /// Где лежат доверенные ключи. Тот же файл, что читает ядро.
 const KEYS: &str = "/os-keys";
 
@@ -171,6 +177,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "get" => exit(get(argument)),
         "apply" => exit(apply(argument.unwrap_or(CACHE_FILE))),
         "driver" => exit(driver(argument, args.get(3))),
+        "drivers" => exit(keep_catalogue(argument)),
         _ => {
             usage();
             exit(2);
@@ -182,6 +189,7 @@ fn usage() {
     println("usage: sysupdate check|get [repository path]");
     println("       sysupdate apply [file]");
     println("       sysupdate driver vvvv:dddd [repository path]");
+    println("       sysupdate drivers [repository path]");
     println("  the servers are named in /etc/update.cfg, or in the image defaults");
 }
 
@@ -973,6 +981,69 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
 
     Line::new().str("sysupdate: no repository offered a driver for ").str(id).end();
     3
+}
+
+/// `drivers`: скачать каталог драйверов, проверить подпись и положить на диск
+/// (03.12).
+///
+/// Зачем на диск: служба `drvd` раз в сутки сверяет с ним устройства машины и
+/// показывает «Параметрам» и диспетчеру устройств, для чего в каталоге есть
+/// драйвер или версия новее поставленной. Лежит он только проверенным — тем же
+/// путём, что у `driver`: сначала подпись, потом разбор. Ставить по нему всё
+/// равно будет `driver`, который спросит сеть и проверит подпись заново.
+///
+/// Код возврата: 0 — положен, 1 — ни один репозиторий не отдал годного.
+fn keep_catalogue(path: Option<&str>) -> i64 {
+    if uid() != 0 {
+        println("sysupdate: only root keeps the driver catalogue");
+        return 1;
+    }
+    let Some((servers, mut trust)) = prepare(path) else { return 1 };
+    let Some(trusted) = trusted_keys() else { return 1 };
+
+    for index in 0..servers.len {
+        let server = &servers.list[index];
+        let Some(text) = signed_text(server, &CATALOGUE_FILES, &trusted, &mut trust) else {
+            continue;
+        };
+        if let Err(err) = Catalogue::parse(text) {
+            Line::new().str("sysupdate: ").str(err.text()).end();
+            continue;
+        }
+        let records = text.lines().filter(|line| line.trim().strip_prefix("arch=") == Some(ARCH)).count();
+        let _ = user_progs::mkdir(CACHE_DIR, 0o755);
+        let _ = user_progs::mkdir(CACHE_DRIVERS, 0o755);
+        let fd = create_truncated(CATALOGUE_FILE);
+        let bytes = text.as_bytes();
+        let mut done = 0usize;
+        while fd >= 0 && done < bytes.len() {
+            let wrote = user_progs::write(fd, &bytes[done..]);
+            if wrote <= 0 {
+                break;
+            }
+            done += wrote as usize;
+        }
+        if fd >= 0 {
+            close(fd);
+        }
+        if done != bytes.len() {
+            let _ = user_progs::remove(CATALOGUE_FILE);
+            Line::to_log().str("sysupdate: cannot write ").str(CATALOGUE_FILE).end();
+            return 1;
+        }
+        Line::new()
+            .str("sysupdate: the driver catalogue lists ")
+            .num(records as u64)
+            .str(" driver(s) for ")
+            .str(ARCH)
+            .str("; kept in ")
+            .str(CATALOGUE_FILE)
+            .end();
+        return 0;
+    }
+
+    println("sysupdate: no repository offered a driver catalogue");
+    1
 }
 
 /// `apply`: отдать файл ядру.
