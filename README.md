@@ -22,19 +22,19 @@ Proton и Wine. Архитектуры — x86-64 и aarch64, загрузка �
 
 ## Скачать
 
-Образы для флешки — в релизе **[v0.9.1155](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1155)** (предрелиз, x86-64):
+Образы для флешки — в релизе **[v0.9.1168](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1168)** (предрелиз, x86-64):
 
 | Образ | Что делает | Размер |
 |---|---|---|
-| **[FossAi_0.9.1155_x86_64_release.img.7z](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/v0.9.1155/FossAi_0.9.1155_x86_64_release.img.7z)** | Live — запускает систему с флешки, диск не трогает | 1,2 ГБ |
-| **[FossAi-Installer_0.9.1155_x86_64_release.img.7z](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/v0.9.1155/FossAi-Installer_0.9.1155_x86_64_release.img.7z)** | Установка на диск | 1,4 ГБ |
+| **[FossAi_0.9.1168_x86_64_release.img.7z](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/v0.9.1168/FossAi_0.9.1168_x86_64_release.img.7z)** | Live — запускает систему с флешки, диск не трогает | 1,2 ГБ |
+| **[FossAi-Installer_0.9.1168_x86_64_release.img.7z](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/v0.9.1168/FossAi-Installer_0.9.1168_x86_64_release.img.7z)** | Установка на диск | 1,4 ГБ |
 
 1. Распакуйте `.7z` (7-Zip).
 2. Запишите `.img` на флешку: [Rufus](https://rufus.ie) (режим DD) или [balenaEtcher](https://etcher.balena.io).
 3. Загрузитесь с флешки (UEFI; Secure Boot выключить).
 
 Уже установленная система обновляется сама: **Параметры → Обновление системы** или команда `sysupdate`.
-Последнее обновление — [v0.9.1160](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1160) (исправление RDP, только файлы обновления).
+Последний выпуск — [v0.9.1168](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1168): образы и обновление для установленных систем.
 Все выпуски — на [странице релизов](https://github.com/anomal3/FreeOpenSourceSystemAI/releases).
 Виртуальные машины и подробности — в [docs/LIVE.md](docs/LIVE.md).
 
