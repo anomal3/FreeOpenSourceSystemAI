@@ -249,7 +249,7 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         // 25.11.2026: priorities (Task Manager «Задать приоритет»).
         user_abi::SYS_PRIORITY => priority(a0, a1, a2),
         // Фаза С7: диспетчер устройств.
-        SYS_DEVICES => devices(a0, a1),
+        SYS_DEVICES => devices(a0, a1, a2),
         // Фаза 55b: потоки.
         user_abi::SYS_THREAD_CREATE => thread_create(a0, a1, a2),
         user_abi::SYS_SET_TLS => set_tls(a0),
@@ -2568,9 +2568,20 @@ fn priority(op: usize, task: usize, value: usize) -> i64 {
     }
 }
 
-/// `devices(ptr, len)`: перепись устройств текстом — см. договор у
+/// `devices(ptr, len, 0)`: перепись устройств текстом; `devices(0, 0,
+/// (срок << 32) | поколение)` — ждать её изменения. См. договор у
 /// [`SYS_DEVICES`].
-fn devices(ptr: usize, len: usize) -> i64 {
+fn devices(ptr: usize, len: usize, wait: usize) -> i64 {
+    if wait != 0 {
+        let seen = wait as u32;
+        // Не дольше минуты: снять программу, спящую здесь, можно только
+        // по сроку (03.12).
+        let ms = ((wait as u64) >> 32).clamp(1, 60_000);
+        if super::kill_pending() {
+            return i64::from(crate::devices::generation());
+        }
+        return i64::from(crate::devices::wait_changed(seen, ms));
+    }
     if len == 0 {
         return 0;
     }
@@ -2617,7 +2628,11 @@ fn device_open(id: usize, index: usize) -> i64 {
     }
     let (vendor, device) = ((id >> 16) as u16, id as u16);
     match super::with_current(|program| program.open_device(vendor, device, index)) {
-        Some(Ok(handle)) => handle as i64,
+        Some(Ok(handle)) => {
+            // Устройство получило драйвер — перепись изменилась (03.12).
+            crate::devices::changed();
+            handle as i64
+        }
         Some(Err(err)) => driver_error(err),
         None => user_abi::ERR_NO_PROGRAM,
     }

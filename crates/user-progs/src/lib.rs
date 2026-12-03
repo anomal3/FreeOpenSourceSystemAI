@@ -498,6 +498,22 @@ pub fn devices(buffer: &mut [u8]) -> i64 {
     unsafe { syscall(user_abi::SYS_DEVICES, buffer.as_mut_ptr() as usize, buffer.len(), 0) }
 }
 
+/// Ждать, пока перепись устройств изменится (поколение уйдёт от `seen`), но
+/// не дольше `ms`; вернуть нынешнее поколение. Начинают с `seen = 1`. См.
+/// [`user_abi::SYS_DEVICES`].
+pub fn devices_changed(seen: u32, ms: u32) -> u32 {
+    let packed = (usize::try_from(ms).unwrap_or(0) << 32) | seen.max(1) as usize;
+    // SAFETY: аргументы — числа.
+    let got = unsafe { syscall(user_abi::SYS_DEVICES, 0, 0, packed) };
+    // Ядро до 03.12 ответило бы нулём байт сразу: тогда спать здесь, чтобы
+    // ждущий не крутился впустую.
+    if got <= 0 {
+        sleep_ms(u64::from(ms));
+        return seen;
+    }
+    got as u32
+}
+
 /// Взять устройство PCI `vendor:device` (которое `index`-е по счёту) себе —
 /// драйвером. Возвращает номер устройства у программы или код ошибки. См.
 /// [`user_abi::SYS_DEVICE_OPEN`].

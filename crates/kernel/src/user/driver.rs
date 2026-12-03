@@ -28,6 +28,23 @@
 //! Программа, занявшая место, получает его вектор; следующая — тот же. Иначе
 //! драйвер, запущенный десять раз, унёс бы десять векторов из восьми.
 //!
+//! # Линия INTx (03.12)
+//!
+//! Устройству без MSI (или программе, попросившей линию флагом
+//! [`user_abi::DEVICE_OPEN_INTX`]) место подписывается на его линию INTx —
+//! разделяемую, уровневую. Снять признак у устройства ядро не умеет (регистров
+//! драйвера оно не знает), поэтому делает то же, что `uio_pci_generic` у Linux:
+//! обработчик смотрит бит `Interrupt Status` в регистре `Status` (PCI 2.3), и
+//! если поднял линию этот драйвер — ставит устройству `Interrupt Disable`, то
+//! есть гасит линию со стороны устройства, отмечает место и будит программу.
+//! Программа разбирается со своим устройством и снова зовёт ожидание — оно и
+//! снимает `Interrupt Disable`. Не своё (бит не стоит) обработчик не трогает:
+//! на линии сидят и другие.
+//!
+//! Обработчик однажды подписанного места на линии остаётся навсегда (линии,
+//! как и векторы, ядро не освобождает); когда места никто не занимает, он
+//! ничего не делает.
+//!
 //! # Уход
 //!
 //! Всё, что программа взяла, отдаётся в [`Program::release_devices`] — на пути
@@ -61,6 +78,45 @@ static SLOT_PENDING: [AtomicU64; SLOTS] = [const { AtomicU64::new(0) }; SLOTS];
 /// Обработчики мест: у прерывания нет аргумента, а место знать надо.
 static TRAMPOLINES: [fn(); SLOTS] = [|| fire(0), || fire(1), || fire(2), || fire(3)];
 
+/// Устройство места, которое прерывает линией INTx, — для обработчика линии.
+static SLOT_LINE_DEVICE: [crate::sync::SpinLock<Option<pci::Device>>; SLOTS] =
+    [const { crate::sync::SpinLock::new(None) }; SLOTS];
+
+/// Обработчики линий мест (см. «Линия INTx» в заголовке модуля).
+static LINE_TRAMPOLINES: [fn(); SLOTS] = [|| line_fire(0), || line_fire(1), || line_fire(2), || line_fire(3)];
+
+/// `Status`, бит 3: функция поднимает свою линию INTx (PCI 2.3).
+const STATUS_INTERRUPT: u32 = 1 << (16 + 3);
+/// `Command`, бит 10: функции запрещено поднимать линию.
+const COMMAND_INTX_DISABLE: u32 = 1 << 10;
+
+/// Линия, на которой сидит место, сработала: своё ли это.
+fn line_fire(slot: usize) {
+    let mine = {
+        let device = SLOT_LINE_DEVICE[slot].lock();
+        match device.as_ref() {
+            Some(device) => {
+                let word = device.config32(0x04);
+                if word & STATUS_INTERRUPT != 0 && word & COMMAND_INTX_DISABLE == 0 {
+                    // Только `Command` (младшая половина): в `Status` биты
+                    // ошибок снимаются записью единицы, и записать прочитанное
+                    // обратно значило бы их стереть. Нули там ничего не делают.
+                    // SAFETY: устройство принадлежит программе места; бит
+                    // `Interrupt Disable` гасит линию со стороны устройства.
+                    unsafe { device.write_config32(0x04, (word & 0xFFFF) | COMMAND_INTX_DISABLE) };
+                    true
+                } else {
+                    false
+                }
+            }
+            None => false,
+        }
+    };
+    if mine {
+        fire(slot);
+    }
+}
+
 /// Прерывание места `slot`: отметить и разбудить. Снимать признак у
 /// устройства — дело драйвера: ядро не знает его регистров. У MSI это и не
 /// нужно — сообщение не уровень, и повторяться само оно не будет.
@@ -79,6 +135,8 @@ pub struct Held {
     device: pci::Device,
     slot: usize,
     msi_on: bool,
+    /// Прерывает линией INTx (см. заголовок модуля), а не MSI.
+    intx: bool,
 }
 
 /// Почему не вышло.
@@ -93,8 +151,11 @@ pub enum DriverError {
 }
 
 impl Program {
-    /// Взять устройство `vendor:device` (которое `index`-е по счёту).
+    /// Взять устройство `vendor:device` (которое `index`-е по счёту; флаги
+    /// `user_abi::DEVICE_OPEN_*` — в старших битах `index`).
     pub fn open_device(&mut self, vendor: u16, device: u16, index: usize) -> Result<usize, DriverError> {
+        let want_line = index & user_abi::DEVICE_OPEN_INTX != 0;
+        let index = index & user_abi::DEVICE_OPEN_INDEX_MASK;
         let handle = self.devices.iter().position(Option::is_none).ok_or(DriverError::Limit)?;
 
         let rsdp = crate::acpi::rsdp();
@@ -129,6 +190,18 @@ impl Program {
         SLOT_PENDING[slot].store(0, Ordering::Release);
         crate::devices::claim(found.address, "a driver program");
 
+        // Карта, вставленная после загрузки, приходит без адресов: прошивка её
+        // не видела (03.12, горячее подключение). Адрес ей даётся в окне моста
+        // над ней — до того, как ей разрешат отвечать на память.
+        if found.memory_bar(0).is_none() {
+            // SAFETY: устройство только что занято этой программой и ещё не
+            // включено; его соседей по шине замер не трогает, если они заняты.
+            match unsafe { pci::place_unset_bars(&root, &found) } {
+                Ok(_) => {}
+                Err(why) => kprintln!("  driver      : {} has no address and none could be given: {why}", found.address),
+            }
+        }
+
         // SAFETY: устройство теперь наше; кольца и буферы программа построит
         // сама, а до того, как она сообщит их адреса, устройство не знает, куда
         // писать, — как и любое устройство сразу после включения.
@@ -140,7 +213,31 @@ impl Program {
             device,
             sched::current()
         );
-        self.devices[handle] = Some(Held { device: found, slot, msi_on: false });
+        self.devices[handle] = Some(Held { device: found, slot, msi_on: false, intx: false });
+
+        // Линия INTx (03.12): у устройства нет MSI, или программа попросила
+        // линию сама. Обработчик места встаёт на линию до того, как устройству
+        // разрешат её поднимать (это делает `request`).
+        if want_line || found.msi().is_none() {
+            *SLOT_LINE_DEVICE[slot].lock() = Some(found);
+            match irq::routing::request(&found, LINE_TRAMPOLINES[slot]) {
+                Some(gsi) => {
+                    if let Some(held) = self.devices[handle].as_mut() {
+                        held.intx = true;
+                    }
+                    kprintln!("  driver      : INTx -> GSI {gsi}, interrupts arrive at place {slot}");
+                    return Ok(handle);
+                }
+                None => {
+                    *SLOT_LINE_DEVICE[slot].lock() = None;
+                    if found.msi().is_none() {
+                        kprintln!("  driver      : no MSI and no routed INTx line for this device");
+                        return Ok(handle);
+                    }
+                    kprintln!("  driver      : the INTx line asked for is not routed; MSI instead");
+                }
+            }
+        }
         // MSI — сразу, а не при первом ожидании. Первая версия включала его в
         // `SYS_DEVICE_WAIT`, и карта `edu` успевала досчитать раньше: её
         // прерывание уходило по линии INTx, которой никто не слушал, и
@@ -190,6 +287,14 @@ impl Program {
     pub fn arm_device(&mut self, handle: usize) -> Result<usize, DriverError> {
         let held = self.devices.get_mut(handle).and_then(Option::as_mut).ok_or(DriverError::BadHandle)?;
         let slot = held.slot;
+        if held.intx {
+            // Программа разобралась с прошлым прерыванием — линия снова её.
+            // Если устройство всё ещё держит признак, обработчик сработает
+            // сразу же, и ожидание вернётся с ним.
+            // SAFETY: обработчик места стоит на линии с `open_device`.
+            unsafe { held.device.enable_intx() };
+            return Ok(slot);
+        }
         if !held.msi_on {
             let msi = held.device.msi().ok_or(DriverError::NoInterrupts)?;
             if SLOT_MSI_ADDRESS[slot].load(Ordering::Acquire) == 0 {
@@ -261,11 +366,17 @@ impl Program {
     }
 
     /// Отдать всё, что программа взяла как драйвер. См. заголовок модуля.
-    pub fn release_devices(&mut self) {
+    ///
+    /// Возвращает, отдано ли хоть одно устройство: тогда вызывающий, уже без
+    /// замка программ, говорит переписи «изменилось» (`devices::changed`).
+    pub fn release_devices(&mut self) -> bool {
         let mut released = 0usize;
         for held in self.devices.iter_mut().filter_map(Option::take) {
             // SAFETY: устройство принадлежало программе, и она кончилась.
             unsafe { held.device.quiesce() };
+            // Линия гаснет со стороны устройства (`quiesce` ставит `Interrupt
+            // Disable`) раньше, чем обработчик места перестанет его знать.
+            *SLOT_LINE_DEVICE[held.slot].lock() = None;
             crate::devices::unclaim(held.device.address);
             SLOT_PENDING[held.slot].store(0, Ordering::Release);
             SLOT_OWNER[held.slot].store(0, Ordering::Release);
@@ -273,7 +384,7 @@ impl Program {
             released += 1;
         }
         if released == 0 && self.dma.is_empty() {
-            return;
+            return false;
         }
         let regions: Vec<(usize, usize)> = self
             .mappings
@@ -292,6 +403,7 @@ impl Program {
             // в программе снято — буфер больше не видит никто.
             unsafe { crate::mm::dma::free(&buffer) };
         }
+        released > 0
     }
 }
 

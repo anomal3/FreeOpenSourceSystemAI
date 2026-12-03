@@ -3894,7 +3894,20 @@ fn save(path: &str, text: &str) {
 fn kill(argument: &str) {
     let text = argument.strip_prefix('#').unwrap_or(argument);
     let Ok(raw) = text.parse::<u32>() else {
-        sprintln!("  kill: '{argument}' is not a task number");
+        // По имени программы (03.12): `kill edudrv` — номер задачи заранее не
+        // знает ни человек, ни стенд, а снять упавший драйвер и посмотреть,
+        // как `drvd` его поднимет, надо обоим. Снимаются все с таким именем.
+        let mut asked = 0usize;
+        for task in sched::snapshot() {
+            let Some((path, _)) = user::program_facts(task.slot) else { continue };
+            if path.rsplit('/').next() == Some(text) && user::request_kill(task.id).is_ok() {
+                sprintln!("  kill: {} ({path}) asked to stop", task.id);
+                asked += 1;
+            }
+        }
+        if asked == 0 {
+            sprintln!("  kill: '{argument}' is neither a task number nor a running program");
+        }
         return;
     };
 

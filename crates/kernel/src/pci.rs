@@ -812,6 +812,147 @@ unsafe fn place_bars(device: &Device, count: usize, depth: usize, state: &mut As
 }
 
 // ---------------------------------------------------------------------------
+// Горячее подключение: BAR устройству, которого не видела прошивка (03.12)
+// ---------------------------------------------------------------------------
+
+/// Поставить BAR памяти, которые остались нулевыми, в окно моста над
+/// устройством. Возвращает, сколько поставлено.
+///
+/// # Зачем
+///
+/// Прошивка расставляет BAR тем, кто стоял в машине при включении. Карта,
+/// вставленная после загрузки (горячее подключение PCIe, `device_add` у QEMU),
+/// появляется на шине с нулями в BAR: адресов ей не дал никто. Корневой порт с
+/// горячей заменой прошивка оставляет с открытым окном памяти — запасом под
+/// такую карту, — и её место там, в окне **своего** моста, а не где-то ещё:
+/// адрес вне окна мост просто не перешлёт.
+///
+/// Занятое в окне — это BAR соседей по той же шине (у корневого порта их нет,
+/// у многофункциональной карты — её же функции). Размер соседа меряется только
+/// у того, кого никто не занял: замер выключает ему декодирование, а у
+/// работающего устройства так нельзя.
+///
+/// Только на машине с ACPI: там адрес шины и адрес процессора совпадают. За
+/// мостом из дерева устройств (aarch64 без прошивки) расстановка — дело
+/// [`assign_bars`] при загрузке.
+///
+/// # Safety
+///
+/// Устройство никому не отдано: им ещё никто не пользуется.
+pub unsafe fn place_unset_bars(root: &Root, device: &Device) -> Result<usize, &'static str> {
+    if has_tree_host() {
+        return Err("the bus comes from the device tree; hot-plugged cards are not placed there");
+    }
+    // Что не поставлено. Сначала замер — он ничего не ломает, — и только если
+    // есть нулевой BAR, ищется окно.
+    let mut wanted: alloc::vec::Vec<(usize, u64, bool, bool)> = alloc::vec::Vec::new();
+    let mut index = 0;
+    while index < 6 {
+        let offset = CFG_BAR0 + index * 4;
+        // SAFETY: смещения BAR — в стандартном заголовке, страница отображена.
+        let low = unsafe { device.read32(offset) };
+        if low & BAR_IO_SPACE != 0 {
+            index += 1;
+            continue;
+        }
+        let wide = low & BAR_TYPE_MASK == BAR_TYPE_64BIT && index + 1 < 6;
+        let step = if wide { 2 } else { 1 };
+        if device.memory_bar(index).is_none() {
+            if let Some(size) = device.memory_bar_size(index) {
+                wanted.push((index, size, wide, low & 0x8 != 0));
+            }
+        }
+        index += step;
+    }
+    if wanted.is_empty() {
+        return Ok(0);
+    }
+
+    let bridge_at = upstream_bridge(device.address.bus).ok_or("the card sits on the root bus, and no window was left for it there")?;
+    // SAFETY: мост найден обходом, его шина отображается в `probe`.
+    let bridge = unsafe { probe(root, bridge_at.bus, bridge_at.device, bridge_at.function) }
+        .ok_or("the bridge above the card does not answer")?;
+    // SAFETY: заголовок типа 1, смещения окна памяти.
+    let (base, limit) = unsafe {
+        let base = u64::from(bridge.read16(CFG_MEMORY_BASE) & 0xFFF0) << 16;
+        let limit = (u64::from(bridge.read16(CFG_MEMORY_LIMIT) & 0xFFF0) << 16) | 0xF_FFFF;
+        (base, limit)
+    };
+    if base > limit {
+        return Err("the bridge above the card has no memory window (the firmware kept none for hot-plug)");
+    }
+
+    // Занятое соседями по шине.
+    let mut taken: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+    for slot in 0..32u8 {
+        // SAFETY: шина отображена — на ней стоит наше устройство.
+        let Some(first) = (unsafe { probe(root, device.address.bus, slot, 0) }) else {
+            continue;
+        };
+        // SAFETY: см. выше.
+        let functions = if unsafe { first.read8(CFG_HEADER_TYPE) } & HEADER_TYPE_MULTIFUNCTION != 0 { 8 } else { 1 };
+        for function in 0..functions {
+            // SAFETY: см. выше.
+            let Some(other) = (unsafe { probe(root, device.address.bus, slot, function) }) else {
+                continue;
+            };
+            if other.address == device.address || crate::devices::claimed_by(other.address).is_some() {
+                continue;
+            }
+            for bar in 0..6 {
+                if let (Some(at), Some(size)) = (other.memory_bar(bar), other.memory_bar_size(bar)) {
+                    taken.push((at.as_u64(), at.as_u64() + size));
+                }
+            }
+        }
+    }
+
+    // SAFETY: контракт функции; на время записи декодирование выключено.
+    let command = unsafe { device.read16(CFG_COMMAND) };
+    // SAFETY: см. выше.
+    unsafe { device.write16(CFG_COMMAND, command & !(COMMAND_MEMORY_SPACE | COMMAND_IO_SPACE)) };
+    let mut placed = 0usize;
+    let mut failed = None;
+    // Крупные первыми: выравнивание по размеру, и мелочь не дробит окно.
+    wanted.sort_by(|a, b| b.1.cmp(&a.1));
+    for (index, size, wide, _prefetch) in wanted {
+        let mut at = (base + size - 1) & !(size - 1);
+        while let Some(&(_, end)) = taken.iter().find(|(start, end)| at < *end && *start < at + size) {
+            at = (end + size - 1) & !(size - 1);
+        }
+        if at + size - 1 > limit {
+            failed = Some("the card's registers do not fit the bridge's window");
+            continue;
+        }
+        let offset = CFG_BAR0 + index * 4;
+        // SAFETY: см. выше; тип BAR (младшие биты) сохраняется.
+        unsafe {
+            let low = device.read32(offset);
+            device.write32(offset, (at as u32 & BAR_MEMORY_ADDR_MASK) | (low & !BAR_MEMORY_ADDR_MASK));
+            if wide {
+                device.write32(offset + 4, (at >> 32) as u32);
+            }
+        }
+        taken.push((at, at + size));
+        kprintln!(
+            "  pci         : {} {:04x}:{:04x} hot-plugged, BAR{index} {} KiB at {at:#012x} (window of bridge {})",
+            device.address,
+            device.vendor,
+            device.device,
+            size.div_ceil(1024),
+            bridge.address
+        );
+        placed += 1;
+    }
+    // SAFETY: см. выше.
+    unsafe { device.write16(CFG_COMMAND, (command & !COMMAND_IO_SPACE) | COMMAND_MEMORY_SPACE) };
+    match failed {
+        Some(why) if placed == 0 => Err(why),
+        _ => Ok(placed),
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Кто над шиной: мосты для пересчёта выводов прерывания
 // ---------------------------------------------------------------------------
 

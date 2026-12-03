@@ -392,6 +392,12 @@ fn find_line(gsi: u32) -> Option<usize> {
 }
 
 fn add_handler(line: usize, handler: fn()) -> bool {
+    // Уже сидящий обработчик второй раз не садится (03.12): место
+    // драйвера-программы подписывается на линию при каждом взятии устройства,
+    // а звать его дважды на одно срабатывание незачем.
+    if LINE_HANDLERS[line].iter().any(|slot| slot.load(Ordering::Acquire) == handler as usize) {
+        return true;
+    }
     LINE_HANDLERS[line]
         .iter()
         .any(|slot| slot.compare_exchange(0, handler as usize, Ordering::AcqRel, Ordering::Acquire).is_ok())
