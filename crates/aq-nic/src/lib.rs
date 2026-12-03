@@ -7,8 +7,13 @@
 //! talks to it through a mailbox.
 //!
 //! Everything that is a number rather than a register access lives here and
-//! is tested on the host: which card an ID is ([`ids`]). The kernel driver
-//! (`kernel::net::atlantic`) runs it against the card.
+//! is tested on the host: which card an ID is ([`ids`]), the register map
+//! ([`regs`]), descriptors and ring arithmetic ([`desc`]), the A1 firmware
+//! words — versions, boot modes, rate requests, link state, the efuse
+//! address ([`fw`]) — the A2 firmware interface layout, link options,
+//! transaction counter and the receive action resolver records ([`a2`]),
+//! and the values of the hardware init ([`init`]). The kernel driver
+//! (`kernel::net::atlantic`) runs them against the card.
 //!
 //! QEMU emulates no Aquantia card, so this crate is the only place the logic
 //! is proven before hardware.
@@ -19,6 +24,11 @@
 
 #![no_std]
 
+pub mod a2;
+pub mod desc;
+pub mod fw;
 pub mod ids;
+pub mod init;
+pub mod regs;
 
-pub use ids::Model;
+pub use ids::{Gen, Model};
