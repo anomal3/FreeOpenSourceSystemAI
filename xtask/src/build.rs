@@ -757,7 +757,11 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // `intel-nic` (03.12): QEMU emulates only the 82574L and the 82576 of the
     // e1000e/igb families; the I219 path (ULP, SMBus, K1, LTR, MDIC pages) and
     // the ID table are proven here.
-    for package in ["btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "xtask"] {
+    // `wifi` and `wpa` (03.12): QEMU has no Wi-Fi at all; the ciphers are
+    // proven by the vectors of the standards (CCMP M.6.4, SAE J.10, PRF,
+    // RFC 3394/4493) and the station by a whole join against the test access
+    // point (open, WPA2, TKIP group, WPA3-SAE, wrong passwords).
+    for package in ["btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask"] {
         let mut cmd = cargo();
         cmd.arg("test").arg("--package").arg(package);
         util::run(&mut cmd, &format!("cargo test ({package})"))?;

@@ -1,0 +1,22 @@
+[package]
+name = "wifi"
+description = "Wi-Fi station of the PC (03.12): 802.11 frames and elements, scanning and the regulatory domain, open/SAE authentication, association, WPA2/WPA3 keys, CCMP and TKIP (group receive), the driver contract (softmac radio with optional offloads) and a test access point."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# no_std + alloc: the same code runs in the kernel and on the host (tests, the
+# harness's virtual access point). AES is our own (as in `wpa`): the `aes`
+# crate picks AES-NI/SIMD and broke the debug kernel build on x86-64.
+[dependencies]
+wpa = { path = "../wpa" }
+sha1 = { version = "0.10", default-features = false }
+sha2 = { version = "0.10", default-features = false }
+hmac = { version = "0.12", default-features = false }
+# SAE (WPA3) group 19 — the same crate x509 already uses for ECDSA.
+p256 = { version = "0.13", default-features = false, features = ["arithmetic"] }
+
+[lints]
+workspace = true

@@ -258,6 +258,19 @@ mod tests {
         assert_eq!(pmk(b"password", b"IEEE"), hex("f42c6fc52df0ebef9ebb4b90b38a5f902e83fe1b135a70e23aed762e9710a12e"));
     }
 
+    /// PRF-SHA1 of IEEE 802.11 (test cases of hostapd `crypto_module_tests`,
+    /// from the standard's annex): key 0x0b×20, «Hi There», 64 bytes.
+    #[test]
+    fn prf_matches_the_standard() {
+        let mut out = [0u8; 64];
+        prf(&[0x0b; 20], b"prefix", b"Hi There", &mut out);
+        assert_eq!(out[..32], hex("bcd4c650b30b9684951829e0d75f9d54b862175ed9f00606e17d8da35402ffee"));
+        assert_eq!(out[32..], hex("75df78c3d31e0f889f012120c0862beb67753e7439ae242edb8373698356cf5a"));
+        prf(b"Jefe", b"prefix", b"what do ya want for nothing?", &mut out);
+        assert_eq!(out[..32], hex("51f4de5b33f249adf81aeb713a3c20f4fe631446fabdfa58244759ae58ef9009"));
+        assert_eq!(out[32..], hex("a99abf4eac2ca5fa87e692c440eb40023e7babb206d61de7b92f41529092b8fc"));
+    }
+
     /// RFC 3394, 4.1: KEK 000102…0F, данные 00112233…FF.
     #[test]
     fn unwrap_matches_rfc_3394() {

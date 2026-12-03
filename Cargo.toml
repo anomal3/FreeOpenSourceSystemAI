@@ -43,6 +43,7 @@ members = [
     "crates/user-abi",
     "crates/user-progs",
     "crates/webp",
+    "crates/wifi",
     "crates/wpa",
     "crates/x509",
 ]

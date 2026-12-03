@@ -1404,6 +1404,17 @@ name = "webp"
 version = "0.2.4"
 
 [[package]]
+name = "wifi"
+version = "0.9.0"
+dependencies = [
+ "hmac",
+ "p256",
+ "sha1",
+ "sha2",
+ "wpa",
+]
+
+[[package]]
 name = "windows-link"
 version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
