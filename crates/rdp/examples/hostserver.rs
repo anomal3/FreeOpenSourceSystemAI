@@ -2,7 +2,7 @@
 //! (FreeRDP in Docker, mstsc): a synthetic 1024x768 desktop, input printed.
 //!
 //! ```text
-//!   cargo run -p rdp --example hostserver -- 13390 [--no-nla] [--raw]
+//!   cargo run -p rdp --example hostserver -- 13390 [--no-nla] [--raw] [--trace] [--channels] [--pointer N] [--hide] [--image shot.ppm] [--moving] [--flood] [--tile N]
 //!   xfreerdp3 /v:host:13390 /u:test /p:Passw0rd /cert:ignore
 //! ```
 
@@ -77,11 +77,50 @@ fn paint(frame: &mut [u32], t: usize, clicks: &[(u16, u16)]) {
     }
 }
 
+fn load_ppm(path: &str) -> Vec<u32> {
+    let data = std::fs::read(path).expect("image");
+    let mut fields = Vec::new();
+    let mut at = 0;
+    while fields.len() < 4 {
+        while data[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        let start = at;
+        while !data[at].is_ascii_whitespace() {
+            at += 1;
+        }
+        fields.push(String::from_utf8_lossy(&data[start..at]).into_owned());
+    }
+    at += 1;
+    let (iw, ih): (usize, usize) = (fields[1].parse().unwrap(), fields[2].parse().unwrap());
+    let mut frame = vec![0x0080_8080u32; W * H];
+    for y in 0..H.min(ih) {
+        for x in 0..W.min(iw) {
+            let p = &data[at + (y * iw + x) * 3..];
+            frame[y * W + x] = (u32::from(p[0]) << 16) | (u32::from(p[1]) << 8) | u32::from(p[2]);
+        }
+    }
+    frame
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let port: u16 = args.get(1).and_then(|p| p.parse().ok()).unwrap_or(13390);
     let nla = !args.iter().any(|a| a == "--no-nla");
     let raw = args.iter().any(|a| a == "--raw");
+    let trace = args.iter().any(|a| a == "--trace");
+    // What rdpd sends right after activation too: the clipboard and sound
+    // channels open, a pointer picture of this size (0 - none).
+    let channels = args.iter().any(|a| a == "--channels");
+    let hide = args.iter().any(|a| a == "--hide");
+    let moving = args.iter().any(|a| a == "--moving");
+    // The whole screen again in every frame (20 a second): a lot of data.
+    let flood = args.iter().any(|a| a == "--flood");
+    let tile: usize = args.iter().position(|a| a == "--tile").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(64);
+    // A real picture instead of the gradient: a binary PPM (a guest shot of
+    // the harness), its top left corner.
+    let image: Option<Vec<u32>> = args.iter().position(|a| a == "--image").and_then(|i| args.get(i + 1)).map(|path| load_ppm(path));
+    let pointer: u16 = args.iter().position(|a| a == "--pointer").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(0);
     let host_key = HostKey::from_secret(&[0x24; 32], "FOSSAI-HOST").unwrap();
     let listener = TcpListener::bind(("0.0.0.0", port)).unwrap();
     println!("listening on {port}, NLA {nla}");
@@ -92,6 +131,10 @@ fn main() {
         let mut host = TestHost { nla, seed: 0x1234_5678 };
         let mut server = Server::new(host_key.clone(), W as u16, H as u16);
         server.planar = !raw;
+        server.trace = trace;
+        if let Some(max) = args.iter().position(|a| a == "--max").and_then(|i| args.get(i + 1)).and_then(|v| v.parse().ok()) {
+            server.max_update = max;
+        }
         let mut frame = vec![0u32; W * H];
         let mut previous = vec![0u32; W * H];
         let mut clicks: Vec<(u16, u16)> = Vec::new();
@@ -115,7 +158,25 @@ fn main() {
             for event in server.take_events() {
                 match event {
                     Event::Log(line) => println!("rdp: {line}"),
-                    Event::Active { .. } | Event::Refresh => full = true,
+                    Event::Active { .. } => {
+                        full = true;
+                        if channels {
+                            for message in rdp::cliprdr::Clipboard::default().start() {
+                                server.send_channel("cliprdr", &message);
+                            }
+                            server.send_channel("rdpsnd", &rdp::rdpsnd::Sound::default().start());
+                        }
+                        if pointer > 0 {
+                            let n = usize::from(pointer);
+                            let picture: Vec<u32> = (0..n * n).map(|i| if (i % n) < n / 2 { 0xFF00_FF00 } else { 0x8000_00FF }).collect();
+                            server.send_pointer(0, pointer, pointer, 1, 1, &picture);
+                            server.send_pointer_cached(0);
+                        }
+                        if hide {
+                            server.send_pointer_hidden();
+                        }
+                    }
+                    Event::Refresh => full = true,
                     Event::Input(input) => {
                         println!("input {input:?}");
                         if let rdp::pdu::Input::Mouse { flags, x, y } = input {
@@ -130,19 +191,30 @@ fn main() {
             if server.is_active() && last.elapsed() >= Duration::from_millis(50) {
                 last = Instant::now();
                 t += 1;
-                paint(&mut frame, t, &clicks);
+                match &image {
+                    Some(picture) => {
+                        frame.copy_from_slice(picture);
+                        if moving {
+                            let sx = (t * 8) % (W - 64);
+                            for y in 100..164 {
+                                frame[y * W + sx..y * W + sx + 64].fill(0x00FF_FFFF);
+                            }
+                        }
+                    }
+                    None => paint(&mut frame, t, &clicks),
+                }
                 let mut rects = Vec::new();
-                for ty in (0..H).step_by(64) {
-                    for tx in (0..W).step_by(64) {
-                        let w = 64.min(W - tx);
-                        let h = 64.min(H - ty);
+                for ty in (0..H).step_by(tile) {
+                    for tx in (0..W).step_by(tile) {
+                        let w = tile.min(W - tx);
+                        let h = tile.min(H - ty);
                         let changed = full || (ty..ty + h).any(|y| frame[y * W + tx..y * W + tx + w] != previous[y * W + tx..y * W + tx + w]);
                         if changed {
                             rects.push(Rect { x: tx as u16, y: ty as u16, w: w as u16, h: h as u16 });
                         }
                     }
                 }
-                full = false;
+                full = flood;
                 if !rects.is_empty() {
                     let bytes = server.send_bitmaps(&rects, &frame, W);
                     if t % 20 == 1 {

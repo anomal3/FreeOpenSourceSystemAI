@@ -105,6 +105,24 @@ pub struct Server {
     pointer_cache: u16,
     /// Virtual channel messages being put together from chunks.
     vc_parts: Vec<(u16, Vec<u8>)>,
+    /// Log every PDU in and out before the session is active (hex head):
+    /// what a real client sent when it stops half way.
+    pub trace: bool,
+    /// Largest fast-path bitmap update PDU.
+    pub max_update: usize,
+}
+
+/// `len: first bytes in hex` for the trace.
+fn hex_head(data: &[u8], limit: usize) -> String {
+    use core::fmt::Write;
+    let mut line = format!("{}:", data.len());
+    for b in data.iter().take(limit) {
+        let _ = write!(line, " {b:02x}");
+    }
+    if data.len() > limit {
+        line.push_str(" ..");
+    }
+    line
 }
 
 impl Server {
@@ -132,12 +150,20 @@ impl Server {
             planar: true,
             pointer_cache: 0,
             vc_parts: Vec::new(),
+            trace: false,
+            max_update: pdu::FP_MAX - 64,
         }
     }
 
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.state == State::Active
+    }
+
+    /// Where the connection is (for the log when a client stops half way).
+    #[must_use]
+    pub fn stage(&self) -> String {
+        format!("{:?}", self.state)
     }
 
     #[must_use]
@@ -192,6 +218,10 @@ impl Server {
 
     /// Encrypted send of one RDP PDU.
     fn send(&mut self, data: &[u8]) {
+        if self.trace && self.state != State::Active {
+            let line = format!("-> {:?} {}", self.state, hex_head(data, 96));
+            self.log(line);
+        }
         if let Some(tls) = self.tls.as_mut() {
             tls.send(data);
         }
@@ -318,6 +348,13 @@ impl Server {
             }
             let Some((kind, len)) = pdu::frame(&self.plain) else { return };
             let frame: Vec<u8> = self.plain.drain(..len).collect();
+            if self.trace && self.state != State::Active {
+                // Client Info carries the password in clear (TLS logon):
+                // only its headers go to the log.
+                let limit = if self.state == State::ClientInfo { 20 } else { 96 };
+                let line = format!("<- {:?} {}", self.state, hex_head(&frame, limit));
+                self.log(line);
+            }
             match kind {
                 Frame::FastPath => {
                     for event in pdu::parse_fastpath_input(&frame) {
@@ -387,9 +424,9 @@ impl Server {
             }
             _ => match pdu::parse_mcs(payload) {
                 Some(Mcs::ErectDomain) => {}
-                Some(Mcs::AttachUser) => self.send(&pdu::attach_user_confirm()),
+                Some(Mcs::AttachUser) => self.send(&pdu::attach_user_confirm(pdu::user_channel(self.client.channels.len()))),
                 Some(Mcs::ChannelJoin { channel }) => {
-                    self.send(&pdu::channel_join_confirm(channel));
+                    self.send(&pdu::channel_join_confirm(pdu::user_channel(self.client.channels.len()), channel));
                     if self.state == State::Domain {
                         self.state = State::ClientInfo;
                     }
@@ -497,8 +534,9 @@ impl Server {
             43 => {} // persistent key list
             pdu::PDUTYPE2_FONTLIST => {
                 self.send_io(&pdu::synchronize());
-                self.send_io(&pdu::control(4));
-                self.send_io(&pdu::control(2));
+                let user = pdu::user_channel(self.client.channels.len());
+                self.send_io(&pdu::control(4, user));
+                self.send_io(&pdu::control(2, user));
                 self.send_io(&pdu::font_map());
                 if self.state == State::Finalize {
                     self.state = State::Active;
@@ -542,7 +580,7 @@ impl Server {
         let mut queued = 0;
         let mut batch: Vec<Vec<u8>> = Vec::new();
         let mut batch_bytes = 0;
-        let limit = pdu::FP_MAX - 64;
+        let limit = self.max_update.min(pdu::FP_MAX - 64);
         for &rect in rects {
             let encoded = bitmap::encode(rect, frame, stride, self.planar);
             if encoded.len() + 16 > limit {
@@ -602,11 +640,31 @@ impl Server {
         if self.state != State::Active || w == 0 || h == 0 {
             return;
         }
-        let (w, h) = (w.min(96), h.min(96));
+        let (ow, oh) = (w.min(96), h.min(96));
+        // A big picture (96x96 at 32 bits is 37 KiB) goes in fragments when
+        // the client takes them (multifragment size); otherwise it is scaled
+        // down to fit one PDU, nearest point.
+        let size = |w: u16, h: u16| usize::from(w) * usize::from(h) * 4 + usize::from(w).div_ceil(16) * 2 * usize::from(h) + 32;
+        let fragments = self.caps.multifragment as usize >= size(ow, oh);
+        let fits = |w: u16, h: u16| fragments || size(w, h) <= pdu::FP_MAX - 16;
+        let (mut w, mut h) = (ow, oh);
+        let mut scale = 64u32;
+        while !fits(w, h) && scale > 8 {
+            scale -= 1;
+            w = ((u32::from(ow) * scale / 64) as u16).max(1);
+            h = ((u32::from(oh) * scale / 64) as u16).max(1);
+        }
+        let (hx, hy) = if (w, h) == (ow, oh) {
+            (hx, hy)
+        } else {
+            ((u32::from(hx) * u32::from(w) / u32::from(ow)) as u16, (u32::from(hy) * u32::from(h) / u32::from(oh)) as u16)
+        };
         let mut xor = Vec::with_capacity(usize::from(w) * usize::from(h) * 4);
         for row in (0..usize::from(h)).rev() {
+            let source_row = row * usize::from(oh) / usize::from(h);
             for col in 0..usize::from(w) {
-                let p = pixels.get(row * usize::from(w) + col).copied().unwrap_or(0);
+                let source_col = col * usize::from(ow) / usize::from(w);
+                let p = pixels.get(source_row * usize::from(ow) + source_col).copied().unwrap_or(0);
                 xor.extend_from_slice(&p.to_le_bytes());
             }
         }
