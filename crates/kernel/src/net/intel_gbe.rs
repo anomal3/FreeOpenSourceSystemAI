@@ -1206,13 +1206,19 @@ fn setup_link(phy: &mut Phy, tag: &str) {
             if let Some(v) = fix.ctrl1000 {
                 let _ = phy.write(phy::MII_CTRL1000, v);
             }
-            if let Some(v) = fix.bmcr {
+            // igb: the MAC reset leaves the link down until negotiation is
+            // restarted (QEMU's 82576 stays down for good otherwise); Linux
+            // restarts it on every card (`igb_copper_link_autoneg`).
+            let restart = fix.bmcr.or_else(|| {
+                (mac.driver() == Driver::Igb).then_some((bmcr & !(phy::BMCR_PDOWN | phy::BMCR_RESET)) | phy::BMCR_ANENABLE | phy::BMCR_ANRESTART)
+            });
+            if let Some(v) = restart {
                 let _ = phy.write(phy::MII_BMCR, v);
             }
             kprintln!(
                 "  {tag:<12}: PHY {id1:04x}:{id2:04x}{}, BMCR {bmcr:#06x} BMSR {bmsr:#06x}{}",
                 if mac.pch() { String::new() } else { alloc::format!(" at address {}", phy.addr) },
-                if fix.needed() { ", auto-negotiation restarted" } else { "" }
+                if restart.is_some() { ", auto-negotiation restarted" } else { "" }
             );
         }
         _ => kprintln!("  {tag:<12}: the PHY did not answer over MDIC; the link is left to the hardware"),
