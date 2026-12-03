@@ -126,7 +126,13 @@ pub unsafe fn probe(rsdp: u64) {
     let Ok(root) = (unsafe { crate::pci::Root::discover(rsdp) }) else { return };
     // Drivers, in the order of how common the card is on Roman's machines.
     // (Each returns `None` when its card is absent, and says why in the log
-    // when the card is there but did not come up.)
+    // when the card is there but did not come up.) Built into the kernel,
+    // as LAN drivers are: Wi-Fi may be the laptop's only network (ROADMAP,
+    // «Wi-Fi ПК», why not a package).
+    // SAFETY: the caller's contract.
+    if let Some(radio) = unsafe { crate::net::ath9k::probe(&root) } {
+        register(radio);
+    }
     // No driver took a card: name wireless controllers (class 02, subclass
     // 80) aloud — a driver is written by these numbers.
     let mut seen = Vec::new();
