@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "xtask",
     "crates/aml",
+    "crates/atheros-nic",
     "crates/boot-bare",
     "crates/boot-info",
     "crates/boot-uefi",

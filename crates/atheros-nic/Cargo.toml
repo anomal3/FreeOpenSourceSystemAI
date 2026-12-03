@@ -1,0 +1,10 @@
+[package]
+name = "atheros-nic"
+description = "Qualcomm Atheros / Killer PCIe Ethernet (alx: AR8161/AR8162/AR8171/AR8172, Killer E2200/E2400/E2500; atl1c: AR8131/AR8132/AR8151/AR8152): PCI ID table, register map, descriptor rings, PHY and EEPROM/OTP words - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

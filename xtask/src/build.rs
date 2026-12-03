@@ -761,7 +761,9 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // proven by the vectors of the standards (CCMP M.6.4, SAE J.10, PRF,
     // RFC 3394/4493) and the station by a whole join against the test access
     // point (open, WPA2, TKIP group, WPA3-SAE, wrong passwords).
-    for package in ["btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask"] {
+    // `atheros-nic` (03.12): no Atheros/Killer card in QEMU at all (alx,
+    // atl1c) — descriptors, PHY words and the EEPROM/OTP reads only here.
+    for package in ["atheros-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask"] {
         let mut cmd = cargo();
         cmd.arg("test").arg("--package").arg(package);
         util::run(&mut cmd, &format!("cargo test ({package})"))?;

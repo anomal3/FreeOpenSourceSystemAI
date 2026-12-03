@@ -29,6 +29,7 @@
 
 pub mod desc;
 pub mod ids;
+pub mod igc;
 pub mod init;
 pub mod link;
 pub mod phy;
