@@ -68,6 +68,10 @@ screencast = { path = "../screencast" }
 # `log`, `floor`, `sqrtf` для кодеров на C в `screenrec` (23.11): своей libm
 # у программы на Rust нет. Та же версия, что у `raster` и `clr-vm`.
 libm = "0.2"
+# Device Manager names network cards by PCI ID from the drivers' own tables
+# (03.12): Intel e1000e/igb/igc, Qualcomm Atheros/Killer.
+intel-nic = { path = "../intel-nic" }
+atheros-nic = { path = "../atheros-nic" }
 
 [lints]
 workspace = true

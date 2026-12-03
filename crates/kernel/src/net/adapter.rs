@@ -483,7 +483,9 @@ fn describe(driver: &str) -> (&'static str, &'static str, &'static str) {
         name if super::r8169::product(name).is_some() => {
             ("Ethernet", "wired", super::r8169::product(name).unwrap_or("Realtek Ethernet"))
         }
-        "atl1c" => ("Ethernet", "wired", "Qualcomm Atheros PCI-E Gigabit Ethernet"),
+        "atl1c" => ("Ethernet", "wired", super::atl1c::product()),
+        "igc" => ("Ethernet", "wired", super::igc::product("igc").unwrap_or("Intel(R) Ethernet Controller I225-V")),
+        "alx" => ("Ethernet", "wired", super::alx::product("alx").unwrap_or("Qualcomm Atheros PCI-E Ethernet Controller")),
         "virtio-net" => ("Ethernet", "wired", "Red Hat VirtIO Ethernet Adapter"),
         "wifi" => ("Беспроводная сеть", "wireless", "MediaTek Wi-Fi"),
         name if name.starts_with("usb-") => ("Ethernet 2", "usb", "USB Ethernet / RNDIS (USB-модем)"),

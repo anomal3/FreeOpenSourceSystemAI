@@ -416,6 +416,7 @@ fn pci_vendor(id: &str) -> Option<&'static str> {
         "10ec" => "Realtek",
         "14e4" => "Broadcom",
         "168c" | "17cb" => "Qualcomm",
+        "1969" => "Qualcomm Atheros",
         "15b7" => "Western Digital",
         "144d" => "Samsung",
         "1e4b" => "MAXIO",
@@ -445,8 +446,19 @@ fn pci_model(id: &str) -> Option<&'static str> {
         // Учебные карты QEMU — на них стенд проверяет драйверы из пакетов.
         "1234:11e8" => "Учебное устройство QEMU (edu)",
         "1b36:0005" => "Тестовое устройство QEMU (pci-testdev)",
-        _ => return None,
+        _ => return network_card(id),
     })
+}
+
+/// Network cards by the drivers' own ID tables (03.12): Intel e1000e/igb/igc
+/// and Qualcomm Atheros/Killer, named as Windows names them.
+fn network_card(id: &str) -> Option<&'static str> {
+    let (vendor, device) = id.split_once(':')?;
+    let vendor = u16::from_str_radix(vendor, 16).ok()?;
+    let device = u16::from_str_radix(device, 16).ok()?;
+    intel_nic::igc::product(vendor, device)
+        .or_else(|| intel_nic::ids::lookup(vendor, device).map(|model| model.product))
+        .or_else(|| atheros_nic::ids::lookup(vendor, device).map(|model| model.product))
 }
 
 fn list_devices() -> Vec<Device> {
@@ -924,6 +936,11 @@ impl Manager {
         for device in self.devices.iter().filter(|device| device.bus != Bus::Sys) {
             log.push_str(&device.log_line());
             log.push('\n');
+            // The name a network card gets from the drivers' ID tables (03.12),
+            // for the harness: the same text the tree shows.
+            if let Some(name) = device.bus.eq(&Bus::Pci).then(|| network_card(&device.id)).flatten() {
+                log.push_str(&format!("devmgr: name {} {} '{name}'\n", device.place, device.id));
+            }
         }
         let count = |bus: Bus| self.devices.iter().filter(|device| device.bus == bus).count();
         let missing = self.devices.iter().filter(|device| device.state == State::Missing).count();

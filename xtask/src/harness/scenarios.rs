@@ -4090,6 +4090,14 @@ pub const ALL: &[Scenario] = &[
             Step::Await(" bytes in ", 120_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("e1000e"),
+            // Device Manager names the card from the driver's ID table (03.12).
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("devmgr: name ", 30_000),
+            Step::Await("8086:10d3 'Intel(R) 82574L Gigabit Network Connection'", 15_000),
+            Step::Wait(2_000),
+            Step::Type("/10d3"),
+            Step::Wait(2_000),
+            Step::Shot("e1000e-devmgr"),
             Step::Expect("e1000e      : MSI"),
             Step::Expect("e1000e      : started, address 52:54:00:12:34:56, link "),
             Step::Absent("e1000e      : the PHY did not answer"),
@@ -4150,6 +4158,16 @@ pub const ALL: &[Scenario] = &[
             Step::Await(" bytes in ", 120_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("igb"),
+            // Device Manager names the card from the driver's ID table, as
+            // Windows does (03.12; the same path names I225/I226 and Atheros).
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("devmgr: name ", 30_000),
+            Step::Await("8086:10c9 'Intel(R) 82576 Gigabit Dual Port Network Connection'", 15_000),
+            Step::Wait(2_000),
+            // Search by the ID: the card is selected and its card is shown.
+            Step::Type("/10c9"),
+            Step::Wait(2_000),
+            Step::Shot("igb-devmgr"),
             Step::Expect("igb         : MSI"),
             Step::Expect("igb         : started, address 52:54:00:12:34:56, link "),
             Step::Absent("igb         : the PHY did not answer"),

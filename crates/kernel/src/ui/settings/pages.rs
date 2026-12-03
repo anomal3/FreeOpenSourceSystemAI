@@ -472,7 +472,7 @@ impl SettingsView {
             if wifi != crate::wifi::State::Absent {
                 return;
             }
-            let y = row(pass, x, y, w, Some(Fi::Globe), "Сетевая карта", "Драйверы: virtio-net, e1000, atl1c", Ctl::Value("не найдена"), None);
+            let y = row(pass, x, y, w, Some(Fi::Globe), "Сетевая карта", "Драйверы: Intel, Realtek, Atheros/Killer, virtio-net", Ctl::Value("не найдена"), None);
             pass.note(x, y + ctx.px(4) as i32, w, "Адрес задавать нечему: раздел оживёт вместе с драйвером для вашей карты.");
             return;
         };

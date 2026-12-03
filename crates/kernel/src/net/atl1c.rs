@@ -1,627 +1,693 @@
-//! Atheros AR8151 (`atl1c`) — сетевая карта ноутбуков Intel того поколения.
+//! Atheros `atl1c`: AR8131 (L1c), AR8132 (L2c), AR8152 v1.1/v2.0 (L2cb) and
+//! AR8151 v1.0/v2.0 (L1d) — the LAN of countless laptops of 2009–2013.
 //!
-//! # Откуда она здесь
+//! # Where it came from
 //!
-//! Из переписи шины ноутбука ASUS K53SD: `0000:05:00.0 1969:1083 class
-//! 02:00:00 ethernet controller -- NO DRIVER IN THIS KERNEL`. Это AR8151
-//! ревизии 2.0 — гигабитная карта Atheros, которая стоит в огромном числе
-//! ноутбуков 2010–2013 годов. Пока драйвера не было, «универсальная система» на
-//! этой машине не могла ни обновиться, ни пустить к себе по сети.
+//! The bus census of Roman's ASUS K53SD: `0000:05:00.0 1969:1083 class
+//! 02:00:00 ethernet controller -- NO DRIVER IN THIS KERNEL` — an AR8151
+//! v2.0. The first version of this file (phase 51a) drove only the two
+//! AR8151 IDs, took the address only from the registers, polled, and wrote a
+//! few values that differ from Linux. 03.12 it was finished against Linux
+//! `atl1c` (v6.12) for every chip of the family; the numbers live in the
+//! host-tested `atheros_nic::l1c`, here are the register accesses in Linux's
+//! order:
 //!
-//! # Чем она отличается от e1000
+//! 1. PCIe: Wake-on-LAN status cleared, PCIe error status cleared, `LTSSM`
+//!    write-once off, the per-chip PCIe patch (`atl1c_pcie_patch`), the
+//!    L2cb v2.1 misc bit, **ASPM L0s/L1 off** (`atl1c_disable_l0s_l1`);
+//! 2. PHY reset through `GPHY_CTRL`, then the per-chip analog values on the
+//!    debug port, EEE off (L1d, L2cb v2.0), link-change interrupt on;
+//! 3. MAC soft reset (queues stopped first), speed set by software, the
+//!    SerDes clock slow-down per chip;
+//! 4. PHY ID, advertisement (1000 only on the gigabit chips), AN restart;
+//! 5. the station address: what the BIOS left in `MAC_STA_ADDR`, else the
+//!    card reloads it from its **EEPROM/OTP** (`TWSI_CTRL.SW_LDSTART`, with
+//!    the OTP clock on L1c/L2c and the raised PHY supply on L2cb), else a
+//!    local one;
+//! 6. rings (one block: two transmit rings as Linux, RFD, RRD), queues, DMA
+//!    read block from the PCIe Max Read Request Size (the first version
+//!    hard-coded 1024 bytes — more than the usual MRRS of 512);
+//! 7. interrupts: **MSI**, else INTx, else polling; the MAC is started only
+//!    when the PHY reports the resolved speed (`atl1c_check_link_status`),
+//!    and a lost link resets the MAC and the rings, as Linux does.
 //!
-//! Тремя вещами, и каждая меняет код.
+//! # The ASPM work-around
 //!
-//! **Приём описывается двумя кольцами, а не одним.** В кольце `RFD` лежат
-//! только адреса свободных буферов, а результаты карта пишет в отдельное кольцо
-//! `RRD`: там длина, ошибки и **номер буфера**, в который она положила кадр.
-//! Соответствие между кольцами — один к одному, но читать надо второе, а
-//! пополнять первое.
+//! Linux turns L0s/L1 off at probe and back on per link speed. This family is
+//! known for links that do not come back from L1 (and the K53SD's BIOS leaves
+//! ASPM on); the cost of keeping it off is a fraction of a watt. So the
+//! card's own `PM_CTRL` is written with L0s/L1 not allowed at every link
+//! change (timers and SerDes bits still as Linux), and ASPM is cleared in the
+//! PCIe Link Control of the card too.
 //!
-//! **У дескриптора передачи нет признака «готово».** Узнать, какие из них карта
-//! уже отправила, можно только по её счётчику — шестнадцатибитному регистру
-//! `TPD_PRI0_CIDX`. Всё, что между ним и нашим счётчиком, ещё в полёте.
+//! # What is checked where
 //!
-//! **PHY отдельный и его надо будить руками.** У 8254x медный приёмопередатчик
-//! включается сам; здесь он сидит за своим сбросом (`GPHY_CTRL`), общается
-//! через MDIO, и его отладочные регистры требуют значений, зависящих от
-//! ревизии. Без этого карта отвечает на регистры, но линии не поднимает
-//! никогда.
-//!
-//! # Что здесь проверено, а что нет — вслух
-//!
-//! **Ничего из этого файла не проверяется на стенде.** QEMU такой карты не
-//! эмулирует, VirtualBox тоже; единственная проверка — ноутбук. Поэтому каждый
-//! шаг подъёма печатается в журнал: строка «карта не поднялась, стадия такая-то»
-//! стоит дороже, чем красивый код, когда машина за тысячу километров и вся связь
-//! с ней — фотография экрана.
-//!
-//! Устройство карты выяснено по её открытой реализации в Linux, которая читается
-//! как документация: спецификации Atheros не публикует. Код там под GPLv2 и
-//! несовместим с нашей GPLv3, поэтому заимствованы **сведения о железе** —
-//! адреса регистров, порядок включения, раскладки дескрипторов, — а не строки.
+//! QEMU and VirtualBox have no such card: the logic is pinned by the tests
+//! of `atheros_nic::l1c` (descriptors, ring model, PHY values, MDIO words,
+//! ASPM word, EEPROM/OTP), the rest only on the laptop — so every stage
+//! prints a line (see ROADMAP, "Atheros/Killer LAN").
+
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use atheros_nic::ids::{self, Chip, Driver, Model};
+use atheros_nic::l1c::{self, PhyOp, Rx};
 
 use super::card::{Card, CardError, FRAME_MAX, Stats};
+use crate::kprintln;
 use crate::mm::dma::{self, DmaBuffer, DmaError};
-use crate::mm::{PAGE_SIZE, PageFlags, PhysAddr, VirtAddr};
+use crate::mm::{PageFlags, PhysAddr, VirtAddr};
 use crate::pci::{self, Device};
 
-/// Изготовитель Atheros (ныне Qualcomm Atheros).
-const VENDOR_ATHEROS: u16 = 0x1969;
-
-/// Карты, которые этот драйвер поднимает, и их имена для журнала.
-///
-/// Только две ревизии, и это осознанное ограничение. У семейства пять подвидов
-/// (`l1c`, `l2c`, `l2c_b`, `l2c_b2`, `l1d`, `l1d_2`), и отличаются они не
-/// названием, а **последовательностью включения**: у младших карт другие
-/// значения отладочных регистров PHY, другое управление питанием и другой набор
-/// обходов ошибок кремния. Заявить их все значило бы получить карту, которая
-/// «нашлась» и молчит, — то есть ровно то состояние, ради выхода из которого всё
-/// это и писалось.
-const SUPPORTED: &[(u16, &str)] = &[
-    (0x1073, "AR8151 v1.0"),
-    (0x1083, "AR8151 v2.0"),
-];
-
-// ---------------------------------------------------------------------------
-// Регистры
-// ---------------------------------------------------------------------------
-
-const REG_MASTER_CTRL: usize = 0x1400;
-const REG_GPHY_CTRL: usize = 0x140C;
-const REG_IDLE_STATUS: usize = 0x1410;
-const REG_MDIO_CTRL: usize = 0x1414;
-const REG_SERDES: usize = 0x1424;
-const REG_MDIO_EXTN: usize = 0x1448;
-const REG_LPI_CTRL: usize = 0x1440;
-const REG_MAC_CTRL: usize = 0x1480;
-/// Аппаратный адрес: младшее слово — байты 2..5, старшее (`+4`) — байты 0..1.
-const REG_MAC_STA_ADDR: usize = 0x1488;
-const REG_MTU: usize = 0x149C;
-const REG_WOL_CTRL: usize = 0x14A0;
-const REG_LOAD_PTR: usize = 0x1534;
-const REG_RX_BASE_ADDR_HI: usize = 0x1540;
-const REG_TX_BASE_ADDR_HI: usize = 0x1544;
-const REG_RFD0_HEAD_ADDR_LO: usize = 0x1550;
-const REG_RFD_RING_SIZE: usize = 0x1560;
-const REG_RX_BUF_SIZE: usize = 0x1564;
-const REG_RRD0_HEAD_ADDR_LO: usize = 0x1568;
-const REG_RRD_RING_SIZE: usize = 0x1578;
-const REG_TPD_PRI0_ADDR_LO: usize = 0x1580;
-const REG_TPD_RING_SIZE: usize = 0x1584;
-const REG_TXQ_CTRL: usize = 0x1590;
-const REG_TXF_WATER_MARK: usize = 0x1598;
-const REG_RXQ_CTRL: usize = 0x15A0;
-const REG_RXD_DMA_CTRL: usize = 0x15AC;
-const REG_DMA_CTRL: usize = 0x15C0;
-const REG_SMB_STAT_TIMER: usize = 0x15C4;
-/// Сколько приёмных буферов отдано карте (мейлбокс очереди 0).
-const REG_MB_RFD0_PROD_IDX: usize = 0x15E0;
-/// Наш счётчик отправленных дескрипторов — **шестнадцать бит**.
-const REG_TPD_PRI0_PIDX: usize = 0x15F2;
-/// Счётчик карты: всё до него уже ушло в провод. Тоже шестнадцать бит.
-const REG_TPD_PRI0_CIDX: usize = 0x15F6;
-const REG_ISR: usize = 0x1600;
-const REG_IMR: usize = 0x1604;
-const REG_CLK_GATING_CTRL: usize = 0x1814;
-
-// MASTER_CTRL
-const MASTER_CTRL_SOFT_RST: u32 = 0x1;
-const MASTER_CTRL_OOB_DIS: u32 = 0x40;
-const MASTER_CTRL_SA_TIMER_EN: u32 = 0x80;
-const MASTER_CTRL_TX_ITIMER_EN: u32 = 0x400;
-const MASTER_CTRL_RX_ITIMER_EN: u32 = 0x800;
-const MASTER_CTRL_INT_RDCLR: u32 = 0x4000;
-
-// GPHY_CTRL
-const GPHY_CTRL_EXT_RESET: u32 = 1 << 0;
-const GPHY_CTRL_GATE_25M_EN: u32 = 1 << 5;
-const GPHY_CTRL_PHY_IDDQ: u32 = 1 << 7;
-const GPHY_CTRL_HIB_EN: u32 = 1 << 10;
-const GPHY_CTRL_HIB_PULSE: u32 = 1 << 11;
-const GPHY_CTRL_SEL_ANA_RST: u32 = 1 << 12;
-const GPHY_CTRL_PWDOWN_HW: u32 = 1 << 14;
-/// Сколько десятков микросекунд держать внешний сброс PHY: 80 × 10 = 800 мкс.
-const GPHY_CTRL_EXT_RST_TO: u32 = 80;
-
-// IDLE_STATUS
-const IDLE_STATUS_RXMAC_BUSY: u32 = 1 << 0;
-const IDLE_STATUS_TXMAC_BUSY: u32 = 1 << 1;
-const IDLE_STATUS_RXQ_BUSY: u32 = 1 << 2;
-const IDLE_STATUS_TXQ_BUSY: u32 = 1 << 3;
-const IDLE_STATUS_MASK: u32 =
-    IDLE_STATUS_RXMAC_BUSY | IDLE_STATUS_TXMAC_BUSY | IDLE_STATUS_RXQ_BUSY | IDLE_STATUS_TXQ_BUSY;
-
-// MDIO_CTRL
-const MDIO_CTRL_DATA_MASK: u32 = 0xFFFF;
-const MDIO_CTRL_REG_SHIFT: u32 = 16;
-const MDIO_CTRL_OP_READ: u32 = 1 << 21;
-const MDIO_CTRL_START: u32 = 1 << 23;
-const MDIO_CTRL_BUSY: u32 = 1 << 27;
-const MDIO_CTRL_MODE_EXT: u32 = 1 << 30;
-/// Делитель тактовой частоты MDIO: 25 МГц / 4.
-const MDIO_CTRL_CLK_25_4: u32 = 0;
-const MDIO_CTRL_CLK_SEL_SHIFT: u32 = 24;
-
-// MDIO_EXTN
-const MDIO_EXTN_DEVAD_SHIFT: u32 = 16;
-const MDIO_EXTN_PORTAD_SHIFT: u32 = 21;
-
-// SERDES
-const SERDES_MAC_CLK_SLOWDOWN: u32 = 0x20000;
-const SERDES_PHY_CLK_SLOWDOWN: u32 = 0x40000;
-
-// LPI (Energy Efficient Ethernet)
-const LPI_CTRL_EN: u32 = 0x1;
-
-// MAC_CTRL
-const MAC_CTRL_TX_EN: u32 = 1 << 0;
-const MAC_CTRL_RX_EN: u32 = 1 << 1;
-const MAC_CTRL_TX_FLOW: u32 = 1 << 2;
-const MAC_CTRL_RX_FLOW: u32 = 1 << 3;
-const MAC_CTRL_DUPLX: u32 = 1 << 5;
-const MAC_CTRL_ADD_CRC: u32 = 1 << 6;
-const MAC_CTRL_PAD: u32 = 1 << 7;
-const MAC_CTRL_PRMLEN_SHIFT: u32 = 10;
-const MAC_CTRL_BC_EN: u32 = 1 << 26;
-const MAC_CTRL_SINGLE_PAUSE_EN: u32 = 1 << 28;
-const MAC_CTRL_HASH_ALG_CRC32: u32 = 1 << 29;
-const MAC_CTRL_SPEED_MODE_SW: u32 = 1 << 30;
-const MAC_CTRL_SPEED_SHIFT: u32 = 20;
-const MAC_CTRL_SPEED_10_100: u32 = 1;
-const MAC_CTRL_SPEED_1000: u32 = 2;
-/// Длина преамбулы кадра, как её задаёт драйвер Linux.
-const PREAMBLE_LEN: u32 = 7;
-
-// TXQ_CTRL: пачка дескрипторов 5, расширенный режим, длина 802.3, опции IP,
-// и предвыборка передающего буфера 0x200 (значение для гигабитных карт).
-const TXQ_CTRL_EN: u32 = 1 << 5;
-const TXQ_CFGV: u32 = 5 | (1 << 4) | (1 << 6) | (1 << 7);
-const TXQ_BURST_SHIFT: u32 = 16;
-const L1C_TXQ_BURST: u32 = 0x200;
-
-// RXQ_CTRL
-const RXQ_RFD_BURST_SHIFT: u32 = 20;
-const RXQ_RFD_BURST: u32 = 8;
-const RXQ_CTRL_EN: u32 = 1 << 31;
-
-// DMA_CTRL: чтение «out of order», приоритет данным, пачка чтения 1024 байта,
-// задержки по умолчанию.
-const DMA_CTRL_RORDER_MODE_OUT: u32 = 4;
-const DMA_CTRL_RREQ_BLEN_1024: u32 = 3;
-const DMA_CTRL_RREQ_BLEN_SHIFT: u32 = 4;
-const DMA_CTRL_RREQ_PRI_DATA: u32 = 1 << 10;
-const DMA_CTRL_RDLY_CNT_DEF: u32 = 15;
-const DMA_CTRL_RDLY_CNT_SHIFT: u32 = 11;
-const DMA_CTRL_WDLY_CNT_DEF: u32 = 4;
-const DMA_CTRL_WDLY_CNT_SHIFT: u32 = 16;
-
-/// Таймер сбора статистики карты; она нам не нужна, но регистр должен быть
-/// осмысленным.
-const SMB_TIMER: u32 = 200_000;
-
-// Регистры PHY (стандартные номера MII).
-const MII_BMCR: u8 = 0x00;
-const MII_ADVERTISE: u8 = 0x04;
-const MII_CTRL1000: u8 = 0x09;
-const MII_PHYSID1: u8 = 0x02;
-/// Регистр состояния, из которого читается **договорённая** скорость.
-const MII_GIGA_PSSR: u8 = 0x11;
-const MII_IER: u8 = 0x12;
-/// Адресный и информационный регистры отладочного порта PHY.
-const MII_DBG_ADDR: u8 = 0x1D;
-const MII_DBG_DATA: u8 = 0x1E;
-
-const BMCR_RESET: u16 = 0x8000;
-const BMCR_ANENABLE: u16 = 0x1000;
-const BMCR_ANRESTART: u16 = 0x0200;
-
-const ADVERTISE_ALL: u16 = 0x01E0 | 0x0001;
-const ADVERTISE_1000: u16 = 0x0300;
-
-const IER_LINK_UP: u16 = 0x0400;
-const IER_LINK_DOWN: u16 = 0x0800;
-
-const GIGA_PSSR_SPD_DPLX_RESOLVED: u16 = 0x0800;
-const GIGA_PSSR_DPLX: u16 = 0x2000;
-const GIGA_PSSR_SPEED: u16 = 0xC000;
-const GIGA_PSSR_100MBS: u16 = 0x4000;
-const GIGA_PSSR_1000MBS: u16 = 0x8000;
-
-// Значения отладочных регистров PHY для ревизий L1D — те, при которых карта
-// работает. Числа не выводятся ни из чего: это настройки аналоговой части,
-// подобранные изготовителем.
-const MIIDBG_ANACTRL: u16 = 0x00;
-const ANACTRL_DEF: u16 = 0x02EF;
-const MIIDBG_SYSMODCTRL: u16 = 0x04;
-const L1D_SYSMODCTRL_IECHOADJ_DEF: u16 = 0x4FBB;
-const MIIDBG_SRDSYSMOD: u16 = 0x05;
-const SRDSYSMOD_DEF: u16 = 0x2C46;
-const MIIDBG_TST10BTCFG: u16 = 0x12;
-const TST10BTCFG_DEF: u16 = 0x4C04;
-const MIIDBG_LEGCYPS: u16 = 0x29;
-const L1D_LEGCYPS_DEF: u16 = 0x129D;
-const MIIDBG_TST100BTCFG: u16 = 0x36;
-const TST100BTCFG_DEF: u16 = 0xE12C;
-
-/// Расширенные регистры PHY: выключение EEE.
-const MIIEXT_ANEG: u16 = 7;
-const MIIEXT_LOCAL_EEEADV: u16 = 0x3C;
-const MIIEXT_PCS: u16 = 3;
-const MIIEXT_CLDCTRL3: u16 = 0x8003;
-const L2CB_CLDCTRL3: u16 = 0x4D19;
-
-// ---------------------------------------------------------------------------
-// Кольца
-// ---------------------------------------------------------------------------
-
-/// Сколько дескрипторов в каждом кольце.
-///
-/// Тридцать два — не из спецификации, а из соображения «вчетверо больше, чем
-/// успевает прийти между двумя обходами задачи-приёмника». Колец три, и все
-/// одной длины: соответствие `RFD` и `RRD` в этой карте один к одному, а
-/// передающее кольцо незачем делать другим.
-const RING: usize = 32;
-/// Размер дескриптора свободного приёмного буфера — только адрес.
-const RFD_SIZE: usize = 8;
-/// Размер дескриптора-результата приёма.
-const RRD_SIZE: usize = 16;
-/// Размер дескриптора передачи.
-const TPD_SIZE: usize = 16;
-/// Сколько места отводится под один кадр.
+/// Transmit descriptors (per ring; the high-priority ring is set up unused).
+const TX_RING: usize = 64;
+/// Receive descriptors: 128 × 2 KiB, 32 when the DMA window is short.
+const RX_RING: usize = 128;
+const RX_RING_SMALL: usize = 32;
 const BUFFER: usize = 2048;
-/// Что объявлено карте как размер приёмного буфера: кадр с заголовком, меткой
-/// VLAN и контрольной суммой, округлённый вверх до восьми.
-const RX_BUF_SIZE: u32 = 1536;
-/// Наибольший кадр, который карта примет.
-const MTU_VALUE: u32 = 1500 + 14 + 4 + 4;
 
-/// Признак дескриптора-результата: карта его заполнила.
-const RRS_RXD_UPDATED: u32 = 0x8000_0000;
-/// Ошибка кадра, одним битом на все причины.
-const RRS_RX_ERR_SUM: u32 = 0x0010_0000;
-/// Длина, не совпавшая с полем 802.3.
-const RRS_802_3_LEN_ERR: u32 = 0x4000_0000;
-const RRS_PKT_SIZE_MASK: u32 = 0x3FFF;
-const RRS_RFD_INDEX_SHIFT: u32 = 20;
-const RRS_RFD_INDEX_MASK: u32 = 0x0FFF;
+/// Register window for the interrupt handler (zero — not set up).
+static CARD: AtomicUsize = AtomicUsize::new(0);
+static INTERRUPTS: AtomicU64 = AtomicU64::new(0);
+/// A PHY interrupt arrived; `ISR_GPHY` stays masked until the task read
+/// `MII_ISR` (the PHY holds its line until then).
+static LINK_EVENT: AtomicBool = AtomicBool::new(false);
+static ERRORS: AtomicU32 = AtomicU32::new(0);
+static ERROR_BITS: AtomicU32 = AtomicU32::new(0);
+static OVERFLOWS: AtomicU32 = AtomicU32::new(0);
+/// Index + 1 of the running card in `ids::MODELS`.
+static RUNNING: AtomicUsize = AtomicUsize::new(0);
 
-/// Дескриптор передачи: конец кадра.
-const TPD_EOP: u32 = 1 << 31;
+/// Interrupt from the card: acknowledge (holding the card's interrupt while
+/// we look, as Linux), note link events and errors, wake the network task.
+pub fn on_interrupt() {
+    let base = CARD.load(Ordering::Relaxed);
+    if base == 0 {
+        return;
+    }
+    let r = Regs(base);
+    let isr = r.r32(l1c::REG_ISR);
+    let status = isr & l1c::IMR_OURS;
+    // Zero — a shared INTx line raised by someone else; all ones — gone.
+    if status == 0 || isr == u32::MAX {
+        return;
+    }
+    r.w32(l1c::REG_ISR, status | l1c::ISR_DIS_INT);
+    note_causes(r, status);
+    INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+    r.w32(l1c::REG_ISR, 0);
+    super::on_interrupt();
+}
 
-/// Оборотов на десять микросекунд — грубая мера, которой хватает на паузы при
-/// сбросе PHY.
-///
-/// Именно грубая: настоящая длительность оборота зависит от машины, и
-/// единственное требование к этим паузам — «не короче». Взять их из часов
-/// нельзя по той же причине, что и предел опроса ниже.
-const SHORT_SPIN: u32 = 10_000;
+fn note_causes(r: Regs, status: u32) {
+    if status & l1c::ISR_GPHY != 0 {
+        r.w32(l1c::REG_IMR, l1c::IMR_OURS & !l1c::ISR_GPHY);
+        LINK_EVENT.store(true, Ordering::Release);
+    }
+    if status & l1c::ISR_ERROR != 0 {
+        ERROR_BITS.fetch_or(status & l1c::ISR_ERROR, Ordering::Relaxed);
+        ERRORS.fetch_add(1, Ordering::Relaxed);
+    }
+    if status & l1c::ISR_OVER != 0 {
+        OVERFLOWS.fetch_add(1, Ordering::Relaxed);
+    }
+}
 
-/// Сколько раз опросить регистр, прежде чем признать отказ.
-///
-/// В оборотах, а не в миллисекундах, и по той же причине, что у [`super::e1000`]:
-/// карта поднимается на стадии загрузки, где часы на части машин ещё стоят, и
-/// ожидание по ним превратилось бы в вечную петлю.
-const POLL_LIMIT: u32 = 2_000_000;
-/// Сколько оборотов ждать простоя блоков при сбросе.
-const IDLE_LIMIT: u32 = 8_000_000;
-
-/// Чем карта может не подняться. Стадии названы словами: на чужой машине
-/// единственное свидетельство — строка в журнале.
+/// Why the card did not come up — by stage: on a laptop far away the log
+/// line is the only evidence.
 #[derive(Debug)]
 pub enum Atl1cError {
-    /// Карты этого семейства на шине нет.
     NoCard,
-    /// BAR0 не объявлен памятью.
     BadBar,
-    /// Не удалось отобразить окно регистров.
     MapFailed,
-    /// Не удалось выделить кольца или буферы.
-    NoMemory(DmaError),
-    /// Блоки карты не остановились.
-    NotIdle,
-    /// Карта не вышла из сброса.
+    /// The card answers all ones.
+    Dead,
+    /// `1969:1083` with MikroTik's magic: a different card (Linux `athr_mt`).
+    MikroTik,
+    /// The MAC did not stop and come out of its soft reset.
     ResetTimeout,
-    /// PHY не отвечает по MDIO.
+    /// The PHY does not answer over MDIO.
     PhyTimeout,
-    /// Аппаратного адреса нет ни в регистрах, ни в EEPROM.
-    NoMac,
+    NoMemory(DmaError),
 }
 
 impl core::fmt::Display for Atl1cError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::NoCard => f.write_str("no Atheros card this driver knows"),
-            Self::BadBar => f.write_str("BAR0 is not a memory window"),
+            Self::NoCard => f.write_str("no Atheros L1c/L2c/L1d/L2cb card on the bus"),
+            Self::BadBar => f.write_str("BAR0 is not a memory window of 8 KiB or more"),
             Self::MapFailed => f.write_str("cannot map the register window"),
-            Self::NoMemory(err) => write!(f, "cannot allocate the rings: {err}"),
-            Self::NotIdle => f.write_str("the card did not stop its queues"),
-            Self::ResetTimeout => f.write_str("the card did not come out of reset"),
+            Self::Dead => f.write_str("the card answers all ones"),
+            Self::MikroTik => f.write_str("a MikroTik card behind the AR8151 ID (not supported)"),
+            Self::ResetTimeout => f.write_str("the MAC did not become idle after its soft reset"),
             Self::PhyTimeout => f.write_str("the PHY does not answer over MDIO"),
-            Self::NoMac => f.write_str("the card does not tell its hardware address"),
+            Self::NoMemory(err) => write!(f, "cannot allocate the rings: {err}"),
         }
     }
 }
 
-/// Карта Atheros AR8151.
-pub struct Atl1c {
-    regs: VirtAddr,
-    /// Кольцо адресов свободных приёмных буферов.
-    rfd: DmaBuffer,
-    /// Кольцо результатов приёма.
-    rrd: DmaBuffer,
-    /// Кольцо передачи.
-    tpd: DmaBuffer,
-    rx_pool: DmaBuffer,
-    tx_pool: DmaBuffer,
-    /// Какой результат приёма разбирать следующим.
-    rx_next: usize,
-    /// Куда класть следующий исходящий кадр.
-    tx_next: usize,
-    mac: [u8; 6],
-    stats: Stats,
-    device_id: u16,
-    address: pci::Address,
-    /// Скорость, на которую настроен MAC сейчас: 0 — линии нет.
-    speed: u16,
-    /// Через сколько обходов задачи спрашивать PHY о линии.
-    link_countdown: u32,
+/// The register window.
+#[derive(Clone, Copy)]
+struct Regs(usize);
+
+impl Regs {
+    fn r32(self, at: usize) -> u32 {
+        // SAFETY: the offset is inside the mapped window (below `l1c::WINDOW`).
+        unsafe { ((self.0 + at) as *const u32).read_volatile() }
+    }
+    fn w32(self, at: usize, v: u32) {
+        // SAFETY: see `r32`.
+        unsafe { ((self.0 + at) as *mut u32).write_volatile(v) }
+    }
+    /// The descriptor indices are 16-bit registers next to each other.
+    fn r16(self, at: usize) -> u16 {
+        // SAFETY: see `r32`; the offset is 2-aligned.
+        unsafe { ((self.0 + at) as *const u16).read_volatile() }
+    }
+    fn w16(self, at: usize, v: u16) {
+        // SAFETY: see `r16`.
+        unsafe { ((self.0 + at) as *mut u16).write_volatile(v) }
+    }
+    fn modify(self, at: usize, clear: u32, set: u32) {
+        let v = self.r32(at);
+        self.w32(at, (v & !clear) | set);
+    }
+    fn flush(self) {
+        let _ = self.r32(l1c::REG_MASTER_CTRL);
+    }
 }
 
-// SAFETY: вся изменяемая память карты — её собственные буферы DMA и окно
-// регистров; интерфейс живёт под замком, и двух владельцев у карты нет.
+fn delay_us(us: u64) {
+    let until = crate::time::uptime_ns().saturating_add(us * 1000);
+    // A cap in turns too: clocks may stand still this early.
+    for _ in 0..50_000_000u32 {
+        if crate::time::uptime_ns() >= until {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+fn delay_ms(ms: u64) {
+    delay_us(ms * 1000);
+}
+
+/// Wait until the named blocks are idle: at most 10 × 1 ms
+/// (`atl1c_wait_until_idle`). `Err` — the idle status still busy.
+fn wait_idle(r: Regs, blocks: u32) -> Result<(), u32> {
+    for _ in 0..10 {
+        let status = r.r32(l1c::REG_IDLE_STATUS);
+        if status & blocks == 0 {
+            return Ok(());
+        }
+        delay_ms(1);
+    }
+    let status = r.r32(l1c::REG_IDLE_STATUS);
+    if status & blocks == 0 { Ok(()) } else { Err(status) }
+}
+
+// ---------------------------------------------------------------------------
+// MDIO
+// ---------------------------------------------------------------------------
+
+/// The PHY behind MDIO at the clock the chip wants now.
+#[derive(Clone, Copy)]
+struct Mdio {
+    r: Regs,
+    clock: u32,
+}
+
+impl Mdio {
+    fn wait(self) -> Option<u16> {
+        for _ in 0..l1c::MDIO_POLLS {
+            if let Some(v) = l1c::mdio_done(self.r.r32(l1c::REG_MDIO_CTRL)) {
+                return Some(v);
+            }
+            delay_us(10);
+        }
+        l1c::mdio_done(self.r.r32(l1c::REG_MDIO_CTRL))
+    }
+
+    fn read(self, reg: u8) -> Option<u16> {
+        self.r.w32(l1c::REG_MDIO_CTRL, l1c::mdio_read(reg, self.clock));
+        self.wait()
+    }
+
+    fn write(self, reg: u8, v: u16) -> Option<()> {
+        self.r.w32(l1c::REG_MDIO_CTRL, l1c::mdio_write(reg, v, self.clock));
+        self.wait().map(|_| ())
+    }
+
+    fn dbg_read(self, reg: u16) -> Option<u16> {
+        self.write(l1c::MII_DBG_ADDR, reg)?;
+        self.read(l1c::MII_DBG_DATA)
+    }
+
+    fn dbg_write(self, reg: u16, v: u16) -> Option<()> {
+        self.write(l1c::MII_DBG_ADDR, reg)?;
+        self.write(l1c::MII_DBG_DATA, v)
+    }
+
+    fn ext_read(self, device: u8, reg: u16) -> Option<u16> {
+        self.r.w32(l1c::REG_MDIO_EXTN, l1c::mdio_extn(device, reg));
+        self.r.w32(l1c::REG_MDIO_CTRL, l1c::mdio_ext_read(self.clock));
+        self.wait()
+    }
+
+    fn ext_write(self, device: u8, reg: u16, v: u16) -> Option<()> {
+        self.r.w32(l1c::REG_MDIO_EXTN, l1c::mdio_extn(device, reg));
+        self.r.w32(l1c::REG_MDIO_CTRL, l1c::mdio_ext_write(v, self.clock));
+        self.wait().map(|_| ())
+    }
+
+    /// Run a sequence; `false` — some MDIO access failed (the rest ran).
+    fn run(self, ops: &[PhyOp]) -> bool {
+        let mut ok = true;
+        for op in ops {
+            ok &= match *op {
+                PhyOp::Dbg(reg, v) => self.dbg_write(reg, v).is_some(),
+                PhyOp::DbgModify { reg, clear, set } => {
+                    self.dbg_read(reg).and_then(|v| self.dbg_write(reg, (v & !clear) | set)).is_some()
+                }
+                PhyOp::Ext(device, reg, v) => self.ext_write(device, reg, v).is_some(),
+                PhyOp::MacClear(reg, bits) => {
+                    self.r.modify(reg, bits, 0);
+                    true
+                }
+            };
+        }
+        ok
+    }
+
+    /// Link from `BMSR` (read twice: the first read returns the latched
+    /// state) and, when up, the resolved speed and duplex.
+    fn link(self) -> Option<(u16, bool)> {
+        let _ = self.read(l1c::MII_BMSR)?;
+        let bmsr = self.read(l1c::MII_BMSR)?;
+        if bmsr & l1c::BMSR_LSTATUS == 0 {
+            return None;
+        }
+        l1c::link_from_pssr(self.read(l1c::MII_GIGA_PSSR)?)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The card
+// ---------------------------------------------------------------------------
+
+pub struct Atl1c {
+    regs: Regs,
+    chip: Chip,
+    device: Device,
+    /// One block: TPD ring 0, TPD ring 1 (unused), RFD, RRD.
+    rings: DmaBuffer,
+    rx_pool: DmaBuffer,
+    tx_pool: DmaBuffer,
+    rx_count: usize,
+    rx_next: usize,
+    tx_next: usize,
+    /// No link yet: the PHY hibernates, L1d v2.0 / L2cb v2.0 want the slow
+    /// MDIO clock.
+    hibernate: bool,
+    link_patch: bool,
+    dmar_block: u32,
+    /// Resolved link speed the MAC runs at; 0 — no link, MAC stopped.
+    speed: u16,
+    full_duplex: bool,
+    interrupts: bool,
+    link_checked_ns: u64,
+    overflow_told: u32,
+    errors_seen: u32,
+    mac: [u8; 6],
+    stats: Stats,
+}
+
+// SAFETY: as the other drivers: only its own DMA buffers and register
+// window, used under the interface lock.
 unsafe impl Send for Atl1c {}
 
 impl Atl1c {
-    /// Найти карту на шине и поднять её.
+    /// Find a card and bring it up.
     ///
     /// # Safety
     ///
-    /// Ядро должно исполняться на собственных таблицах страниц, а `root` —
-    /// описывать живое окно конфигурационного пространства.
+    /// The kernel runs on its own page tables, `root` is the live PCI bus.
     pub unsafe fn probe(root: &pci::Root) -> Result<Self, Atl1cError> {
-        let mut found: Option<Device> = None;
-        // SAFETY: контракт функции.
-        unsafe {
-            pci::for_each(root, |device| {
-                if device.vendor == VENDOR_ATHEROS && supports(device.vendor, device.device) {
-                    found = Some(*device);
-                    return false;
-                }
-                true
-            });
-        }
-        let device = found.ok_or(Atl1cError::NoCard)?;
-        let name = model_name(device.device);
-        crate::kprintln!("  network     : atl1c: {} at {}, bringing it up", name, device.address);
-
-        // Окно памяти и DMA — до первого обращения к регистрам. Урок, купленный
-        // драйвером e1000: на машине, где прошивка окно не открыла, все чтения
-        // возвращают мусор, и карта выглядит вечно сброшенной.
-        //
-        // SAFETY: адресов колец карта ещё не знает.
-        unsafe { device.enable_bus_master() };
-
+        // SAFETY: contract of the function.
+        let (device, model) = unsafe { find(root) }.ok_or(Atl1cError::NoCard)?;
+        let chip = model.chip;
+        let subsystem = device.config32(0x2C);
+        kprintln!(
+            "  atl1c       : {} at {} 1969:{:04x} rev {:#04x}, subsystem {:04x}:{:04x}{}",
+            model.name,
+            device.address,
+            device.device,
+            device.revision,
+            subsystem as u16,
+            subsystem >> 16,
+            if chip.gigabit() { ", gigabit" } else { ", fast Ethernet" }
+        );
         let bar = device.memory_bar(0).ok_or(Atl1cError::BadBar)?;
-        // SAFETY: условие делегировано вызывающему.
-        let regs = unsafe { map_window(bar) }?;
-
-        // Прерывания выключаются первым делом и навсегда: очередь опрашивает
-        // задача, а поднятая линия INTx забрала бы вектор, которого никто не ждёт.
-        // SAFETY: окно отображено.
-        unsafe {
-            write(regs, REG_IMR, 0);
-            write(regs, REG_ISR, u32::MAX);
-            write(regs, REG_WOL_CTRL, 0);
+        if device.memory_bar_size(0).is_some_and(|size| (size as usize) < l1c::WINDOW) {
+            return Err(Atl1cError::BadBar);
         }
+        // Memory window and bus mastering before the first register access
+        // (the lesson of phase 51: a closed window reads garbage).
+        // SAFETY: the card does not know any ring address yet.
+        unsafe { device.enable_bus_master() };
+        // SAFETY: contract of the function.
+        let r = unsafe { map_window(bar, l1c::WINDOW) }?;
+        if r.r32(l1c::REG_MASTER_CTRL) == u32::MAX {
+            return Err(Atl1cError::Dead);
+        }
+        if chip == Chip::L1d2 && r.r32(l1c::REG_MT_MAGIC) == l1c::MT_MAGIC {
+            return Err(Atl1cError::MikroTik);
+        }
+        // Interrupts off until `enable_interrupts` (`atl1c_irq_disable`).
+        r.w32(l1c::REG_IMR, 0);
+        r.w32(l1c::REG_ISR, l1c::ISR_DIS_INT);
+        r.flush();
 
-        // SAFETY: см. выше.
-        unsafe { stop_mac(regs) }?;
-        // SAFETY: см. выше.
-        unsafe { reset(regs, device.device) }?;
-        // SAFETY: карта сброшена.
-        unsafe { phy_up(regs) }?;
+        let link_patch = l1c::link_patch(device.device, device.revision, subsystem as u16, (subsystem >> 16) as u16);
+        // SAFETY: configuration space of this card.
+        unsafe { reset_pcie(r, &device, chip) };
+        let mdio = Mdio { r, clock: l1c::mdio_clock(chip, true) };
+        if !phy_reset(mdio, chip) {
+            kprintln!("  atl1c       : PHY reset: an MDIO write did not complete (going on, as Linux)");
+        }
+        reset_mac(r, chip)?;
+        let (id1, id2) = phy_init(mdio, chip)?;
+        let (mac, source) = read_mac(r, mdio, chip);
+        let (low, high) = l1c::sta_from_mac(mac);
+        r.w32(l1c::REG_MAC_STA_ADDR, low);
+        r.w32(l1c::REG_MAC_STA_ADDR + 4, high);
+        // SAFETY: configuration space of this card.
+        let (dmar_block, mrrs) = unsafe { dma_read_block(&device) };
+        kprintln!(
+            "  atl1c       : PHY {id1:04x}:{id2:04x}, address {} ({source}){}, DMA read block {} bytes (MRRS {mrrs}), ASPM L0s/L1 off",
+            super::eth::Display(mac),
+            if link_patch { ", board link patch" } else { "" },
+            128u32 << dmar_block
+        );
 
-        // SAFETY: карта сброшена, PHY поднят.
-        let mac = unsafe { hardware_address(regs) }?;
+        let (rx_pool, rx_count) = match dma::alloc(RX_RING * BUFFER) {
+            Ok(pool) => (pool, RX_RING),
+            Err(_) => (dma::alloc(RX_RING_SMALL * BUFFER).map_err(Atl1cError::NoMemory)?, RX_RING_SMALL),
+        };
+        let rings = dma::alloc(ring_bytes(rx_count)).map_err(Atl1cError::NoMemory)?;
+        let tx_pool = dma::alloc(TX_RING * BUFFER).map_err(Atl1cError::NoMemory)?;
 
-        let rfd = dma::alloc(RING * RFD_SIZE).map_err(Atl1cError::NoMemory)?;
-        let rrd = dma::alloc(RING * RRD_SIZE).map_err(Atl1cError::NoMemory)?;
-        let tpd = dma::alloc(RING * TPD_SIZE).map_err(Atl1cError::NoMemory)?;
-        let rx_pool = dma::alloc(RING * BUFFER).map_err(Atl1cError::NoMemory)?;
-        let tx_pool = dma::alloc(RING * BUFFER).map_err(Atl1cError::NoMemory)?;
-        rfd.zero();
-        rrd.zero();
-        tpd.zero();
-
-        let card = Self {
-            regs,
-            rfd,
-            rrd,
-            tpd,
+        let mut card = Self {
+            regs: r,
+            chip,
+            device,
+            rings,
             rx_pool,
             tx_pool,
+            rx_count,
             rx_next: 0,
             tx_next: 0,
+            hibernate: true,
+            link_patch,
+            dmar_block,
+            speed: 0,
+            full_duplex: false,
+            interrupts: false,
+            link_checked_ns: 0,
+            overflow_told: 0,
+            errors_seen: 0,
             mac,
             stats: Stats::default(),
-            device_id: device.device,
-            address: device.address,
-            speed: 0,
-            link_countdown: 0,
         };
-
-        // SAFETY: кольца выделены и обнулены, окно отображено.
-        unsafe { card.configure() };
+        card.configure();
+        RUNNING.store(ids::MODELS.iter().position(|m| m.device == model.device).map_or(0, |i| i + 1), Ordering::Relaxed);
+        // SAFETY: the window is mapped, the rings are set up.
+        card.interrupts = unsafe { card.enable_interrupts() };
+        card.check_link();
+        kprintln!(
+            "  atl1c       : started, link {}, {} receive descriptors, {}",
+            card.describe_link(),
+            card.rx_count,
+            if card.interrupts { "interrupts" } else { "polled" }
+        );
         Ok(card)
     }
 
-    /// Какая это модель — для журнала.
     #[must_use]
     pub const fn device_id(&self) -> u16 {
-        self.device_id
+        self.device.device
     }
 
-    /// Где карта стоит на шине.
     #[must_use]
     pub const fn address(&self) -> pci::Address {
-        self.address
+        self.device.address
     }
 
-    /// Есть ли линия на проводе.
+    /// Link up and the MAC running.
     #[must_use]
     pub fn link_up(&self) -> bool {
-        // SAFETY: окно отображено всё время жизни карты.
-        unsafe { link_speed(self.regs) }.is_some()
+        self.speed != 0
     }
 
-    /// Разложить кольца и включить приём с передачей.
+    fn mdio(&self) -> Mdio {
+        Mdio { r: self.regs, clock: l1c::mdio_clock(self.chip, self.hibernate) }
+    }
+
+    fn tpd_offset(index: usize) -> usize {
+        index * l1c::TPD_SIZE
+    }
+
+    fn rfd_offset(index: usize) -> usize {
+        2 * TX_RING * l1c::TPD_SIZE + index * l1c::RFD_SIZE
+    }
+
+    fn rrd_offset(&self, index: usize) -> usize {
+        Self::rfd_offset(self.rx_count) + index * l1c::RRD_SIZE
+    }
+
+    fn ring_ptr<T>(&self, offset: usize) -> *mut T {
+        // SAFETY: every offset comes from the layout above, inside the block
+        // of `ring_bytes(rx_count)` bytes.
+        unsafe { self.rings.as_ptr::<u8>().add(offset).cast::<T>() }
+    }
+
+    /// Rings and queues as `atl1c_configure`: ring pointers reset, every
+    /// receive buffer given (all but one slot), descriptor bases loaded,
+    /// timers, MTU, queue and DMA control. The MAC itself is started on link.
+    fn configure(&mut self) {
+        let r = self.regs;
+        self.rings.zero();
+        self.rx_next = 0;
+        self.tx_next = 0;
+        for index in 0..self.rx_count {
+            let buffer = self.rx_pool.phys().as_u64() + (index * BUFFER) as u64;
+            // SAFETY: the RFD slot is inside the ring block.
+            unsafe { self.ring_ptr::<u64>(Self::rfd_offset(index)).write_volatile(buffer) };
+        }
+        let (low, high) = l1c::sta_from_mac(self.mac);
+        r.w32(l1c::REG_MAC_STA_ADDR, low);
+        r.w32(l1c::REG_MAC_STA_ADDR + 4, high);
+        // Every multicast is taken by `MC_ALL_EN`; the hash table stays empty.
+        r.w32(l1c::REG_RX_HASH_TABLE, 0);
+        r.w32(l1c::REG_RX_HASH_TABLE + 4, 0);
+        core::sync::atomic::fence(Ordering::SeqCst);
+        r.w32(l1c::REG_MB_RFD0_PROD_IDX, (self.rx_count - 1) as u32);
+
+        // `atl1c_configure_mac`.
+        let master = r.r32(l1c::REG_MASTER_CTRL)
+            & !(l1c::MASTER_CTRL_TX_ITIMER_EN | l1c::MASTER_CTRL_RX_ITIMER_EN | l1c::MASTER_CTRL_INT_RDCLR);
+        r.w32(l1c::REG_ISR, u32::MAX);
+        r.w32(l1c::REG_WOL_CTRL, 0);
+        r.w32(l1c::REG_CLK_GATING_CTRL, 0);
+        r.w32(l1c::REG_INT_RETRIG_TIMER, l1c::INT_RETRIG);
+        let base = self.rings.phys().as_u64();
+        // One 4 GiB window for all rings (a single high-address register).
+        r.w32(l1c::REG_TX_BASE_ADDR_HI, (base >> 32) as u32);
+        r.w32(l1c::REG_TPD_PRI0_ADDR_LO, (base + Self::tpd_offset(0) as u64) as u32);
+        r.w32(l1c::REG_TPD_PRI1_ADDR_LO, (base + Self::tpd_offset(TX_RING) as u64) as u32);
+        r.w32(l1c::REG_TPD_RING_SIZE, TX_RING as u32);
+        r.w32(l1c::REG_RX_BASE_ADDR_HI, (base >> 32) as u32);
+        r.w32(l1c::REG_RFD0_HEAD_ADDR_LO, (base + Self::rfd_offset(0) as u64) as u32);
+        r.w32(l1c::REG_RFD_RING_SIZE, self.rx_count as u32);
+        r.w32(l1c::REG_RX_BUF_SIZE, l1c::RX_BUF_SIZE);
+        r.w32(l1c::REG_RRD0_HEAD_ADDR_LO, (base + self.rrd_offset(0) as u64) as u32);
+        r.w32(l1c::REG_RRD_RING_SIZE, self.rx_count as u32);
+        if self.chip == Chip::L2cB {
+            // AR8152 v1.1: the on-chip SRAM split of Linux.
+            r.w32(l1c::REG_SRAM_RXF_LEN, 0x02A0);
+            r.w32(l1c::REG_SRAM_TXF_LEN, 0x0100);
+            r.w32(l1c::REG_SRAM_RXF_ADDR, 0x029F_0000);
+            r.w32(l1c::REG_SRAM_RFD0_INFO, 0x02BF_02A0);
+            r.w32(l1c::REG_SRAM_TXF_ADDR, 0x03BF_02C0);
+            r.w32(l1c::REG_SRAM_TRD_ADDR, 0x03DF_03C0);
+            r.w32(l1c::REG_TXF_WATER_MARK, 0);
+            r.w32(l1c::REG_RXD_DMA_CTRL, 0);
+        }
+        r.w32(l1c::REG_LOAD_PTR, 1);
+        r.w32(l1c::REG_IRQ_MODRT_TIMER_INIT, l1c::IRQ_MODRT);
+        r.w32(
+            l1c::REG_MASTER_CTRL,
+            master | l1c::MASTER_CTRL_TX_ITIMER_EN | l1c::MASTER_CTRL_RX_ITIMER_EN | l1c::MASTER_CTRL_SA_TIMER_EN,
+        );
+        r.w32(l1c::REG_SMB_STAT_TIMER, l1c::SMB_TIMER);
+        r.w32(l1c::REG_MTU, l1c::MTU_VALUE);
+        r.w32(l1c::REG_TX_TSO_OFFLOAD_THRESH, l1c::TSO_THRESH);
+        r.w32(l1c::REG_TXQ_CTRL, l1c::txq_ctrl(self.chip));
+        r.w32(l1c::REG_RXQ_CTRL, l1c::rxq_ctrl(self.chip, self.device.device));
+        r.w32(l1c::REG_DMA_CTRL, l1c::dma_ctrl(self.dmar_block));
+        if self.interrupts {
+            r.w32(l1c::REG_IMR, l1c::IMR_OURS);
+        }
+        r.flush();
+    }
+
+    /// MSI, else INTx, else polling (Linux: MSI, else shared INTx).
     ///
     /// # Safety
     ///
-    /// Кольца выделены и обнулены, окно регистров отображено.
-    unsafe fn configure(&self) {
-        let regs = self.regs;
-
-        // Аппаратный адрес приёмного фильтра. Раскладка не симметричная:
-        // младшее слово несёт байты 2..5, старшее — 0..1.
-        let low = u32::from_be_bytes([self.mac[2], self.mac[3], self.mac[4], self.mac[5]]);
-        let high = u32::from(u16::from_be_bytes([self.mac[0], self.mac[1]]));
-        // SAFETY: контракт функции.
-        unsafe {
-            write(regs, REG_MAC_STA_ADDR, low);
-            write(regs, REG_MAC_STA_ADDR + 4, high);
-        }
-
-        // Приёмные буферы: адрес в кольцо свободных, по буферу на дескриптор.
-        for index in 0..RING {
-            let buffer = self.rx_pool.phys().as_u64() + (index * BUFFER) as u64;
-            // SAFETY: дескриптор внутри выделенного кольца.
-            unsafe { self.rfd_desc(index).cast::<u64>().write_volatile(buffer) };
-        }
-
-        // SAFETY: контракт функции; все адреса — из выделенных буферов DMA.
-        unsafe {
-            // Старшая половина адресов: у приёма и передачи она своя, но окно
-            // DMA у нас одно, поэтому обе одинаковы.
-            write(regs, REG_RX_BASE_ADDR_HI, (self.rfd.phys().as_u64() >> 32) as u32);
-            write(regs, REG_TX_BASE_ADDR_HI, (self.tpd.phys().as_u64() >> 32) as u32);
-
-            write(regs, REG_RFD0_HEAD_ADDR_LO, self.rfd.phys().as_u64() as u32);
-            write(regs, REG_RFD_RING_SIZE, RING as u32);
-            write(regs, REG_RX_BUF_SIZE, RX_BUF_SIZE);
-            write(regs, REG_RRD0_HEAD_ADDR_LO, self.rrd.phys().as_u64() as u32);
-            write(regs, REG_RRD_RING_SIZE, RING as u32);
-            write(regs, REG_TPD_PRI0_ADDR_LO, self.tpd.phys().as_u64() as u32);
-            write(regs, REG_TPD_RING_SIZE, RING as u32);
-            // Карта перечитывает адреса колец только по этой команде.
-            write(regs, REG_LOAD_PTR, 1);
-
-            write(regs, REG_MTU, MTU_VALUE);
-            write(regs, REG_SMB_STAT_TIMER, SMB_TIMER);
-            write(regs, REG_TXF_WATER_MARK, 0);
-            write(regs, REG_RXD_DMA_CTRL, 0);
-            write(regs, REG_CLK_GATING_CTRL, 0);
-
-            write(regs, REG_TXQ_CTRL, TXQ_CFGV | (L1C_TXQ_BURST << TXQ_BURST_SHIFT));
-            write(regs, REG_RXQ_CTRL, RXQ_RFD_BURST << RXQ_RFD_BURST_SHIFT);
-            write(
-                regs,
-                REG_DMA_CTRL,
-                DMA_CTRL_RORDER_MODE_OUT
-                    | DMA_CTRL_RREQ_PRI_DATA
-                    | (DMA_CTRL_RREQ_BLEN_1024 << DMA_CTRL_RREQ_BLEN_SHIFT)
-                    | (DMA_CTRL_RDLY_CNT_DEF << DMA_CTRL_RDLY_CNT_SHIFT)
-                    | (DMA_CTRL_WDLY_CNT_DEF << DMA_CTRL_WDLY_CNT_SHIFT),
-            );
-
-            // Таймеры прерываний выключены, «чтение очищает» — тоже: события
-            // мы не ждём, а счётчик статистики карте нужен.
-            let master = read(regs, REG_MASTER_CTRL)
-                & !(MASTER_CTRL_TX_ITIMER_EN | MASTER_CTRL_RX_ITIMER_EN | MASTER_CTRL_INT_RDCLR);
-            write(regs, REG_MASTER_CTRL, master | MASTER_CTRL_SA_TIMER_EN);
-
-            // Все приёмные буферы отданы карте.
-            write(regs, REG_MB_RFD0_PROD_IDX, (RING - 1) as u32);
-
-            // Очереди и MAC. Скорость пока предполагается стомегабитной: настоящую
-            // скажет автосогласование, и `service` перепишет регистр (см.
-            // `poll_link`). Ждать линию здесь было бы неправильно — провод могут
-            // воткнуть и через час после загрузки.
-            write(regs, REG_TXQ_CTRL, read(regs, REG_TXQ_CTRL) | TXQ_CTRL_EN);
-            write(regs, REG_RXQ_CTRL, read(regs, REG_RXQ_CTRL) | RXQ_CTRL_EN);
-            write(regs, REG_MAC_CTRL, mac_control(MAC_CTRL_SPEED_10_100, true));
-        }
-    }
-
-    /// Спросить PHY о линии и, если скорость переменилась, перенастроить MAC.
-    ///
-    /// Зовётся из задачи-приёмника, но не на каждом обходе: обращение к PHY идёт
-    /// через MDIO с опросом готовности, и делать это двести раз в секунду ради
-    /// сведения, которое меняется раз в месяц, — расточительство.
-    fn poll_link(&mut self) {
-        if self.link_countdown > 0 {
-            self.link_countdown -= 1;
-            return;
-        }
-        // Раз в две секунды при обходе каждые 5 мс.
-        self.link_countdown = 400;
-
-        // SAFETY: окно отображено, карта работает.
-        let found = unsafe { link_speed(self.regs) };
-        let (speed, duplex) = match found {
-            Some(state) => state,
-            None => {
-                if self.speed != 0 {
-                    crate::kprintln!("  atl1c       : the link went down");
-                    self.speed = 0;
-                }
-                return;
-            }
+    /// The window is mapped, the rings are set up.
+    unsafe fn enable_interrupts(&self) -> bool {
+        let r = self.regs;
+        let device = &self.device;
+        let kind = if let Some(msi) = device.msi() {
+            let Some((address, data)) = crate::arch::interrupts::alloc_msi(on_interrupt) else {
+                kprintln!("  atl1c       : no MSI target on this machine; frames will be polled for");
+                return false;
+            };
+            CARD.store(r.0, Ordering::Relaxed);
+            // SAFETY: contract of the function; the handler is installed.
+            unsafe { device.set_msi_vector(&msi, address, data) };
+            alloc::format!("MSI -> {address:#018x} data {data:#x}")
+        } else {
+            CARD.store(r.0, Ordering::Relaxed);
+            let Some(gsi) = crate::irq::routing::request(device, on_interrupt) else {
+                CARD.store(0, Ordering::Relaxed);
+                kprintln!("  atl1c       : no MSI and no known interrupt line; frames will be polled for");
+                return false;
+            };
+            // INTx must not be disabled in the command register (Linux
+            // `atl1c_reset_pcie` clears the bit).
+            let command = device.config32(0x04) & 0xFFFF;
+            // SAFETY: this card's command register; status written as zeros.
+            unsafe { device.write_config32(0x04, command & !(1 << 10)) };
+            alloc::format!("INTx on GSI {gsi}")
         };
-        if speed == self.speed {
-            return;
+        r.w32(l1c::REG_ISR, 0x7FFF_FFFF);
+        r.w32(l1c::REG_IMR, l1c::IMR_OURS);
+        r.w32(l1c::REG_ISR, 0);
+        r.flush();
+        kprintln!("  atl1c       : {kind}, frames arrive by interrupt");
+        true
+    }
+
+    fn describe_link(&self) -> alloc::string::String {
+        if self.speed == 0 {
+            alloc::string::String::from("down")
+        } else {
+            alloc::format!("{}M, {} duplex", self.speed, if self.full_duplex { "full" } else { "half" })
         }
-        self.speed = speed;
-        let coded = if speed == 1000 { MAC_CTRL_SPEED_1000 } else { MAC_CTRL_SPEED_10_100 };
-        // SAFETY: см. выше.
-        unsafe { write(self.regs, REG_MAC_CTRL, mac_control(coded, duplex)) };
-        crate::kprintln!(
-            "  atl1c       : link up at {speed} Mbit/s, {} duplex",
-            if duplex { "full" } else { "half" }
-        );
     }
 
-    /// Адрес дескриптора свободного приёмного буфера.
-    fn rfd_desc(&self, index: usize) -> *mut u8 {
-        // SAFETY: кольцо выделено на `RING * RFD_SIZE` байт, индекс меньше `RING`.
-        unsafe { self.rfd.as_ptr::<u8>().add(index * RFD_SIZE) }
+    /// `atl1c_check_link_status`: start the MAC at the resolved speed, or
+    /// reset it when the link went away.
+    fn check_link(&mut self) {
+        let mdio = self.mdio();
+        if LINK_EVENT.swap(false, Ordering::AcqRel) {
+            // Clear the PHY's interrupt, then let it interrupt again.
+            let _ = mdio.read(l1c::MII_ISR);
+            if self.interrupts {
+                self.regs.w32(l1c::REG_IMR, l1c::IMR_OURS);
+            }
+        }
+        match mdio.link() {
+            None if self.speed != 0 => {
+                kprintln!("  atl1c       : link down");
+                self.hibernate = true;
+                self.speed = 0;
+                self.restart();
+                let ops = l1c::post_link_ops(self.chip, 0, self.link_patch, None);
+                self.post_link(&ops);
+            }
+            None => {}
+            Some((speed, full)) if speed != self.speed || full != self.full_duplex => {
+                self.hibernate = false;
+                let mdio = self.mdio();
+                let r = self.regs;
+                // ASPM stays off; the L1 timers follow the speed as in Linux.
+                let pm = r.r32(l1c::REG_PM_CTRL);
+                r.w32(l1c::REG_PM_CTRL, l1c::pm_ctrl(pm, self.chip, speed, false));
+                let cable = if self.chip == Chip::L1d2 { mdio.ext_read(l1c::MIIEXT_PCS, l1c::MIIEXT_CLDCTRL6) } else { None };
+                let ops = l1c::post_link_ops(self.chip, speed, self.link_patch, cable);
+                self.post_link(&ops);
+                r.modify(l1c::REG_TXQ_CTRL, 0, l1c::TXQ_CTRL_EN);
+                r.modify(l1c::REG_RXQ_CTRL, 0, l1c::RXQ_CTRL_EN);
+                let mac = r.r32(l1c::REG_MAC_CTRL);
+                r.w32(l1c::REG_MAC_CTRL, l1c::mac_ctrl_start(mac, speed, full));
+                self.speed = speed;
+                self.full_duplex = full;
+                kprintln!(
+                    "  atl1c       : link {}{}",
+                    self.describe_link(),
+                    cable.map_or(alloc::string::String::new(), |c| alloc::format!(", cable length code {:#x}", c & 0x1FF))
+                );
+            }
+            Some(_) => {}
+        }
     }
 
-    /// Адрес дескриптора-результата приёма.
-    fn rrd_desc(&self, index: usize) -> *mut u8 {
-        // SAFETY: см. `rfd_desc`.
-        unsafe { self.rrd.as_ptr::<u8>().add(index * RRD_SIZE) }
+    fn post_link(&self, ops: &[Option<(u16, u16)>]) {
+        let mdio = self.mdio();
+        for &(reg, value) in ops.iter().flatten() {
+            let _ = mdio.dbg_write(reg, value);
+        }
     }
 
-    /// Адрес дескриптора передачи.
-    fn tpd_desc(&self, index: usize) -> *mut u8 {
-        // SAFETY: см. `rfd_desc`.
-        unsafe { self.tpd.as_ptr::<u8>().add(index * TPD_SIZE) }
+    /// Reset the MAC and set the rings up again — Linux on a lost link and
+    /// on a hardware error (`ATL1C_WORK_EVENT_RESET`).
+    fn restart(&mut self) {
+        if let Err(status) = mac_soft_reset(self.regs, self.chip) {
+            kprintln!("  atl1c       : MAC reset: still busy (idle status {status:#x})");
+        }
+        let pm = self.regs.r32(l1c::REG_PM_CTRL);
+        self.regs.w32(l1c::REG_PM_CTRL, l1c::pm_ctrl(pm, self.chip, 0, false));
+        self.configure();
     }
 
-    /// Свободен ли дескриптор передачи с этим номером.
-    ///
-    /// У дескриптора передачи нет признака завершения — карта сообщает только
-    /// свой счётчик. Свободно всё, что она уже прошла.
-    fn tx_free(&self, index: usize) -> bool {
-        // SAFETY: окно отображено.
-        let hardware = unsafe { read16(self.regs, REG_TPD_PRI0_CIDX) } as usize % RING;
-        // Кольцо пустое, когда счётчики совпали; занято — то, что между нашим и
-        // её счётчиком. Один дескриптор всегда остаётся незанятым, иначе полное
-        // кольцо неотличимо от пустого.
-        let next = (index + 1) % RING;
-        next != hardware
+    /// The ring is empty: link changes, errors, overflows.
+    fn idle_housekeeping(&mut self) {
+        let r = self.regs;
+        if !self.interrupts {
+            let status = r.r32(l1c::REG_ISR) & l1c::IMR_OURS;
+            if status != 0 && status != l1c::IMR_OURS {
+                r.w32(l1c::REG_ISR, status | l1c::ISR_DIS_INT);
+                note_causes(r, status);
+                r.w32(l1c::REG_ISR, 0);
+            }
+        }
+        let errors = ERRORS.load(Ordering::Relaxed);
+        if errors != self.errors_seen {
+            self.errors_seen = errors;
+            let bits = ERROR_BITS.swap(0, Ordering::Relaxed);
+            kprintln!("  atl1c       : hardware error (ISR {bits:#010x}: DMA/queue timeout or PCIe link down), restarting the MAC");
+            self.speed = 0;
+            self.restart();
+            self.link_checked_ns = 0;
+        }
+        let seen = OVERFLOWS.load(Ordering::Relaxed);
+        if seen > self.overflow_told && (self.overflow_told == 0 || seen >= self.overflow_told.saturating_mul(10)) {
+            self.overflow_told = seen;
+            kprintln!(
+                "  atl1c       : receive ring overflowed {seen} time(s) ({} descriptors, {}, {} interrupts)",
+                self.rx_count,
+                if self.interrupts { "interrupts" } else { "polled" },
+                INTERRUPTS.load(Ordering::Relaxed)
+            );
+        }
+        let now = crate::time::uptime_ns();
+        let period = if self.speed == 0 { 1_000_000_000 } else { 2_000_000_000 };
+        if LINK_EVENT.load(Ordering::Acquire) || now.saturating_sub(self.link_checked_ns) >= period {
+            self.link_checked_ns = now;
+            self.check_link();
+        }
     }
 }
 
@@ -631,12 +697,15 @@ impl Card for Atl1c {
     }
 
     fn link(&self) -> Option<(bool, u32)> {
-        // SAFETY: the register window is mapped for the card's lifetime.
-        Some(unsafe { link_speed(self.regs) }.map_or((false, 0), |(speed, _)| (true, u32::from(speed))))
+        Some((self.speed != 0, u32::from(self.speed)))
     }
 
     fn mac(&self) -> [u8; 6] {
         self.mac
+    }
+
+    fn interrupts(&self) -> bool {
+        self.interrupts
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<(), CardError> {
@@ -645,78 +714,68 @@ impl Card for Atl1c {
             return Err(CardError::TooLong(frame.len()));
         }
         let index = self.tx_next;
-        if !self.tx_free(index) {
+        // No link: the MAC is stopped and the ring is reset when it comes.
+        if self.speed == 0 || !l1c::tx_free(index, self.regs.r16(l1c::REG_TPD_PRI0_CIDX), TX_RING) {
             self.stats.tx_dropped += 1;
             return Err(CardError::Busy);
         }
-
-        // SAFETY: буфер выделен на `RING * BUFFER` байт, длина проверена.
+        // SAFETY: the pool holds `TX_RING * BUFFER` bytes; the length is checked.
         unsafe {
             let buffer = self.tx_pool.as_ptr::<u8>().add(index * BUFFER);
             core::ptr::copy_nonoverlapping(frame.as_ptr(), buffer, frame.len());
         }
-
         let phys = self.tx_pool.phys().as_u64() + (index * BUFFER) as u64;
-        // SAFETY: дескриптор внутри кольца. Порядок записи важен: адрес и длина
-        // раньше слова с признаком конца кадра.
+        let [word0, addr] = l1c::tpd(phys, frame.len());
+        let d = self.ring_ptr::<u64>(Self::tpd_offset(index));
+        // SAFETY: the descriptor is inside ring 0; the card reads it only
+        // after the producer index moves.
         unsafe {
-            let desc = self.tpd_desc(index);
-            desc.cast::<u16>().write_volatile(frame.len() as u16);
-            desc.add(2).cast::<u16>().write_volatile(0);
-            desc.add(8).cast::<u64>().write_volatile(phys);
-            desc.add(4).cast::<u32>().write_volatile(TPD_EOP);
+            d.add(1).write_volatile(addr);
+            d.write_volatile(word0);
         }
-
-        self.tx_next = (index + 1) % RING;
-        // SAFETY: окно отображено. Счётчик — шестнадцатибитный и считает
-        // дескрипторы, а не байты.
-        unsafe { write16(self.regs, REG_TPD_PRI0_PIDX, self.tx_next as u16) };
-
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.tx_next = (index + 1) % TX_RING;
+        self.regs.w16(l1c::REG_TPD_PRI0_PIDX, self.tx_next as u16);
         self.stats.tx_frames += 1;
         self.stats.tx_bytes += frame.len() as u64;
         Ok(())
     }
 
     fn receive(&mut self, frame: &mut [u8; FRAME_MAX]) -> Option<usize> {
-        self.poll_link();
-
-        let index = self.rx_next;
-        let desc = self.rrd_desc(index);
-        // SAFETY: дескриптор внутри кольца.
-        let word3 = unsafe { desc.add(12).cast::<u32>().read_volatile() };
-        if word3 & RRS_RXD_UPDATED == 0 {
-            return None;
-        }
-        // SAFETY: см. выше.
-        let word0 = unsafe { desc.cast::<u32>().read_volatile() };
-
-        // Номер буфера говорит сама карта: кольцо результатов и кольцо буферов
-        // идут в ногу только пока нет ошибок, и доверять своему счётчику нельзя.
-        let buffer_index = ((word0 >> RRS_RFD_INDEX_SHIFT) & RRS_RFD_INDEX_MASK) as usize % RING;
-        // Длина включает контрольную сумму кадра — её карта не срезает.
-        let length = (word3 & RRS_PKT_SIZE_MASK) as usize;
-        let taken = if word3 & (RRS_RX_ERR_SUM | RRS_802_3_LEN_ERR) != 0 || length <= 4 {
-            self.stats.rx_dropped += 1;
-            None
-        } else {
-            let length = (length - 4).min(FRAME_MAX);
-            // SAFETY: буфер выделен, длина не больше буфера.
-            unsafe {
-                let buffer = self.rx_pool.as_ptr::<u8>().add(buffer_index * BUFFER);
-                core::ptr::copy_nonoverlapping(buffer, frame.as_mut_ptr(), length);
+        let at = self.rrd_offset(self.rx_next);
+        let d = self.ring_ptr::<u32>(at);
+        // SAFETY: the result descriptor is inside the RRD ring.
+        let (word0, word3) = unsafe { (d.read_volatile(), d.add(3).read_volatile()) };
+        let rx = l1c::rx_status(word0, word3, self.rx_count, FRAME_MAX);
+        let index = match rx {
+            Rx::Empty => {
+                self.idle_housekeeping();
+                return None;
             }
-            self.stats.rx_frames += 1;
-            self.stats.rx_bytes += length as u64;
-            Some(length)
+            Rx::Frame { index, .. } | Rx::Bad { index } => index,
         };
-
-        // Результат разобран — освободить дескриптор и вернуть буфер карте.
-        // SAFETY: дескриптор внутри кольца, окно отображено.
-        unsafe {
-            desc.add(12).cast::<u32>().write_volatile(0);
-            write(self.regs, REG_MB_RFD0_PROD_IDX, buffer_index as u32);
-        }
-        self.rx_next = (index + 1) % RING;
+        core::sync::atomic::fence(Ordering::SeqCst);
+        let taken = match rx {
+            Rx::Frame { len, .. } => {
+                // SAFETY: the buffer is allocated, the length checked.
+                unsafe {
+                    let buffer = self.rx_pool.as_ptr::<u8>().add(index * BUFFER);
+                    core::ptr::copy_nonoverlapping(buffer, frame.as_mut_ptr(), len);
+                }
+                self.stats.rx_frames += 1;
+                self.stats.rx_bytes += len as u64;
+                Some(len)
+            }
+            _ => {
+                self.stats.rx_dropped += 1;
+                None
+            }
+        };
+        // SAFETY: see above; the descriptor is ours again.
+        unsafe { d.add(3).write_volatile(0) };
+        core::sync::atomic::fence(Ordering::SeqCst);
+        self.regs.w32(l1c::REG_MB_RFD0_PROD_IDX, l1c::rfd_producer_after(index, self.rx_count));
+        self.rx_next = (self.rx_next + 1) % self.rx_count;
         taken
     }
 
@@ -725,373 +784,266 @@ impl Card for Atl1c {
     }
 }
 
-/// Собрать значение регистра управления MAC для заданной скорости и дуплекса.
-const fn mac_control(speed: u32, duplex: bool) -> u32 {
-    let mut value = MAC_CTRL_TX_EN
-        | MAC_CTRL_RX_EN
-        | MAC_CTRL_TX_FLOW
-        | MAC_CTRL_RX_FLOW
-        | MAC_CTRL_ADD_CRC
-        | MAC_CTRL_PAD
-        | MAC_CTRL_BC_EN
-        | MAC_CTRL_SINGLE_PAUSE_EN
-        | MAC_CTRL_HASH_ALG_CRC32
-        | MAC_CTRL_SPEED_MODE_SW
-        | (speed << MAC_CTRL_SPEED_SHIFT)
-        | (PREAMBLE_LEN << MAC_CTRL_PRMLEN_SHIFT);
-    if duplex {
-        value |= MAC_CTRL_DUPLX;
-    }
-    value
+// ---------------------------------------------------------------------------
+// Bring-up steps
+// ---------------------------------------------------------------------------
+
+/// Bytes of the ring block for `rx` receive descriptors.
+const fn ring_bytes(rx: usize) -> usize {
+    2 * TX_RING * l1c::TPD_SIZE + rx * (l1c::RFD_SIZE + l1c::RRD_SIZE)
 }
 
-/// Остановить очереди и MAC, дождавшись, пока они замолчат.
+/// The first atl1c card on the bus.
 ///
 /// # Safety
 ///
-/// Окно регистров отображено.
-unsafe fn stop_mac(regs: VirtAddr) -> Result<(), Atl1cError> {
-    // SAFETY: контракт функции.
+/// As [`pci::for_each`].
+unsafe fn find(root: &pci::Root) -> Option<(Device, &'static Model)> {
+    let mut found = None;
+    // SAFETY: contract of the function.
     unsafe {
-        let rxq = read(regs, REG_RXQ_CTRL);
-        write(regs, REG_RXQ_CTRL, rxq & !RXQ_CTRL_EN);
-        let txq = read(regs, REG_TXQ_CTRL);
-        write(regs, REG_TXQ_CTRL, txq & !TXQ_CTRL_EN);
+        pci::for_each(root, |device| {
+            if let Some(model) = ids::lookup(device.vendor, device.device).filter(|m| m.driver() == Driver::Atl1c) {
+                found = Some((*device, model));
+                return false;
+            }
+            true
+        });
     }
-    // SAFETY: см. выше.
-    unsafe { wait_idle(regs, IDLE_STATUS_RXQ_BUSY | IDLE_STATUS_TXQ_BUSY) }?;
-
-    // SAFETY: см. выше.
-    unsafe {
-        let mac = read(regs, REG_MAC_CTRL);
-        write(regs, REG_MAC_CTRL, mac & !(MAC_CTRL_TX_EN | MAC_CTRL_RX_EN));
-    }
-    // SAFETY: см. выше.
-    unsafe { wait_idle(regs, IDLE_STATUS_TXMAC_BUSY | IDLE_STATUS_RXMAC_BUSY) }
+    found
 }
 
-/// Дождаться, пока названные блоки карты перестанут работать.
-///
-/// # Safety
-///
-/// Окно регистров отображено.
-unsafe fn wait_idle(regs: VirtAddr, blocks: u32) -> Result<(), Atl1cError> {
-    for _ in 0..IDLE_LIMIT {
-        // SAFETY: контракт функции.
-        if unsafe { read(regs, REG_IDLE_STATUS) } & blocks == 0 {
-            return Ok(());
+/// The PCI Express capability of the card.
+fn express(device: &Device) -> Option<usize> {
+    let mut at = None;
+    device.for_each_capability(|id, offset| {
+        if id == 0x10 {
+            at = Some(offset);
+            return false;
         }
-        core::hint::spin_loop();
-    }
-    Err(Atl1cError::NotIdle)
+        true
+    });
+    at
 }
 
-/// Сбросить карту.
+/// `atl1c_reset_pcie` with `ATL1C_PCIE_L0S_L1_DISABLE`, plus the L2cb v2.1
+/// misc bit of `atl1c_patch_assign` and ASPM off in the PCIe Link Control.
 ///
 /// # Safety
 ///
-/// Окно регистров отображено, очереди остановлены.
-unsafe fn reset(regs: VirtAddr, device_id: u16) -> Result<(), Atl1cError> {
-    // SAFETY: контракт функции.
-    let base = unsafe { read(regs, REG_MASTER_CTRL) } | MASTER_CTRL_OOB_DIS;
-    // SAFETY: см. выше.
-    unsafe { write(regs, REG_MASTER_CTRL, base | MASTER_CTRL_SOFT_RST) };
-
-    // Сброс идёт заметное время; его конец виден по замолчавшим блокам.
-    // SAFETY: см. выше.
-    unsafe { wait_idle(regs, IDLE_STATUS_MASK) }.map_err(|_| Atl1cError::ResetTimeout)?;
-    // SAFETY: см. выше.
-    unsafe {
-        write(regs, REG_MASTER_CTRL, base);
-
-        // Скорость MAC задаётся программно, а не выводится из состояния линии:
-        // иначе он менял бы режим под нами в тот момент, когда мы его читаем.
-        let mac = read(regs, REG_MAC_CTRL);
-        write(regs, REG_MAC_CTRL, mac | MAC_CTRL_SPEED_MODE_SW);
-
-        // У ревизии 2.0 такты PHY и MAC полагается замедлять — так поступает и
-        // родной драйвер. На ревизии 1.0 биты не трогаем.
-        if device_id == 0x1083 {
-            let serdes = read(regs, REG_SERDES);
-            write(regs, REG_SERDES, serdes | SERDES_PHY_CLK_SLOWDOWN | SERDES_MAC_CLK_SLOWDOWN);
+/// `device` is this card, `r` its mapped window.
+unsafe fn reset_pcie(r: Regs, device: &Device, chip: Chip) {
+    if chip == Chip::L2cB2 && device.revision == l1c::L2CB_V21 {
+        // SAFETY: indirect access to this card's PCIe block.
+        unsafe {
+            device.write_config32(l1c::PCIE_IND_ACC_ADDR, l1c::REG_PCIE_DEV_MISC_CTRL);
+            let misc = device.config32(l1c::PCIE_IND_ACC_DATA) & !0x100;
+            device.write_config32(l1c::PCIE_IND_ACC_ADDR, l1c::REG_PCIE_DEV_MISC_CTRL);
+            device.write_config32(l1c::PCIE_IND_ACC_DATA, misc);
         }
+    }
+    // Wake-on-LAN status is cleared by reading, then everything off.
+    let _ = r.r32(l1c::REG_WOL_CTRL);
+    r.w32(l1c::REG_WOL_CTRL, 0);
+    if let Some(cap) = express(device) {
+        // Device Status: clear the error bits (write one to clear).
+        let control = device.config32(cap + 0x08) & 0xFFFF;
+        // SAFETY: contract of the function.
+        unsafe { device.write_config32(cap + 0x08, control | (0xF << 16)) };
+        // Link Control: ASPM L0s/L1 off (the work-around, see the module
+        // comment); Link Status written as zeros (its bits are RW1C).
+        let link = device.config32(cap + 0x10) & 0xFFFF;
+        // SAFETY: contract of the function.
+        unsafe { device.write_config32(cap + 0x10, link & !0x0003) };
+    }
+    r.modify(l1c::REG_LTSSM_ID_CTRL, l1c::LTSSM_ID_EN_WRO, 0);
+
+    // `atl1c_pcie_patch`.
+    let master = r.r32(l1c::REG_MASTER_CTRL) & !l1c::MASTER_CTRL_CLK_SEL_DIS;
+    r.w32(l1c::REG_MASTER_CTRL, master);
+    if matches!(chip, Chip::L1c | Chip::L2c) {
+        r.modify(l1c::REG_PCIE_PHYMISC, 0, l1c::PCIE_PHYMISC_FORCE_RCV_DET);
+    } else if master & l1c::MASTER_CTRL_WAKEN_25M == 0 {
+        r.w32(l1c::REG_MASTER_CTRL, master | l1c::MASTER_CTRL_WAKEN_25M);
+    }
+    if chip == Chip::L2cB && device.revision == l1c::L2CB_V10 {
+        // CDR bandwidth 3 and L0s threshold 3; a longer L1 sync timer.
+        r.modify(l1c::REG_PCIE_PHYMISC2, (3 << 16) | (3 << 18), (3 << 16) | (3 << 18));
+        r.modify(l1c::REG_LINK_CTRL, 0, l1c::LINK_CTRL_EXT_SYNC);
+    }
+    if matches!(chip, Chip::L2cB | Chip::L1d) {
+        r.modify(l1c::REG_PM_CTRL, 0, l1c::PM_CTRL_L0S_BUFSRX_EN);
+        r.modify(l1c::REG_DMA_DBG, l1c::DMA_DBG_VENDOR_MSG, 0);
+    }
+    let pm = r.r32(l1c::REG_PM_CTRL);
+    r.w32(l1c::REG_PM_CTRL, l1c::pm_ctrl(pm, chip, 0, false));
+    delay_ms(5);
+}
+
+/// `atl1c_phy_reset`: release the PHY from reset and write the per-chip
+/// values. `false` — an MDIO access failed.
+fn phy_reset(mdio: Mdio, chip: Chip) -> bool {
+    let r = mdio.r;
+    let ctrl = l1c::gphy_reset(r.r32(l1c::REG_GPHY_CTRL));
+    r.w32(l1c::REG_GPHY_CTRL, ctrl);
+    r.flush();
+    delay_us(10);
+    r.w32(l1c::REG_GPHY_CTRL, ctrl | l1c::GPHY_CTRL_EXT_RESET);
+    r.flush();
+    delay_us(l1c::GPHY_CTRL_EXT_RST_US);
+    let ok = mdio.run(l1c::phy_reset_ops(chip));
+    ok & mdio.write(l1c::MII_IER, l1c::IER_LINK_UP | l1c::IER_LINK_DOWN).is_some()
+}
+
+/// Stop the queues and the MAC (`atl1c_stop_mac`), then the soft reset
+/// with its tail (`atl1c_reset_mac`). `Err` — the idle status still busy.
+fn mac_soft_reset(r: Regs, chip: Chip) -> Result<(), u32> {
+    r.modify(l1c::REG_RXQ_CTRL, l1c::RXQ_CTRL_EN, 0);
+    r.modify(l1c::REG_TXQ_CTRL, l1c::TXQ_CTRL_EN, 0);
+    let _ = wait_idle(r, l1c::IDLE_STATUS_RXQ_BUSY | l1c::IDLE_STATUS_TXQ_BUSY);
+    r.modify(l1c::REG_MAC_CTRL, l1c::MAC_CTRL_TX_EN | l1c::MAC_CTRL_RX_EN, 0);
+    let _ = wait_idle(r, l1c::IDLE_STATUS_TXMAC_BUSY | l1c::IDLE_STATUS_RXMAC_BUSY);
+
+    let master = r.r32(l1c::REG_MASTER_CTRL) | l1c::MASTER_CTRL_OOB_DIS;
+    r.w32(l1c::REG_MASTER_CTRL, master | l1c::MASTER_CTRL_SOFT_RST);
+    r.flush();
+    delay_ms(10);
+    wait_idle(r, l1c::IDLE_STATUS_MASK)?;
+    r.w32(l1c::REG_MASTER_CTRL, master);
+    r.modify(l1c::REG_MAC_CTRL, 0, l1c::MAC_CTRL_SPEED_MODE_SW);
+    let slow = l1c::SERDES_PHY_CLK_SLOWDOWN | l1c::SERDES_MAC_CLK_SLOWDOWN;
+    match chip {
+        Chip::L2cB => r.modify(l1c::REG_SERDES, slow, 0),
+        Chip::L2cB2 | Chip::L1d2 => r.modify(l1c::REG_SERDES, 0, slow),
+        _ => {}
     }
     Ok(())
 }
 
-/// Поднять приёмопередатчик: снять сброс, задать настройки аналоговой части,
-/// выключить энергосбережение и запустить автосогласование.
-///
-/// # Safety
-///
-/// Карта сброшена, окно регистров отображено.
-unsafe fn phy_up(regs: VirtAddr) -> Result<(), Atl1cError> {
-    // SAFETY: контракт функции.
-    let mut ctrl = unsafe { read(regs, REG_GPHY_CTRL) };
-    ctrl &= !(GPHY_CTRL_EXT_RESET | GPHY_CTRL_PHY_IDDQ | GPHY_CTRL_GATE_25M_EN | GPHY_CTRL_PWDOWN_HW);
-    ctrl |= GPHY_CTRL_SEL_ANA_RST | GPHY_CTRL_HIB_EN | GPHY_CTRL_HIB_PULSE;
-    // SAFETY: см. выше.
-    unsafe {
-        write(regs, REG_GPHY_CTRL, ctrl);
-        spin(SHORT_SPIN);
-        write(regs, REG_GPHY_CTRL, ctrl | GPHY_CTRL_EXT_RESET);
-        // Внешний сброс держится восемьсот микросекунд — столько же, сколько у
-        // родного драйвера; короче, и PHY не успевает подняться.
-        spin(SHORT_SPIN * u32::from(GPHY_CTRL_EXT_RST_TO));
-    }
+fn reset_mac(r: Regs, chip: Chip) -> Result<(), Atl1cError> {
+    mac_soft_reset(r, chip).map_err(|status| {
+        kprintln!("  atl1c       : MAC soft reset: idle status {status:#x} after 20 ms");
+        Atl1cError::ResetTimeout
+    })
+}
 
-    // Настройки аналоговой части. Числа не выводятся ни из чего — это значения
-    // изготовителя для этой ревизии, и без них линия либо не поднимается, либо
-    // поднимается с ошибками на длинном кабеле.
-    // SAFETY: карта сброшена, PHY вышел из сброса.
-    unsafe {
-        write_phy_dbg(regs, MIIDBG_LEGCYPS, L1D_LEGCYPS_DEF)?;
-        write_phy_dbg(regs, MIIDBG_SYSMODCTRL, L1D_SYSMODCTRL_IECHOADJ_DEF)?;
-        write_phy_dbg(regs, MIIDBG_ANACTRL, ANACTRL_DEF)?;
-        write_phy_dbg(regs, MIIDBG_SRDSYSMOD, SRDSYSMOD_DEF)?;
-        write_phy_dbg(regs, MIIDBG_TST10BTCFG, TST10BTCFG_DEF)?;
-        write_phy_dbg(regs, MIIDBG_TST100BTCFG, TST100BTCFG_DEF)?;
-    }
-
-    // Energy Efficient Ethernet выключается целиком. Он экономит доли ватта и
-    // стоит того, чтобы его иметь, — но пока ядро не умеет просыпаться по линии,
-    // засыпающая линия выглядит как пропадающая сеть.
-    // SAFETY: см. выше.
-    unsafe {
-        let lpi = read(regs, REG_LPI_CTRL);
-        write(regs, REG_LPI_CTRL, lpi & !LPI_CTRL_EN);
-        let _ = write_phy_ext(regs, MIIEXT_ANEG, MIIEXT_LOCAL_EEEADV, 0);
-        let _ = write_phy_ext(regs, MIIEXT_PCS, MIIEXT_CLDCTRL3, L2CB_CLDCTRL3);
-    }
-
-    // Проверка, что PHY вообще отвечает: его идентификатор обязан читаться.
-    // SAFETY: см. выше.
-    let id = unsafe { read_phy(regs, MII_PHYSID1) }?;
-    if id == 0xFFFF {
+/// `atl1c_phy_init` for auto-sense: PHY ID, advertisement, AN restart.
+fn phy_init(mdio: Mdio, chip: Chip) -> Result<(u16, u16), Atl1cError> {
+    let id1 = mdio.read(l1c::MII_PHYSID1).ok_or(Atl1cError::PhyTimeout)?;
+    let id2 = mdio.read(l1c::MII_PHYSID2).ok_or(Atl1cError::PhyTimeout)?;
+    if id1 == 0xFFFF && id2 == 0xFFFF {
         return Err(Atl1cError::PhyTimeout);
     }
+    let (advertise, ctrl1000) = l1c::advertise(chip);
+    mdio.write(l1c::MII_ADVERTISE, advertise).ok_or(Atl1cError::PhyTimeout)?;
+    mdio.write(l1c::MII_CTRL1000, ctrl1000).ok_or(Atl1cError::PhyTimeout)?;
+    mdio.write(l1c::MII_BMCR, l1c::BMCR_AUTONEG_RESET).ok_or(Atl1cError::PhyTimeout)?;
+    Ok((id1, id2))
+}
 
-    // Объявляем всё, что умеем, и просим договориться заново.
-    // SAFETY: см. выше.
-    unsafe {
-        write_phy(regs, MII_ADVERTISE, ADVERTISE_ALL)?;
-        write_phy(regs, MII_CTRL1000, ADVERTISE_1000)?;
-        write_phy(regs, MII_IER, IER_LINK_UP | IER_LINK_DOWN)?;
-        write_phy(regs, MII_BMCR, BMCR_RESET | BMCR_ANENABLE | BMCR_ANRESTART)?;
+/// `atl1c_read_mac_addr`: the address and where it came from.
+fn read_mac(r: Regs, mdio: Mdio, chip: Chip) -> ([u8; 6], &'static str) {
+    let current = || l1c::mac_from_sta(r.r32(l1c::REG_MAC_STA_ADDR), r.r32(l1c::REG_MAC_STA_ADDR + 4));
+    let mac = current();
+    if l1c::valid_mac(mac) {
+        return (mac, "left by the firmware");
     }
-    Ok(())
-}
-
-/// Договорённые скорость и дуплекс; `None` — линии нет.
-///
-/// # Safety
-///
-/// Окно регистров отображено.
-unsafe fn link_speed(regs: VirtAddr) -> Option<(u16, bool)> {
-    // SAFETY: контракт функции.
-    let status = unsafe { read_phy(regs, MII_GIGA_PSSR) }.ok()?;
-    if status & GIGA_PSSR_SPD_DPLX_RESOLVED == 0 {
-        return None;
-    }
-    let speed = match status & GIGA_PSSR_SPEED {
-        GIGA_PSSR_1000MBS => 1000,
-        GIGA_PSSR_100MBS => 100,
-        _ => 10,
-    };
-    Some((speed, status & GIGA_PSSR_DPLX != 0))
-}
-
-/// Прочитать аппаратный адрес карты.
-///
-/// Берётся из приёмного фильтра: его заполняет прошивка при включении машины, и
-/// на ноутбуке он там есть всегда. Чтения EEPROM через TWSI здесь нет намеренно
-/// — это отдельная последовательность с ожиданиями, которую нечем проверить, а
-/// адрес без неё известен.
-///
-/// # Safety
-///
-/// Окно регистров отображено, карта сброшена.
-unsafe fn hardware_address(regs: VirtAddr) -> Result<[u8; 6], Atl1cError> {
-    // SAFETY: контракт функции.
-    let (low, high) = unsafe { (read(regs, REG_MAC_STA_ADDR), read(regs, REG_MAC_STA_ADDR + 4)) };
-    let low = low.to_be_bytes();
-    let high = (high as u16).to_be_bytes();
-    let mac = [high[0], high[1], low[0], low[1], low[2], low[3]];
-    // Ноль и «все единицы» — не адреса, а пустой регистр.
-    if mac == [0; 6] || mac == [0xFF; 6] {
-        return Err(Atl1cError::NoMac);
-    }
-    Ok(mac)
-}
-
-// ---------------------------------------------------------------------------
-// MDIO — разговор с приёмопередатчиком
-// ---------------------------------------------------------------------------
-
-/// Прочитать регистр PHY.
-///
-/// # Safety
-///
-/// Окно регистров отображено.
-unsafe fn read_phy(regs: VirtAddr, reg: u8) -> Result<u16, Atl1cError> {
-    let command = MDIO_CTRL_START
-        | MDIO_CTRL_OP_READ
-        | (u32::from(reg & 0x1F) << MDIO_CTRL_REG_SHIFT)
-        | (MDIO_CTRL_CLK_25_4 << MDIO_CTRL_CLK_SEL_SHIFT);
-    // SAFETY: контракт функции.
-    unsafe { write(regs, REG_MDIO_CTRL, command) };
-    // SAFETY: см. выше.
-    let value = unsafe { wait_mdio(regs) }?;
-    Ok((value & MDIO_CTRL_DATA_MASK) as u16)
-}
-
-/// Записать регистр PHY.
-///
-/// # Safety
-///
-/// Окно регистров отображено.
-unsafe fn write_phy(regs: VirtAddr, reg: u8, data: u16) -> Result<(), Atl1cError> {
-    let command = MDIO_CTRL_START
-        | (u32::from(reg & 0x1F) << MDIO_CTRL_REG_SHIFT)
-        | u32::from(data)
-        | (MDIO_CTRL_CLK_25_4 << MDIO_CTRL_CLK_SEL_SHIFT);
-    // SAFETY: контракт функции.
-    unsafe { write(regs, REG_MDIO_CTRL, command) };
-    // SAFETY: см. выше.
-    unsafe { wait_mdio(regs) }.map(|_| ())
-}
-
-/// Записать регистр отладочного порта PHY.
-///
-/// Порт устроен как пара регистров: в один кладётся номер, в другой — значение.
-/// Через него настраивается аналоговая часть, которой в обычном наборе MII места
-/// не предусмотрено.
-///
-/// # Safety
-///
-/// Окно регистров отображено.
-unsafe fn write_phy_dbg(regs: VirtAddr, reg: u16, data: u16) -> Result<(), Atl1cError> {
-    // SAFETY: контракт функции.
-    unsafe {
-        write_phy(regs, MII_DBG_ADDR, reg)?;
-        write_phy(regs, MII_DBG_DATA, data)
-    }
-}
-
-/// Записать расширенный регистр PHY (адресация по устройству и номеру).
-///
-/// # Safety
-///
-/// Окно регистров отображено.
-unsafe fn write_phy_ext(regs: VirtAddr, device: u16, reg: u16, data: u16) -> Result<(), Atl1cError> {
-    let extn = u32::from(reg) | (u32::from(device & 0x1F) << MDIO_EXTN_DEVAD_SHIFT) | (0 << MDIO_EXTN_PORTAD_SHIFT);
-    let command = MDIO_CTRL_START | MDIO_CTRL_MODE_EXT | u32::from(data) | (MDIO_CTRL_CLK_25_4 << MDIO_CTRL_CLK_SEL_SHIFT);
-    // SAFETY: контракт функции.
-    unsafe {
-        write(regs, REG_MDIO_EXTN, extn);
-        write(regs, REG_MDIO_CTRL, command);
-    }
-    // SAFETY: см. выше.
-    unsafe { wait_mdio(regs) }.map(|_| ())
-}
-
-/// Дождаться конца обмена по MDIO и вернуть регистр целиком.
-///
-/// # Safety
-///
-/// Окно регистров отображено.
-unsafe fn wait_mdio(regs: VirtAddr) -> Result<u32, Atl1cError> {
-    for _ in 0..POLL_LIMIT {
-        // SAFETY: контракт функции.
-        let value = unsafe { read(regs, REG_MDIO_CTRL) };
-        if value & MDIO_CTRL_BUSY == 0 {
-            return Ok(value);
+    let otp = r.r32(l1c::REG_OTP_CTRL);
+    let source = if l1c::eeprom_exists(r.r32(l1c::REG_TWSI_DEBUG), r.r32(l1c::REG_MASTER_CTRL)) {
+        if l1c::otp_clock_needed(chip) && otp & l1c::OTP_CTRL_CLK_EN == 0 {
+            r.w32(l1c::REG_OTP_CTRL, otp | l1c::OTP_CTRL_CLK_EN);
+            r.flush();
+            delay_ms(1);
         }
-        core::hint::spin_loop();
+        let raised = l1c::raise_voltage(chip)
+            && mdio
+                .dbg_read(l1c::MIIDBG_ANACTRL)
+                .and_then(|v| mdio.dbg_write(l1c::MIIDBG_ANACTRL, v & !l1c::ANACTRL_HB_EN))
+                .and_then(|()| mdio.dbg_read(l1c::MIIDBG_VOLT_CTRL))
+                .and_then(|v| mdio.dbg_write(l1c::MIIDBG_VOLT_CTRL, v | l1c::VOLT_CTRL_SWLOWEST))
+                .is_some();
+        if raised {
+            delay_us(20);
+        }
+        r.modify(l1c::REG_TWSI_CTRL, 0, l1c::TWSI_CTRL_SW_LDSTART);
+        let mut loaded = false;
+        for _ in 0..l1c::TWSI_POLLS {
+            delay_ms(10);
+            if r.r32(l1c::REG_TWSI_CTRL) & l1c::TWSI_CTRL_SW_LDSTART == 0 {
+                loaded = true;
+                break;
+            }
+        }
+        if raised {
+            let _ = mdio.dbg_read(l1c::MIIDBG_ANACTRL).and_then(|v| mdio.dbg_write(l1c::MIIDBG_ANACTRL, v | l1c::ANACTRL_HB_EN));
+            let _ = mdio
+                .dbg_read(l1c::MIIDBG_VOLT_CTRL)
+                .and_then(|v| mdio.dbg_write(l1c::MIIDBG_VOLT_CTRL, v & !l1c::VOLT_CTRL_SWLOWEST));
+            delay_us(20);
+        }
+        if loaded { "loaded from the EEPROM/OTP" } else { "EEPROM/OTP load timed out" }
+    } else {
+        "no EEPROM/OTP fitted"
+    };
+    if l1c::otp_clock_needed(chip) {
+        r.w32(l1c::REG_OTP_CTRL, otp & !l1c::OTP_CTRL_CLK_EN);
+        delay_ms(1);
     }
-    Err(Atl1cError::PhyTimeout)
+    let mac = current();
+    if source.starts_with("loaded") && l1c::valid_mac(mac) {
+        return (mac, source);
+    }
+    kprintln!("  atl1c       : no factory address ({source}), using a local one");
+    let seed = crate::time::uptime_ns().to_le_bytes();
+    ([0x02, 0x19, 0x69, seed[0], seed[1], seed[2]], "local")
 }
 
-// ---------------------------------------------------------------------------
-// Мелочи
-// ---------------------------------------------------------------------------
-
-/// Подождать примерно `turns` оборотов. Часов на этой стадии может не быть.
-fn spin(turns: u32) {
-    for _ in 0..turns {
-        core::hint::spin_loop();
+/// The DMA read block from the PCIe Max Read Request Size; below 512 bytes
+/// the MRRS is raised to 512, as Linux does. Returns (block, MRRS in bytes).
+///
+/// # Safety
+///
+/// `device` is this card.
+unsafe fn dma_read_block(device: &Device) -> (u32, u32) {
+    let Some(cap) = express(device) else { return (2, 512) };
+    let control = device.config32(cap + 0x08) & 0xFFFF;
+    let mrrs = 128u32 << ((control >> 12) & 7);
+    let (block, raise) = l1c::dmar_block(mrrs);
+    if raise {
+        // SAFETY: contract of the function; Device Status written as zeros.
+        unsafe { device.write_config32(cap + 0x08, (control & !(7 << 12)) | (2 << 12)) };
+        return (block, 512);
     }
+    (block, mrrs)
 }
 
-/// Поднимает ли этот драйвер такую карту.
+/// Map the register window.
+///
+/// # Safety
+///
+/// The kernel runs on its own page tables.
+unsafe fn map_window(phys: PhysAddr, size: usize) -> Result<Regs, Atl1cError> {
+    let virt: VirtAddr = phys.to_direct_map();
+    let flags = PageFlags::READ | PageFlags::WRITE | PageFlags::DEVICE;
+    // SAFETY: contract of the function; device registers need `DEVICE`.
+    unsafe { crate::arch::map_active(virt, phys, size, flags) }.map_err(|_| Atl1cError::MapFailed)?;
+    Ok(Regs(virt.as_usize()))
+}
+
+/// Does the kernel run this card (device list).
 #[must_use]
 pub fn supports(vendor: u16, device: u16) -> bool {
-    vendor == VENDOR_ATHEROS && SUPPORTED.iter().any(|(id, _)| *id == device)
+    ids::driven_by(vendor, device, Driver::Atl1c)
 }
 
-/// Имя модели для журнала.
-fn model_name(device: u16) -> &'static str {
-    SUPPORTED.iter().find(|(id, _)| *id == device).map_or("AR8151", |(_, name)| name)
+/// What Windows calls the running card, for «Сетевые подключения».
+#[must_use]
+pub fn product() -> &'static str {
+    match RUNNING.load(Ordering::Relaxed) {
+        0 => "Atheros PCI-E Ethernet Controller",
+        i => ids::MODELS.get(i - 1).map_or("Atheros PCI-E Ethernet Controller", |m| m.product),
+    }
 }
 
-/// Отобразить окно регистров карты.
-///
-/// # Safety
-///
-/// Ядро должно исполняться на собственных таблицах страниц.
-unsafe fn map_window(phys: PhysAddr) -> Result<VirtAddr, Atl1cError> {
-    // Нужны первые восемь килобайт: последний регистр, к которому мы
-    // обращаемся, — управление тактами по смещению 0x1814.
-    let span = (REG_CLK_GATING_CTRL + PAGE_SIZE).next_multiple_of(PAGE_SIZE);
-    let virt = phys.to_direct_map();
-    let flags = PageFlags::READ | PageFlags::WRITE | PageFlags::DEVICE;
-    // SAFETY: условие делегировано вызывающему; это регистры устройства, и
-    // семантика `DEVICE` для них обязательна.
-    unsafe { crate::arch::map_active(virt, phys, span, flags) }.map_err(|_| Atl1cError::MapFailed)?;
-    Ok(virt)
-}
-
-/// Прочитать регистр.
-///
-/// # Safety
-///
-/// Окно отображено, смещение внутри него.
-unsafe fn read(regs: VirtAddr, offset: usize) -> u32 {
-    // SAFETY: контракт функции.
-    unsafe { ((regs.as_usize() + offset) as *const u32).read_volatile() }
-}
-
-/// Записать регистр.
-///
-/// # Safety
-///
-/// Окно отображено, смещение внутри него.
-unsafe fn write(regs: VirtAddr, offset: usize, value: u32) {
-    // SAFETY: контракт функции.
-    unsafe { ((regs.as_usize() + offset) as *mut u32).write_volatile(value) };
-}
-
-/// Прочитать шестнадцатибитный регистр — такими у этой карты сделаны счётчики
-/// дескрипторов, и читать их словом нельзя: рядом лежит соседний счётчик.
-///
-/// # Safety
-///
-/// Окно отображено, смещение внутри него и выровнено на два байта.
-unsafe fn read16(regs: VirtAddr, offset: usize) -> u16 {
-    // SAFETY: контракт функции.
-    unsafe { ((regs.as_usize() + offset) as *const u16).read_volatile() }
-}
-
-/// Записать шестнадцатибитный регистр.
-///
-/// # Safety
-///
-/// Окно отображено, смещение внутри него и выровнено на два байта.
-unsafe fn write16(regs: VirtAddr, offset: usize, value: u16) {
-    // SAFETY: контракт функции.
-    unsafe { ((regs.as_usize() + offset) as *mut u16).write_volatile(value) };
-}
-
-// Перечисление карт, которых ядро не умеет, живёт в [`super::e1000::undriven`]:
-// оно спрашивает шину, а не драйвер, и второй такой же функции здесь быть не
-// должно.
+// The list of network cards the kernel has no driver for lives in
+// [`super::e1000::undriven`]: it asks the bus, not a driver.

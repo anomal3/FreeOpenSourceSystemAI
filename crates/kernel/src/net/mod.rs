@@ -28,11 +28,13 @@
 //! свободного дескриптора в передающей очереди.
 
 pub mod adapter;
+pub mod alx;
 pub mod arp;
 pub mod atl1c;
 pub mod card;
 pub mod dns;
 pub mod e1000;
+pub mod igc;
 pub mod intel_gbe;
 pub mod r8169;
 pub mod eth;
@@ -439,6 +441,18 @@ unsafe fn probe(rsdp: u64) {
                         }
                         alloc::boxed::Box::new(card)
                     }
+                    // Intel I225/I226 2.5G (igc) and Qualcomm Atheros/Killer
+                    // AR816x/AR817x/E2x00 (alx), 03.12: asked last, so a board
+                    // with a second, older port keeps it if these fail.
+                    //
+                    // SAFETY: see above.
+                    Err(r8169::R8169Error::NoCard) if unsafe { igc::present(&root) || alx::present(&root) } => {
+                        // SAFETY: see above.
+                        match unsafe { probe_igc_alx(&root) } {
+                            Some(card) => card,
+                            None => return,
+                        }
+                    }
                     Err(r8169::R8169Error::NoCard) => {
                     // Ни одной карты, которую мы умеем. Машина без сети — это
                     // законное состояние, а вот машина с картой, к которой нет
@@ -456,7 +470,7 @@ unsafe fn probe(rsdp: u64) {
                             );
                         }
                         crate::kprintln!(
-                            "  network     : drivers in this kernel: virtio-net, e1000, Intel e1000e/igb (82574, 82579, I217/I218/I219, 82576, I350, I210/I211), atl1c, Realtek r8169 (RTL8101/8168/8125/8126), and USB RNDIS/CDC ECM"
+                            "  network     : drivers in this kernel: virtio-net, e1000, Intel e1000e/igb (82574, 82579, I217/I218/I219, 82576, I350, I210/I211), Intel igc (I225/I226), Atheros atl1c (AR8131/8132/8151/8152), Qualcomm Atheros/Killer alx (AR8161/8162/8171/8172, E2200/E2400/E2500), Realtek r8169 (RTL8101/8168/8125/8126), and USB RNDIS/CDC ECM"
                         );
                     }
                     return;
@@ -483,6 +497,44 @@ unsafe fn probe(rsdp: u64) {
     };
 
     start(device);
+}
+
+/// Intel I225/I226 (igc), else Qualcomm Atheros/Killer (alx); `None` — the
+/// card did not come up (the reason is in the log).
+///
+/// # Safety
+///
+/// As [`probe`].
+unsafe fn probe_igc_alx(root: &crate::pci::Root) -> Option<alloc::boxed::Box<dyn Card>> {
+    // SAFETY: contract of the function.
+    if unsafe { igc::present(root) } {
+        // SAFETY: see above.
+        match unsafe { igc::Igc::probe(root) } {
+            Ok(card) => {
+                crate::devices::claim(card.address(), "igc");
+                if !card.link_up() {
+                    crate::kprintln!("  network     : igc 8086:{:04x}: no link on the wire yet", card.device_id());
+                }
+                return Some(alloc::boxed::Box::new(card));
+            }
+            Err(err) => crate::kprintln!("  network     : the Intel I225/I226 card did not come up: {err}"),
+        }
+    }
+    // SAFETY: see above.
+    if unsafe { alx::present(root) } {
+        // SAFETY: see above.
+        match unsafe { alx::Alx::probe(root) } {
+            Ok(card) => {
+                crate::devices::claim(card.address(), "alx");
+                if !card.link_up() {
+                    crate::kprintln!("  network     : alx 1969:{:04x}: no link on the wire yet", card.device_id());
+                }
+                return Some(alloc::boxed::Box::new(card));
+            }
+            Err(err) => crate::kprintln!("  network     : the Atheros/Killer card did not come up: {err}"),
+        }
+    }
+    None
 }
 
 /// Подключить карту к стеку и завести задачу-приёмник.
