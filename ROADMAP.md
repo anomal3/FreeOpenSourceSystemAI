@@ -2866,6 +2866,95 @@ Intel-ПК и ноутбука со Skylake, I211/I210 — на многих п�
   - `alx         : started, address …, link down, 256 receive descriptors, ASPM L1 (L0s off)`, затем `alx         : link 1000M, full duplex`;
   - плохо — прислать: `the PHY does not answer over MDIO`, `PHY reset: some MDIO writes timed out`, `no factory address in the registers, eFuse or EEPROM`, `the queues did not stop (MAC_STS 0x…)`, `invalid PHY speed/duplex`, `receive result names RFD …, expected …`, `restarting the card (…)`, `FIFO overflow/underrun alert`, `network     : the Atheros/Killer card did not come up: …`.
 
+### 6. Broadcom/Marvell/Aquantia: tg3, sky2, atlantic (03.12) — **сделано в коде; в QEMU таких карт нет — проверить на железе**
+
+Роман: «драйвера LAN… чтобы было несколько линеек». Три семейства, все
+встроены в ядро и спрашиваются **после Realtek, Intel igc и Atheros alx и только
+если такая карта есть на шине** (`net::more_present`); карта, которая не поднялась, говорит почему, и
+перебор идёт к следующей. Диспетчер устройств называет и драйвер (перепись
+ядра, `devices.rs`), и модель по-виндовому (`devmgr` берёт имена из тех же
+таблиц) — в том числе для моделей, которые названы, но не ведутся.
+
+- **Broadcom NetXtreme/NetLink, `tg3`** (Dell OptiPlex/Latitude/PowerEdge, HP
+  Compaq/ProBook/ProLiant, Lenovo ThinkCentre/ThinkPad 2005–2015 и серверы до
+  сих пор). Крейт `crates/bcm-nic` (26 тестов): таблица Linux `tg3_pci_tbl`
+  (93 ID, + два «10/100 по подсистеме»), ревизия ASIC (из `MISC_HOST_CTRL`, у
+  5784+ — из регистра product ID GEN2/GEN15 по ID устройства) и всё, что из неё
+  следует: `DMA_RW_CTRL`, режимы GRC/HOSTCC/BUFMGR/RDMAC/WDMAC/TX/RX, обходы
+  RDMA 5719/5720 и 5762, водяные знаки, пороги BD, размеры колец; дескрипторы
+  отправки/приёма/возврата и статус-блок; слова MI_COM, теневые регистры
+  Broadcom, AUX_STAT, пауза, DSP-правки BER/jitter/trim/5762 A0, APD off; замки
+  APE; адрес из почтового ящика SRAM. Ядро `net/tg3.rs` — порядок Linux
+  `tg3_init_one`/`tg3_open`/`tg3_reset_hw` (см. шапку файла): сброс чипа под
+  арбитром NVRAM и замком APE GRC с ожиданием подписи загрузчика, кольца
+  стандартное 512/2048 (256×2 КиБ буферов, 64 при нехватке окна DMA), возврата
+  512/1024/4096, отправки 512 (до 64 в полёте), EEE выключен, автосогласование
+  10/100/1000 с паузой, MSI (one-shot у 5755+) → INTx → опрос, tagged status,
+  линк по биту статус-блока и раз в секунду, сердцебиение APE. **Прошивка не
+  нужна** ведомым чипам. **Не ведутся (названы):** 5700–5704 (PCI-X, 5701/5703
+  требуют патч в CPU чипа), 5714/5715/5780, 5906, SerDes/волокно (отказ с
+  причиной). **Не сделано:** RGMII-настройка внешних PHY 5785, чтение NVRAM,
+  jumbo, разгрузки, RSS, WoL/сон, PTP, патч-прошивка 57766 без NVRAM, OTP-trim
+  PHY 5784 B0+.
+- **Marvell Yukon-2, `sky2`** (88E8053/8055/8056/8057/8059/8071, 88E8040/8042
+  — ASUS/Gigabyte/MSI и ноутбуки 2005–2012, D-Link DGE-560T, SysKonnect).
+  Крейт `crates/yukon-nic` (27 тестов): 42 ID, ID чипа XL/EC/EC Ultra/FE/FE+/
+  Extreme/Supreme/Ultra 2/Optima/Optima Prime/Optima 2 с ревизией и флагами
+  `sky2_init`, карта регистров, list elements приёма/передачи/статуса (ADDR64 +
+  PACKET, OP_RXSTAT, OP_TXINDEXLE), последовательность `sky2_phy_init` по чипам
+  (AN 10/100/1000, downshift, MDI-X, LED, правки AFE), разделение RAM-буфера,
+  пауза, IPG. Ядро `net/sky2.rs`: порт 0, медь; `sky2_init` → `sky2_reset` →
+  MAC/PHY → RAM-буферы, BMU, prefetch; 128×2 КиБ приёма (64), 64 передачи;
+  MSI проверяется программным прерыванием, как `sky2_test_msi`, → INTx (тоже с
+  проверкой) → опрос; линк по прерыванию PHY и раз в 0,5 с. **Отказ:** Yukon-EC
+  A1, неизвестные ID чипа, волокно. **Не сделано:** второй порт, jumbo,
+  разгрузки, WoL/сон, быстрый линк Optima, сторож зависания приёма.
+- **Aquantia/Marvell AQtion, `atlantic`** (AQC107/108/109, AQC111/112 — A1;
+  AQC113/113C/113CS/113CA, AQC114CS, AQC115C, AQC116C — A2; ASUS XG-C100C,
+  топовые платы ASUS/Gigabyte/MSI). Крейт `crates/aq-nic` (23 теста): 25 ID с
+  поколением и предельной скоростью, регистры A1/A2, 16-байтные дескрипторы,
+  слова прошивки A1 (ревизия, интерфейс FW 1.x или 2.x/3.x/4.x по версии,
+  RBL/FLB, скорости, состояние линка, MAC из efuse), интерфейс A2 (смещения
+  IN/OUT сверены с C-структурами, link options/status, счётчик транзакций,
+  записи action resolver). Ядро `net/atlantic.rs`: **прошивка во флеше карты**,
+  мы её не грузим. A1: проверка ревизии (A0 — отказ), мягкий сброс по режиму
+  загрузки, выбор интерфейса, MAC, запрос всех скоростей, `hw_atl_b0_hw_init`.
+  A2: перезагрузка прошивки через `MIF_BOOT`, хост ACTIVE и MTU, версия и
+  возможности фильтров, MAC, link options, `hw_atl2_hw_init` (теги фильтров,
+  action resolver, карты очередь→TC). Обе: одна очередь, 256×2 КиБ приёма (64),
+  64 передачи, модерация 32–128 мкс, MSI → MSI-X → INTx → опрос, линк из
+  прошивки раз в 0,5 с (10G/5G/2.5G/1G/100M). **Не сделано:** jumbo,
+  разгрузки, RSS, PTP, WoL, EEE, RPC FW 1.x, прерывания линка, прошивка в
+  пустой флеш.
+- **QEMU:** ни одной из этих карт QEMU не эмулирует (`-device help`: нет
+  tg3/sky2/atlantic) — логика доказана только тестами крейтов (в
+  `cargo xtask check`), ядро собирается под x86_64 и aarch64. Регрессия
+  существующих драйверов (новые пробы не мешают virtio/e1000/Intel): сценарии
+  `net`, `e1000e`, `igb` (x86_64, release) пройдены 03.12 из worktree ветки.
+
+**Что прислать с железа (LOG.TXT, все строки с префиксом драйвера и `network     :`):**
+- tg3: `tg3         : BCM5720 (BCM5720 A0) at 0000:… 14e4:165f, revision 0x5720000`;
+  `tg3         : PCI function 0, PCI Express, CPMU, on board, APE, PHY 0x… at 1`;
+  `tg3         : APE firmware a.b.c.d told a driver starts` (5761, 5717+);
+  `tg3         : MSI (one-shot) -> …, frames arrive by interrupt` (или INTx/опрос);
+  `tg3         : started, address …, link 1000M, full duplex, flow control both, 256 receive buffers on a 2048-entry ring, return ring 4096, tagged status`;
+  при кабеле — `tg3         : link 1000M, full duplex…`. Плохо: `no firmware running (no boot signature in 1 s)`,
+  `the PHY does not answer over MDIO`, `the PHY did not come out of reset`, `the chip was running (boot firmware)`,
+  `the APE did not take the driver-start event`, `the chip reported an error … (FLOW_ATTN …, RDMAC_STATUS …)`,
+  `network     : the Broadcom card did not come up: …` (в т. ч. `is a PCI-X generation chip`, `SerDes/fibre`).
+- sky2: `sky2        : 88E80xx (Yukon-2 … rev N) at … 11ab:43xx, PMD type 0x…, RAM buffer N KiB, N port(s)`;
+  `sky2        : PHY 0141:0c… (Marvell), auto-negotiation started` (или `the PHY does not answer over SMI`);
+  `sky2        : MSI -> …` / `no interrupt arrived over MSI … trying INTx` / `INTx on GSI N` / опрос;
+  `sky2        : started, …`, `sky2        : link 1000M, full duplex, flow control …` / `link down (GM_GP_STAT 0x…)`;
+  ошибки `receive FIFO overran`, `list element error`, `hardware error`, `PCI … error`, `network     : the Marvell card did not come up: …`.
+- atlantic: `atlantic    : AQC… at … 1d6a:xxxx (A1 Atlantic, silicon B0/B1 | A2 Antigua), BAR0 N KiB`;
+  A1 — `reset done, firmware booted by the ROM loader (RBL)/flash loader (FLB)`, `firmware X.Y.Z (FW 1.x|FW 2.x/3.x interface)`;
+  A2 — `A2 firmware X.Y.Z rebooted, host mode active`; `MSI|MSI-X|INTx …`;
+  `started, address …, link …, rates asked …`, `link 10000M, full duplex` / `link down`;
+  плохо: `no factory address`, `the card dropped N frame(s)`, `the A2 firmware did not acknowledge`, `network     : the Aquantia card did not come up: …`.
+  Нет линка — следующий шаг: регистр 0x370 (A1 FW 2.x) или OUT+20 (A2).
+- Проверить на каждой: DHCP, ping шлюза, большая загрузка по HTTP, выдернуть/воткнуть кабель (строки `link`), MSI или INTx, холодный старт и перезагрузка из Windows.
+
 ### Проверено
 
 `cargo test -p rtl-nic` 20/20, `-p hda-quirks` 7/7, `-p intel-disp` 15/15;
