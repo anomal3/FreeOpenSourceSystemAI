@@ -15483,8 +15483,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("starting it again in 4 s (3 of 3)", 15_000),
             Step::Await("edudrv: serving the card at ", 30_000),
             Step::Line("kill edudrv"),
-            Step::Await("stopped 4 times in 5 min", 15_000),
+            // Ядро отпускает устройство раньше, чем служба замечает конец.
             Step::Await("is free again", 15_000),
+            Step::Await("stopped 4 times in 5 min", 15_000),
             Step::Wait(2_000),
             // Второй запуск: место, вектор и карта отданы и берутся заново.
             Step::Line("run /opt/edu/bin/edudrv"),
