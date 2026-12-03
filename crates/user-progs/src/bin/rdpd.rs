@@ -83,6 +83,9 @@ struct Config {
     enabled: bool,
     port: u16,
     nla: bool,
+    /// `trace=1`: every PDU of the handshake into the log (hex head) — what a
+    /// client sent before it stopped.
+    trace: bool,
 }
 
 /// Read a small file into a stack buffer (no heap: the service sleeps with
@@ -106,7 +109,7 @@ fn read_small<'a>(path: &str, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
 
 fn read_config() -> Config {
     let mut buffer = [0u8; 2048];
-    let mut config = Config { enabled: false, port: DEFAULT_PORT, nla: true };
+    let mut config = Config { enabled: false, port: DEFAULT_PORT, nla: true, trace: false };
     let Some(text) = read_small(CONFIG, &mut buffer) else { return config };
     for line in text.split(|&b| b == b'\n') {
         let line = trim(line);
@@ -116,6 +119,8 @@ fn read_config() -> Config {
             config.port = parse_u16(value).filter(|&p| p > 0).unwrap_or(DEFAULT_PORT);
         } else if let Some(value) = line.strip_prefix(b"nla=") {
             config.nla = value != b"0";
+        } else if let Some(value) = line.strip_prefix(b"trace=") {
+            config.trace = value == b"1" || value == b"yes" || value == b"on";
         }
     }
     config
@@ -493,6 +498,7 @@ fn serve(client: i64, listener: i64, config: Config) {
     let (w, h) = (mw as usize, mh as usize);
     let mut service = Service { machine, nla: config.nla };
     let mut server = Server::new(key, mw as u16, mh as u16);
+    server.trace = config.trace;
     let started = uptime_ms();
     let mut buffer = alloc::vec![0u8; 64 * 1024];
     let mut frame: Vec<u32> = Vec::new();
@@ -528,7 +534,7 @@ fn serve(client: i64, listener: i64, config: Config) {
             break;
         }
         if !server.is_active() && server.closed().is_none() && uptime_ms() - started > HANDSHAKE_TIMEOUT_MS {
-            log("handshake took too long");
+            log(&format!("handshake took too long (stuck at {}; trace=1 in {CONFIG} logs every PDU)", server.stage()));
             break;
         }
 

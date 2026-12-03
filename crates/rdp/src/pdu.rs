@@ -19,10 +19,19 @@ pub const PROTOCOL_HYBRID_EX: u32 = 8;
 pub const SERVER_CHANNEL: u16 = 1002;
 /// The I/O channel: everything that is not a virtual channel.
 pub const IO_CHANNEL: u16 = 1003;
-/// The user id given to the client in Attach User Confirm.
-pub const USER_CHANNEL: u16 = 1007;
-/// First virtual channel id.
+/// First virtual channel id; the static channels of the client get
+/// `FIRST_VC..FIRST_VC + count`.
 pub const FIRST_VC: u16 = 1004;
+
+/// The user channel given to the client in Attach User Confirm: right after
+/// its virtual channels. A fixed 1007 was the id of the fourth virtual
+/// channel too — mstsc asks for four (rdpdr, rdpsnd, cliprdr, drdynvc), got
+/// two channels under one id and joined them again and again until it timed
+/// out (0x904); FreeRDP with three channels never hit it.
+#[must_use]
+pub fn user_channel(channels: usize) -> u16 {
+    FIRST_VC + channels.min(31) as u16
+}
 
 /// Little-endian reader with bounds checks.
 pub struct Le<'a> {
@@ -391,14 +400,14 @@ pub fn parse_mcs(payload: &[u8]) -> Option<Mcs<'_>> {
 }
 
 #[must_use]
-pub fn attach_user_confirm() -> Vec<u8> {
-    let id = USER_CHANNEL - 1001;
+pub fn attach_user_confirm(user: u16) -> Vec<u8> {
+    let id = user - 1001;
     x224_data(&[0x2E, 0x00, (id >> 8) as u8, id as u8])
 }
 
 #[must_use]
-pub fn channel_join_confirm(channel: u16) -> Vec<u8> {
-    let id = USER_CHANNEL - 1001;
+pub fn channel_join_confirm(user: u16, channel: u16) -> Vec<u8> {
+    let id = user - 1001;
     x224_data(&[0x3E, 0x00, (id >> 8) as u8, id as u8, (channel >> 8) as u8, channel as u8, (channel >> 8) as u8, channel as u8])
 }
 
@@ -661,9 +670,9 @@ pub fn synchronize() -> Vec<u8> {
 }
 
 #[must_use]
-pub fn control(action: u16) -> Vec<u8> {
+pub fn control(action: u16, user: u16) -> Vec<u8> {
     let mut d = Out::default();
-    let (grant, control) = if action == 2 { (USER_CHANNEL, u32::from(SERVER_CHANNEL)) } else { (0, 0) };
+    let (grant, control) = if action == 2 { (user, u32::from(SERVER_CHANNEL)) } else { (0, 0) };
     d.u16(action).u16(grant).u32(control);
     share_data(PDUTYPE2_CONTROL, &d.0)
 }
@@ -694,8 +703,12 @@ pub const FP_PTR_CACHED: u8 = 0xA;
 pub const FP_PTR_NEW: u8 = 0xB;
 pub const FP_PTR_LARGE: u8 = 0xC;
 
-/// Largest fast-path PDU (15-bit length).
-pub const FP_MAX: usize = 0x7FFF;
+/// Largest fast-path PDU. The length field holds 15 bits, but mstsc
+/// (Windows 11, 03.12) drops the connection (reason 4612) on output PDUs
+/// over 16 KiB - 1 — the limit FreeRDP keeps too (FASTPATH_MAX_PACKET_SIZE).
+/// Gradient-like pictures packed small enough never showed it; a real
+/// desktop did, a black window and a disconnect right after logon.
+pub const FP_MAX: usize = 0x3FFF;
 
 /// One fast-path output PDU with one update (no fragmentation; the update
 /// must fit [`FP_MAX`]).
@@ -818,4 +831,31 @@ pub fn parse_slowpath_input(data: &[u8]) -> Vec<Input> {
         }
     }
     events
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// mstsc asks for four static channels (rdpdr, rdpsnd, cliprdr,
+    /// drdynvc): the user channel must be none of their ids, or the client
+    /// joins the same id twice and starts over until it times out (0x904).
+    #[test]
+    fn user_channel_is_not_a_virtual_channel() {
+        for count in 0..=31usize {
+            let client = ClientData { channels: (0..count).map(|i| format!("ch{i}")).collect(), ..ClientData::default() };
+            let response = connect_response(&client, PROTOCOL_HYBRID_EX);
+            // SC_NET: header 0x0C03, length, MCSChannelId (I/O), count, ids.
+            let at = response.windows(2).position(|w| w == [0x03, 0x0C]).unwrap();
+            let mut r = Le::new(&response[at + 4..]);
+            assert_eq!(r.u16(), Some(IO_CHANNEL));
+            assert_eq!(r.u16(), Some(count as u16));
+            let ids: Vec<u16> = (0..count).map(|_| r.u16().unwrap()).collect();
+            let user = user_channel(count);
+            assert!(user != IO_CHANNEL && user != SERVER_CHANNEL && !ids.contains(&user), "{count} channels: user {user} in {ids:?}");
+            // Attach User Confirm carries it (initiator = user - 1001).
+            let confirm = attach_user_confirm(user);
+            assert_eq!(&confirm[7..], &[0x2E, 0x00, ((user - 1001) >> 8) as u8, (user - 1001) as u8]);
+        }
+    }
 }
