@@ -72,6 +72,8 @@ osupdate = { path = "../crates/osupdate", features = ["build"] }
 # выписаны дважды, и разъехаться они обязаны с ошибкой, а не молча. См.
 # `cbuild::tests`.
 user-abi = { path = "../crates/user-abi" }
+# The test access points of the virtual Wi-Fi air (03.12, scenario `wifi`).
+wifi = { path = "../crates/wifi" }
 # Фаззинг разборщиков: движок и цели живут крейтом, а не здесь, — их гоняет и
 # `cargo test` без участия xtask.
 freeos-fuzz = { path = "../crates/fuzz" }

@@ -43,6 +43,7 @@ mod stick;
 pub(crate) mod sshkeys;
 mod tlskeys;
 mod tone;
+mod wifiap;
 
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -810,8 +811,16 @@ fn execute(
     } else {
         String::new()
     };
+    // `{air}` — the virtual Wi-Fi air (03.12): test access points on the
+    // host side of a UDP tunnel, the guest's air card on the other.
+    let (_air, air_arg) = if scenario.extra.iter().any(|s| s.contains("{air}")) {
+        let (air, netdev) = wifiap::start(paths::test_dir().join(format!("{prefix}-wifiap.log")))?;
+        (Some(air), netdev)
+    } else {
+        (None, String::new())
+    };
     extra.extend(scenario.extra.iter().map(|s| {
-        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg)
+        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{air}", &air_arg)
     }));
     // Лишние аргументы QEMU для всех сценариев разом, например `-accel whpx`:
     // гостевой код тогда исполняет настоящий процессор, а не эмулятор. Нужно
@@ -1378,6 +1387,10 @@ fn play(
             Step::Unplug(id) => {
                 say!("  [{at:>6} мс] шаг {index}: выдёргиваем {id}");
                 hmp.device_del(id).with_context(|| format!("шаг {index}"))?;
+            }
+            Step::Hmp(command) => {
+                say!("  [{at:>6} мс] шаг {index}: монитор QEMU: {command}");
+                hmp.command(command).with_context(|| format!("шаг {index}"))?;
             }
             Step::Wait(ms) => {
                 say!("  [{at:>6} мс] шаг {index}: пауза {ms} мс");
