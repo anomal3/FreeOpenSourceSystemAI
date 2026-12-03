@@ -20754,7 +20754,7 @@ pub const ALL: &[Scenario] = &[
             // работают ещё два гостя. Семи минут не хватило на исправной
             // записи; вопрос, на который отвечает срок, — «не повисло ли».
             Step::Await("sysupdate   : root image written", 900_000),
-            Step::Await("slot B is active from the next boot", 900_000),
+            Step::Await("записана в слот B", 900_000),
 
             // Попытка первая. Загрузчик тратит попытку, ядро стартует, а корень
             // слота не монтируется — значит подтверждать нечего.
@@ -20830,7 +20830,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("slots"),
             Step::Await("booted from slot A", 15_000),
             Step::Line("cat /os-release"),
-            Step::Await("version=0.8", 15_000),
+            Step::Await("version=0.9.", 15_000),
             // Файл человека, который обязан пережить смену системы целиком.
             // Пауза, а не ожидание приглашения: приглашение к этому моменту уже
             // напечатано, и ждать второго — значит ждать вечно. Пауза же
@@ -20851,7 +20851,7 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("sysupdate   : root image written"),
             Step::Wait(2_000),
 
-            Step::Line("sysupdate apply /media/freeos-0.9.fpk"),
+            Step::Line("sysupdate apply /media/freeos-0.10.fpk"),
             // Подпись годного сходится, и система говорит об этом словами.
             Step::Await("signature checks out against one of", 60_000),
             // Сроки те же, что у `update-net`, и подняты по той же причине:
@@ -20864,7 +20864,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("sysupdate   : root image written", 900_000),
             Step::Await("sysupdate   : kernel written", 600_000),
             Step::Await("sysupdate   : initrd written", 900_000),
-            Step::Await("slot B is active from the next boot", 120_000),
+            Step::Await("записана в слот B", 120_000),
 
             Step::Line("reboot"),
             // Загрузка со второго слота: другое ядро, другой initrd, другой
@@ -20881,7 +20881,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 60_000),
             // Версия новая: это и есть «система обновилась».
             Step::Line("cat /os-release"),
-            Step::Await("version=0.9", 15_000),
+            Step::Await("version=0.10", 15_000),
             Step::Line("slots"),
             Step::Await("booted from slot B", 15_000),
             // А состояние — прежнее: и учётная запись, и файл, записанный до
@@ -20957,28 +20957,28 @@ pub const ALL: &[Scenario] = &[
             // до единого скачанного байта: индекс говорит, что качать и сколько,
             // и верить неподписанному значило бы тащить по сети что попало.
             Step::Line("sysupdate check /x/"),
-            Step::Await("index signature does not match any key this system trusts", 90_000),
+            Step::Await("подпись индекса не совпадает ни с одним доверенным ключом", 90_000),
             Step::Wait(2_000),
 
             // Теперь настоящий репозиторий. Три строки — три утверждения:
             // индекс подписан своим ключом, в нём есть запись для этой машины, и
             // она новее установленного.
             Step::Line("sysupdate check"),
-            Step::Await("the index is signed by a key this system trusts", 90_000),
-            Step::Await("the server offers FossAi 0.10", 30_000),
-            Step::Await("that is newer", 30_000),
+            Step::Await("подпись индекса верна", 90_000),
+            Step::Await("сервер предлагает FossAi 0.11", 30_000),
+            Step::Await("это новее", 30_000),
             Step::Wait(2_000),
 
             // Загрузка. Проверяется тем же, чем проверял бы человек: размер
             // сошёлся с обещанным в подписанном индексе и SHA-256 сошёлся тоже.
             Step::Line("sysupdate get"),
-            Step::Await("sysupdate: downloading", 60_000),
+            Step::Await("sysupdate: скачивание", 60_000),
             // Срок велик не от неуверенности: образ — семьдесят семь мегабайт,
             // и каждый из них проходит через сокет, SHA-256 и запись в ext2 в
             // отладочном ядре под эмуляцией. Программа печатает ход каждые
             // четыре мегабайта — по журналу видно, что она движется, а не
             // висит.
-            Step::Await("downloaded and verified 0.10", 2_400_000),
+            Step::Await("скачано и проверено: FossAi 0.11", 2_400_000),
             // Ждём **терминал**, а не две секунды. Разница стоила трёх полных
             // прогонов подряд, и всякий раз на x86-64: программа напечатала
             // последнюю строку, но оболочка ещё убирает за ней — печатает
@@ -20998,14 +20998,14 @@ pub const ALL: &[Scenario] = &[
             Step::Await("sysupdate   : root image written", 900_000),
             Step::Await("sysupdate   : kernel written", 600_000),
             Step::Await("sysupdate   : initrd written", 900_000),
-            Step::Await("is active from the next boot", 120_000),
+            Step::Await("записана в слот", 120_000),
 
             Step::Line("reboot"),
             // Загрузка с другого слота — и версия, приехавшая по сети.
             Step::Await("root        : ext2 at LBA", BOOT),
             Step::Await(PROMPT, 120_000),
             Step::Line("cat /os-release"),
-            Step::Await("version=0.10", 15_000),
+            Step::Await("version=0.11", 15_000),
             // Умолчания приехали вместе с образом.
             Step::Expect("services    : described by /usr/share/defaults/etc/services"),
             // А правка человека пережила смену системы целиком: она на разделе
@@ -21015,6 +21015,96 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("update-net"),
             Step::Line("exit"),
             Step::Await("finishing the session", 15_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Роман (03.12, 0.9.1155 -> 0.9.1160 на железе): «О системе» — только
+    // «0.9», «Проверить обновления» отсылало в терминал, `sysupdate apply`
+    // вешал экран. Теперь путь как у Windows Update — целиком в «Параметрах»,
+    // и этот сценарий проходит его до конца.
+    Scenario {
+        name: "update-ui",
+        about: "Обновление из «Параметров» (03.12): «Проверить наличие обновлений» → найдено 0.11 → «Скачать и установить» с полосой и процентами (скачивание, подпись, запись в слот) → «Требуется перезагрузка», бейдж на кнопке питания «Пуска» и «Обновить и перезагрузить» → «Установка обновления… FossAi 0.11» на экране загрузки → «О системе» с новой сборкой.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        // Репозиторий на хосте и `/etc/update.cfg` гостя — как у `update-net`.
+        host_repo: true,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: true,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::Wait(2_000),
+            // Установщик пишет в /os-release номер сборки носителя.
+            Step::Line("cat /os-release"),
+            Step::Await("version=0.9.", 15_000),
+            Step::Line("ui open settings update"),
+            Step::Await("desktop     : settings opened on Update", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("update-ui-1-idle"),
+            // Tab — на страницу (фокус на кнопке карточки), Enter — нажать.
+            Step::Key("tab"),
+            Step::Key("ret"),
+            Step::Await("settings    : update check started as ", 15_000),
+            Step::Await("sysupdate   : phase found 0.11", 120_000),
+            Step::Wait(2_500),
+            Step::Shot("update-ui-2-found"),
+            // «Скачать и установить»: та же кнопка карточки.
+            Step::Key("ret"),
+            Step::Await("settings    : update install started as ", 15_000),
+            Step::Await("sysupdate   : phase downloading 0.11", 120_000),
+            Step::Wait(5_000),
+            Step::Shot("update-ui-3-download"),
+            Step::Await("sysupdate   : writing FossAi 0.11 into slot B", 1_800_000),
+            Step::Wait(4_000),
+            Step::Shot("update-ui-4-writing"),
+            Step::Await("sysupdate   : the update task finished; slot B from the next boot", 900_000),
+            Step::Wait(2_500),
+            Step::Shot("update-ui-5-pending"),
+            // «Пуск»: бейдж на кнопке питания и «Обновить и …».
+            Step::Key("f1"),
+            Step::Await("desktop     : menu opened", 15_000),
+            Step::Await("desktop     : start spot power at ", 15_000),
+            Step::Aim(aim::Aim::Spot("power")),
+            Step::Click,
+            Step::Await("desktop     : start power menu opened", 15_000),
+            Step::Wait(800),
+            Step::Shot("update-ui-6-power"),
+            Step::Key("esc"),
+            Step::Key("esc"),
+            Step::Await("desktop     : menu closed", 15_000),
+            Step::Line("reboot"),
+            // Первая загрузка нового слота: экран загрузки говорит об этом.
+            Step::Await("[slot] booting slot B", BOOT),
+            Step::Await("slot        : first boot of the update 0.11 (slot B), not confirmed yet", BOOT),
+            Step::Shot("update-ui-7-boot"),
+            Step::Await("slot        : slot B confirmed", 120_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(2_000),
+            Step::Line("ui open about"),
+            Step::Await("desktop     : About opened on request", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("update-ui-8-about"),
+            Step::Key("alt-f4"),
+            Step::Wait(1_000),
+            Step::Line("ui open settings update"),
+            Step::Await("desktop     : settings opened on Update", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("update-ui-9-after"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -21067,20 +21157,20 @@ pub const ALL: &[Scenario] = &[
             // Все три адреса названы вслух, и в том порядке, в котором их
             // пробуют: молча выбранный сервер — это отказ, причину которого
             // потом не найти.
-            Step::Await("repository http://10.0.2.2:{repo}/nothing/", 60_000),
-            Step::Await("repository https://10.0.2.2:{stranger}/", 30_000),
-            Step::Await("repository https://10.0.2.2:{tls}/", 30_000),
-            Step::Await("https is available; the roots come from ca.pem", 30_000),
+            Step::Await("репозиторий http://10.0.2.2:{repo}/nothing/", 60_000),
+            Step::Await("репозиторий https://10.0.2.2:{stranger}/", 30_000),
+            Step::Await("репозиторий https://10.0.2.2:{tls}/", 30_000),
+            Step::Await("https доступен, корни сертификатов — из ca.pem", 30_000),
             // Первый: файла нет.
-            Step::Await("index: the server refused the request (404)", 90_000),
+            Step::Await("index: сервер отказал в запросе (404)", 90_000),
             // Второй: рукопожатие состоялось, а цепочка — нет. Это и есть
             // проверка, ради которой стенд держит второй корень: клиент,
             // принимающий любой сертификат, дошёл бы здесь до индекса.
             Step::Await("the chain leads to nobody this system trusts", 120_000),
             // Третий: TLS 1.3 с сертификатом на **адрес** (iPAddress в SAN),
             // проверенной цепочкой и подписанным индексом.
-            Step::Await("the index is signed by a key this system trusts", 120_000),
-            Step::Await("the server offers FossAi 0.10", 30_000),
+            Step::Await("подпись индекса верна", 120_000),
+            Step::Await("сервер предлагает FossAi 0.11", 30_000),
             Step::Wait(1_000),
 
             // И объёмная загрузка по тому же каналу: полмегабайта — это сотни
@@ -21152,11 +21242,11 @@ pub const ALL: &[Scenario] = &[
             // then GitHub. The index may be absent (nothing published yet) or
             // signed (after a release): either is an answer from our server.
             Step::Line("sysupdate check"),
-            Step::Await("repository https://game.blueboxproduction.ru/freeos/", 30_000),
-            Step::Await("repository http://game.blueboxproduction.ru/freeos/", 30_000),
-            Step::Await("repository https://github.com/", 30_000),
+            Step::Await("репозиторий https://game.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("репозиторий http://game.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("репозиторий https://github.com/", 30_000),
             Step::AwaitOneOf(
-                &["index: the server refused the request (404)", "the index is signed by a key this system trusts"],
+                &["index: сервер отказал в запросе (404)", "подпись индекса верна"],
                 120_000,
             ),
             Step::Await("tty         : foreground released", 300_000),
@@ -21165,9 +21255,9 @@ pub const ALL: &[Scenario] = &[
             // booted from the initrd has no writable /var (`driver-net` checks
             // the download on an installed one).
             Step::Line("sysupdate driver 1234:11e8"),
-            Step::Await("repository https://game.blueboxproduction.ru/freeos/", 30_000),
-            Step::Await("the driver catalogue is signed by a key this system trusts", 120_000),
-            Step::Await("the catalogue offers edu", 30_000),
+            Step::Await("репозиторий https://game.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("подпись каталога драйверов верна", 120_000),
+            Step::Await("каталог предлагает edu", 30_000),
             Step::Await("tty         : foreground released", 300_000),
             // A second TLS session by name (RSA-PSS each time, 30.11): the
             // catalogue itself (`-`: counted, not kept).
@@ -21326,10 +21416,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await("drvd: 1234:11e8 is neither installed nor on /media; asking the repository", BOOT),
             // Подпись каталога сошлась с ключом из `/os-keys` — первой, до того
             // как программа поверила хоть одному полю.
-            Step::Await("sysupdate: the driver catalogue is signed by a key this system trusts", 120_000),
-            Step::Await("sysupdate: the catalogue offers edu 1.0 for 1234:11e8", 60_000),
+            Step::Await("sysupdate: подпись каталога драйверов верна", 120_000),
+            Step::Await("sysupdate: каталог предлагает edu 1.0 для 1234:11e8", 60_000),
             // Размер и SHA-256 сошлись с подписанной записью.
-            Step::Await("sysupdate: downloaded and verified edu 1.0 into /var/cache/drivers/driver.fpk", 120_000),
+            Step::Await("sysupdate: скачано и проверено: edu 1.0 → /var/cache/drivers/driver.fpk", 120_000),
             // Ставит `pkg`: подпись самого пакета и право `devices` — его дело.
             Step::Await("pkg: installed edu 1.0", 60_000),
             Step::AwaitAny("pkg: edu drives 1234:11e8", 30_000),
@@ -21351,14 +21441,14 @@ pub const ALL: &[Scenario] = &[
             Step::Line("sysupdate driver 1234:11e8 /x/"),
             Step::Await("the driver catalogue signature does not match any key this system trusts", 90_000),
             Step::Await("the chain leads to nobody this system trusts", 120_000),
-            Step::Await("sysupdate: downloaded and verified edu 1.0 into /var/cache/drivers/driver.fpk", 300_000),
+            Step::Await("sysupdate: скачано и проверено: edu 1.0 → /var/cache/drivers/driver.fpk", 300_000),
             Step::Await("tty         : foreground released", 120_000),
 
             // Устройства, которого в каталоге нет, не находится — у всех трёх
             // серверов, и программа говорит об этом, а не качает что попало.
             Step::Line("sysupdate driver 8086:ffff"),
             Step::Await("the driver catalogue has nothing for this device on this architecture", 90_000),
-            Step::Await("sysupdate: no repository offered a driver for 8086:ffff", 300_000),
+            Step::Await("sysupdate: ни один репозиторий не предложил драйвер для 8086:ffff", 300_000),
             Step::Await("tty         : foreground released", 120_000),
 
             // Уборки нет: `edu` поставлен от root, снимает его стенд перед
@@ -21523,13 +21613,13 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
             Step::Wait(2_000),
             Step::Line("sysupdate driver 1234:11e8"),
-            Step::Await("sysupdate: repository https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/", 30_000),
-            Step::Await("sysupdate: the driver catalogue is signed by a key this system trusts", 180_000),
-            Step::Await("sysupdate: the catalogue offers edu 1.0 for 1234:11e8", 60_000),
-            Step::Await("sysupdate: downloaded and verified edu 1.0 into /var/cache/drivers/driver.fpk", 180_000),
+            Step::Await("sysupdate: репозиторий https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/", 30_000),
+            Step::Await("sysupdate: подпись каталога драйверов верна", 180_000),
+            Step::Await("sysupdate: каталог предлагает edu 1.0 для 1234:11e8", 60_000),
+            Step::Await("sysupdate: скачано и проверено: edu 1.0 → /var/cache/drivers/driver.fpk", 180_000),
             Step::Await("tty         : foreground released", 120_000),
             Step::Line("sysupdate drivers"),
-            Step::Await("sysupdate: the driver catalogue lists 1 driver(s) for x86_64; kept in /var/cache/drivers/catalogue", 180_000),
+            Step::Await("sysupdate: драйверов в каталоге для x86_64: 1; каталог сохранён в /var/cache/drivers/catalogue", 180_000),
             Step::Await("tty         : foreground released", 120_000),
             Step::Shot("github-catalogue"),
             Step::Line("exit"),
