@@ -1,4 +1,4 @@
-﻿//! Рабочий стол: окна, панель задач, меню запуска и оконный менеджер.
+//! Рабочий стол: окна, панель задач, меню запуска и оконный менеджер.
 //!
 //! # Чем это не является
 //!
@@ -5848,7 +5848,7 @@ fn section_named(name: &str) -> Option<Section> {
         "accounts" | "yourinfo" | "otherusers" | "signinoptions" => Section::Accounts,
         "time" | "dateandtime" | "region" => Section::Time,
         "privacy" => Section::Privacy,
-        "update" | "windowsupdate" => Section::Update,
+        "update" | "windowsupdate" | "windowsupdate-optionalupdates" | "optionalupdates" | "drivers" => Section::Update,
         "recovery" => Section::Recovery,
         _ => return None,
     })

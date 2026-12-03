@@ -25,8 +25,20 @@
 //!
 //! Отключать, перезапускать и отсоединять устройства из макета нельзя:
 //! драйверы живут в ядре, и выгрузить их нечем. Кнопок под это нет — кнопка,
-//! которая ничего не делает, хуже отсутствующей. Драйверы, которых нет в ядре,
-//! ищет служба `drvd`; вкладка «Драйвер» так и говорит.
+//! которая ничего не делает, хуже отсутствующей.
+//!
+//! # Драйверы из пакетов (03.12)
+//!
+//! Драйвер, которого нет в ядре, — программа из подписанного пакета, и её
+//! ищет, ставит и перезапускает служба `drvd` (от root). Вкладка «Драйвер»
+//! показывает пакет и версию (реестр `/var/lib/pkg`), что служба делает с
+//! устройством и что предлагает каталог в сети (её файл
+//! `/var/lib/drvd/status`), а кнопки — «Найти драйвер», «Обновить драйвер»,
+//! «Удалить пакет», «Сообщить о нехватке» — оставляют просьбу службе файлом в
+//! `/var/lib/drvd/ask` (как `drvd find …` в оболочке) или зовут `bugreport`.
+//! Сама программа работает от имени человека и ничего не ставит.
+//! «Обновить» на панели заодно просит службу обойти шину заново — как
+//! «Обновить конфигурацию оборудования» у Windows.
 
 #![no_std]
 #![no_main]
@@ -45,9 +57,11 @@ use mini_ui::paint::{self, Ctx, Tone, Weight};
 use mini_ui::typeface::Role;
 use mini_ui::{Rect, Surface};
 use user_progs::app::{self, App, Spec};
+use core::cell::RefCell;
+
 use user_progs::{
-    SysInfo, WIN_KEY_DOWN, WIN_KEY_END, WIN_KEY_HOME, WIN_KEY_LEFT, WIN_KEY_PAGE_DOWN, WIN_KEY_PAGE_UP,
-    WIN_KEY_RIGHT, WIN_KEY_UP, devices, kernel_command, println,
+    Dirent, SysInfo, WIN_KEY_DOWN, WIN_KEY_END, WIN_KEY_HOME, WIN_KEY_LEFT, WIN_KEY_PAGE_DOWN, WIN_KEY_PAGE_UP,
+    WIN_KEY_RIGHT, WIN_KEY_UP, close, create, devices, kernel_command, open, println, read, readdir, spawn,
 };
 
 const SPEC: Spec = Spec {
@@ -428,6 +442,9 @@ fn pci_model(id: &str) -> Option<&'static str> {
         "10de:13bb" => "NVIDIA Quadro K620",
         "10de:228e" => "NVIDIA HD Audio (HDMI/DP)",
         "10ec:8125" => "Realtek RTL8125 2.5GbE",
+        // Учебные карты QEMU — на них стенд проверяет драйверы из пакетов.
+        "1234:11e8" => "Учебное устройство QEMU (edu)",
+        "1b36:0005" => "Тестовое устройство QEMU (pci-testdev)",
         _ => return None,
     })
 }
@@ -460,6 +477,228 @@ fn kernel_log(word: &str) -> Result<Vec<String>, String> {
     }
     let text = core::str::from_utf8(&buffer[..got as usize]).unwrap_or("");
     Ok(text.lines().map(|line| line.trim_end().to_string()).filter(|line| !line.is_empty()).collect())
+}
+
+// ---------------------------------------------------------------------------
+// Драйверы из пакетов: служба drvd и реестр (03.12)
+// ---------------------------------------------------------------------------
+
+const DRVD_ASK: &str = "/var/lib/drvd/ask";
+const DRVD_STATUS: &str = "/var/lib/drvd/status";
+const REGISTRY: &str = "/var/lib/pkg";
+/// Имя, которым ядро называет в переписи драйвер-программу.
+const PROGRAM_DRIVER: &str = "a driver program";
+
+/// Что служба знает об устройстве — строка `device` её файла состояния.
+#[derive(Clone)]
+struct Served {
+    place: String,
+    id: String,
+    state: String,
+    note: String,
+}
+
+/// Предложение каталога — строка `offer`.
+#[derive(Clone)]
+struct Offered {
+    id: String,
+    package: String,
+    version: String,
+    kind: String,
+}
+
+/// Установленный пакет-драйвер.
+#[derive(Clone)]
+struct DriverPackage {
+    name: String,
+    version: String,
+    program: String,
+    drives: Vec<String>,
+}
+
+#[derive(Default)]
+struct DrvView {
+    served: Vec<Served>,
+    offers: Vec<Offered>,
+    packages: Vec<DriverPackage>,
+    catalogue_time: u64,
+}
+
+impl DrvView {
+    fn served(&self, device: &Device) -> Option<&Served> {
+        self.served.iter().find(|served| served.place == device.place && served.id == device.id)
+    }
+
+    fn offer(&self, id: &str) -> Option<&Offered> {
+        self.offers.iter().find(|offer| offer.id == id)
+    }
+
+    fn package(&self, id: &str) -> Option<&DriverPackage> {
+        self.packages.iter().find(|package| package.drives.iter().any(|drive| drive == id))
+    }
+}
+
+fn read_bytes(path: &str, limit: usize) -> Option<Vec<u8>> {
+    let fd = open(path);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 2048];
+    while out.len() < limit {
+        let got = read(fd, &mut chunk);
+        if got <= 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..got as usize]);
+    }
+    close(fd);
+    out.truncate(limit);
+    Some(out)
+}
+
+fn read_drv_view() -> DrvView {
+    let mut view = DrvView::default();
+    let text = read_bytes(DRVD_STATUS, 64 * 1024).and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.first().copied() {
+            Some("device") if fields.len() >= 9 => view.served.push(Served {
+                place: fields[1].to_string(),
+                id: fields[2].to_string(),
+                state: fields[3].to_string(),
+                note: fields[8].to_string(),
+            }),
+            Some("offer") if fields.len() >= 5 => view.offers.push(Offered {
+                id: fields[1].to_string(),
+                package: fields[2].to_string(),
+                version: fields[3].to_string(),
+                kind: fields[4].to_string(),
+            }),
+            Some("catalogue") if fields.len() >= 2 => view.catalogue_time = fields[1].parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    view.packages = driver_packages();
+    view
+}
+
+/// Пакеты реестра, у которых есть поле `drives`, — пакеты-драйверы.
+fn driver_packages() -> Vec<DriverPackage> {
+    let mut out = Vec::new();
+    let dir = open(REGISTRY);
+    if dir < 0 {
+        return out;
+    }
+    let mut names = Vec::new();
+    let mut entry = Dirent::default();
+    while readdir(dir, &mut entry) {
+        if let Some(name) = entry.name().and_then(|file| file.strip_suffix(".pkg")) {
+            names.push(name.to_string());
+        }
+    }
+    close(dir);
+    for name in names {
+        let Some(bytes) = read_bytes(&format!("{REGISTRY}/{name}.pkg"), fpk::MAX_MANIFEST) else {
+            continue;
+        };
+        // Запись реестра — манифест без контейнера; заголовок только ради
+        // разбора (так читает реестр и `pkg`).
+        let header = fpk::Header {
+            kind: fpk::Kind::Package,
+            manifest_len: bytes.len() as u32,
+            payload_len: 0,
+            manifest_crc: fpk::crc32(&bytes),
+            payload_crc: 0,
+            signature_algorithm: 0,
+            signature_len: 0,
+            signature: [0u8; fpk::SIGNATURE_SIZE],
+        };
+        let Ok(manifest) = fpk::Manifest::parse(&header, &bytes) else {
+            continue;
+        };
+        let drives: Vec<String> =
+            manifest.drives().flatten().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
+        if drives.is_empty() {
+            continue;
+        }
+        out.push(DriverPackage {
+            version: manifest.version().unwrap_or("?").to_string(),
+            program: format!("/opt/{name}/{}", manifest.field("driver").unwrap_or("?")),
+            name,
+            drives,
+        });
+    }
+    out
+}
+
+/// Оставить просьбу службе `drvd`. Каталог просьб открыт всем на запись:
+/// просит человек, исполняет служба от root.
+fn ask_drvd(verb: &str, argument: &str) -> bool {
+    let name = if argument.is_empty() { verb.to_string() } else { format!("{verb}-{}", argument.replace(':', "_")) };
+    let path = format!("{DRVD_ASK}/{name}");
+    let fd = create(&path, 0o644);
+    if fd >= 0 {
+        close(fd);
+        return true;
+    }
+    // Такая же просьба уже лежит — служба её ещё не забрала.
+    let again = open(&path);
+    if again >= 0 {
+        close(again);
+        return true;
+    }
+    false
+}
+
+/// Что служба делает с устройством — словами.
+fn served_text(state: &str) -> &'static str {
+    match state {
+        "running" => "Драйвер работает; служба перезапустит его, если он упадёт",
+        "restarting" => "Драйвер упал — служба запускает его снова",
+        "ended" => "Драйвер закончил работу",
+        "failed" => "Драйвер падал раз за разом — служба его больше не запускает",
+        "missing" => "Драйвера нет ни в системе, ни на носителе, ни в каталоге",
+        "not-asked" => "Каталог недавно ответил «нет» — служба спросит снова через сутки",
+        "no-network" => "Драйвера нет в системе, а сети, чтобы спросить каталог, нет",
+        "refused" => "Установщик отверг пакет драйвера",
+        "unreachable" => "Каталог драйверов не ответил",
+        "declined" => "Вы удалили драйвер — служба не ищет его сама",
+        "searching" => "Служба ищет драйвер…",
+        _ => "Служба drvd ещё не смотрела это устройство",
+    }
+}
+
+/// Кнопка вкладки «Драйвер».
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Act {
+    Find,
+    Update,
+    Remove,
+    Report,
+}
+
+impl Act {
+    /// Имя для строк журнала (по ним стенд целится в кнопку).
+    const fn key(self) -> &'static str {
+        match self {
+            Act::Find => "find",
+            Act::Update => "update",
+            Act::Remove => "remove",
+            Act::Report => "report",
+        }
+    }
+}
+
+/// Область содержимого вкладки — одна на рисование и на щелчок.
+fn tab_area(ctx: Ctx, plan: &Plan) -> Rect {
+    let pad = ctx.px(20);
+    Rect::new(
+        plan.detail.x + pad as i32,
+        plan.detail.y + ctx.px(18) as i32,
+        plan.detail.w.saturating_sub(pad * 2),
+        plan.detail.h.saturating_sub(ctx.px(18)),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -620,6 +859,17 @@ struct Manager {
     hostname: String,
     /// Прокрутка дерева (20.11): колесо и полоса двигают вид, а не выбор.
     scroll: kit::Scroll,
+    /// Что знает служба `drvd` (03.12): пакеты-драйверы, состояние, каталог.
+    drv: DrvView,
+    /// Ответ на последнюю кнопку вкладки «Драйвер».
+    notice: Option<String>,
+    /// «Удалить пакет» нажата один раз для этого устройства; второе нажатие
+    /// («Подтвердить удаление») удаляет.
+    remove_armed: Option<usize>,
+    /// Места кнопок, напечатанные последними (по ним целится стенд).
+    spots: RefCell<String>,
+    /// Последняя строка журнала о драйвере выбранного устройства.
+    told_driver: String,
 }
 
 impl Manager {
@@ -643,6 +893,11 @@ impl Manager {
             logged_selection: false,
             hostname: String::from("freeos"),
             scroll: kit::Scroll::new(),
+            drv: DrvView::default(),
+            notice: None,
+            remove_armed: None,
+            spots: RefCell::new(String::new()),
+            told_driver: String::new(),
         };
         manager.refresh();
         manager.read_log();
@@ -652,6 +907,7 @@ impl Manager {
     fn refresh(&mut self) {
         let previous = self.devices.get(self.selected).map(|device| (device.bus, device.place.clone()));
         self.devices = list_devices();
+        self.drv = read_drv_view();
         // Выбор держится за устройство, а не за номер строки: перепись
         // перечитывается каждые три секунды, и строка могла переехать.
         self.selected = previous
@@ -678,6 +934,9 @@ impl Manager {
                 println(line);
             }
             self.last_log = log;
+        }
+        if self.tab == Tab::Driver {
+            self.tell_driver();
         }
     }
 
@@ -759,6 +1018,8 @@ impl Manager {
         }
         self.selected = index;
         self.events = None;
+        self.notice = None;
+        self.remove_armed = None;
         // Печатается **первый** выбор и только он: стенду нужна одна строка,
         // а человеку строка на каждое нажатие стрелки заливает терминал.
         if !self.logged_selection {
@@ -769,6 +1030,9 @@ impl Manager {
         }
         if self.tab == Tab::Events {
             self.read_events();
+        }
+        if self.tab == Tab::Driver {
+            self.tell_driver();
         }
     }
 
@@ -806,6 +1070,9 @@ impl Manager {
             if tab == Tab::Events {
                 self.read_events();
             }
+            if tab == Tab::Driver {
+                self.tell_driver();
+            }
         }
     }
 
@@ -829,6 +1096,211 @@ impl Manager {
             View::ByBus => {
                 let bus = Bus::ALL[group];
                 (bus.title(), bus.icon())
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Вкладка «Драйвер» (03.12): пакеты, служба drvd, кнопки
+    // -----------------------------------------------------------------------
+
+    /// Обслуживает ли устройство драйвер-программа — или могла бы.
+    fn package_side(device: &Device) -> bool {
+        device.bus == Bus::Pci && (device.driver.as_deref() == Some(PROGRAM_DRIVER) || device.state == State::Missing)
+    }
+
+    fn source_of(&self, device: &Device) -> String {
+        match self.drv.package(&device.id) {
+            Some(package) if device.driver.as_deref() == Some(PROGRAM_DRIVER) => {
+                format!("Пакет {} {}", package.name, package.version)
+            }
+            _ => String::from("FossAi"),
+        }
+    }
+
+    fn driver_facts(&self, device: &Device) -> Vec<(&'static str, String)> {
+        if Self::package_side(device) {
+            let mut facts = Vec::new();
+            match self.drv.package(&device.id) {
+                Some(package) => {
+                    facts.push(("Драйвер", format!("Пакет {} {}", package.name, package.version)));
+                    facts.push(("Программа", package.program.clone()));
+                }
+                None => facts.push(("Драйвер", String::from("Нет"))),
+            }
+            let served = self.drv.served(device);
+            facts.push(("Служба drvd", served_text(served.map_or("", |served| served.state.as_str())).to_string()));
+            if let Some(note) = served.map(|served| served.note.clone()).filter(|note| !note.is_empty()) {
+                facts.push(("Подробно", note));
+            }
+            let catalogue = match self.drv.offer(&device.id) {
+                Some(offer) if offer.kind == "update" => format!("Есть новее: {} {}", offer.package, offer.version),
+                Some(offer) => format!("Есть драйвер: {} {}", offer.package, offer.version),
+                None if self.drv.catalogue_time == 0 => String::from("Каталог драйверов ещё не проверялся"),
+                None => String::from("Нового для устройства в каталоге нет"),
+            };
+            facts.push(("Каталог", catalogue));
+            facts.push(("Идентификатор", device.id.clone()));
+            return facts;
+        }
+        match &device.driver {
+            Some(driver) => vec![
+                ("Драйвер", driver.clone()),
+                ("Где живёт", String::from("Встроен в ядро FossAi")),
+                ("Состояние", device.state.title().to_string()),
+                ("Выгрузка", String::from("Нельзя: драйверы ядра не выгружаются")),
+            ],
+            None if device.state == State::NotNeeded => {
+                vec![("Драйвер", String::from("Не нужен")), ("Почему", String::from("Устройство настроила прошивка"))]
+            }
+            None => vec![("Драйвер", String::from("Нет")), ("Идентификатор", device.id.clone())],
+        }
+    }
+
+    /// Кнопки вкладки «Драйвер» для устройства.
+    fn actions(&self, device: &Device) -> Vec<(Act, &'static str, Weight)> {
+        let mut out = Vec::new();
+        if !Self::package_side(device) {
+            return out;
+        }
+        let package = self.drv.package(&device.id).is_some();
+        if device.driver.as_deref() == Some(PROGRAM_DRIVER) {
+            let newer = self.drv.offer(&device.id).is_some_and(|offer| offer.kind == "update");
+            out.push((Act::Update, "Обновить драйвер", if newer { Weight::Primary } else { Weight::Normal }));
+        } else {
+            out.push((Act::Find, "Найти драйвер", Weight::Primary));
+            out.push((Act::Report, "Сообщить о нехватке", Weight::Normal));
+        }
+        if package {
+            let armed = self.remove_armed == Some(self.selected);
+            out.push((Act::Remove, if armed { "Подтвердить удаление" } else { "Удалить пакет" }, Weight::Normal));
+        }
+        out
+    }
+
+    fn action_rects(&self, ctx: Ctx, plan: &Plan, device: &Device) -> Vec<(Act, Rect, &'static str, Weight)> {
+        let area = tab_area(ctx, plan);
+        let step = line_h(ctx, Role::Body) + ctx.px(10) as i32;
+        let y = area.y + self.driver_facts(device).len() as i32 * step + ctx.px(6) as i32;
+        let h = ctx.px(34);
+        let mut x = area.x;
+        let mut out = Vec::new();
+        for (act, label, weight) in self.actions(device) {
+            let w = ctx.face(Role::Body).width(label) + ctx.px(36);
+            out.push((act, Rect::new(x, y, w, h), label, weight));
+            x += (w + ctx.px(10)) as i32;
+        }
+        out
+    }
+
+    fn draw_driver_tab(&self, s: &mut Surface, ctx: Ctx, plan: &Plan, device: &Device) {
+        let area = tab_area(ctx, plan);
+        let facts = self.driver_facts(device);
+        let bottom = facts_table(ctx, s, area, area.y, &facts);
+        let rects = self.action_rects(ctx, plan, device);
+        let mut spots = String::new();
+        for (act, rect, label, weight) in &rects {
+            paint::button(ctx, s, *rect, *weight, label, false);
+            spots.push_str(&format!(
+                "devmgr: button {} at {},{}\n",
+                act.key(),
+                rect.x + rect.w as i32 / 2,
+                rect.y + rect.h as i32 / 2
+            ));
+        }
+        if let Some(notice) = &self.notice {
+            let y = rects.first().map_or(bottom, |(_, rect, ..)| rect.bottom()) + ctx.px(14) as i32;
+            if y + ctx.px(46) as i32 <= area.bottom() {
+                banner(ctx, s, Rect::new(area.x, y, area.w, area.bottom().saturating_sub(y) as u32), notice, Tone::Accent);
+            }
+        }
+        let mut last = self.spots.borrow_mut();
+        if *last != spots {
+            for line in spots.lines() {
+                println(line);
+            }
+            *last = spots;
+        }
+    }
+
+    /// Строка журнала о драйвере выбранного устройства — когда она меняется.
+    fn tell_driver(&mut self) {
+        let Some(device) = self.devices.get(self.selected) else {
+            return;
+        };
+        let package = self
+            .drv
+            .package(&device.id)
+            .map_or(String::from("no package"), |package| format!("package {} {}", package.name, package.version));
+        let state = self.drv.served(device).map_or("-", |served| served.state.as_str());
+        let line = format!(
+            "devmgr: driver of {}: {} {}, {package} (drvd {state})",
+            device.id,
+            device.driver.as_deref().unwrap_or("-"),
+            device.state.tag()
+        );
+        if line != self.told_driver {
+            println(&line);
+            self.told_driver = line;
+        }
+    }
+
+    /// Нажата кнопка вкладки «Драйвер».
+    fn act(&mut self, act: Act) {
+        let Some(device) = self.devices.get(self.selected) else {
+            return;
+        };
+        let id = device.id.clone();
+        let name = display_name(device);
+        let (what, place) = (device.what.clone(), device.place.clone());
+        let refused = String::from("Служба drvd не принимает просьбы — она запущена?");
+        match act {
+            Act::Find => {
+                self.notice = Some(if ask_drvd("find", &id) {
+                    println(&format!("devmgr: asked drvd to find a driver for {id}"));
+                    format!("Служба drvd ищет драйвер для {id}: установленные пакеты, носитель, каталог в сети")
+                } else {
+                    refused
+                });
+            }
+            Act::Update => {
+                self.notice = Some(if ask_drvd("update", &id) {
+                    println(&format!("devmgr: asked drvd to update the driver of {id}"));
+                    String::from("Служба drvd ставит версию из каталога, если она новее установленной")
+                } else {
+                    refused
+                });
+            }
+            Act::Remove => {
+                let Some(package) = self.drv.package(&id).map(|package| package.name.clone()) else {
+                    return;
+                };
+                if self.remove_armed != Some(self.selected) {
+                    self.remove_armed = Some(self.selected);
+                    self.notice = Some(format!(
+                        "Удалить пакет {package}? Устройство останется без драйвера, пока вы не нажмёте «Найти драйвер»"
+                    ));
+                    return;
+                }
+                self.remove_armed = None;
+                self.notice = Some(if ask_drvd("remove", &package) {
+                    println(&format!("devmgr: asked drvd to remove {package}"));
+                    format!("Пакет {package} удаляется; служба не будет искать драйвер этому устройству сама")
+                } else {
+                    refused
+                });
+            }
+            Act::Report => {
+                // Отчёт видит человек: это его кнопка, и «Конфиденциальность»
+                // здесь не спрашивается — так и у «Отправить отчёт сейчас».
+                let line = format!("/bin/bugreport manual Нет драйвера для устройства {name} ({id}, {what}, PCI {place})");
+                let task = spawn(&line);
+                println(&format!("devmgr: reported the missing driver of {id} to the bug tracker (#{task})"));
+                self.notice = Some(if task >= 0 {
+                    String::from("Отчёт о нехватке драйвера уходит в баг-трекер; профиль оборудования прилагается")
+                } else {
+                    format!("bugreport не запустился ({task})")
+                });
             }
         }
     }
@@ -1018,29 +1490,13 @@ impl Manager {
                     ("Тип", kind.to_string()),
                     ("Шина", device.bus.long().to_string()),
                     ("Расположение", device.location()),
-                    ("Источник", String::from("FossAi")),
+                    ("Источник", self.source_of(device)),
                     ("Состояние", device.state.title().to_string()),
                 ];
                 y = facts_table(ctx, s, area, y, &facts);
                 let _ = y;
             }
-            Tab::Driver => {
-                let facts: Vec<(&str, String)> = match &device.driver {
-                    Some(driver) => vec![
-                        ("Драйвер", driver.clone()),
-                        ("Где живёт", String::from("Встроен в ядро FossAi")),
-                        ("Состояние", device.state.title().to_string()),
-                        ("Выгрузка", String::from("Нельзя: драйверы ядра не выгружаются")),
-                    ],
-                    None if device.state == State::NotNeeded => vec![("Драйвер", String::from("Не нужен")), ("Почему", String::from("Устройство настроила прошивка"))],
-                    None => vec![
-                        ("Драйвер", String::from("Нет")),
-                        ("Поиск", String::from("Служба drvd спрашивает его в репозитории")),
-                        ("Идентификатор", device.id.clone()),
-                    ],
-                };
-                facts_table(ctx, s, area, area.y, &facts);
-            }
+            Tab::Driver => self.draw_driver_tab(s, ctx, plan, device),
             Tab::Resources => {
                 let mut facts: Vec<(&str, String)> = Vec::new();
                 match device.bus {
@@ -1148,6 +1604,9 @@ impl App for Manager {
             WIN_KEY_LEFT => self.set_tab(Tab::ALL[self.tab.index().saturating_sub(1)]),
             WIN_KEY_RIGHT | TAB => self.set_tab(Tab::ALL[(self.tab.index() + 1) % Tab::ALL.len()]),
             REFRESH => {
+                if ask_drvd("scan", "") {
+                    println("devmgr: asked drvd to look at the bus again");
+                }
                 self.refresh();
                 self.read_log();
                 if self.tab == Tab::Events {
@@ -1170,6 +1629,11 @@ impl App for Manager {
         let plan = Plan::new(ctx, area, self.drawer);
         self.searching = false;
         if plan.refresh.contains(x, y) {
+            // Как «Обновить конфигурацию оборудования» Windows: служба `drvd`
+            // обходит шину заново и ищет драйверы новым устройствам.
+            if ask_drvd("scan", "") {
+                println("devmgr: asked drvd to look at the bus again");
+            }
             self.refresh();
             self.read_log();
             return true;
@@ -1200,6 +1664,19 @@ impl App for Manager {
         for (tab, rect) in Tab::ALL.into_iter().zip(&plan.tabs) {
             if rect.contains(x, y) {
                 self.set_tab(tab);
+                return true;
+            }
+        }
+        // Кнопки вкладки «Драйвер» (03.12).
+        if self.tab == Tab::Driver {
+            let hit = self.devices.get(self.selected).and_then(|device| {
+                self.action_rects(ctx, &plan, device)
+                    .into_iter()
+                    .find(|(_, rect, ..)| rect.contains(x, y))
+                    .map(|(act, ..)| act)
+            });
+            if let Some(act) = hit {
+                self.act(act);
                 return true;
             }
         }

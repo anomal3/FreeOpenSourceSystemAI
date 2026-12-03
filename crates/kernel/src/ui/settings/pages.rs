@@ -662,6 +662,26 @@ impl SettingsView {
             pass.on(|s| paint::button(ctx.on(ctx.flat(p.card)), s, brect, Weight::Primary, button, focused));
         }
         let mut y = card.bottom() + ctx.px(6) as i32;
+        // Необязательные обновления драйверов (03.12, как у Windows Update):
+        // что каталог драйверов в сети предлагает устройствам этой машины —
+        // по файлу службы `drvd`. Ставит служба от root, страница её просит.
+        y = pass.group(x, y, w, "Необязательные обновления драйверов");
+        let drivers = &self.cache.drivers;
+        if drivers.offers.is_empty() {
+            let desc = if drivers.checked == 0 {
+                "Каталог драйверов ещё не проверялся"
+            } else {
+                "Для устройств этого компьютера новых драйверов нет"
+            };
+            y = row(pass, x, y, w, Some(Fi::Cpu), "Драйверы устройств", desc, Ctl::Button("Проверить", Weight::Normal), Some(Deed::DriversCheck));
+        }
+        for (index, offer) in drivers.offers.iter().enumerate() {
+            let update = offer.kind == "update";
+            let title = format!("{} {}", offer.package, offer.version);
+            let desc = format!("{} для устройства {}", if update { "Новая версия драйвера" } else { "Драйвер" }, offer.id);
+            let button = if update { "Обновить" } else { "Установить" };
+            y = row(pass, x, y, w, Some(Fi::Package), &title, &desc, Ctl::Button(button, Weight::Primary), Some(Deed::DriverOffer(index)));
+        }
         y = pass.group(x, y, w, "Параметры");
         if let Some(state) = &self.cache.slots {
             let active = format!("{}", state.active.name());
@@ -1820,6 +1840,62 @@ fn short_name(path: &str) -> String {
     match path.rfind('/') {
         Some(index) => path[index + 1..].to_string(),
         None => path.to_string(),
+    }
+}
+
+/// Предложение каталога драйверов — строка `offer` файла службы `drvd`
+/// (03.12).
+#[derive(Clone, Default)]
+pub(super) struct DriverOffer {
+    pub(super) id: String,
+    pub(super) package: String,
+    pub(super) version: String,
+    pub(super) kind: String,
+}
+
+/// Предложения и когда каталог проверялся (Unix, ноль — не проверялся).
+#[derive(Default)]
+pub(super) struct DriverOffers {
+    pub(super) offers: Vec<DriverOffer>,
+    pub(super) checked: u64,
+}
+
+/// Прочитать предложения из `/var/lib/drvd/status`.
+pub(super) fn driver_offers() -> DriverOffers {
+    let mut out = DriverOffers::default();
+    let Some(Ok((bytes, _))) = fs::read("/var/lib/drvd/status", 64 * 1024) else {
+        return out;
+    };
+    let text = String::from_utf8_lossy(&bytes).to_string();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split('\t').collect();
+        match fields.first().copied() {
+            Some("offer") if fields.len() >= 5 => out.offers.push(DriverOffer {
+                id: fields[1].to_string(),
+                package: fields[2].to_string(),
+                version: fields[3].to_string(),
+                kind: fields[4].to_string(),
+            }),
+            Some("catalogue") if fields.len() >= 2 => out.checked = fields[1].parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Просьба службе `drvd` от имени человека (`/bin/drvd <просьба>`): ставит
+/// служба от root, программа только оставляет просьбу.
+pub(super) fn ask_drvd(verb: &str, argument: &str, said: &str) -> super::Report {
+    let line = if argument.is_empty() { format!("/bin/drvd {verb}") } else { format!("/bin/drvd {verb} {argument}") };
+    match crate::user::spawn(&line, crate::user::session::credentials()) {
+        Ok(id) => {
+            crate::kprintln!("  settings    : asked drvd '{line}' as {id}");
+            super::Report::ok(said.to_string())
+        }
+        Err(err) => {
+            crate::kprintln!("  settings    : cannot start '{line}': {err}");
+            super::Report::bad(format!("drvd не запустился: {err}"))
+        }
     }
 }
 

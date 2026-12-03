@@ -342,7 +342,7 @@ impl Section {
             Section::Accounts => "учётные записи пользователь uid root",
             Section::Time => "время дата часовой пояс язык",
             Section::Privacy => "конфиденциальность безопасность телеметрия права w^x",
-            Section::Update => "обновление sysupdate слот сервер откат",
+            Section::Update => "обновление sysupdate слот сервер откат драйверы драйвер необязательные",
             Section::Recovery => "восстановление безопасный режим меню загрузки fsck",
         }
     }
@@ -470,6 +470,11 @@ enum Deed {
     NetApply,
     CheckDisks,
     CheckUpdates,
+    /// «Необязательные обновления драйверов» (03.12): поставить предложение
+    /// каталога с этим номером (`drvd find|update`).
+    DriverOffer(usize),
+    /// Спросить каталог драйверов сейчас (`drvd check`).
+    DriversCheck,
     ChooseFile,
     Install(String),
     AskRemove(String),
@@ -663,6 +668,9 @@ struct Cache {
     packages: Option<Result<Vec<String>, String>>,
     /// Место на томах: точка, всего, свободно.
     space: Vec<(&'static str, u64, u64)>,
+    /// Что каталог драйверов предлагает устройствам машины (03.12, файл
+    /// службы `drvd`).
+    drivers: pages::DriverOffers,
 }
 
 /// Высота и ширина окна, которые оно видело последними: клавиатуре нужна
@@ -817,7 +825,10 @@ impl SettingsView {
                 self.cache.space = crate::fs::space();
             }
             Section::Usb | Section::About => self.cache.devices = crate::devices::report(),
-            Section::Update | Section::Recovery => self.cache.slots = crate::slot::state(),
+            Section::Update | Section::Recovery => {
+                self.cache.slots = crate::slot::state();
+                self.cache.drivers = pages::driver_offers();
+            }
             Section::Display => self.displays.reload(),
             _ => {}
         }
@@ -1694,6 +1705,26 @@ impl SettingsView {
                 });
             }
             Deed::CheckUpdates => self.report = Some(pages::run("/bin/sysupdate", "sysupdate")),
+            Deed::DriverOffer(index) => {
+                self.report = Some(match self.cache.drivers.offers.get(index) {
+                    Some(offer) => {
+                        let verb = if offer.kind == "update" { "update" } else { "find" };
+                        let said = format!(
+                            "Служба drvd ставит {} {} для устройства {}; ход — в диспетчере устройств",
+                            offer.package, offer.version, offer.id
+                        );
+                        pages::ask_drvd(verb, &offer.id, &said)
+                    }
+                    None => Report::bad(String::from("предложение устарело — откройте страницу заново")),
+                });
+            }
+            Deed::DriversCheck => {
+                self.report = Some(pages::ask_drvd(
+                    "check",
+                    "",
+                    "Служба drvd спрашивает каталог драйверов; список обновится, когда он ответит",
+                ));
+            }
             Deed::ChooseFile => {
                 let found = pages::available();
                 let empty = found.is_empty();
