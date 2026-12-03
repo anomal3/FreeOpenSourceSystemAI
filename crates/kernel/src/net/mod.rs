@@ -31,6 +31,7 @@ pub mod adapter;
 pub mod alx;
 pub mod arp;
 pub mod ath12k;
+pub mod ath9k;
 pub mod atl1c;
 pub mod card;
 pub mod dns;

@@ -112,6 +112,10 @@ name = "ath12k"
 version = "0.9.0"
 
 [[package]]
+name = "ath9k-hw"
+version = "0.9.0"
+
+[[package]]
 name = "atheros-nic"
 version = "0.9.0"
 
@@ -732,6 +736,7 @@ dependencies = [
  "aml",
  "aq-nic",
  "ath12k",
+ "ath9k-hw",
  "atheros-nic",
  "bcm-nic",
  "boot-info",

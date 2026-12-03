@@ -212,7 +212,7 @@ pub struct Chip {
     reset_power_on: bool,
     chip_fullsleep: bool,
     awake: bool,
-    pub(crate) cal: CalState,
+    pub cal: CalState,
     pub(crate) original_gain: [u32; 22],
     pub(crate) pdadc_delta: i32,
     pub(crate) init_pdadc: u32,
