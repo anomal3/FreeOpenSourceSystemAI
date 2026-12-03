@@ -761,6 +761,7 @@ dependencies = [
  "ttf",
  "usb-hid",
  "user-abi",
+ "wifi",
  "wpa",
  "yukon-nic",
 ]

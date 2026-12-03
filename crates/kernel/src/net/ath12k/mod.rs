@@ -33,9 +33,12 @@
 //! the honest first step on hardware nobody here has on the desk.
 
 mod ce;
+mod dp;
 pub mod fw;
 mod hw;
 mod mhi;
+pub mod radio;
+mod wlan;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -351,20 +354,101 @@ fn run(bar: &hw::Bar, mhi: &mut mhi::Mhi, files: &fw::Files, ids: &fw::Ids, card
         booted.target_mem.len()
     ));
     ce.start(bar, &mut log)?;
+    // Data path rings before HTC (Linux `ath12k_dp_cmn_device_init`).
+    let dp = match dp::Dp::new(&mut log) {
+        Ok(mut dp) => match dp.start(bar, &mut log) {
+            Ok(()) => Some(dp),
+            Err(err) => {
+                log(alloc::format!("data path not started: {err}; scanning works, connecting will not"));
+                None
+            }
+        },
+        Err(err) => {
+            log(alloc::format!("data path not available: {err}; scanning works, connecting will not"));
+            None
+        }
+    };
     let mut htc = ce::Htc::new();
     htc.start(bar, &mut ce, &mut log)?;
     let ce = alloc::boxed::Box::leak(ce);
+    let htc = alloc::boxed::Box::leak(alloc::boxed::Box::new(htc));
+    let mut wlan = wlan::Wlan::bring_up(bar, ce, htc, dp, &mut log)?;
+    *radio::SHARED.lock() = Some(radio::Shared {
+        requests: VecDeque::new(),
+        frames: VecDeque::new(),
+        scanning: false,
+        address: wlan.mac,
+        caps: wifi::radio::Caps { band_2ghz: true, band_5ghz: true, hw_scan: true, ht_caps: None, max_power_dbm: 20 },
+        report: Vec::new(),
+        dropped: 0,
+    });
+    set_stage(Stage::Ready);
+    log(String::from("READY: the card scans; `ath12k scan` lists networks, the Wi-Fi layer takes it from here"));
+    register_radio();
+    let mut last_report = 0;
     loop {
         if !client.idle(&mut log) {
             return Err(String::from("the firmware left (QRTR BYE/DEL_SERVER); the card needs a reboot"));
         }
-        ce.poll(bar);
-        htc.take(ce, &mut log);
-        while let Some(event) = htc.next_wmi() {
-            log(alloc::format!("WMI: event of {} bytes (first word {:#x})", event.len(), ath12k::le32(&event, 0).unwrap_or(0)));
+        wlan.poll(&mut log);
+        wlan.serve(&mut log);
+        let now = crate::time::uptime_ms();
+        if now - last_report > 1_000 {
+            last_report = now;
+            radio::set_report(wlan.report());
         }
-        crate::sched::sleep_ms(5);
+        crate::sched::sleep_ms(2);
     }
+}
+
+/// Hand the card to the common Wi-Fi layer.
+fn register_radio() {
+    // The kernel side of the common layer (`crate::wifi::pc::register`) is
+    // being merged; until then the card is reachable through `ath12k scan`.
+    log(String::from("radio ready for the common Wi-Fi layer (ath12k, offload: firmware scan, hardware keys)"));
+}
+
+/// `ath12k scan`: a firmware scan straight from the shell, networks listed
+/// (works without the common Wi-Fi layer: the frames it would take are
+/// read here).
+fn shell_scan() -> Vec<String> {
+    if stage() != Stage::Ready {
+        return alloc::vec![alloc::format!("the card is not ready: {}", stage().words())];
+    }
+    {
+        let mut shared = radio::SHARED.lock();
+        let Some(shared) = shared.as_mut() else {
+            return alloc::vec![String::from("the card is not ready")];
+        };
+        shared.frames.clear();
+        shared.scanning = true;
+        shared.requests.push_back(radio::Request::Scan(wifi::radio::ScanRequest { channels: Vec::new(), ssid: Vec::new() }));
+    }
+    let until = crate::time::uptime_ms() + 20_000;
+    while crate::time::uptime_ms() < until && radio::SHARED.lock().as_ref().is_some_and(|s| s.scanning) {
+        crate::sched::sleep_ms(100);
+    }
+    let frames: Vec<(Vec<u8>, wifi::radio::RxInfo)> = radio::SHARED.lock().as_mut().map_or_else(Vec::new, |s| s.frames.drain(..).collect());
+    let mut table = wifi::bss::Table::default();
+    let now = crate::time::uptime_ms();
+    for (frame, info) in &frames {
+        if let Some(beacon) = wifi::frame::parse_beacon(frame) {
+            table.heard(wifi::bss::Bss::from_beacon(&beacon, info.channel, info.signal_dbm, now));
+        }
+    }
+    let networks = table.networks();
+    let mut out = alloc::vec![alloc::format!("{} frames, {} networks:", frames.len(), networks.len())];
+    for bss in networks.iter().take(30) {
+        out.push(alloc::format!(
+            "  {:<32} ch {:>3} {:>4} dBm {:?}",
+            bss.name(),
+            bss.channel.number,
+            bss.signal_dbm,
+            bss.security()
+        ));
+    }
+    log(alloc::format!("shell scan: {} frames, {} networks", frames.len(), networks.len()));
+    out
 }
 
 /// The SMBIOS 0xF8 board data variant, if the platform names one.
@@ -389,8 +473,9 @@ pub fn shell(argument: &str) -> Vec<String> {
             Err(err) => alloc::vec![err],
         },
         "diag" => diag(),
+        "scan" => shell_scan(),
         "status" | "" => status(),
-        _ => alloc::vec![String::from("ath12k status | start [firmware root] | diag")],
+        _ => alloc::vec![String::from("ath12k status | start [firmware root] | diag | scan")],
     }
 }
 
@@ -434,6 +519,10 @@ fn diag() -> Vec<String> {
         ));
     } else {
         out.push(String::from("registers: the card is not mapped (driver not running)"));
+    }
+    if let Some(shared) = radio::SHARED.lock().as_ref() {
+        out.extend(shared.report.iter().cloned());
+        out.push(alloc::format!("radio: {} requests queued, {} frames waiting, {} dropped", shared.requests.len(), shared.frames.len(), shared.dropped));
     }
     let hint = HINT.lock().clone();
     out.push(alloc::format!("firmware: {}", fw::find_dir(hint.as_deref()).unwrap_or_else(|| String::from("not found"))));
