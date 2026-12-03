@@ -83,6 +83,7 @@ pub mod thumbs;
 pub mod snaplay;
 pub mod snapassist;
 pub mod toast;
+pub mod usbnote;
 pub mod launch;
 pub mod origin;
 pub mod traypop;
@@ -2554,6 +2555,8 @@ pub fn tick() {
         framegap::step(&"snip", || snip::tick(desktop));
         // Notifications of Linux programs (29.11, org.freedesktop.Notifications).
         framegap::step(&"app notes", || appnote::tick(desktop));
+        // USB (03.12): a stick plugged or pulled, a device the system did not bring up.
+        framegap::step(&"usb notes", || usbnote::tick(desktop));
         // A btrfs commit failed (24.11): the batch of changes is lost - say so.
         if let Some(text) = crate::fs::btrfsfs::take_commit_failure() {
             let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));

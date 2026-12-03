@@ -1000,6 +1000,8 @@ impl Controller {
             Ok(extra) => {
                 let is_hub = device.hub_ports > 0;
                 let address = device.address;
+                let kind = if is_hub { "hub" } else { device.reader.as_ref().map_or("unknown", Reader::name) };
+                super::events::record(super::events::Change::Arrived, "ehci", kind, device.identity, alloc::format!("{place}"), alloc::string::String::new());
                 self.devices.push(device);
                 // Спутники — сразу следом: они уже настроены, и до общей
                 // пересборки периодического списка их кольца никуда не ведут.
@@ -1014,6 +1016,15 @@ impl Controller {
                 Ok(())
             }
             Err(failure) => {
+                let kind = if matches!(failure.1, EhciError::NoHid | EhciError::UnknownHid | EhciError::TooDeep) { "unsupported" } else { "failed" };
+                super::events::record(
+                    super::events::Change::Failed,
+                    "ehci",
+                    kind,
+                    device.identity,
+                    alloc::format!("{place}"),
+                    alloc::format!("{}: {}", failure.0, failure.1),
+                );
                 // SAFETY: устройство не в списке — кольцо пересобирается без
                 // него, и только после этого его страница освобождается.
                 unsafe { self.retire(alloc::vec![device], false) };
@@ -1110,9 +1121,37 @@ impl Controller {
             .filter_map(|index| usb::find_hid_nth(bytes, index))
             .collect();
 
+        // `SET_CONFIGURATION` — один раз на устройство: повтор сбросил бы
+        // точки уже поднятых интерфейсов.
         // SAFETY: устройство адресовано и описано.
-        let reader = unsafe { self.enable_reports(device, &found) }
-            .map_err(|err| (Stage::Enable, err))?;
+        unsafe {
+            self.control_transfer(device.pipe(), [0, usb::REQ_SET_CONFIGURATION, found.configuration, 0, 0, 0, 0, 0], 0, false)
+        }
+        .map_err(|err| (Stage::Enable, err))?;
+        // Записью устройства становится первый интерфейс, который ядро умеет
+        // читать (03.12): нечитаемый первый (свой интерфейс изготовителя у
+        // игровых клавиатур и мышей) больше не роняет остальные.
+        let mut queue: Vec<HidInterface> = core::iter::once(found).chain(others).collect();
+        let mut chosen = None;
+        while !queue.is_empty() {
+            let next = queue.remove(0);
+            // SAFETY: устройство сконфигурировано.
+            match unsafe { self.enable_reports_on(device.pipe(), place, &next, false) } {
+                Ok((reader, described_by)) => {
+                    chosen = Some((next, reader, described_by));
+                    break;
+                }
+                Err(EhciError::UnknownHid) if !queue.is_empty() => {
+                    kprintln!("  ehci        : {place}: interface {} is nothing the kernel can read; trying the next", next.interface);
+                }
+                Err(err) => return Err((Stage::Enable, err)),
+            }
+        }
+        let Some((found, reader, described_by)) = chosen else {
+            return Err((Stage::Enable, EhciError::UnknownHid));
+        };
+        let others = queue;
+        device.described_by = described_by;
         device.report_len = found.max_packet_size.clamp(1, REPORT_MAX);
         device.interface = (found.interface, found.interfaces);
         device.reader = Some(reader);
@@ -1419,21 +1458,8 @@ impl Controller {
         })
     }
 
-    /// Выбрать конфигурацию, прочитать дескриптор отчётов и договориться о
-    /// протоколе. Тот же порядок, что у OHCI и xHCI.
-    ///
-    /// # Safety
-    ///
-    /// Устройство адресовано.
-    unsafe fn enable_reports(&mut self, device: &mut Device, found: &HidInterface) -> Result<Reader, EhciError> {
-        let pipe = device.pipe();
-        // SAFETY: контракт функции.
-        let (reader, described_by) = unsafe { self.enable_reports_on(pipe, device.place, found, true) }?;
-        device.described_by = described_by;
-        Ok(reader)
-    }
-
-    /// То же, но по чужой управляющей точке и без записи в устройство.
+    /// Дескриптор отчётов, протокол и `SET_IDLE` одного интерфейса HID — по
+    /// управляющей точке первой записи и без записи в устройство.
     ///
     /// Нужно составным устройствам: интерфейсов HID у них несколько, а
     /// управляющая точка одна. Второй и следующие интерфейсы настраиваются
@@ -1466,7 +1492,7 @@ impl Controller {
 
         // SAFETY: устройство сконфигурировано.
         let described = unsafe { self.read_report_descriptor(pipe, place, found) };
-        let described_by = if described.keyboard.is_some() || described.pointer.is_some() {
+        let described_by = if described.keyboard.is_some() || described.pointer.is_some() || described.consumer.is_some() {
             found.report_len
         } else {
             0
@@ -1556,8 +1582,13 @@ impl Controller {
                 map.key_slots()
             );
         }
-        if parsed.pointer.is_none() && parsed.keyboard.is_none() {
+        if let Some(map) = parsed.consumer {
+            kprintln!("  ehci        : {place}: report descriptor {read} bytes: media keys, {} key(s), report id {}", map.key_count(), map.report_id);
+        }
+        if parsed.pointer.is_none() && parsed.keyboard.is_none() && parsed.consumer.is_none() && parsed.gamepad.is_none() {
             kprintln!("  ehci        : {place}: report descriptor {read} bytes: nothing the kernel can use");
+            // The bytes too: a parser fix is written from them (0.8).
+            super::hid::log_descriptor("ehci", found.interface, self.transfer_bytes(read));
         }
         parsed
     }
@@ -1850,6 +1881,10 @@ impl Controller {
         for device in &taken {
             if announce {
                 kprintln!("  ehci        : {} is empty now", device.place);
+                if !device.secondary {
+                    let kind = if device.hub_ports > 0 { "hub" } else { device.reader.as_ref().map_or("unknown", Reader::name) };
+                    super::events::record(super::events::Change::Gone, "ehci", kind, device.identity, alloc::format!("{}", device.place), alloc::string::String::new());
+                }
             }
             // SAFETY: страница больше не достижима ни из одного списка.
             unsafe { dma::free(&device.page) };
@@ -2041,22 +2076,23 @@ impl Controller {
         summary.hubs += self.devices.iter().filter(|d| d.hub_ports > 0).count();
         for device in self.devices.iter().filter(|d| d.reader.is_some()) {
             summary.devices += 1;
-            match device.reader {
-                Some(Reader::Keyboard(_)) => summary.keyboards += 1,
-                Some(Reader::Mouse(_)) => summary.mice += 1,
-                _ => {}
-            }
-            summary.reports += device.reader.as_ref().map_or(0, Reader::reports);
-            if let Some(slot) = summary.attached.iter_mut().find(|slot| slot.port == 0) {
-                *slot = Attached {
-                    port: device.place.root_port,
-                    vendor: device.identity.0,
-                    product: device.identity.1,
-                    kind: device.reader.as_ref().map_or("unknown", Reader::name),
-                    descriptor: device.described_by,
-                    interface: device.interface.0,
-                    interfaces: device.interface.1,
-                };
+            let Some(reader) = device.reader.as_ref() else { continue };
+            // A combo reader (03.12) counts as both.
+            summary.keyboards += usize::from(reader.has(usb::PROTOCOL_KEYBOARD));
+            summary.mice += usize::from(reader.has(usb::PROTOCOL_MOUSE));
+            summary.reports += reader.reports();
+            for kind in reader.kinds().into_iter().flatten() {
+                if let Some(slot) = summary.attached.iter_mut().find(|slot| slot.port == 0) {
+                    *slot = Attached {
+                        port: device.place.root_port,
+                        vendor: device.identity.0,
+                        product: device.identity.1,
+                        kind,
+                        descriptor: device.described_by,
+                        interface: device.interface.0,
+                        interfaces: device.interface.1,
+                    };
+                }
             }
         }
         summary.errors += self.errors;
@@ -2068,7 +2104,7 @@ impl Controller {
     }
 
     fn has(&self, protocol: u8) -> bool {
-        self.devices.iter().any(|d| d.reader.as_ref().is_some_and(|r| r.protocol() == protocol))
+        self.devices.iter().any(|d| d.reader.as_ref().is_some_and(|r| r.has(protocol)))
     }
 }
 

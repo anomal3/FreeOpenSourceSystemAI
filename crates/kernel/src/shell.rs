@@ -2640,6 +2640,23 @@ fn memory() {
 }
 
 fn usb_status() {
+    // Изменения шины (03.12): счётчик и последние события — то же, что видят
+    // уведомления стола и перепись устройств.
+    let generation = usb::events::generation();
+    sprintln!("  bus      generation {generation}");
+    for event in usb::events::since(generation.wrapping_sub(4)) {
+        sprintln!(
+            "  change   #{} {} {} {} {:04x}:{:04x} {} {}",
+            event.generation,
+            event.change.name(),
+            event.source,
+            event.kind,
+            event.vendor,
+            event.product,
+            event.place,
+            event.detail
+        );
+    }
     match usb::xhci::summary() {
         Some(usb) => {
             sprintln!(

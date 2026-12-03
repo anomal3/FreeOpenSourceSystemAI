@@ -96,6 +96,7 @@ fn release(usage: u8) {
 /// новых отчётов не порождает — прерываться нечему. Повтор от часов работает
 /// одинаково у всех трёх драйверов и не зависит от того, опрашивают их или нет.
 pub fn repeat_tick() {
+    volume_repeat_tick();
     let usage = HELD.load(Ordering::Relaxed);
     if usage == 0 {
         return;
@@ -144,6 +145,21 @@ pub enum Reader {
     /// Gamepad or joystick (24.11.2026): HID by its descriptor, or an Xbox
     /// pad on its vendor interface (`usb::gamepad`).
     Gamepad(super::gamepad::Gamepad),
+    /// Multimedia keys alone (03.12): the second interface of most keyboards
+    /// and receivers. Before, it was "nothing the kernel can use".
+    Media(Media),
+    /// Several functions on one interface, each under its own `Report ID`
+    /// (03.12): receivers "keyboard + touchpad + media keys" on one endpoint.
+    /// Before, the keyboard won and the touchpad stayed silent.
+    Multi(alloc::boxed::Box<Multi>),
+}
+
+/// The functions of one interface read side by side ([`Reader::Multi`]).
+/// Every report goes to all of them; each map takes only its own number.
+pub struct Multi {
+    keyboard: Option<Keyboard>,
+    mouse: Option<Mouse>,
+    media: Option<Media>,
 }
 
 impl Reader {
@@ -152,6 +168,46 @@ impl Reader {
             Reader::Keyboard(keyboard) => keyboard.handle_report(report),
             Reader::Mouse(mouse) => mouse.handle_report(report),
             Reader::Gamepad(pad) => pad.handle_report(report),
+            Reader::Media(media) => media.handle_report(report),
+            Reader::Multi(multi) => {
+                if let Some(keyboard) = multi.keyboard.as_mut() {
+                    keyboard.handle_report(report);
+                }
+                if let Some(mouse) = multi.mouse.as_mut() {
+                    mouse.handle_report(report);
+                }
+                if let Some(media) = multi.media.as_mut() {
+                    media.handle_report(report);
+                }
+            }
+        }
+    }
+
+    /// Does the reader post as a keyboard ([`usb::PROTOCOL_KEYBOARD`]) or a
+    /// pointer ([`usb::PROTOCOL_MOUSE`]) - a combo is both.
+    #[must_use]
+    pub fn has(&self, protocol: u8) -> bool {
+        match self {
+            Reader::Multi(multi) => match protocol {
+                usb::PROTOCOL_KEYBOARD => multi.keyboard.is_some(),
+                usb::PROTOCOL_MOUSE => multi.mouse.is_some(),
+                _ => false,
+            },
+            other => other.protocol() == protocol && protocol != 0,
+        }
+    }
+
+    /// What the reader is, function by function (a combo names each): for
+    /// the device list, one line per function.
+    #[must_use]
+    pub fn kinds(&self) -> [Option<&'static str>; 3] {
+        match self {
+            Reader::Multi(multi) => [
+                multi.keyboard.as_ref().map(|_| "keyboard"),
+                multi.mouse.as_ref().map(|_| "mouse"),
+                multi.media.as_ref().map(|_| MEDIA_KIND),
+            ],
+            other => [Some(other.name()), None, None],
         }
     }
 
@@ -172,20 +228,31 @@ impl Reader {
     }
 
     #[must_use]
-    pub const fn reports(&self) -> u64 {
+    pub fn reports(&self) -> u64 {
         match self {
             Reader::Keyboard(keyboard) => keyboard.reports(),
             Reader::Mouse(mouse) => mouse.reports(),
             Reader::Gamepad(pad) => pad.reports(),
+            Reader::Media(media) => media.reports,
+            Reader::Multi(multi) => {
+                multi.keyboard.as_ref().map_or(0, Keyboard::reports)
+                    + multi.mouse.as_ref().map_or(0, Mouse::reports)
+                    + multi.media.as_ref().map_or(0, |media| media.reports)
+            }
         }
     }
 
     #[must_use]
-    pub const fn name(&self) -> &'static str {
+    pub fn name(&self) -> &'static str {
         match self {
             Reader::Keyboard(_) => "keyboard",
             Reader::Mouse(_) => "mouse",
             Reader::Gamepad(_) => "gamepad",
+            Reader::Media(_) => MEDIA_KIND,
+            Reader::Multi(multi) if multi.keyboard.is_some() && multi.mouse.is_some() => "keyboard+mouse",
+            Reader::Multi(multi) if multi.keyboard.is_some() => "keyboard",
+            Reader::Multi(multi) if multi.mouse.is_some() => "mouse",
+            Reader::Multi(_) => MEDIA_KIND,
         }
     }
 
@@ -195,13 +262,130 @@ impl Reader {
     /// объявляет протокол ноль, и поверив дескриптору, ядро сообщило бы, что
     /// указателя в системе нет, — при работающем указателе.
     #[must_use]
-    pub const fn protocol(&self) -> u8 {
+    pub fn protocol(&self) -> u8 {
         match self {
             Reader::Keyboard(_) => usb::PROTOCOL_KEYBOARD,
             Reader::Mouse(_) => usb::PROTOCOL_MOUSE,
-            Reader::Gamepad(_) => 0,
+            Reader::Gamepad(_) | Reader::Media(_) => 0,
+            Reader::Multi(multi) if multi.keyboard.is_some() => usb::PROTOCOL_KEYBOARD,
+            Reader::Multi(multi) if multi.mouse.is_some() => usb::PROTOCOL_MOUSE,
+            Reader::Multi(_) => 0,
         }
     }
+}
+
+/// The word for multimedia keys in the device list (`SYS_DEVICES`, field 4).
+pub const MEDIA_KIND: &str = "media keys";
+
+// ---------------------------------------------------------------------------
+// Multimedia keys (03.12)
+// ---------------------------------------------------------------------------
+
+/// Consumer usages the system acts on (HID Usage Tables, 15).
+const USAGE_MUTE: u16 = 0xE2;
+const USAGE_VOLUME_UP: u16 = 0xE9;
+const USAGE_VOLUME_DOWN: u16 = 0xEA;
+
+/// One volume key press: two points of 100, as in Windows.
+const VOLUME_STEP: u8 = 2;
+/// A held volume key repeats like a held letter.
+const VOLUME_REPEAT_DELAY_MS: u64 = 500;
+const VOLUME_REPEAT_RATE_MS: u64 = 60;
+
+/// The held volume key (usage) and when it repeats next.
+static VOLUME_HELD: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
+static VOLUME_DUE: AtomicU64 = AtomicU64::new(0);
+/// The volume before «mute»; 0xFF - not muted by the key.
+static MUTED_FROM: AtomicU8 = AtomicU8::new(0xFF);
+
+/// Multimedia keys: volume up/down/mute act on the system volume; the rest
+/// (play/pause, next, mail, calculator) are named in the log once each - no
+/// program listens for them yet.
+pub struct Media {
+    map: usb_hid::ConsumerMap,
+    held: usb_hid::ConsumerReport,
+    reports: u64,
+    /// Unbound keys already named in the log.
+    named: [u16; 8],
+}
+
+impl Media {
+    #[must_use]
+    pub const fn new(map: usb_hid::ConsumerMap) -> Self {
+        Self { map, held: usb_hid::ConsumerReport { keys: [0; usb_hid::CONSUMER_KEYS] }, reports: 0, named: [0; 8] }
+    }
+
+    pub fn handle_report(&mut self, report: &[u8]) {
+        let Some(now) = self.map.decode(report) else {
+            return;
+        };
+        self.reports += 1;
+        for usage in now.keys {
+            if usage != 0 && !self.held.holds(usage) {
+                self.press(usage);
+            }
+        }
+        for usage in self.held.keys {
+            if usage != 0 && !now.holds(usage) {
+                let _ = VOLUME_HELD.compare_exchange(usage, 0, Ordering::Relaxed, Ordering::Relaxed);
+            }
+        }
+        self.held = now;
+    }
+
+    fn press(&mut self, usage: u16) {
+        match usage {
+            USAGE_VOLUME_UP | USAGE_VOLUME_DOWN => {
+                volume_key(usage);
+                VOLUME_HELD.store(usage, Ordering::Relaxed);
+                VOLUME_DUE.store(crate::time::uptime_ms().saturating_add(VOLUME_REPEAT_DELAY_MS), Ordering::Relaxed);
+            }
+            USAGE_MUTE => {
+                let now = crate::sound::volume();
+                let before = MUTED_FROM.swap(0xFF, Ordering::Relaxed);
+                if now == 0 {
+                    crate::sound::set_volume(if before == 0xFF || before == 0 { 50 } else { before });
+                } else {
+                    MUTED_FROM.store(now, Ordering::Relaxed);
+                    crate::sound::set_volume(0);
+                }
+                crate::kprintln!("  usb         : media key mute: volume {}", crate::sound::volume());
+            }
+            other => {
+                if !self.named.contains(&other) {
+                    if let Some(slot) = self.named.iter_mut().find(|slot| **slot == 0) {
+                        *slot = other;
+                    }
+                    crate::kprintln!("  usb         : media key {other:#05x} pressed; nothing in the system acts on it yet");
+                }
+            }
+        }
+    }
+}
+
+/// One step of a volume key.
+fn volume_key(usage: u16) {
+    let now = crate::sound::volume();
+    let next = if usage == USAGE_VOLUME_UP { now.saturating_add(VOLUME_STEP).min(100) } else { now.saturating_sub(VOLUME_STEP) };
+    MUTED_FROM.store(0xFF, Ordering::Relaxed);
+    crate::sound::set_volume(next);
+    crate::kprintln!("  usb         : media key volume {}: {next}", if usage == USAGE_VOLUME_UP { "up" } else { "down" });
+}
+
+/// A held volume key repeats (called with [`repeat_tick`]).
+fn volume_repeat_tick() {
+    let usage = VOLUME_HELD.load(Ordering::Relaxed);
+    if usage == 0 {
+        return;
+    }
+    let now = crate::time::uptime_ms();
+    if now < VOLUME_DUE.load(Ordering::Relaxed) {
+        return;
+    }
+    VOLUME_DUE.store(now.saturating_add(VOLUME_REPEAT_RATE_MS), Ordering::Relaxed);
+    let volume = crate::sound::volume();
+    let next = if usage == USAGE_VOLUME_UP { volume.saturating_add(VOLUME_STEP).min(100) } else { volume.saturating_sub(VOLUME_STEP) };
+    crate::sound::set_volume(next);
 }
 
 /// Дескриптор отчётов интерфейса — в журнал: что понял разборщик и сами
@@ -253,6 +437,16 @@ pub fn choose_reader(
     found: &HidInterface,
     described: &usb_hid::Descriptor,
 ) -> Option<(Reader, bool)> {
+    // Several functions under their own report numbers (03.12): all of them
+    // are read. A gamepad is not mixed in - such a device is a pad first.
+    if described.functions_apart() && described.gamepad.is_none() {
+        let multi = Multi {
+            keyboard: described.keyboard.map(Keyboard::described),
+            mouse: described.pointer.map(Mouse::described),
+            media: described.consumer.map(Media::new),
+        };
+        return Some((Reader::Multi(alloc::boxed::Box::new(multi)), false));
+    }
     // Байт протокола главнее дескриптора ровно в одном: он решает, кем
     // устройство себя объявило. Клавиатура, у которой в дескрипторе нашлись
     // ещё и оси (такое бывает у клавиатур с тачпадом), не должна стать мышью.
@@ -271,6 +465,10 @@ pub fn choose_reader(
     // the kernel can use" and was not brought up at all.
     if let Some(map) = described.gamepad {
         return Some((Reader::Gamepad(super::gamepad::Gamepad::hid(map)), false));
+    }
+    // Media keys alone (03.12): the second interface of a keyboard.
+    if let Some(map) = described.consumer {
+        return Some((Reader::Media(Media::new(map)), false));
     }
 
     if !found.boot {

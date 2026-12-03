@@ -212,12 +212,12 @@ const PORT_RECOVERY_MS: u64 = 20;
 /// по новому адресу.
 const SET_ADDRESS_SETTLE_MS: u64 = 10;
 
-/// Сколько устройств драйвер поднимает.
+/// Сколько записей (интерфейсов HID) драйвер поднимает.
 ///
-/// Столько же, сколько слотов просит драйвер xHCI, и по той же причине:
-/// клавиатура и мышь занимают по одному, остальные — запас, чтобы третье
-/// устройство не требовало правки кода.
-const DEVICES_MAX: usize = ATTACHED_MAX;
+/// Было четыре — по слоту на устройство, как у xHCI. С 03.12 составное
+/// устройство занимает запись на каждый свой интерфейс HID (приёмник
+/// «клавиатура + мышь + медиаклавиши» — три), поэтому двенадцать, как у EHCI.
+const DEVICES_MAX: usize = 12;
 
 /// Сколько портов драйвер готов перечислить.
 ///
@@ -511,6 +511,10 @@ struct Device {
     described_by: u16,
     /// Номер поднятого интерфейса и сколько их всего у устройства.
     interface: (u8, u8),
+    /// Ещё один интерфейс HID того же устройства (03.12): тот же адрес и
+    /// порт, своя точка прерываний и своя страница. Управляющих передач у
+    /// такой записи нет — они идут к устройству через первую.
+    secondary: bool,
 }
 
 impl Device {
@@ -831,19 +835,10 @@ impl Controller {
         // SAFETY: контракт функции.
         self.connected = unsafe { self.connected_mask() };
 
-        let mut keyboard = false;
-        let mut mouse = false;
-        for device in &self.devices {
-            match device.reader {
-                Some(Reader::Keyboard(_)) => keyboard = true,
-                Some(Reader::Mouse(_)) => mouse = true,
-                _ => {}
-            }
-        }
-        (keyboard, mouse)
+        (self.has(usb::PROTOCOL_KEYBOARD), self.has(usb::PROTOCOL_MOUSE))
     }
 
-    /// Поднять устройство на одном порту.
+    /// Поднять устройство на одном порту — все его интерфейсы HID (03.12).
     ///
     /// # Safety
     ///
@@ -858,9 +853,20 @@ impl Controller {
         // SAFETY: контракт функции.
         let low_speed = unsafe { self.reset_port(index) }.map_err(|err| (Stage::Reset, err))?;
 
-        let address = (self.devices.len() + 1) as u8;
+        // Адрес — наименьший свободный, а не «число устройств плюс один»
+        // (03.12): после выдёргивания первого из двух устройств второе
+        // остаётся на адресе 2, и новое устройство получало бы тот же адрес —
+        // два устройства на одном адресе, оба молчат.
+        let address = self.free_address().ok_or((Stage::Address, OhciError::TooMany))?;
         let ring = Descriptors::new().map_err(|err| (Stage::Address, err))?;
-        let report = dma::alloc(PAGE_SIZE).map_err(|err| (Stage::Address, err.into()))?;
+        let report = match dma::alloc(PAGE_SIZE) {
+            Ok(report) => report,
+            Err(err) => {
+                // SAFETY: страница ещё нигде не сообщена контроллеру.
+                unsafe { dma::free(&ring.buffer) };
+                return Err((Stage::Address, err.into()));
+            }
+        };
         report.zero();
 
         let mut device = Device {
@@ -875,14 +881,64 @@ impl Controller {
             identity: (0, 0),
             described_by: 0,
             interface: (0, 0),
+            secondary: false,
         };
 
+        // SAFETY: контракт функции.
+        match unsafe { self.bring_up(&mut device, address) } {
+            Ok(satellites) => {
+                let kind = device.reader.as_ref().map_or("unknown", Reader::name);
+                super::events::record(super::events::Change::Arrived, "ohci", kind, device.identity, alloc::format!("root port {port}"), alloc::string::String::new());
+                self.devices.push(device);
+                self.devices.extend(satellites);
+                // Периодический список перестраивается целиком: частичная
+                // правка цепочки на ходу — это как раз тот случай, где
+                // контроллер читает поле, которое драйвер в этот момент меняет.
+                // SAFETY: все ED существуют.
+                unsafe { self.relink_periodic() };
+                Ok(())
+            }
+            Err(failure) => {
+                let kind = if matches!(failure.1, OhciError::NoHid | OhciError::UnknownHid) { "unsupported" } else { "failed" };
+                super::events::record(
+                    super::events::Change::Failed,
+                    "ohci",
+                    kind,
+                    device.identity,
+                    alloc::format!("root port {port}"),
+                    alloc::format!("{}: {}", failure.0, failure.1),
+                );
+                // Страницы возвращаются: ED этой записи в периодический список
+                // не попал, контроллер его не видел.
+                // SAFETY: см. выше.
+                unsafe {
+                    dma::free(&device.ring.buffer);
+                    dma::free(&device.report);
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// Наименьший адрес, не занятый ни одним устройством.
+    fn free_address(&self) -> Option<u8> {
+        (1..=127u8).find(|address| !self.devices.iter().any(|device| device.address == *address))
+    }
+
+    /// Адрес, дескрипторы, конфигурация и все интерфейсы HID. Первая запись —
+    /// `device`, остальные интерфейсы возвращаются отдельными записями.
+    ///
+    /// # Safety
+    ///
+    /// Порт сброшен и разрешён; на шине нет другого неадресованного устройства.
+    unsafe fn bring_up(&mut self, device: &mut Device, address: u8) -> Result<Vec<Device>, (Stage, OhciError)> {
+        let port = device.port;
         // Первые восемь байт дескриптора устройства — единственное, что можно
         // прочитать, не зная размера пакета управляющей точки: он лежит как раз
         // в восьмом байте. Просить больше значит просить контроллер разбить
         // ответ на пакеты неизвестного размера.
         // SAFETY: контракт функции; устройство отвечает по адресу 0.
-        let read = unsafe { self.get_descriptor(&device, usb::DESC_DEVICE, 0, 8, 8) }
+        let read = unsafe { self.get_descriptor(device, usb::DESC_DEVICE, 0, 8, 8) }
             .map_err(|err| (Stage::Address, err))?;
         if read < 8 {
             return Err((Stage::Address, OhciError::ShortDescriptor));
@@ -898,13 +954,7 @@ impl Controller {
         // устройство, поэтому порты и перечисляются по очереди, а не разом.
         // SAFETY: см. выше.
         unsafe {
-            self.control_transfer(
-                &device,
-                max_packet,
-                [0, usb::REQ_SET_ADDRESS, address, 0, 0, 0, 0, 0],
-                0,
-                false,
-            )
+            self.control_transfer(device, max_packet, [0, usb::REQ_SET_ADDRESS, address, 0, 0, 0, 0, 0], 0, false)
         }
         .map_err(|err| (Stage::Address, err))?;
         // Устройству дано время принять новый адрес; обращение раньше срока
@@ -913,42 +963,107 @@ impl Controller {
         device.address = address;
 
         // SAFETY: устройство адресовано.
-        let found = unsafe { self.describe(&mut device, max_packet) }
-            .map_err(|err| (Stage::Describe, err))?;
+        let (first, others) =
+            unsafe { self.describe(device, max_packet) }.map_err(|err| (Stage::Describe, err))?;
 
+        // SET_CONFIGURATION — один раз на устройство: повтор для второго
+        // интерфейса сбросил бы точки первого.
         // SAFETY: устройство адресовано и описано.
-        let reader = unsafe { self.enable_reports(&mut device, max_packet, &found) }
-            .map_err(|err| (Stage::Enable, err))?;
+        unsafe {
+            self.control_transfer(
+                device,
+                max_packet,
+                [0, usb::REQ_SET_CONFIGURATION, first.configuration, 0, 0, 0, 0, 0],
+                0,
+                false,
+            )
+        }
+        .map_err(|err| (Stage::Enable, err))?;
 
-        device.report_len = found.max_packet_size.clamp(1, 64);
-        device.interface = (found.interface, found.interfaces);
-        device.reader = Some(reader);
-
-        if found.interfaces > 1 {
+        // Все интерфейсы HID (03.12): до этого OHCI поднимал только первый, и
+        // у приёмника «клавиатура + мышь» мышь молчала. Нечитаемый первый
+        // интерфейс (свой, изготовителя) больше не роняет остальные.
+        let mut brought: Vec<(HidInterface, Reader, u16)> = Vec::new();
+        let mut last_error = OhciError::UnknownHid;
+        let interfaces = first.interfaces;
+        for found in core::iter::once(first).chain(others) {
+            if self.devices.len() + brought.len() >= DEVICES_MAX {
+                kprintln!("  ohci        : port {port}: interface {} left down, {DEVICES_MAX} interfaces are up already", found.interface);
+                break;
+            }
             // SAFETY: устройство сконфигурировано.
-            unsafe { self.describe_other_interfaces(&device, max_packet, found.interfaces) };
+            match unsafe { self.enable_interface(device, max_packet, &found) } {
+                Ok((reader, described_by)) => brought.push((found, reader, described_by)),
+                Err(err) => {
+                    kprintln!("  ohci        : port {port}: interface {} stopped while {}: {err}", found.interface, Stage::Enable);
+                    last_error = err;
+                }
+            }
+        }
+        if brought.is_empty() {
+            return Err((Stage::Enable, last_error));
         }
 
-        // SAFETY: устройство сконфигурировано, буфер отчётов свободен.
-        unsafe { self.open_interrupt_endpoint(&device, &found) };
+        let mut satellites = Vec::new();
+        for (index, (found, mut reader, described_by)) in brought.into_iter().enumerate() {
+            reader.identify(device.identity.0, device.identity.1);
+            let report_len = found.max_packet_size.clamp(1, 64);
+            if index == 0 {
+                device.report_len = report_len;
+                device.interface = (found.interface, interfaces);
+                device.described_by = described_by;
+                device.reader = Some(reader);
+                // SAFETY: устройство сконфигурировано, буфер отчётов свободен.
+                unsafe { self.open_interrupt_endpoint(device, &found) };
+                self.log_brought(device, &found);
+                continue;
+            }
+            let Ok(ring) = Descriptors::new() else {
+                kprintln!("  ohci        : port {port}: no memory for interface {}", found.interface);
+                break;
+            };
+            let Ok(report) = dma::alloc(PAGE_SIZE) else {
+                // SAFETY: страница не сообщена контроллеру.
+                unsafe { dma::free(&ring.buffer) };
+                kprintln!("  ohci        : port {port}: no memory for interface {}", found.interface);
+                break;
+            };
+            report.zero();
+            let satellite = Device {
+                port,
+                address: device.address,
+                low_speed: device.low_speed,
+                ring,
+                report,
+                report_len,
+                tail_td: 1,
+                reader: Some(reader),
+                identity: device.identity,
+                described_by,
+                interface: (found.interface, interfaces),
+                secondary: true,
+            };
+            // SAFETY: страница спутника выделена и обнулена.
+            unsafe { self.open_interrupt_endpoint(&satellite, &found) };
+            self.log_brought(&satellite, &found);
+            satellites.push(satellite);
+        }
+        Ok(satellites)
+    }
 
+    /// Строка журнала о поднятом интерфейсе.
+    fn log_brought(&self, device: &Device, found: &HidInterface) {
         kprintln!(
-            "  ohci        : port {port} {}: {:04x}:{:04x} {}, {} byte reports every {} ms",
-            if low_speed { "low speed" } else { "full speed" },
+            "  ohci        : port {} {}: {:04x}:{:04x} {}{}, {} byte reports every {} ms",
+            device.port,
+            if device.low_speed { "low speed" } else { "full speed" },
             device.identity.0,
             device.identity.1,
             device.reader.as_ref().map_or("unknown", Reader::name),
+            if device.secondary { alloc::format!(" (interface {} of the same device)", found.interface) } else { alloc::string::String::new() },
             device.report_len,
             found.interval.max(1),
         );
-
-        self.devices.push(device);
-        // Периодический список перестраивается целиком: устройств не больше
-        // четырёх, а частичная правка цепочки на ходу — это как раз тот случай,
-        // где контроллер читает поле, которое драйвер в этот момент меняет.
-        // SAFETY: все ED существуют.
-        unsafe { self.relink_periodic() };
-        Ok(())
     }
 
     /// Сбросить порт и дождаться, пока он разрешится. Возвращает «низкая ли
@@ -987,7 +1102,8 @@ impl Controller {
         Ok(status & PORT_LSDA != 0)
     }
 
-    /// Прочитать дескрипторы устройства и найти в них интерфейс HID.
+    /// Прочитать дескрипторы устройства и найти в них интерфейсы HID: первый
+    /// и остальные.
     ///
     /// # Safety
     ///
@@ -996,7 +1112,7 @@ impl Controller {
         &mut self,
         device: &mut Device,
         max_packet: u16,
-    ) -> Result<HidInterface, OhciError> {
+    ) -> Result<(HidInterface, Vec<HidInterface>), OhciError> {
         // Полный дескриптор устройства — ради одних только идентификаторов. На
         // машине без журнала это единственный способ отличить два разных
         // устройства от одного, увиденного дважды. Отказ здесь не смертелен.
@@ -1032,101 +1148,30 @@ impl Controller {
             unsafe { self.get_descriptor(device, usb::DESC_CONFIGURATION, 0, total, max_packet) }?;
         // SAFETY: см. выше.
         let bytes = unsafe { core::slice::from_raw_parts(self.transfer_data(), read) };
-        usb::find_hid(bytes).ok_or(OhciError::NoHid)
+        let first = usb::find_hid(bytes).ok_or(OhciError::NoHid)?;
+        // Остальные выписываются сейчас: буфер передач займёт следующий же
+        // запрос.
+        let others = (1..first.interfaces).filter_map(|index| usb::find_hid_nth(bytes, index)).collect();
+        Ok((first, others))
     }
 
-    /// Остальные интерфейсы HID составного устройства — в журнал: что из их
-    /// дескрипторов отчётов понял разборщик, и сами байты (0.8).
-    ///
-    /// OHCI поднимает только первый интерфейс; беспроводной приёмник «клавиатура
-    /// с тачпадом» держит указатель во втором, и на ноутбуке с EHCI (который
-    /// второй поднимает) указатель не заработал. Байты дескриптора — это то, по
-    /// чему чинится разбор, а взять их на чужой машине больше неоткуда.
+    /// Дескриптор отчётов, протокол и `SET_IDLE` одного интерфейса HID
+    /// сконфигурированного устройства. Возвращает разборщик и длину
+    /// дескриптора, по которому устройство разобрано (ноль — по
+    /// boot-протоколу).
     ///
     /// # Safety
     ///
-    /// Устройство сконфигурировано.
-    unsafe fn describe_other_interfaces(&mut self, device: &Device, max_packet: u16, interfaces: u8) {
-        // SAFETY: контракт функции.
-        let Ok(read) = (unsafe { self.get_descriptor(device, usb::DESC_CONFIGURATION, 0, 9, max_packet) }) else {
-            return;
-        };
-        if read < 9 {
-            return;
-        }
-        // SAFETY: буфер выделен на страницу.
-        let total = {
-            let bytes = unsafe { core::slice::from_raw_parts(self.transfer_data(), read) };
-            u16::from_le_bytes([bytes[2], bytes[3]]).min(TRANSFER_DATA_MAX as u16)
-        };
-        // SAFETY: см. выше.
-        let Ok(read) = (unsafe { self.get_descriptor(device, usb::DESC_CONFIGURATION, 0, total, max_packet) })
-        else {
-            return;
-        };
-        // SAFETY: см. выше.
-        let config = unsafe { core::slice::from_raw_parts(self.transfer_data(), read) };
-        let others: Vec<HidInterface> = (1..interfaces).filter_map(|index| usb::find_hid_nth(config, index)).collect();
-        for other in others {
-            kprintln!(
-                "  ohci        : interface {} too: protocol {}, endpoint {} IN, {}-byte packets, report descriptor {} bytes",
-                other.interface,
-                other.protocol,
-                other.endpoint,
-                other.max_packet_size,
-                other.report_len
-            );
-            let length = other.report_len.min(TRANSFER_DATA_MAX as u16);
-            let setup = [
-                usb::REQ_DIR_IN | usb::REQ_RECIPIENT_INTERFACE,
-                usb::REQ_GET_DESCRIPTOR,
-                0,
-                usb::DESC_REPORT,
-                other.interface,
-                0,
-                length as u8,
-                (length >> 8) as u8,
-            ];
-            // SAFETY: см. выше.
-            let Ok(read) = (unsafe { self.control_transfer(device, max_packet, setup, length, true) }) else {
-                kprintln!("  ohci        : interface {}: the report descriptor could not be read", other.interface);
-                continue;
-            };
-            // SAFETY: см. выше.
-            let bytes = unsafe { core::slice::from_raw_parts(self.transfer_data(), read) };
-            super::hid::log_descriptor("ohci", other.interface, bytes);
-        }
-    }
-
-    /// Выбрать конфигурацию, прочитать дескриптор отчётов и договориться о
-    /// протоколе.
-    ///
-    /// # Safety
-    ///
-    /// Устройство должно быть адресовано.
-    unsafe fn enable_reports(
+    /// Устройство адресовано и сконфигурировано.
+    unsafe fn enable_interface(
         &mut self,
-        device: &mut Device,
+        device: &Device,
         max_packet: u16,
         found: &HidInterface,
-    ) -> Result<Reader, OhciError> {
-        // SET_CONFIGURATION: до него устройство не отвечает ни на одном
-        // интерфейсе, кроме нулевой точки. Дескриптор отчётов адресован именно
-        // интерфейсу, поэтому читать его раньше этого запроса нельзя.
-        // SAFETY: контракт функции.
-        unsafe {
-            self.control_transfer(
-                device,
-                max_packet,
-                [0, usb::REQ_SET_CONFIGURATION, found.configuration, 0, 0, 0, 0, 0],
-                0,
-                false,
-            )
-        }?;
-
+    ) -> Result<(Reader, u16), OhciError> {
         // SAFETY: устройство сконфигурировано.
         let described = unsafe { self.read_report_descriptor(device, max_packet, found) };
-        device.described_by = if described.keyboard.is_some() || described.pointer.is_some() {
+        let described_by = if described.keyboard.is_some() || described.pointer.is_some() || described.consumer.is_some() {
             found.report_len
         } else {
             0
@@ -1173,7 +1218,7 @@ impl Controller {
         if idle.is_err() {
             kprintln!("  ohci        : SET_IDLE refused; reports may repeat");
         }
-        Ok(reader)
+        Ok((reader, described_by))
     }
 
     /// Прочитать и разобрать дескриптор отчётов.
@@ -1246,8 +1291,13 @@ impl Controller {
                 map.key_slots()
             );
         }
-        if parsed.pointer.is_none() && parsed.keyboard.is_none() {
-            kprintln!("  ohci        : report descriptor {read} bytes: nothing the kernel can use");
+        if let Some(map) = parsed.consumer {
+            kprintln!("  ohci        : report descriptor {read} bytes: media keys, {} key(s), report id {}", map.key_count(), map.report_id);
+        }
+        if parsed.pointer.is_none() && parsed.keyboard.is_none() && parsed.consumer.is_none() && parsed.gamepad.is_none() {
+            // The bytes too: they are what a parser fix is written from, and
+            // a strange machine is the only place to get them (0.8).
+            super::hid::log_descriptor("ohci", found.interface, bytes);
         }
         parsed
     }
@@ -1597,6 +1647,10 @@ impl Controller {
             if mask & (1 << port) == 0 {
                 let device = self.devices.remove(index);
                 kprintln!("  ohci        : port {} is empty now", device.port);
+                if !device.secondary {
+                    let kind = device.reader.as_ref().map_or("unknown", Reader::name);
+                    super::events::record(super::events::Change::Gone, "ohci", kind, device.identity, alloc::format!("root port {}", device.port), alloc::string::String::new());
+                }
                 dropped.push(device);
             } else {
                 index += 1;
@@ -1665,7 +1719,7 @@ impl Controller {
     fn has(&self, protocol: u8) -> bool {
         self.devices
             .iter()
-            .any(|device| device.reader.as_ref().is_some_and(|r| r.protocol() == protocol))
+            .any(|device| device.reader.as_ref().is_some_and(|r| r.has(protocol)))
     }
 
     /// Адрес данных в буфере управляющих передач.
@@ -1678,34 +1732,37 @@ impl Controller {
     #[must_use]
     pub fn summary(&self) -> Summary {
         let mut attached = [Attached::default(); ATTACHED_MAX];
-        for (slot, device) in attached.iter_mut().zip(self.devices.iter()) {
-            *slot = Attached {
-                port: device.port,
-                vendor: device.identity.0,
-                product: device.identity.1,
-                kind: device.reader.as_ref().map_or("unknown", Reader::name),
-                descriptor: device.described_by,
-                interface: device.interface.0,
-                interfaces: device.interface.1,
-            };
+        // One line per function: a combo interface (03.12) names each.
+        let mut filled = 0usize;
+        for device in &self.devices {
+            let kinds = device.reader.as_ref().map_or([Some("unknown"), None, None], Reader::kinds);
+            for kind in kinds.into_iter().flatten() {
+                if let Some(slot) = attached.get_mut(filled) {
+                    *slot = Attached {
+                        port: device.port,
+                        vendor: device.identity.0,
+                        product: device.identity.1,
+                        kind,
+                        descriptor: device.described_by,
+                        interface: device.interface.0,
+                        interfaces: device.interface.1,
+                    };
+                    filled += 1;
+                }
+            }
         }
         let reports = self
             .devices
             .iter()
             .map(|device| device.reader.as_ref().map_or(0, Reader::reports))
             .sum();
+        let count = |want: u8| self.devices.iter().filter(|device| device.reader.as_ref().is_some_and(|r| r.has(want))).count();
         Summary {
-            devices: self.devices.len(),
-            keyboards: self
-                .devices
-                .iter()
-                .filter(|device| matches!(device.reader, Some(Reader::Keyboard(_))))
-                .count(),
-            mice: self
-                .devices
-                .iter()
-                .filter(|device| matches!(device.reader, Some(Reader::Mouse(_))))
-                .count(),
+            // Devices, not interfaces: the satellites of a composite device
+            // (03.12) are its interfaces.
+            devices: self.devices.iter().filter(|device| !device.secondary).count(),
+            keyboards: count(usb::PROTOCOL_KEYBOARD),
+            mice: count(usb::PROTOCOL_MOUSE),
             ports: self.ports,
             occupied: self.occupied,
             attached,

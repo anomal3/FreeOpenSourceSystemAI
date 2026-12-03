@@ -364,6 +364,39 @@ struct Device {
     out: Option<OutPipe>,
 }
 
+impl Device {
+    /// Does any interface of the device post as `protocol` (keyboard or
+    /// pointer); a combo reader is both (03.12).
+    fn has(&self, protocol: u8) -> bool {
+        self.reader.as_ref().is_some_and(|reader| reader.has(protocol))
+            || self.extra.iter().any(|entry| entry.reader.has(protocol))
+    }
+
+    /// One word for the device in bus events (03.12).
+    fn kind(&self) -> &'static str {
+        if self.hub.is_some() {
+            "hub"
+        } else if self.storage.is_some() {
+            "storage"
+        } else if self.net.is_some() {
+            "net"
+        } else if let Some(reader) = &self.reader {
+            reader.name()
+        } else {
+            self.extra.first().map_or("unknown", |entry| entry.reader.name())
+        }
+    }
+}
+
+/// The word of a failed device in bus events: `unsupported` - it has nothing
+/// the kernel can drive, `failed` - it did not answer (03.12).
+const fn failure_kind(err: &XhciError) -> &'static str {
+    match err {
+        XhciError::NoHid | XhciError::UnknownHid | XhciError::SuperSpeedHub | XhciError::TooDeep => "unsupported",
+        _ => "failed",
+    }
+}
+
 /// An interrupt OUT endpoint: its ring, doorbell target and a page of
 /// [`OUT_SLOT`]-byte packet slots used round-robin.
 struct OutPipe {
@@ -685,6 +718,9 @@ pub struct Controller {
     /// доедет, а маска всё равно изменится. Сверка стоит одного чтения регистра
     /// на порт и закрывает этот случай.
     connected: u32,
+    /// Vendor and product of the last device whose bring-up failed (03.12):
+    /// the bus event of a failed root port names it.
+    failed_identity: (u16, u16),
 }
 
 impl Controller {
@@ -812,6 +848,7 @@ impl Controller {
             last_error: None,
             failed_ports: Vec::new(),
             ports_changed: false,
+            failed_identity: (0, 0),
             connected: 0,
         };
 
@@ -1163,7 +1200,13 @@ impl Controller {
         if status & regs::PORTSC_ENABLED != 0 && speed >= regs::SPEED_SUPER {
             // SuperSpeed: обучение линии контроллер проводит сам, порт включается
             // без участия драйвера, и сброс здесь только сломал бы уже
-            // установленное соединение.
+            // установленное соединение. Признак подключения снимается и
+            // здесь (03.12): иначе следующая сверка приняла бы его за
+            // переткнутое устройство.
+            // SAFETY: см. выше.
+            unsafe {
+                self.regs.write_portsc(port, (status & !regs::PORTSC_RW1C_MASK) | (status & regs::PORTSC_CONNECT_CHANGE));
+            }
             return Ok(speed);
         }
 
@@ -1257,6 +1300,42 @@ impl Controller {
         unsafe { self.attach_missing() }
     }
 
+    /// Снять признаки изменений у всех корневых портов (03.12) и вернуть
+    /// порты, где устройство переткнули: признак подключения сменился, а
+    /// устройство на месте — и порт обслуживается устройством из списка.
+    ///
+    /// Признак сброса (`PRC`) не трогается у порта, который сейчас
+    /// сбрасывается: его ждёт [`Controller::reset_port`].
+    ///
+    /// # Safety
+    ///
+    /// Окно регистров должно быть отображено; вызов из задачи.
+    unsafe fn acknowledge_port_changes(&mut self) -> u32 {
+        let changes = regs::PORTSC_RW1C_MASK & !regs::PORTSC_ENABLED;
+        let mut replugged = 0u32;
+        for port in 1..=self.regs.max_ports.min(32) {
+            // SAFETY: номер порта в пределах, сообщённых контроллером.
+            let status = unsafe { self.regs.read_portsc(port) };
+            let mut pending = status & changes;
+            if status & regs::PORTSC_RESET != 0 {
+                pending &= !regs::PORTSC_RESET_CHANGE;
+            }
+            if pending == 0 {
+                continue;
+            }
+            if pending & regs::PORTSC_CONNECT_CHANGE != 0
+                && status & regs::PORTSC_CONNECTED != 0
+                && self.devices.iter().any(|device| device.port == port)
+            {
+                replugged |= 1 << (port - 1);
+            }
+            // SAFETY: см. выше; пишутся единицы только в признаки изменений,
+            // `PED` (тоже RW1C) вычищен — иначе запись выключила бы порт.
+            unsafe { self.regs.write_portsc(port, (status & !regs::PORTSC_RW1C_MASK) | pending) };
+        }
+        replugged
+    }
+
     /// Битовая карта занятых портов: по биту на порт, начиная с первого.
     ///
     /// # Safety
@@ -1318,6 +1397,18 @@ impl Controller {
                     let tries = tries.saturating_add(1);
                     let pause = (2000u64 << tries.min(5)).min(60_000);
                     kprintln!("  usb         : port {port} failed while {stage}: {err} (try {tries}, next in {pause} ms)");
+                    if tries == 1 {
+                        // Once per plug: the retries of a device that never
+                        // comes up (15.11, B840) are not news.
+                        super::events::record(
+                            super::events::Change::Failed,
+                            "xhci",
+                            failure_kind(&err),
+                            core::mem::take(&mut self.failed_identity),
+                            alloc::format!("root port {port}"),
+                            alloc::format!("{stage}: {err}"),
+                        );
+                    }
                     self.last_error = Some((port, stage, err));
                     self.failed_ports.retain(|(p, _, _)| *p != port);
                     self.failed_ports.push((port, now + pause, tries));
@@ -1347,6 +1438,14 @@ impl Controller {
         self.ports_changed = false;
         let before = self.devices.len();
 
+        // Признаки изменений портов снимаются здесь, все до одного (03.12).
+        // Событие Port Status Change контроллер шлёт, когда признак
+        // **взводится**; оставленный взведённым (раньше `CSC` снимался только
+        // сбросом порта при подъёме, то есть у вынутого устройства — никогда)
+        // означал, что следующее подключение к этому порту приходило без
+        // события и ждало сверки маски по часам.
+        // SAFETY: контракт функции.
+        let replugged = unsafe { self.acknowledge_port_changes() };
         // SAFETY: контракт функции.
         let connected = unsafe { self.connected_mask() };
         // Вынутое устройство прощено: вставят снова — попробуем сразу.
@@ -1354,17 +1453,23 @@ impl Controller {
 
         // Сначала — исчезнувшие: их слоты нужны тем, кто пришёл на их место.
         // Вместе с хабом уходит всё, что за ним: у таких устройств тот же
-        // корневой порт.
+        // корневой порт. Переткнутое между двумя сверками (маска та же, а
+        // `CSC` взведён) — тоже исчезнувшее: на порту уже другое устройство.
         let mut index = 0;
         let mut gone = false;
         while index < self.devices.len() {
             let port = self.devices[index].port;
-            if connected & (1 << (port - 1)) != 0 {
+            let bit = 1u32 << (port - 1);
+            if connected & bit != 0 && replugged & bit == 0 {
                 index += 1;
                 continue;
             }
             let slot = self.devices[index].slot;
-            kprintln!("  usb         : device on root port {port} is gone, freeing slot {slot}");
+            if connected & bit == 0 {
+                kprintln!("  usb         : device on root port {port} is gone, freeing slot {slot}");
+            } else {
+                kprintln!("  usb         : device on root port {port} was replugged, freeing slot {slot}");
+            }
             // SAFETY: устройства на этом порту больше нет.
             unsafe { self.forget(index) };
             gone = true;
@@ -1397,6 +1502,17 @@ impl Controller {
     /// удался); дверной звонок ему больше не звонит.
     unsafe fn forget(&mut self, index: usize) {
         let slot = self.devices[index].slot;
+        {
+            let device = &self.devices[index];
+            super::events::record(
+                super::events::Change::Gone,
+                "xhci",
+                device.kind(),
+                device.identity,
+                device.place.name(device.port),
+                alloc::string::String::new(),
+            );
+        }
         let handle = UsbHandle { controller: self.index, serial: self.devices[index].serial };
         if self.devices[index].storage.is_some() {
             super::storage::gone(handle);
@@ -1572,12 +1688,13 @@ impl Controller {
         };
 
         // SAFETY: контракт функции; контексты выделены и обнулены.
-        let protocol = match unsafe { self.bring_up(&mut device) } {
-            Ok(protocol) => protocol,
+        match unsafe { self.bring_up(&mut device) } {
+            Ok(_) => {}
             Err(failure) => {
                 // Слот возвращается и при отказе: за хабом устройств бывает
                 // больше, чем при одном корневом порте, и потерянные слоты
                 // кончились бы.
+                self.failed_identity = device.identity;
                 // SAFETY: устройство не в списке, звонков ему не будет.
                 unsafe {
                     self.release_slot(slot);
@@ -1585,7 +1702,7 @@ impl Controller {
                 }
                 return Err(failure);
             }
-        };
+        }
 
         let is_hub = device.hub.is_some();
         if device.storage.is_some() {
@@ -1602,7 +1719,9 @@ impl Controller {
                 net.found.mac_string,
             );
         }
+        let (kind, identity, place) = (device.kind(), device.identity, device.place.name(port));
         self.devices.push(device);
+        super::events::record(super::events::Change::Arrived, "xhci", kind, identity, place, alloc::string::String::new());
         // SAFETY: устройство настроено, кольцо точки прерываний готово.
         unsafe { self.queue_reports() };
         if is_hub {
@@ -1610,13 +1729,10 @@ impl Controller {
             let (keyboard, mouse, _) = unsafe { self.scan_hub(slot) };
             return Ok((keyboard, mouse));
         }
-        let extra = |want: u8| {
-            self.find(slot).is_some_and(|d| d.extra.iter().any(|entry| entry.reader.protocol() == want))
-        };
-        Ok((
-            protocol == usb::PROTOCOL_KEYBOARD || extra(usb::PROTOCOL_KEYBOARD),
-            protocol == usb::PROTOCOL_MOUSE || extra(usb::PROTOCOL_MOUSE),
-        ))
+        // A combo reader (03.12) is a keyboard and a pointer at once, so the
+        // answer is asked of the readers, not of one protocol byte.
+        let has = |want: u8| self.find(slot).is_some_and(|d| d.has(want));
+        Ok((has(usb::PROTOCOL_KEYBOARD), has(usb::PROTOCOL_MOUSE)))
     }
 
     /// Адрес, дескрипторы и конфигурация — как хаба или как HID. Возвращает
@@ -1684,21 +1800,41 @@ impl Controller {
         }
         .map_err(|err| (Stage::Configure, err))?;
         // SAFETY: см. выше.
-        let mut reader =
-            unsafe { self.enable_reports(device, &found) }.map_err(|err| (Stage::Enable, err))?;
-        reader.identify(device.identity.0, device.identity.1);
-        let protocol = reader.protocol();
-        kprintln!("  usb         : slot {slot} is a {}", reader.name());
+        // An interface the kernel cannot read (03.12: a vendor HID interface
+        // first, as on some gaming keyboards and Corsair/Razer mice) no
+        // longer sinks the device: the configuration is already set, and the
+        // other interfaces are tried. Its endpoint stays configured but is
+        // never asked for reports.
+        let reader = match unsafe { self.enable_reports(device, &found) } {
+            Ok(mut reader) => {
+                reader.identify(device.identity.0, device.identity.1);
+                kprintln!("  usb         : slot {slot} is a {}", reader.name());
+                Some(reader)
+            }
+            Err(XhciError::UnknownHid) if !others.is_empty() => {
+                kprintln!(
+                    "  usb         : slot {slot} interface {} is nothing the kernel can read; trying the other {}",
+                    found.interface,
+                    others.len()
+                );
+                None
+            }
+            Err(err) => return Err((Stage::Enable, err)),
+        };
+        let protocol = reader.as_ref().map_or(0, Reader::protocol);
 
         // Разборщик ставится последним: до этого момента буфер занят
         // дескрипторами, и отчёт в него ещё не запрашивался.
-        device.reader = Some(reader);
+        device.reader = reader;
         for other in others {
             // Отказ второго интерфейса не отменяет первого.
             // SAFETY: устройство сконфигурировано, буфер ещё свободен.
             if let Err(err) = unsafe { self.bring_up_extra(device, &other) } {
                 kprintln!("  usb         : slot {slot} interface {} stopped: {err}", other.interface);
             }
+        }
+        if device.reader.is_none() && device.extra.is_empty() {
+            return Err((Stage::Enable, XhciError::UnknownHid));
         }
         Ok(protocol)
     }
@@ -2373,6 +2509,14 @@ impl Controller {
             Ok(speed) => speed,
             Err(err) => {
                 kprintln!("  usb         : hub {hub} port {port} failed while {}: {err}", Stage::Reset);
+                super::events::record(
+                    super::events::Change::Failed,
+                    "xhci",
+                    failure_kind(&err),
+                    (0, 0),
+                    alloc::format!("hub {hub} port {port}"),
+                    alloc::format!("{}: {err}", Stage::Reset),
+                );
                 let root = self.find(hub).map_or(0, |d| d.port);
                 self.last_error = Some((root, Stage::Reset, err));
                 return (false, false, true);
@@ -2391,6 +2535,14 @@ impl Controller {
             Ok((keyboard, mouse)) => (keyboard, mouse, true),
             Err((stage, err)) => {
                 kprintln!("  usb         : hub {hub} port {port} failed while {stage}: {err}");
+                super::events::record(
+                    super::events::Change::Failed,
+                    "xhci",
+                    failure_kind(&err),
+                    core::mem::take(&mut self.failed_identity),
+                    alloc::format!("hub {hub} port {port}"),
+                    alloc::format!("{stage}: {err}"),
+                );
                 self.last_error = Some((root, stage, err));
                 (false, false, true)
             }
@@ -3550,41 +3702,53 @@ impl Controller {
         }
         let mut attached = [Attached::default(); usb::ATTACHED_MAX];
         let functions = || self.devices.iter().filter(|device| device.hub.is_none());
-        // По записи на интерфейс: второй интерфейс HID — своя строка.
-        let entries = functions().flat_map(|device| {
-            let first = Attached {
+        // По записи на интерфейс: второй интерфейс HID — своя строка; у
+        // комбайна на одном интерфейсе (03.12) — по строке на функцию.
+        // Straight into the array: the summary is asked where nothing may be
+        // allocated.
+        let mut filled = 0usize;
+        let mut entries = |entry: Attached| {
+            if let Some(slot) = attached.get_mut(filled) {
+                *slot = entry;
+                filled += 1;
+            }
+        };
+        for device in functions() {
+            let line = |kind: &'static str, descriptor: u16, interface: u8| Attached {
                 port: device.port,
                 vendor: device.identity.0,
                 product: device.identity.1,
-                kind: match (&device.reader, &device.storage) {
-                    (Some(reader), _) => reader.name(),
-                    (None, Some(_)) => "storage",
-                    (None, None) => "unknown",
-                },
-                descriptor: device.described_by,
-                interface: device.interface.0,
+                kind,
+                descriptor,
+                interface,
                 interfaces: device.interface.1,
             };
-            core::iter::once(first).chain(device.extra.iter().map(move |entry| Attached {
-                port: device.port,
-                vendor: device.identity.0,
-                product: device.identity.1,
-                kind: entry.reader.name(),
-                descriptor: entry.described_by,
-                interface: entry.interface,
-                interfaces: device.interface.1,
-            }))
-        });
-        for (slot, entry) in attached.iter_mut().zip(entries) {
-            *slot = entry;
+            match (&device.reader, &device.storage) {
+                (Some(reader), _) => {
+                    for kind in reader.kinds().into_iter().flatten() {
+                        entries(line(kind, device.described_by, device.interface.0));
+                    }
+                }
+                (None, Some(_)) => entries(line("storage", 0, device.interface.0)),
+                (None, None) if device.net.is_some() => entries(line("net", 0, device.interface.0)),
+                // The first interface was unreadable but others work: they
+                // speak for the device.
+                (None, None) if !device.extra.is_empty() => {}
+                (None, None) => entries(line("unknown", 0, device.interface.0)),
+            }
+            for entry in &device.extra {
+                for kind in entry.reader.kinds().into_iter().flatten() {
+                    entries(line(kind, entry.described_by, entry.interface));
+                }
+            }
         }
 
         let count = |want: u8| {
             self.devices
                 .iter()
                 .map(|device| {
-                    usize::from(device.reader.as_ref().is_some_and(|r| r.protocol() == want))
-                        + device.extra.iter().filter(|entry| entry.reader.protocol() == want).count()
+                    usize::from(device.reader.as_ref().is_some_and(|r| r.has(want)))
+                        + device.extra.iter().filter(|entry| entry.reader.has(want)).count()
                 })
                 .sum::<usize>()
         };

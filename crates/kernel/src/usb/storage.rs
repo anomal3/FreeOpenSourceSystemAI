@@ -55,6 +55,13 @@ static GONE: SpinLock<Vec<StorageHandle>> = SpinLock::new(Vec::new());
 /// Кто смонтирован в какой точке.
 static MOUNTED: SpinLock<[Option<StorageHandle>; MOUNT_POINTS.len()]> =
     SpinLock::new([None; MOUNT_POINTS.len()]);
+/// Метки смонтированных томов — для события о снятии (03.12).
+static LABELS: SpinLock<[Option<String>; MOUNT_POINTS.len()]> = SpinLock::new([None, None, None, None]);
+
+/// Событие шины о накопителе (03.12, [`super::events`]).
+fn event(change: super::events::Change, kind: &'static str, place: &str, detail: String) {
+    super::events::record(change, "usb-storage", kind, (0, 0), String::from(place), detail);
+}
 
 /// Накопитель подключён; опросит его [`settle`].
 pub fn arrived(handle: StorageHandle) {
@@ -84,6 +91,12 @@ pub fn settle() {
         for point in points {
             crate::fs::unmount(point);
             kprintln!("  usb-storage : {point} unmounted, the device is gone");
+            let label = MOUNT_POINTS
+                .iter()
+                .position(|known| *known == point)
+                .and_then(|index| LABELS.lock()[index].take())
+                .unwrap_or_default();
+            event(super::events::Change::Unmounted, "storage", point, label);
         }
     }
     loop {
@@ -99,6 +112,7 @@ fn bring_up(handle: StorageHandle) {
         Ok(disk) => disk,
         Err(err) => {
             kprintln!("  usb-storage : the device did not come up: {err}");
+            event(super::events::Change::Failed, "storage", "", alloc::format!("Накопитель не ответил: {err}"));
             return;
         }
     };
@@ -112,6 +126,7 @@ fn bring_up(handle: StorageHandle) {
 
     let Some(point) = MOUNTED.lock().iter().position(Option::is_none) else {
         kprintln!("  usb-storage : no free mount point; the device stays unmounted");
+        event(super::events::Change::Failed, "storage", "", String::from("Подключено слишком много накопителей: свободной точки монтирования нет"));
         return;
     };
     let found = volumes(&mut device);
@@ -125,15 +140,23 @@ fn bring_up(handle: StorageHandle) {
             let path = MOUNT_POINTS[point];
             crate::fs::mount_volume_at(path, fs);
             MOUNTED.lock()[point] = Some(handle);
+            LABELS.lock()[point] = Some(label.clone());
             let how = if writable { "read-write" } else { "read-only" };
             kprintln!(
                 "  usb-storage : {kind} volume '{label}' ({origin}, LBA {first_lba}) mounted {how} at {path}"
             );
+            event(super::events::Change::Mounted, kind, path, label);
             live_packages(path);
             return;
         }
     }
     kprintln!("  usb-storage : no FAT32, exFAT or ext2 volume on the device");
+    event(
+        super::events::Change::Failed,
+        "storage",
+        "",
+        String::from("На накопителе нет тома FAT32, exFAT или ext2 (NTFS система пока не читает)"),
+    );
 }
 
 /// Пакеты живой флешки (16.11, Роман: «браузер обсос в образ … на живом
