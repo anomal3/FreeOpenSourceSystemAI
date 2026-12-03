@@ -119,4 +119,10 @@ pub trait Card: Send {
     fn link(&self) -> Option<(bool, u32)> {
         None
     }
+
+    /// A Wi-Fi card (03.12): the stack prefers a wired card with a cable
+    /// in over it, and takes it when the cable is out (`net::attach_wifi`).
+    fn wireless(&self) -> bool {
+        false
+    }
 }

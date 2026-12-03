@@ -1876,6 +1876,12 @@ fn run_builtin(line: &str) -> bool {
             }
         }
         "ip" => ip(argument),
+        // Wi-Fi (03.12): status, scan, list, connect, forget, auto, on/off.
+        "wifi" => {
+            for line in crate::wifi::command(argument) {
+                sprintln!("{line}");
+            }
+        }
         // Per-adapter settings (25.11, «Сетевые подключения», `/bin/ncpa`).
         "netcfg" => {
             for line in crate::net::adapter::command(argument) {

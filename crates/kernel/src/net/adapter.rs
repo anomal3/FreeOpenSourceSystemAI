@@ -454,6 +454,12 @@ fn renew() -> Outcome {
     Ok(String::from("ok"))
 }
 
+/// Ask `/bin/dhcp` for a lease now (03.12: the card changed — Wi-Fi joined
+/// another network, the cable came back).
+pub fn renew_now() {
+    RENEW.fetch_add(1, Ordering::Relaxed);
+}
+
 fn rename(name: &str) -> Outcome {
     let name = name.trim();
     if name.chars().count() > 48 || name.chars().any(char::is_control) {
@@ -492,6 +498,8 @@ fn describe(driver: &str) -> (&'static str, &'static str, &'static str) {
         "atlantic" => ("Ethernet", "wired", super::atlantic::product("atlantic").unwrap_or("Marvell AQtion Network Adapter")),
         "virtio-net" => ("Ethernet", "wired", "Red Hat VirtIO Ethernet Adapter"),
         "wifi" => ("Беспроводная сеть", "wireless", "MediaTek Wi-Fi"),
+        // Wi-Fi of the PC (03.12): the driver of the card in use.
+        name if crate::wifi::pc::is_driver(name) => ("Беспроводная сеть", "wireless", crate::wifi::pc::product()),
         name if name.starts_with("usb-") => ("Ethernet 2", "usb", "USB Ethernet / RNDIS (USB-модем)"),
         _ => ("Ethernet", "wired", "Сетевой адаптер"),
     }

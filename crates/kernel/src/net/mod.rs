@@ -298,6 +298,10 @@ pub unsafe fn init(rsdp: u64) {
     // package is there (see `ath12k`).
     // SAFETY: контракт функции.
     unsafe { ath12k::note_at_boot(rsdp) };
+    // Wi-Fi cards (03.12) — after the wired card: both may be there, the
+    // stack picks by priority (`attach_wifi`).
+    // SAFETY: контракт функции.
+    unsafe { crate::wifi::pc::probe(rsdp) };
     INITIALIZED.store(true, core::sync::atomic::Ordering::Release);
     // Карты на шине PCI нет, а сеть по USB (фаза 68p) могла подняться раньше —
     // USB заводится до сети.
@@ -370,7 +374,18 @@ unsafe fn probe(rsdp: u64) {
     // несчётном множестве настоящих и в QEMU.
     //
     // SAFETY: см. выше.
-    let device: alloc::boxed::Box<dyn Card> = match unsafe { VirtioNet::probe(&root) } {
+    let virtio = unsafe { VirtioNet::probe(&root) };
+    // The harness's virtual Wi-Fi air (03.12): a virtio card with the MAC
+    // prefix 02:57:41 carries 802.11 frames, it is a radio, not a LAN card.
+    let virtio = match virtio {
+        Ok(card) if crate::wifi::hwsim::is_air(&card) => {
+            crate::kprintln!("  network     : virtio-net {} is the harness's virtual Wi-Fi air", eth::Display(card.mac()));
+            crate::wifi::pc::register(alloc::boxed::Box::new(crate::wifi::hwsim::Hwsim::new(alloc::boxed::Box::new(card))));
+            Err(VirtioError::NoCapabilities)
+        }
+        other => other,
+    };
+    let device: alloc::boxed::Box<dyn Card> = match virtio {
         Ok(card) => alloc::boxed::Box::new(card),
         // Карты virtio нет — это обычное состояние настоящей машины, а не
         // поломка: спрашиваем следующее семейство.
@@ -692,27 +707,134 @@ pub fn attach_usb(card: alloc::boxed::Box<dyn Card>) {
     }
 }
 
-/// Принять Wi-Fi телефона (04.11): занимает место петли или прежней
-/// USB-карты; адрес — заново, его спросит `/bin/dhcp`.
+/// The card kept aside by priority (03.12): the wired card while Wi-Fi
+/// carries the traffic (cable out), or Wi-Fi while the cable is in. The
+/// stack still holds one interface (TODO: several at once); this is the
+/// Windows rule «cable first» on top of it.
+static STANDBY: SpinLock<Option<alloc::boxed::Box<dyn Card>>> = SpinLock::new(None);
+
+/// A wired card that says its cable is out.
+fn wired_down(card: &dyn Card) -> bool {
+    !card.wireless() && card.name() != LOOPBACK_NAME && card.link().is_some_and(|(up, _)| !up)
+}
+
+/// Put `card` in place of the interface's card: a new network — no address,
+/// an empty ARP table, the adapter settings of the new card. Returns the old
+/// card.
+fn replace_card(iface: &mut Interface, card: alloc::boxed::Box<dyn Card>) -> alloc::boxed::Box<dyn Card> {
+    crate::kprintln!("  network     : {}, hardware address {}", card.name(), eth::Display(card.mac()));
+    iface.mac = card.mac();
+    let old = core::mem::replace(&mut iface.device, card);
+    iface.address = Ipv4::UNSPECIFIED;
+    iface.netmask = Ipv4::UNSPECIFIED;
+    iface.gateway = Ipv4::UNSPECIFIED;
+    iface.table = arp::Table::new();
+    iface.cfg = adapter::State::new();
+    HAS_ADDRESS.store(false, core::sync::atomic::Ordering::Release);
+    PRESENT.store(true, core::sync::atomic::Ordering::Release);
+    old
+}
+
+/// After a card change: the new card's settings, and a fresh lease now.
+fn after_card_change() {
+    adapter::adopt();
+    adapter::renew_now();
+}
+
+/// Принять Wi-Fi (телефон 04.11, ПК 03.12): занимает место петли или
+/// прежней USB-карты; адрес — заново, его спросит `/bin/dhcp`. Проводная
+/// карта с кабелем главнее (как в Windows): тогда Wi-Fi ждёт в запасе и
+/// заменит её, когда кабель вынут.
 pub fn attach_wifi(card: alloc::boxed::Box<dyn Card>) {
     let mut interface = INTERFACE.lock();
     match interface.as_mut() {
-        Some(iface) if iface.device.name() == LOOPBACK_NAME || iface.device.name().starts_with("usb-") => {
-            crate::kprintln!("  network     : {}, hardware address {}", card.name(), eth::Display(card.mac()));
-            iface.mac = card.mac();
-            iface.device = card;
-            iface.address = Ipv4::UNSPECIFIED;
-            iface.netmask = Ipv4::UNSPECIFIED;
-            iface.gateway = Ipv4::UNSPECIFIED;
-            PRESENT.store(true, core::sync::atomic::Ordering::Release);
+        Some(iface) if iface.device.name() == LOOPBACK_NAME || iface.device.name().starts_with("usb-") || iface.device.wireless() => {
+            let _ = replace_card(iface, card);
         }
-        Some(iface) => crate::kprintln!("  network     : {} stays; Wi-Fi is not used", iface.device.name()),
+        Some(iface) if wired_down(&*iface.device) => {
+            crate::kprintln!("  network     : {} has no cable; Wi-Fi takes over, the wired card waits", iface.device.name());
+            let old = replace_card(iface, card);
+            *STANDBY.lock() = Some(old);
+        }
+        Some(iface) => {
+            crate::kprintln!("  network     : {} stays (cable first); Wi-Fi waits until the cable is out", iface.device.name());
+            *STANDBY.lock() = Some(card);
+            return;
+        }
         None => {
             drop(interface);
             start(card);
+            after_card_change();
+            return;
         }
     }
+    drop(interface);
+    after_card_change();
 }
+
+/// Wi-Fi lost its network (03.12): back to the wired card if one waits;
+/// otherwise the Wi-Fi card stays without an address until it joins again.
+pub fn detach_wifi() {
+    let mut interface = INTERFACE.lock();
+    let mut standby = STANDBY.lock();
+    if standby.as_ref().is_some_and(|card| card.wireless()) {
+        *standby = None;
+        return;
+    }
+    let Some(iface) = interface.as_mut() else { return };
+    if !iface.device.wireless() {
+        return;
+    }
+    match standby.take() {
+        Some(wired) => {
+            crate::kprintln!("  network     : Wi-Fi is gone; back to {}", wired.name());
+            let _ = replace_card(iface, wired);
+        }
+        None => {
+            iface.address = Ipv4::UNSPECIFIED;
+            iface.netmask = Ipv4::UNSPECIFIED;
+            iface.gateway = Ipv4::UNSPECIFIED;
+            iface.table = arp::Table::new();
+            HAS_ADDRESS.store(false, core::sync::atomic::Ordering::Release);
+            return;
+        }
+    }
+    drop(standby);
+    drop(interface);
+    after_card_change();
+}
+
+/// The cable came back or went away (03.12): swap the waiting card in when
+/// the rule «cable first, else Wi-Fi» says so. Called by the network task
+/// about once a second.
+fn priority_check() {
+    let swapped = {
+        let mut interface = INTERFACE.lock();
+        let mut standby = STANDBY.lock();
+        let (Some(iface), Some(waiting)) = (interface.as_mut(), standby.as_ref()) else { return };
+        let swap = if iface.device.wireless() {
+            // The cable is back: a wired card whose link is up (or unknown).
+            !waiting.wireless() && waiting.link().is_none_or(|(up, _)| up)
+        } else {
+            waiting.wireless() && wired_down(&*iface.device) && waiting.link().is_some_and(|(up, _)| up)
+        };
+        if swap {
+            let card = standby.take();
+            if let Some(card) = card {
+                crate::kprintln!("  network     : switching from {} to {} (cable first, else Wi-Fi)", iface.device.name(), card.name());
+                let old = replace_card(iface, card);
+                *standby = Some(old);
+            }
+        }
+        swap
+    };
+    if swapped {
+        after_card_change();
+    }
+}
+
+/// When the priority was last looked at.
+static PRIORITY_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Есть ли в системе сетевая карта.
 pub fn is_present() -> bool {
@@ -1481,6 +1603,13 @@ pub fn service_task() {
         // (фаза 65a): данные, соединение, место, конец. Замок сети к этому
         // мгновению отпущен: ждущий проверяет сокет под ним же.
         crate::io_events::notify();
+
+        // Cable or Wi-Fi (03.12), once a second.
+        let now = crate::time::uptime_ms();
+        if now.saturating_sub(PRIORITY_AT.load(Ordering::Relaxed)) >= 1_000 {
+            PRIORITY_AT.store(now, Ordering::Relaxed);
+            priority_check();
+        }
 
         // Как ждать — решает карта, а не эта задача.
         //

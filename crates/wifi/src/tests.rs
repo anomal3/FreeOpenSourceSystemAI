@@ -90,7 +90,7 @@ impl World {
     fn tick(&mut self) {
         self.now += 1;
         self.sta.poll(self.now, &mut self.radio);
-        let sent: Vec<(Channel, Vec<u8>)> = self.radio.out.drain(..).collect();
+        let sent: Vec<(Channel, Vec<u8>)> = core::mem::take(&mut self.radio.out);
         let ap_channel = self.ap.cfg.channel;
         for (channel, frame) in sent {
             self.air_log.push(frame.clone());

@@ -430,7 +430,8 @@ impl Station {
     /// Join a network: from fresh scan results, or after a scan for it.
     pub fn connect(&mut self, now: u64, radio: &mut dyn Radio, req: ConnectRequest) {
         if self.link.is_some() {
-            self.leave(now, radio, REASON_LEAVING, false);
+            // The old network is left for good: the stack hears about it.
+            self.leave(now, radio, REASON_LEAVING, true);
         }
         self.begin(now, radio, req, true);
     }
