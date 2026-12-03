@@ -2764,12 +2764,15 @@ pub const ALL: &[Scenario] = &[
             Step::Line("usb"),
             Step::Await("  xhci     2 devices", 15_000),
             Step::Absent("the report endpoint halted"),
+            // The devices found at boot are not taken for replugged ones by
+            // the first rescan (CSC left set by the reset write under QEMU).
+            Step::Absent("was replugged, freeing slot"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
     Scenario {
         name: "ohci-hotplug",
-        about: "OHCI на ходу (03.12, как VirtualBox): клавиатуру вынули и вставили новую - она получает свободный адрес (раньше «число устройств + 1» совпадал с адресом планшета, и молчали оба), печатает, планшет работает; устройство без драйвера (`usb-ccid`) - событие шины «failed ... unsupported».",
+        about: "OHCI на ходу (03.12, как VirtualBox): клавиатуру вынули и вставили новую - она получает свободный адрес (раньше «число устройств + 1» совпадал с адресом планшета, и молчали оба), печатает, планшет работает; третье устройство (`usb-ccid`) QEMU сажает за свой хаб на последнем свободном порту, а хабов у OHCI нет - событие шины «failed ... unsupported».",
         target: Target::Live,
         usb_only: true,
         tablet: false,
@@ -2807,6 +2810,7 @@ pub const ALL: &[Scenario] = &[
             Step::Click,
             Step::Line("usb"),
             Step::AtLeast("  reports  ", 2, 15_000),
+            // QEMU puts a hub of its own on the last free port first.
             Step::Plug("usb-ccid,bus=ohci.0,id=ccid"),
             Step::Await("failed ohci unsupported", 20_000),
             Step::Unplug("ccid"),
@@ -8117,6 +8121,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("usb         : now 3 device(s)", 20_000),
             Step::Unplug("again3"),
             Step::Await("is gone, freeing slot", 20_000),
+            // The memory is given back after that line (03.12: the slot is
+            // released by a command first); the rescan's summary comes last.
+            Step::Await("usb         : now 2 device(s)", 20_000),
             Step::Line("mem"),
             Step::Await("  dma      {} of", 15_000),
             Step::Line("exit"),
