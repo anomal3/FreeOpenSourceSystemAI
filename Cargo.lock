@@ -700,6 +700,10 @@ name = "intel-disp"
 version = "0.9.0"
 
 [[package]]
+name = "intel-nic"
+version = "0.9.0"
+
+[[package]]
 name = "is_terminal_polyfill"
 version = "1.70.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

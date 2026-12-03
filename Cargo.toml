@@ -22,6 +22,7 @@ members = [
     "crates/http",
     "crates/installer",
     "crates/intel-disp",
+    "crates/intel-nic",
     "crates/kernel",
     "crates/mini-ui",
     "crates/nvgpu",

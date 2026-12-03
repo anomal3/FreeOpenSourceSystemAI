@@ -1,0 +1,10 @@
+[package]
+name = "intel-nic"
+description = "Intel PCIe gigabit Ethernet (e1000e: 82571-82574/82583, ICH9/10, 82577/82579, I217/I218/I219; igb: 82575/82576/82580, I350, I210/I211): PCI ID table, legacy and advanced descriptors, MDIC/PHY addressing, ULP/K1/LTR values and init bit tables - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

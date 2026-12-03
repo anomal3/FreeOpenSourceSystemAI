@@ -754,7 +754,10 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // так», и до причины оттуда полдня; здесь — секунда и номер байта.
     // `rtl-nic` (30.11): QEMU has no card of the r8169 family, so the chip
     // table, ring descriptors and PHY sequences are proven here or nowhere.
-    for package in ["btrfs", "fdt", "fpk", "http", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "xtask"] {
+    // `intel-nic` (03.12): QEMU emulates only the 82574L and the 82576 of the
+    // e1000e/igb families; the I219 path (ULP, SMBus, K1, LTR, MDIC pages) and
+    // the ID table are proven here.
+    for package in ["btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "xtask"] {
         let mut cmd = cargo();
         cmd.arg("test").arg("--package").arg(package);
         util::run(&mut cmd, &format!("cargo test ({package})"))?;
