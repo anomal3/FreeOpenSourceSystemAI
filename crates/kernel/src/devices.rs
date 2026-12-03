@@ -186,6 +186,7 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
             Some("virtio-net")
         }
         (vendor, model, ..) if crate::net::e1000::supports(vendor, model) => Some("e1000"),
+        (vendor, model, ..) if crate::net::intel_gbe::supports(vendor, model) => crate::net::intel_gbe::driver_for(vendor, model),
         (vendor, model, ..) if crate::net::r8169::supports(vendor, model) => crate::net::r8169::driver_for(vendor, model),
         (vendor, model, ..) if crate::net::atl1c::supports(vendor, model) => Some("atl1c"),
         (0x1234, 0x1111, ..) => Some("bochs vbe"),

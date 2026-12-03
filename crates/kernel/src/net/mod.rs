@@ -33,6 +33,7 @@ pub mod atl1c;
 pub mod card;
 pub mod dns;
 pub mod e1000;
+pub mod intel_gbe;
 pub mod r8169;
 pub mod eth;
 pub mod icmp;
@@ -384,6 +385,31 @@ unsafe fn probe(rsdp: u64) {
             // бывает двух.
             //
             // SAFETY: см. выше.
+            // Intel e1000e/igb (03.12): the I219 on board of most Intel
+            // machines, I211/I210/I350 on many others, the 82574L and 82576 of
+            // QEMU. Asked only when such a card is on the bus.
+            //
+            // SAFETY: see above.
+            Err(e1000::E1000Error::NoCard) if unsafe { intel_gbe::present(&root) } => {
+                // SAFETY: see above.
+                match unsafe { intel_gbe::IntelGbe::probe(&root) } {
+                    Ok(card) => {
+                        crate::devices::claim(card.address(), card.driver_name());
+                        if !card.link_up() {
+                            crate::kprintln!(
+                                "  network     : {} 8086:{:04x}: no link on the wire yet",
+                                card.driver_name(),
+                                card.device_id()
+                            );
+                        }
+                        alloc::boxed::Box::new(card)
+                    }
+                    Err(err) => {
+                        crate::kprintln!("  network     : the Intel card did not come up: {err}");
+                        return;
+                    }
+                }
+            }
             Err(e1000::E1000Error::NoCard) => match unsafe { atl1c::Atl1c::probe(&root) } {
                 Ok(card) => {
                     crate::devices::claim(card.address(), "atl1c");
@@ -430,7 +456,7 @@ unsafe fn probe(rsdp: u64) {
                             );
                         }
                         crate::kprintln!(
-                            "  network     : drivers in this kernel: virtio-net, e1000, atl1c, Realtek r8169 (RTL8101/8168/8125/8126), and USB RNDIS/CDC ECM"
+                            "  network     : drivers in this kernel: virtio-net, e1000, Intel e1000e/igb (82574, 82579, I217/I218/I219, 82576, I350, I210/I211), atl1c, Realtek r8169 (RTL8101/8168/8125/8126), and USB RNDIS/CDC ECM"
                         );
                     }
                     return;

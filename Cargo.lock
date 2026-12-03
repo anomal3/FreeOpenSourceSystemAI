@@ -727,6 +727,7 @@ dependencies = [
  "fpk",
  "hda-quirks",
  "intel-disp",
+ "intel-nic",
  "linked_list_allocator",
  "mini-ui",
  "nvgpu",

@@ -83,6 +83,7 @@ edid = { path = "../edid" }
 qrcode = { path = "../qrcode" }
 # Realtek r8169 family: chip table, ring descriptors, PHY sequences (host tests).
 rtl-nic = { path = "../rtl-nic" }
+intel-nic = { path = "../intel-nic" }
 # Realtek HD-audio: codec names, EAPD coefficients, board fix-ups, auto-mute (host tests).
 hda-quirks = { path = "../hda-quirks" }
 # Intel display Gen9+: platforms, VBT, GMBUS/AUX encoding, port maps (host tests).
