@@ -731,6 +731,7 @@ version = "0.9.0"
 dependencies = [
  "aml",
  "aq-nic",
+ "ath12k",
  "atheros-nic",
  "bcm-nic",
  "boot-info",

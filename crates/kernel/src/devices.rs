@@ -228,10 +228,32 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
     }
 }
 
+/// Devices that are not on the bus but are reported as if they were, with
+/// no driver (03.12, the harness: `devices fake 17cb:1107` lets `drvd` pick
+/// the package of a card QEMU cannot emulate — only the choice of package
+/// is checked, nothing drives the fake).
+static FAKE: SpinLock<Vec<(u16, u16)>> = SpinLock::new(Vec::new());
+
+/// Add a fake device to the census (harness only, see [`FAKE`]).
+pub fn add_fake(vendor: u16, device: u16) {
+    {
+        let mut fake = FAKE.lock();
+        if fake.contains(&(vendor, device)) || fake.len() >= 4 {
+            return;
+        }
+        fake.push((vendor, device));
+    }
+    crate::kprintln!("  devices     : fake device {vendor:04x}:{device:04x} added to the census (no driver, nothing behind it)");
+    changed();
+}
+
 /// Перепись текстом — ответ `SYS_DEVICES`. Договор строк — у
 /// `user_abi::SYS_DEVICES`.
 pub fn report() -> String {
     let mut out = String::new();
+    for (index, (vendor, device)) in FAKE.lock().iter().enumerate() {
+        let _ = writeln!(out, "pci\t0000:ff:1f.{index}\t{vendor:04x}:{device:04x}\tnetwork controller\t-\tnone\tno interrupt");
+    }
 
     // Системные устройства (фаза 69d): процессоры, память, прошивка, кадровый
     // буфер. Это не шина, но человек ищет их в диспетчере устройств первыми —
@@ -343,6 +365,11 @@ pub fn census_text() -> String {
             "active" => alloc::format!("{driver}, working"),
             "idle" => alloc::format!("{driver} is in this kernel, but not on this device"),
             "not-needed" => String::from("set up by the firmware, no driver needed"),
+            // ath12k (03.12): the driver is here, the firmware comes in a package.
+            _ if crate::net::ath12k::census_note(device.address).is_some() => {
+                without += 1;
+                String::from(crate::net::ath12k::census_note(device.address).unwrap_or("ath12k"))
+            }
             _ => {
                 without += 1;
                 String::from("NO DRIVER IN THIS KERNEL")

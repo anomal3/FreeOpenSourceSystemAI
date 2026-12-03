@@ -1200,6 +1200,21 @@ fn run_builtin(line: &str) -> bool {
                 sprintln!("  {line}");
             }
         }
+        // `devices fake vvvv:dddd` (03.12, harness): a driverless device in
+        // the census for `drvd`, nothing behind it.
+        "devices" => match argument.strip_prefix("fake ").map(str::trim).and_then(|id| id.split_once(':')) {
+            Some((vendor, device)) => match (u16::from_str_radix(vendor, 16), u16::from_str_radix(device, 16)) {
+                (Ok(vendor), Ok(device)) => crate::devices::add_fake(vendor, device),
+                _ => sprintln!("  devices fake vvvv:dddd (hex)"),
+            },
+            None => sprintln!("  devices fake vvvv:dddd - a driverless device in the census (for the harness)"),
+        },
+        // Qualcomm WCN7850 Wi-Fi (03.12): status, start, diag.
+        "ath12k" => {
+            for line in crate::net::ath12k::shell(argument) {
+                sprintln!("  {line}");
+            }
+        }
         "ui" => ui_status(argument),
         "tasks" => tasks(),
         "gpu" => gpu(argument),

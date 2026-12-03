@@ -141,6 +141,39 @@ fn table() -> Option<(u64, usize)> {
     }
 }
 
+/// The first SMBIOS structure of `kind`: its formatted area (header
+/// included) and its strings (03.12, `net::ath12k` reads type 0xF8 for the
+/// Wi-Fi board data variant, as Linux `ath12k_core_check_smbios` does).
+pub fn structure(kind: u8) -> Option<(alloc::vec::Vec<u8>, alloc::vec::Vec<alloc::vec::Vec<u8>>)> {
+    let (address, len) = table().filter(|(address, len)| *address != 0 && *len >= 4)?;
+    // SAFETY: see `table`; the length is the firmware's, capped.
+    let bytes = unsafe { crate::acpi::phys_slice(address, len) };
+    let mut at = 0usize;
+    while at + 4 <= bytes.len() {
+        let size = usize::from(bytes[at + 1]);
+        if size < 4 || at + size > bytes.len() {
+            return None;
+        }
+        let mut end = at + size;
+        while end + 1 < bytes.len() && !(bytes[end] == 0 && bytes[end + 1] == 0) {
+            end += 1;
+        }
+        if bytes[at] == kind {
+            let strings = bytes[at + size..end.min(bytes.len())]
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+                .map(<[u8]>::to_vec)
+                .collect();
+            return Some((bytes[at..at + size].to_vec(), strings));
+        }
+        if bytes[at] == 127 {
+            return None;
+        }
+        at = end + 2;
+    }
+    None
+}
+
 fn smbios(out: &mut String) {
     let Some((address, len)) = table().filter(|(address, len)| *address != 0 && *len >= 4) else {
         let _ = writeln!(out, "board=unknown (no SMBIOS from the loader)");

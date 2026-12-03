@@ -91,6 +91,8 @@ atheros-nic = { path = "../atheros-nic" }
 bcm-nic = { path = "../bcm-nic" }
 yukon-nic = { path = "../yukon-nic" }
 aq-nic = { path = "../aq-nic" }
+# Qualcomm WCN7850 Wi-Fi (03.12): MHI, QRTR, QMI, CE/HTC/WMI, board data - host-tested.
+ath12k = { path = "../ath12k" }
 # Realtek HD-audio: codec names, EAPD coefficients, board fix-ups, auto-mute (host tests).
 hda-quirks = { path = "../hda-quirks" }
 # Intel display Gen9+: platforms, VBT, GMBUS/AUX encoding, port maps (host tests).

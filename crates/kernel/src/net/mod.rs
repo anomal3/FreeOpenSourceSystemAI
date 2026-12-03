@@ -30,6 +30,7 @@
 pub mod adapter;
 pub mod alx;
 pub mod arp;
+pub mod ath12k;
 pub mod atl1c;
 pub mod card;
 pub mod dns;
@@ -293,6 +294,10 @@ pub unsafe fn init(rsdp: u64) {
     crate::kprintln!("---- network ----------------------------------------------------");
     // SAFETY: контракт функции.
     unsafe { probe(rsdp) };
+    // Qualcomm WCN7850 Wi-Fi (03.12): found here, started when its firmware
+    // package is there (see `ath12k`).
+    // SAFETY: контракт функции.
+    unsafe { ath12k::note_at_boot(rsdp) };
     INITIALIZED.store(true, core::sync::atomic::Ordering::Release);
     // Карты на шине PCI нет, а сеть по USB (фаза 68p) могла подняться раньше —
     // USB заводится до сети.
