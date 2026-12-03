@@ -5,8 +5,18 @@
 //! day (BCM5717/5718/5719/5720, 5725/5727 and 5762).
 //!
 //! Everything that is a number rather than a register access lives here and
-//! is tested on the host: which card an ID is ([`ids`]). The kernel driver
-//! (`kernel::net::tg3`) runs it against the card.
+//! is tested on the host: which card an ID is ([`ids`]), which silicon the
+//! chip reports and every register value that follows from it ([`chip`]),
+//! the register map ([`regs`]), the send/receive/return descriptors and the
+//! status block ([`desc`]), MDIO words, Broadcom shadow registers and the
+//! DSP fix-ups of the PHY ([`phy`]), the APE locks and driver-state words of
+//! the management firmware ([`ape`]), where the address comes from
+//! ([`mac`]). The kernel driver (`kernel::net::tg3`) runs them against the
+//! card.
+//!
+//! No firmware is loaded: the chips this driver runs boot from their own
+//! NVRAM (the 5701/5703 that need a patch in their CPU, and the TSO
+//! firmware of the 5705, are not used).
 //!
 //! QEMU emulates no Broadcom card, so this crate is the only place the logic
 //! is proven before hardware.
@@ -17,6 +27,13 @@
 
 #![no_std]
 
+pub mod ape;
+pub mod chip;
+pub mod desc;
 pub mod ids;
+pub mod mac;
+pub mod phy;
+pub mod regs;
 
+pub use chip::Chip;
 pub use ids::Model;
