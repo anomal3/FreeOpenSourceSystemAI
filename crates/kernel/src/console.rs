@@ -1281,6 +1281,30 @@ pub fn show_log() {
     paint();
 }
 
+/// Two lines under the bar of the boot screen (03.12): «Установка
+/// обновления… FossAi 0.9.N» and «Не выключайте компьютер» on the first boot
+/// of a freshly written slot. Only the normal (quiet) boot shows them: the
+/// verbose one has the log on the screen anyway.
+pub fn splash_caption(first: &str, second: &str) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    let mut guard = CONSOLE.lock();
+    let Some(console) = guard.as_mut() else {
+        return;
+    };
+    if !console.splash || !console.quiet {
+        return;
+    }
+    let big = console.fb.height >= 1200;
+    let face: &'static Face = if big { &typeface::data::TITLELARGE } else { &typeface::data::TITLENORMAL };
+    let small: &'static Face = if big { &typeface::data::BODYLARGE } else { &typeface::data::BODYNORMAL };
+    let (bar_y, _, bar_h) = console.bar_geometry();
+    let y = bar_y + bar_h + u32::from(face.line);
+    console.fb.display_text(y, face, first, console.fb.inks[INK_WHITE as usize]);
+    console.fb.display_text(y + u32::from(face.line) + 6, small, second, console.fb.inks[INK_DIM as usize]);
+}
+
 /// Перевести консоль с identity-адреса буфера прошивки на прямое отображение —
 /// перед снятием identity (ядро в верхней половине, x86-64).
 #[cfg(target_arch = "x86_64")]

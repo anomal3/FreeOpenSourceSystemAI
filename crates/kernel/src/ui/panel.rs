@@ -2649,11 +2649,25 @@ enum PopAct {
 /// Rows of the power menu (24.11, like Windows): label, act, enabled, hint.
 /// Sleep stands grey: the kernel has no ACPI S3 yet (house rule — what is not
 /// done is shown, not hidden).
-const POWER_ROWS: [(&str, PopAct, bool, &str); 3] = [
+static POWER_ROWS: [(&str, PopAct, bool, &str); 3] = [
     ("Спящий режим", PopAct::Sleep, false, "пока нет"),
     ("Завершение работы", PopAct::PowerOff(false), true, ""),
     ("Перезагрузка", PopAct::PowerOff(true), true, ""),
 ];
+
+/// The same while an update waits for the restart (03.12, like Windows):
+/// the written slot is the active one already, so any restart applies it -
+/// the rows say so.
+static POWER_ROWS_UPDATE: [(&str, PopAct, bool, &str); 3] = [
+    ("Спящий режим", PopAct::Sleep, false, "пока нет"),
+    ("Обновить и завершить работу", PopAct::PowerOff(false), true, ""),
+    ("Обновить и перезагрузить", PopAct::PowerOff(true), true, ""),
+];
+
+/// Rows of the power menu now.
+fn power_rows() -> &'static [(&'static str, PopAct, bool, &'static str); 3] {
+    if crate::slot::update_pending() { &POWER_ROWS_UPDATE } else { &POWER_ROWS }
+}
 
 /// Всплывающее над «Пуском»: меню программы, меню пользователя или
 /// раскрытая папка закреплённых.
@@ -3683,7 +3697,7 @@ impl Menu {
             }
             Popup::Power { cell } => {
                 let small = ctx.face(Role::Caption);
-                let widest = POWER_ROWS.iter().map(|(label, _, _, hint)| face.width(label) + small.width(hint) + px(24)).max().unwrap_or(0);
+                let widest = power_rows().iter().map(|(label, _, _, hint)| face.width(label) + small.width(hint) + px(24)).max().unwrap_or(0);
                 let w = (widest + px(56)).max(px(240));
                 let h = px(POP_ROW) * POWER_ROWS.len() as u32 + px(12);
                 // Above the button, its right edge at the button's.
@@ -4047,7 +4061,7 @@ impl Menu {
                 Some((_, act, true, _)) => act.clone(),
                 _ => return MenuClick::Stay,
             },
-            Some(Popup::Power { .. }) => match POWER_ROWS.get(n) {
+            Some(Popup::Power { .. }) => match power_rows().get(n) {
                 Some((_, act, true, _)) => act.clone(),
                 _ => return MenuClick::Stay,
             },
@@ -4349,8 +4363,15 @@ impl Menu {
                     }
                     let glyph = px(16);
                     glyphicon::draw(&mut self.surface, Icon::Power, rect.x + (rect.w as i32 - glyph as i32) / 2, rect.y + (rect.h as i32 - glyph as i32) / 2, glyph, if hot { p.ink } else { p.ink2 }, 255);
+                    // An update waits for the restart (03.12, like Windows):
+                    // an orange dot on the button, the rows say «Обновить и …».
+                    let pending = crate::slot::update_pending();
+                    if pending {
+                        let r = px(4);
+                        draw::circle(&mut self.surface, rect.right() - px(7) as i32, rect.y + px(7) as i32, r, p.warn, 255);
+                    }
                     if hot && !open {
-                        tip = Some(("Выключение", rect.y, false));
+                        tip = Some((if pending { "Выключение — ждёт установка обновления" } else { "Выключение" }, rect.y, false));
                     }
                 }
                 _ => {}
@@ -4492,7 +4513,7 @@ impl Menu {
                 }
             }
             Some(Popup::Power { .. }) => {
-                for ((line, target), (label, act, enabled, hint)) in lines.iter().zip(POWER_ROWS.iter()) {
+                for ((line, target), (label, act, enabled, hint)) in lines.iter().zip(power_rows().iter()) {
                     if self.hot == Some(*target) && *enabled {
                         draw::rounded(&mut self.surface, *line, px(theme::R_ROW), hover, 255);
                     }

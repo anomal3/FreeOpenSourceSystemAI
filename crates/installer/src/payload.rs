@@ -780,6 +780,23 @@ impl Payload {
         self.root.open(path, FileMode::Read, FileAttribute::empty()).is_ok()
     }
 
+    /// The build number of the medium (`\FREEOS\BUILD`, written by `xtask`),
+    /// zero when there is none (03.12): it goes into `/os-release`, so
+    /// «О системе» of the installed system says `0.9.1160`, not `0.9`.
+    pub fn build_number(&mut self) -> u32 {
+        let Ok(handle) = self.root.open(cstr16!("\\FREEOS\\BUILD"), FileMode::Read, FileAttribute::empty()) else {
+            return 0;
+        };
+        let Ok(FileType::Regular(mut file)) = handle.into_type() else {
+            return 0;
+        };
+        let mut buffer = [0u8; 16];
+        let Ok(read) = file.read(&mut buffer) else {
+            return 0;
+        };
+        core::str::from_utf8(&buffer[..read]).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0)
+    }
+
     /// Объём того, что ложится на ESP (загрузчик, ядро, образ RAM-диска).
     ///
     /// До 27.11 ESP размечался от всего комплекта, пакеты `.fpk` включая, —

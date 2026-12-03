@@ -127,10 +127,33 @@ const VERSION: &str = concat!(
 /// Номер сборки образа (`\FREEOS\BUILD` через загрузчик); ноль — неизвестен.
 static BUILD: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
+/// `version=` of the mounted root's `/os-release`, when it names a build.
+static RELEASE: sync::Mutex<Option<alloc::string::String>> = sync::Mutex::new(None);
+
+/// Remember the version of the mounted root (`slot::remember`). The
+/// installer before 03.12 wrote the crate version (`0.9.0`) - no build in
+/// it, so the loader's `\FREEOS\BUILD` stays the answer then.
+pub fn note_release(version: &str) {
+    let version = version.trim();
+    if version.is_empty() || version == concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"), ".0") {
+        return;
+    }
+    *RELEASE.lock() = Some(alloc::string::String::from(version));
+}
+
 /// Версия словами для человека: `0.8.482` — версия и номер сборки, или просто
 /// `0.8`, если номера нет (запуск стендом без образа).
 #[must_use]
 pub fn version_text() -> alloc::string::String {
+    // The version of the root this system runs (03.12): after an update it
+    // is the new build's number, and `\FREEOS\BUILD` on the ESP is not -
+    // the update writes the slot, not that file (Roman: «О системе» said
+    // «0.9» after 0.9.1155 -> 0.9.1160). `try_lock`: asked from anywhere.
+    if let Some(release) = RELEASE.try_lock() {
+        if let Some(release) = release.as_ref() {
+            return release.clone();
+        }
+    }
     match BUILD.load(core::sync::atomic::Ordering::Relaxed) {
         0 => alloc::string::String::from(VERSION),
         build => alloc::format!("{VERSION}.{build}"),

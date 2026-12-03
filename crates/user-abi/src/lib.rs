@@ -430,6 +430,37 @@ pub const SLOT_A: i64 = 0;
 /// Ответ [`SYS_UPDATE`]: активным станет слот B.
 pub const SLOT_B: i64 = 1;
 
+/// Third argument of [`SYS_UPDATE`] (03.12): what is asked. Zero - the old
+/// blocking call `(path) -> slot`, kept for programs built before.
+pub const UPDATE_BLOCKING: usize = 0;
+/// `(path, UPDATE_START) -> 0`: check the file and write it into the free
+/// slot in a kernel task; the call returns at once ([`ERR_IN_PROGRESS`] -
+/// another update is being written). Progress - [`UPDATE_STATUS`]. Root only.
+pub const UPDATE_START: usize = 1;
+/// `(buffer, UPDATE_STATUS) -> packed`: where the update is. Bits 56..63 -
+/// the phase (`UPDATE_PHASE_*`), 48..55 - the part being written (0 the
+/// root image, 1 the kernel, 2 the initrd), 0..15 - per mille of the
+/// phase; bit 16 - the new slot is B. The buffer gets the text of the
+/// failure or the offered version (UTF-8, Russian), cut to its length.
+pub const UPDATE_STATUS: usize = 2;
+/// `(text, UPDATE_REPORT) -> 0`: `sysupdate` tells Settings what it does,
+/// lines `key=value`: `phase=` (checking, uptodate, found, downloading,
+/// verifying, failed), `version=`, `size=`, `done=`, `total=`, `error=`.
+/// Root only.
+pub const UPDATE_REPORT: usize = 3;
+
+/// Phases of [`UPDATE_STATUS`].
+pub const UPDATE_PHASE_IDLE: u8 = 0;
+pub const UPDATE_PHASE_CHECKING: u8 = 1;
+pub const UPDATE_PHASE_UPTODATE: u8 = 2;
+pub const UPDATE_PHASE_FOUND: u8 = 3;
+pub const UPDATE_PHASE_DOWNLOADING: u8 = 4;
+pub const UPDATE_PHASE_VERIFYING: u8 = 5;
+pub const UPDATE_PHASE_WRITING: u8 = 6;
+/// Written; the new system starts with the next boot.
+pub const UPDATE_PHASE_PENDING: u8 = 7;
+pub const UPDATE_PHASE_FAILED: u8 = 8;
+
 /// Попросить у ядра безымянной памяти. `(len, flags, hint) -> адрес`.
 ///
 /// `len` — в байтах, и ядро округляет его вверх до целого числа страниц:

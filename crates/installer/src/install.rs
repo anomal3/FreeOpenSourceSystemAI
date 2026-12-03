@@ -408,7 +408,7 @@ pub fn run(
     fs.write_file_path(
         &mut dev,
         OS_RELEASE_PATH,
-        os_release_text().as_bytes(),
+        os_release_text(payload.build_number()).as_bytes(),
         0o644,
         0,
         0,
@@ -812,10 +812,19 @@ const STATE_LABEL: &str = "FreeOS state";
 const _: () = ();
 
 /// Содержимое `/os-release`.
-fn os_release_text() -> String {
+///
+/// With the build number of the medium (03.12): `0.9.1155`, the same string
+/// an update image carries (`xtask repo`), so the kernel shows it in «О
+/// системе» and `sysupdate` compares like with like. A medium without
+/// `\FREEOS\BUILD` keeps the crate version, as before.
+fn os_release_text(build: u32) -> String {
     let mut out = String::new();
     out.push_str("# FossAi release, written by the installer\n");
-    out.push_str(&format!("version={}\n", env!("CARGO_PKG_VERSION")));
+    if build == 0 {
+        out.push_str(&format!("version={}\n", env!("CARGO_PKG_VERSION")));
+    } else {
+        out.push_str(&format!("version={}.{}.{build}\n", env!("CARGO_PKG_VERSION_MAJOR"), env!("CARGO_PKG_VERSION_MINOR")));
+    }
     out
 }
 

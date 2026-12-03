@@ -183,6 +183,34 @@ impl Error {
             Self::Tls(inner) => inner.text(),
         }
     }
+
+    /// The same in Russian, for people (03.12, `sysupdate`). TLS keeps its
+    /// own English words after the Russian ones: they name the exact step.
+    #[must_use]
+    pub const fn text_ru(self) -> &'static str {
+        match self {
+            Self::NoSocket => "не открыть сокет",
+            Self::NoAnswer => "сервер не отвечает",
+            Self::Reset => "соединение оборвалось",
+            Self::NotHttp => "ответ сервера — не HTTP",
+            Self::Status(_) => "сервер отказал в запросе",
+            Self::HugeHeader => "заголовок ответа слишком длинный",
+            Self::Chunked => "сервер отдаёт кусками, а этот клиент так не умеет",
+            Self::NoLength => "в ответе нет Content-Length",
+            Self::Short { .. } => "ответ оборвался раньше времени",
+            Self::Long => "ответ длиннее объявленного",
+            Self::Timeout => "сервер замолчал",
+            Self::SinkFailed => "скачанное некуда положить",
+            Self::BadUrl => "адрес не разбирается",
+            Self::NoAddress => "у этого имени нет адреса (DNS)",
+            Self::TooManyRedirects => "сервер водит по кругу переадресациями",
+            Self::NoLocation => "сервер переадресует и не говорит куда",
+            Self::Downgrade => "сервер переадресует с https на http — отказ",
+            Self::NoTrust => "нужен https, а доверенных корней (ca.pem) нет",
+            Self::NoRandom => "ядро не дало случайных байт для ключа соединения",
+            Self::Tls(_) => "защищённое соединение не установлено",
+        }
+    }
 }
 
 /// Что сказал сервер и сколько байт тела приехало.

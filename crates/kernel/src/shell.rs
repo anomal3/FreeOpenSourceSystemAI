@@ -2414,10 +2414,10 @@ const SYSUPDATE: &str = "/bin/sysupdate";
 fn sysupdate(argument: &str) {
     let argument = argument.trim();
     if argument.is_empty() {
-        sprintln!("  usage: sysupdate check|get [repository path]");
-        sprintln!("         sysupdate apply [file.fpk]");
-        sprintln!("         sysupdate driver vvvv:dddd [repository path]");
-        sprintln!("  the new system goes into the inactive slot; reboot to try it");
+        sprintln!("  использование: sysupdate check|get|install [путь в репозитории]");
+        sprintln!("                 sysupdate apply [файл.fpk]");
+        sprintln!("                 sysupdate driver vvvv:dddd [путь в репозитории]");
+        sprintln!("  новая система пишется в свободный слот и применяется при перезапуске");
         return;
     }
 

@@ -502,6 +502,9 @@ enum Deed {
     NetApply,
     CheckDisks,
     CheckUpdates,
+    /// «Скачать и установить» (03.12): `sysupdate install` от root, ход —
+    /// на этой же странице.
+    InstallUpdate,
     /// «Необязательные обновления драйверов» (03.12): поставить предложение
     /// каталога с этим номером (`drvd find|update`).
     DriverOffer(usize),
@@ -991,6 +994,11 @@ impl SettingsView {
     /// Такт стола (раз в секунду): отсчёт «Сохранить эти параметры
     /// дисплея?». `true` — окно надо перерисовать.
     pub fn tick(&mut self) -> bool {
+        // «Обновление системы» follows the update (03.12): redrawn when its
+        // phase or percent moved, not every second.
+        if self.page == Section::Update && pages::update_moved() {
+            return true;
+        }
         match self.displays.tick(crate::time::uptime_ms()) {
             Some(true) => {
                 kprintln!("  settings    : displays reverted (no answer in {} s)", displays::CONFIRM_MS / 1000);
@@ -1774,7 +1782,10 @@ impl SettingsView {
                     Report::bad(format!("замечаний: {problems}. Починить можно только при загрузке"))
                 });
             }
-            Deed::CheckUpdates => self.report = Some(pages::run("/bin/sysupdate", "sysupdate")),
+            // Windows Update (03.12): the program runs as root without a
+            // terminal and tells the kernel what it does; the page shows it.
+            Deed::CheckUpdates => self.report = pages::update_run("check", user_abi::UPDATE_PHASE_CHECKING),
+            Deed::InstallUpdate => self.report = pages::update_run("install", user_abi::UPDATE_PHASE_DOWNLOADING),
             Deed::DriverOffer(index) => {
                 self.report = Some(match self.cache.drivers.offers.get(index) {
                     Some(offer) => {

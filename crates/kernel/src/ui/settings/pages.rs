@@ -646,30 +646,50 @@ impl SettingsView {
     fn update(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
         let ctx = pass.ctx;
         let p = ctx.palette;
-        let card = Rect::new(x, y, w, ctx.px(96));
-        let button = "Проверить обновления";
-        let bw = kit::button_width(ctx, button);
-        let brect = Rect::new(card.right() - ctx.px(20) as i32 - bw as i32, card.y + (card.h as i32 - ctx.px(34) as i32) / 2, bw, ctx.px(34));
-        let focused = pass.deed_in(brect, card, Deed::CheckUpdates);
+        // Windows Update (03.12): the card says where the update is - checked,
+        // found, downloading, written, waiting for the restart, failed - with
+        // the bar and the one button that makes sense now.
+        let look = update_look(&crate::slot::progress());
+        let card = Rect::new(x, y, w, ctx.px(if look.bar.is_some() { 118 } else { 96 }));
+        let brect = look.button.as_ref().map(|(label, _)| {
+            let bw = kit::button_width(ctx, label);
+            Rect::new(card.right() - ctx.px(20) as i32 - bw as i32, card.y + (card.h as i32 - ctx.px(34) as i32) / 2, bw, ctx.px(34))
+        });
+        let focused = match (look.button.clone(), brect) {
+            (Some((_, deed)), Some(rect)) => pass.deed_in(rect, card, deed),
+            _ => false,
+        };
         if kit::hero_card(pass, card) {
             let d = ctx.px(52);
             let cx = card.x + ctx.px(22) as i32 + d as i32 / 2;
             let cy = card.y + card.h as i32 / 2;
-            kit::ok_badge(pass, cx, cy, d, Tone::Ok);
+            kit::ok_badge(pass, cx, cy, d, look.tone);
             let tx = cx + d as i32 / 2 + ctx.px(18) as i32;
-            let room = (brect.x - tx - ctx.px(12) as i32).max(0) as u32;
-            let both = line_h(ctx, Role::Title) + ctx.px(4) as i32 + line_h(ctx, Role::Caption);
+            let right = brect.map_or(card.right() - ctx.px(20) as i32, |rect| rect.x - ctx.px(12) as i32);
+            let room = (right - tx).max(0) as u32;
+            let bar_h = if look.bar.is_some() { ctx.px(6) as i32 + ctx.px(10) as i32 } else { 0 };
+            let both = line_h(ctx, Role::Title) + ctx.px(4) as i32 + line_h(ctx, Role::Caption) + bar_h;
             let ty = card.y + (card.h as i32 - both) / 2;
-            let title = format!("FossAi {}", crate::version_text());
-            pass.text(Role::Title, tx, ty, room, &title, p.ink);
-            let sub = match crate::slot::booted() {
-                Some(slot) => format!("Загружена со слота {}", slot.name()),
-                None => String::from("Живая система: обновляется установленная"),
-            };
-            pass.text(Role::Caption, tx, ty + line_h(ctx, Role::Title) + ctx.px(4) as i32, room, &sub, p.ink4);
-            pass.on(|s| paint::button(ctx.on(ctx.flat(p.card)), s, brect, Weight::Primary, button, focused));
+            pass.text(Role::Title, tx, ty, room, &look.title, p.ink);
+            let sy = ty + line_h(ctx, Role::Title) + ctx.px(4) as i32;
+            pass.text(Role::Caption, tx, sy, room, &look.sub, if matches!(look.tone, Tone::Bad) { p.bad_ink } else { p.ink4 });
+            if let Some(permille) = look.bar {
+                let bar = Rect::new(tx, sy + line_h(ctx, Role::Caption) + ctx.px(10) as i32, room, ctx.px(6));
+                pass.on(|s| paint::progress(ctx, s, bar, permille, 1000, Tone::Accent));
+            }
+            if let (Some((label, _)), Some(rect)) = (look.button, brect) {
+                pass.on(|s| paint::button(ctx.on(ctx.flat(p.card)), s, rect, Weight::Primary, label, focused));
+            }
         }
         let mut y = card.bottom() + ctx.px(6) as i32;
+        // The running version with its build (Roman: «0.9» alone said nothing).
+        let current = format!("FossAi {}", crate::version_text());
+        let booted = match crate::slot::booted() {
+            Some(slot) if crate::slot::update_boot() => format!("Загружена со слота {} — обновление установлено при этой загрузке", slot.name()),
+            Some(slot) => format!("Загружена со слота {}", slot.name()),
+            None => String::from("Живая система: обновляется установленная"),
+        };
+        y = row(pass, x, y, w, Some(Fi::Info), "Текущая версия", &booted, Ctl::Mono(&current), None);
         // Необязательные обновления драйверов (03.12, как у Windows Update):
         // что каталог драйверов в сети предлагает устройствам этой машины —
         // по файлу службы `drvd`. Ставит служба от root, страница её просит.
@@ -711,7 +731,7 @@ impl SettingsView {
         for server in servers {
             y = row(pass, x, y, w, Some(Fi::Globe), &server, "", Ctl::None, None);
         }
-        pass.note(x, y + ctx.px(4) as i32, w, "Проверяет sysupdate; отвечает он в терминале.");
+        pass.note(x, y + ctx.px(4) as i32, w, "То же из терминала: sysupdate check, sysupdate install.");
     }
 
     fn recovery(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
@@ -1905,6 +1925,135 @@ pub(super) fn ask_drvd(verb: &str, argument: &str, said: &str) -> super::Report 
             super::Report::bad(format!("drvd не запустился: {err}"))
         }
     }
+}
+
+/// What the update card shows (03.12): badge, two lines, the bar (per
+/// mille) and the button with its deed.
+struct UpdateLook {
+    tone: Tone,
+    title: String,
+    sub: String,
+    bar: Option<u32>,
+    button: Option<(&'static str, Deed)>,
+}
+
+/// Megabytes for a person: whole, never zero for something non-empty.
+fn mib_text(bytes: u64) -> String {
+    format!("{} МБ", if bytes == 0 { 0 } else { (bytes / (1024 * 1024)).max(1) })
+}
+
+fn update_look(now: &crate::slot::Progress) -> UpdateLook {
+    use user_abi::{
+        UPDATE_PHASE_CHECKING, UPDATE_PHASE_DOWNLOADING, UPDATE_PHASE_FAILED, UPDATE_PHASE_FOUND, UPDATE_PHASE_PENDING,
+        UPDATE_PHASE_UPTODATE, UPDATE_PHASE_VERIFYING, UPDATE_PHASE_WRITING,
+    };
+    let version = if now.version.is_empty() { String::from("новой версии") } else { format!("FossAi {}", now.version) };
+    let check = Some(("Проверить наличие обновлений", Deed::CheckUpdates));
+    let percent = now.permille() / 10;
+    match now.phase {
+        UPDATE_PHASE_CHECKING => UpdateLook {
+            tone: Tone::Accent,
+            title: String::from("Проверка наличия обновлений…"),
+            sub: String::from("Связь с сервером обновлений"),
+            bar: None,
+            button: None,
+        },
+        UPDATE_PHASE_UPTODATE => UpdateLook {
+            tone: Tone::Ok,
+            title: String::from("У вас установлены все последние обновления"),
+            sub: format!("FossAi {} — новее на сервере нет", crate::version_text()),
+            bar: None,
+            button: check,
+        },
+        UPDATE_PHASE_FOUND => UpdateLook {
+            tone: Tone::Accent,
+            title: format!("Доступно обновление: {version}"),
+            sub: format!("Размер {}. Пишется в свободный слот — эта система продолжает работать", mib_text(now.size)),
+            bar: None,
+            button: Some(("Скачать и установить", Deed::InstallUpdate)),
+        },
+        UPDATE_PHASE_DOWNLOADING => UpdateLook {
+            tone: Tone::Accent,
+            title: format!("Скачивание: {version} — {percent}%"),
+            sub: format!("{} из {}", now.done / (1024 * 1024), mib_text(if now.total > 0 { now.total } else { now.size })),
+            bar: Some(now.permille()),
+            button: None,
+        },
+        UPDATE_PHASE_VERIFYING => UpdateLook {
+            tone: Tone::Accent,
+            title: format!("Проверка подписи: {version}"),
+            sub: String::from("Ставится только образ с доверенной подписью"),
+            bar: Some(0),
+            button: None,
+        },
+        UPDATE_PHASE_WRITING => UpdateLook {
+            tone: Tone::Accent,
+            title: format!("Установка: {version} — {percent}%"),
+            sub: format!(
+                "Запись в слот {}: {}. Не выключайте компьютер",
+                now.target.map_or("?", |slot| slot.name()),
+                match now.part {
+                    0 => "образ системы",
+                    1 => "ядро",
+                    _ => "образ RAM-диска",
+                }
+            ),
+            bar: Some(now.permille()),
+            button: None,
+        },
+        UPDATE_PHASE_PENDING => UpdateLook {
+            tone: Tone::Warn,
+            title: String::from("Требуется перезагрузка"),
+            sub: format!("Обновление {version} будет применено при перезапуске системы"),
+            bar: None,
+            button: Some(("Перезагрузить сейчас", Deed::Restart)),
+        },
+        UPDATE_PHASE_FAILED => UpdateLook {
+            tone: Tone::Bad,
+            title: String::from(if now.version.is_empty() { "Не удалось проверить обновления" } else { "Не удалось установить обновление" }),
+            sub: if now.error.is_empty() { String::from("Причина — в журнале системы") } else { now.error.clone() },
+            bar: None,
+            button: Some(("Повторить", Deed::CheckUpdates)),
+        },
+        _ => UpdateLook {
+            tone: Tone::Ok,
+            title: format!("FossAi {}", crate::version_text()),
+            sub: if crate::slot::update_boot() {
+                String::from("Обновление установлено при этой загрузке")
+            } else {
+                String::from("Обновления ещё не проверялись")
+            },
+            bar: None,
+            button: check,
+        },
+    }
+}
+
+/// Start `/bin/sysupdate <verb>` as root for the update page (03.12):
+/// without a terminal - the program tells the kernel what it does and the
+/// card shows it. `None` - started (the card is the answer).
+pub(super) fn update_run(verb: &str, phase: u8) -> Option<super::Report> {
+    let line = format!("/bin/sysupdate {verb}");
+    match crate::user::spawn(&line, crate::vfs::perm::Credentials::ROOT) {
+        Ok(id) => {
+            crate::slot::set_phase(phase, if phase == user_abi::UPDATE_PHASE_CHECKING { Some("") } else { None }, None, "");
+            crate::kprintln!("  settings    : update {verb} started as {id}");
+            None
+        }
+        Err(err) => {
+            crate::kprintln!("  settings    : cannot start '{line}': {err}");
+            Some(super::Report::bad(format!("программа обновления не запустилась: {err}")))
+        }
+    }
+}
+
+/// The update moved since the page was last told (phase or per mille).
+pub(super) fn update_moved() -> bool {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    let now = crate::slot::progress();
+    let key = (u64::from(now.phase) << 32) | u64::from(now.permille());
+    SEEN.swap(key, Ordering::Relaxed) != key
 }
 
 /// Серверы обновлений из `update.cfg` — в том порядке, в каком их пробует

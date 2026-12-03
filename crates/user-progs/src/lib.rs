@@ -2244,6 +2244,26 @@ pub fn apply_update(path: &str) -> i64 {
     unsafe { syscall(SYS_UPDATE, path.as_ptr() as usize, path.len(), 0) }
 }
 
+/// Start writing the update into the free slot and return at once (03.12,
+/// [`user_abi::UPDATE_START`]); progress - [`update_status`].
+pub fn update_start(path: &str) -> i64 {
+    // SAFETY: the path lives in the program's memory, the length is its own.
+    unsafe { syscall(SYS_UPDATE, path.as_ptr() as usize, path.len(), user_abi::UPDATE_START) }
+}
+
+/// Where the update is ([`user_abi::UPDATE_STATUS`]): the packed answer;
+/// `text` gets the failure or the version.
+pub fn update_status(text: &mut [u8]) -> i64 {
+    // SAFETY: the buffer is the program's own and writable.
+    unsafe { syscall(SYS_UPDATE, text.as_mut_ptr() as usize, text.len(), user_abi::UPDATE_STATUS) }
+}
+
+/// Tell Settings what `sysupdate` does ([`user_abi::UPDATE_REPORT`]).
+pub fn update_report(text: &str) -> i64 {
+    // SAFETY: the text lives in the program's memory, the length is its own.
+    unsafe { syscall(SYS_UPDATE, text.as_ptr() as usize, text.len(), user_abi::UPDATE_REPORT) }
+}
+
 // ---------------------------------------------------------------------------
 // Память по запросу
 // ---------------------------------------------------------------------------

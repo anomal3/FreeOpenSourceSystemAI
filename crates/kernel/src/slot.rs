@@ -26,6 +26,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 
 use disk::BlockDevice as _;
 use disk::gpt;
@@ -53,8 +54,53 @@ struct Layout {
 
 static LAYOUT: Mutex<Option<Layout>> = Mutex::new(None);
 
+/// The booted slot without the layout's lock (03.12): 0 - none, 1 - A,
+/// 2 - B. The panel asks on every status refresh, and the lock is held
+/// while an update writes the ESP - the desktop stood still for minutes
+/// behind `sysupdate apply` (Roman, 0.9.1155 -> 0.9.1160).
+static BOOTED: AtomicU8 = AtomicU8::new(0);
+
+/// This boot is the first one(s) of a freshly written slot, not confirmed yet.
+static UPDATE_BOOT: AtomicBool = AtomicBool::new(false);
+
 /// Запомнить разметку, найденную при загрузке.
 pub fn remember(found: &[block::Partition], booted: Option<Slot>) {
+    BOOTED.store(
+        match booted {
+            Some(Slot::A) => 1,
+            Some(Slot::B) => 2,
+            None => 0,
+        },
+        Ordering::Relaxed,
+    );
+    remember_layout(found, booted);
+    // The version of this root (`/os-release`) - for «О системе» and the
+    // boot screen: after an update it is the number of the new build, and
+    // the `\FREEOS\BUILD` of the ESP knows nothing about it.
+    let release = installed_version();
+    if let Some(version) = &release {
+        crate::note_release(version);
+    }
+    // The first boot of a slot an update has just written: the boot screen
+    // says so (03.12, like Windows' «Работа с обновлениями»).
+    if let (Some(slot), Some(state)) = (booted, state()) {
+        if !state.confirmed && state.active == slot && state.previous != state.active {
+            UPDATE_BOOT.store(true, Ordering::Relaxed);
+            let version = release.unwrap_or_else(crate::version_text);
+            kprintln!("  slot        : first boot of the update {version} (slot {}), not confirmed yet", slot.name());
+            crate::console::splash_caption(&alloc::format!("Установка обновления… FossAi {version}"), "Не выключайте компьютер");
+        }
+    }
+}
+
+/// This boot runs an update for the first time (not confirmed when the
+/// layout was read): Settings says «Обновлено до …».
+#[must_use]
+pub fn update_boot() -> bool {
+    UPDATE_BOOT.load(Ordering::Relaxed)
+}
+
+fn remember_layout(found: &[block::Partition], booted: Option<Slot>) {
     let mut roots = Vec::new();
     for (slot, type_guid) in
         [(Slot::A, gpt::FREEOS_ROOT_TYPE), (Slot::B, gpt::FREEOS_ROOT_B_TYPE)]
@@ -75,7 +121,11 @@ pub fn remember(found: &[block::Partition], booted: Option<Slot>) {
 /// чтения носителя. `None` — система без слотов (живой образ).
 #[must_use]
 pub fn booted() -> Option<Slot> {
-    LAYOUT.lock().as_ref().and_then(|layout| layout.booted)
+    match BOOTED.load(Ordering::Relaxed) {
+        1 => Some(Slot::A),
+        2 => Some(Slot::B),
+        _ => None,
+    }
 }
 
 /// The ESP of the installed system: its device and first sector (29.11,
@@ -92,11 +142,22 @@ pub fn esp() -> Option<(Shared, u64)> {
 /// различает их тот, кто печатает.
 #[must_use]
 pub fn state() -> Option<State> {
+    // While an update writes the ESP the layout is locked for its whole
+    // kernel and initrd: Settings gets the last record read instead of
+    // waiting (03.12).
+    if APPLYING.load(Ordering::Acquire) {
+        return *LAST_STATE.lock();
+    }
     let mut guard = LAYOUT.lock();
     let layout = guard.as_mut()?;
     let (device, first_lba) = layout.esp.as_mut()?;
-    read_state(device, *first_lba)
+    let state = read_state(device, *first_lba);
+    *LAST_STATE.lock() = state;
+    state
 }
+
+/// The slot record as last read or written (see [`state`]).
+static LAST_STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn read_state(device: &mut Shared, first_lba: u64) -> Option<State> {
     let mut volume = disk::fat32::open(device, first_lba).ok()?;
@@ -214,6 +275,251 @@ pub enum Error {
     NotNewer { have: alloc::string::String, offered: alloc::string::String },
     /// Образ собран для другой архитектуры.
     WrongArch { image: alloc::string::String },
+    /// Another update is being written right now (03.12).
+    Busy,
+    /// An update is already written and waits for the restart.
+    AlreadyPending,
+}
+
+impl Error {
+    /// The reason in words for a person (03.12): Settings and `sysupdate`
+    /// show it; the kernel log keeps the English [`Display`] form.
+    #[must_use]
+    pub fn russian(&self) -> alloc::string::String {
+        use alloc::string::String;
+        let part = |what: &str| -> &'static str {
+            match what {
+                "root image" => "образ системы",
+                "kernel" => "ядро",
+                "initrd" => "образ RAM-диска",
+                _ => "часть обновления",
+            }
+        };
+        match self {
+            Self::NoSlots => String::from("У этой системы нет слотов A/B — обновляется только установленная система"),
+            Self::NoFile => String::from("Файл обновления не найден"),
+            Self::Unreadable => String::from("Файл обновления не читается"),
+            Self::Container(err) => alloc::format!("Файл обновления повреждён: {}", err.text()),
+            Self::NotASystem => String::from("Это пакет программы, а не обновление системы"),
+            Self::TooLarge { image, partition } => alloc::format!(
+                "Образ ({} МБ) не помещается в раздел слота ({} МБ)",
+                image / (1024 * 1024),
+                partition / (1024 * 1024)
+            ),
+            Self::Corrupt(what) => alloc::format!("Повреждена часть обновления: {}", part(what)),
+            Self::Disk(err) => alloc::format!("Ошибка записи на диск: {err}"),
+            Self::NoTargetSlot => String::from("На диске нет второго раздела системы для новой версии"),
+            Self::Unsigned => String::from("Обновление не подписано — установка отменена"),
+            Self::NoKeys => String::from("Система не знает ни одного ключа обновлений — установка отменена"),
+            Self::BadSignature => String::from("Подпись обновления не подтверждена доверенным ключом"),
+            Self::Tampered(what) => alloc::format!("Подпись не сходится с содержимым: {}", part(what)),
+            Self::NotNewer { have, offered } => {
+                alloc::format!("Установлена {have}, обновление предлагает {offered}: откат на старую версию запрещён")
+            }
+            Self::WrongArch { image } => alloc::format!("Обновление собрано для {image}, а этот компьютер — {ARCH}"),
+            Self::Busy => String::from("Обновление уже устанавливается"),
+            Self::AlreadyPending => String::from("Обновление уже записано и ждёт перезапуска системы"),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ход обновления (03.12): что видят «Параметры», «Пуск» и `sysupdate`
+// ---------------------------------------------------------------------------
+
+/// Phase of the update (`user_abi::UPDATE_PHASE_*`).
+static PHASE: AtomicU8 = AtomicU8::new(user_abi::UPDATE_PHASE_IDLE);
+/// The part being written: 0 the root image, 1 the kernel, 2 the initrd.
+static PART: AtomicU8 = AtomicU8::new(0);
+/// Bytes done and in all of the current phase.
+static DONE: AtomicU64 = AtomicU64::new(0);
+static TOTAL: AtomicU64 = AtomicU64::new(0);
+/// An update is being written into the slot.
+static APPLYING: AtomicBool = AtomicBool::new(false);
+/// Words of the phase: the version offered, its size, the failure.
+static INFO: Mutex<Info> = Mutex::new(Info { version: alloc::string::String::new(), size: 0, error: alloc::string::String::new(), target: None });
+
+struct Info {
+    version: alloc::string::String,
+    size: u64,
+    error: alloc::string::String,
+    target: Option<Slot>,
+}
+
+/// What Settings shows: a snapshot of the update's progress.
+#[derive(Clone, Default)]
+pub struct Progress {
+    pub phase: u8,
+    pub part: u8,
+    pub done: u64,
+    pub total: u64,
+    pub version: alloc::string::String,
+    pub size: u64,
+    pub error: alloc::string::String,
+    pub target: Option<Slot>,
+}
+
+impl Progress {
+    /// Per mille of the current phase.
+    #[must_use]
+    pub fn permille(&self) -> u32 {
+        if self.total == 0 {
+            return 0;
+        }
+        (self.done.min(self.total) * 1000 / self.total) as u32
+    }
+}
+
+/// The update's progress now.
+#[must_use]
+pub fn progress() -> Progress {
+    let info = INFO.lock();
+    Progress {
+        phase: PHASE.load(Ordering::Acquire),
+        part: PART.load(Ordering::Relaxed),
+        done: DONE.load(Ordering::Relaxed),
+        total: TOTAL.load(Ordering::Relaxed),
+        version: info.version.clone(),
+        size: info.size,
+        error: info.error.clone(),
+        target: info.target,
+    }
+}
+
+/// An update is written and waits for the restart (the badge on the power
+/// button of «Пуск», «Обновить и перезагрузить»). Without locks: the panel
+/// asks while drawing.
+#[must_use]
+pub fn update_pending() -> bool {
+    PHASE.load(Ordering::Relaxed) == user_abi::UPDATE_PHASE_PENDING
+}
+
+/// Move to `phase`. `version`/`size` replace the remembered ones when
+/// given; the failure text is kept only by [`UPDATE_PHASE_FAILED`].
+pub fn set_phase(phase: u8, version: Option<&str>, size: Option<u64>, error: &str) {
+    // A written update stays pending: a later «Проверить» of Settings or
+    // `sysupdate check` must not hide that a restart is due.
+    if PHASE.load(Ordering::Acquire) == user_abi::UPDATE_PHASE_PENDING && phase != user_abi::UPDATE_PHASE_PENDING {
+        return;
+    }
+    let mut info = INFO.lock();
+    if let Some(version) = version {
+        info.version = alloc::string::String::from(version);
+    }
+    if let Some(size) = size {
+        info.size = size;
+    }
+    info.error = alloc::string::String::from(error);
+    DONE.store(0, Ordering::Relaxed);
+    TOTAL.store(0, Ordering::Relaxed);
+    PHASE.store(phase, Ordering::Release);
+}
+
+/// Bytes of the current phase (`sysupdate` downloading, the kernel writing).
+pub fn set_done(done: u64, total: u64) {
+    TOTAL.store(total, Ordering::Relaxed);
+    DONE.store(done, Ordering::Relaxed);
+}
+
+/// A report of `sysupdate` (`SYS_UPDATE`, `UPDATE_REPORT`): `key=value`
+/// lines or words separated by tabs.
+pub fn report(text: &str) {
+    let mut phase = None;
+    let (mut version, mut size, mut done, mut total, mut error) = (None, None, None, None, "");
+    for field in text.split(['\n', '\t']) {
+        let Some((key, value)) = field.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim() {
+            "phase" => {
+                phase = match value {
+                    "idle" => Some(user_abi::UPDATE_PHASE_IDLE),
+                    "checking" => Some(user_abi::UPDATE_PHASE_CHECKING),
+                    "uptodate" => Some(user_abi::UPDATE_PHASE_UPTODATE),
+                    "found" => Some(user_abi::UPDATE_PHASE_FOUND),
+                    "downloading" => Some(user_abi::UPDATE_PHASE_DOWNLOADING),
+                    "verifying" => Some(user_abi::UPDATE_PHASE_VERIFYING),
+                    "failed" => Some(user_abi::UPDATE_PHASE_FAILED),
+                    _ => None,
+                }
+            }
+            "version" => version = Some(value),
+            "size" => size = value.parse().ok(),
+            "done" => done = value.parse().ok(),
+            "total" => total = value.parse().ok(),
+            "error" => error = value,
+            _ => {}
+        }
+    }
+    // Writing and pending belong to the kernel: a report does not move them.
+    if APPLYING.load(Ordering::Acquire) {
+        return;
+    }
+    if let Some(phase) = phase {
+        if phase != PHASE.load(Ordering::Acquire) || version.is_some() || !error.is_empty() {
+            set_phase(phase, version, size, error);
+            kprintln!("  sysupdate   : phase {} {}", phase_name(phase), version.unwrap_or(""));
+        }
+    }
+    if let (Some(done), Some(total)) = (done, total) {
+        set_done(done, total);
+    }
+}
+
+/// The phase as a word of the log.
+#[must_use]
+pub const fn phase_name(phase: u8) -> &'static str {
+    match phase {
+        user_abi::UPDATE_PHASE_CHECKING => "checking",
+        user_abi::UPDATE_PHASE_UPTODATE => "uptodate",
+        user_abi::UPDATE_PHASE_FOUND => "found",
+        user_abi::UPDATE_PHASE_DOWNLOADING => "downloading",
+        user_abi::UPDATE_PHASE_VERIFYING => "verifying",
+        user_abi::UPDATE_PHASE_WRITING => "writing",
+        user_abi::UPDATE_PHASE_PENDING => "pending",
+        user_abi::UPDATE_PHASE_FAILED => "failed",
+        _ => "idle",
+    }
+}
+
+/// The file an update task writes (see [`start`]).
+static JOB: Mutex<Option<Box<dyn Node>>> = Mutex::new(None);
+
+/// Write the update from `path` in a kernel task and return at once
+/// (`SYS_UPDATE`, `UPDATE_START`; «Скачать и установить» of Settings): the
+/// caller polls [`progress`]. The file is opened here with `cred`, the
+/// rights of the one who asked.
+pub fn start(path: &str, cred: crate::vfs::perm::Credentials) -> Result<(), Error> {
+    if APPLYING.load(Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    if update_pending() {
+        return Err(Error::AlreadyPending);
+    }
+    let node = open_update(path, cred)?;
+    *JOB.lock() = Some(node);
+    set_phase(user_abi::UPDATE_PHASE_VERIFYING, None, None, "");
+    if crate::sched::spawn("sysupdate", job_task).is_err() {
+        JOB.lock().take();
+        let err = Error::Unreadable;
+        set_phase(user_abi::UPDATE_PHASE_FAILED, None, None, "Не удалось запустить установку");
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn job_task() {
+    let Some(node) = JOB.lock().take() else { return };
+    match run(&*node) {
+        Ok(slot) => kprintln!("  sysupdate   : the update task finished; slot {} from the next boot", slot.name()),
+        Err(err) => kprintln!("  sysupdate   : {err}"),
+    }
+}
+
+fn open_update(path: &str, cred: crate::vfs::perm::Credentials) -> Result<Box<dyn Node>, Error> {
+    match fs::resolve_as(cred, path, crate::vfs::perm::Access::READ) {
+        Some(Ok(node)) => Ok(node),
+        _ => Err(Error::NoFile),
+    }
 }
 
 /// Для какой архитектуры собрано это ядро.
@@ -263,6 +569,8 @@ impl core::fmt::Display for Error {
                 f,
                 "this update is built for {image} and this machine is {ARCH}"
             ),
+            Self::Busy => f.write_str("another update is being written right now"),
+            Self::AlreadyPending => f.write_str("an update is already written and waits for the restart"),
         }
     }
 }
@@ -291,15 +599,33 @@ const CHUNK: usize = 256 * 1024;
 ///    попыток. Это единственный шаг, который что-то меняет для следующей
 ///    загрузки, и он атомарен по построению (см. крейт `slots`).
 pub fn apply(path: &str) -> Result<Slot, Error> {
-    let node = match fs::resolve_as(
-        crate::user::session::credentials(),
-        path,
-        crate::vfs::perm::Access::READ,
-    ) {
-        Some(Ok(node)) => node,
-        _ => return Err(Error::NoFile),
-    };
+    if APPLYING.load(Ordering::Acquire) {
+        return Err(Error::Busy);
+    }
+    let node = open_update(path, crate::user::session::credentials())?;
+    run(&*node)
+}
 
+/// [`apply`] of an open file, with the progress kept for Settings: one
+/// update at a time, the phase moves to «pending» or «failed» at the end.
+fn run(node: &dyn Node) -> Result<Slot, Error> {
+    if APPLYING.swap(true, Ordering::AcqRel) {
+        return Err(Error::Busy);
+    }
+    set_phase(user_abi::UPDATE_PHASE_VERIFYING, None, None, "");
+    let result = write_slot(node);
+    APPLYING.store(false, Ordering::Release);
+    match &result {
+        Ok(slot) => {
+            INFO.lock().target = Some(*slot);
+            set_phase(user_abi::UPDATE_PHASE_PENDING, None, None, "");
+        }
+        Err(err) => set_phase(user_abi::UPDATE_PHASE_FAILED, None, None, &err.russian()),
+    }
+    result
+}
+
+fn write_slot(node: &dyn Node) -> Result<Slot, Error> {
     let mut head = [0u8; fpk::HEADER_SIZE];
     read_exact(&*node, 0, &mut head)?;
     let header = Header::parse(&head).map_err(Error::Container)?;
@@ -373,29 +699,44 @@ pub fn apply(path: &str) -> Result<Slot, Error> {
         }
     }
 
-    let mut guard = LAYOUT.lock();
-    let layout = guard.as_mut().ok_or(Error::NoSlots)?;
-    let booted = layout.booted.ok_or(Error::NoSlots)?;
-    let (esp_device, esp_lba) = layout.esp.as_mut().ok_or(Error::NoSlots)?;
-
-    let current = read_state(esp_device, *esp_lba).ok_or(Error::NoSlots)?;
-    let target = current.active.other();
-    if target == booted && current.active == booted {
-        // Активный слот — тот, с которого мы работаем; цель, стало быть, другой.
-        // Условие оставлено явным: перепутать здесь стороны значит записать
-        // систему поверх работающей.
+    {
+        let mut info = INFO.lock();
+        info.version = alloc::string::String::from(version);
+        info.size = header.payload_offset() + image.size + kernel.size + initrd.size;
     }
+
+    // The layout is locked only to read what is needed (03.12): the root
+    // image - the long part, minutes - is written without it. Held through
+    // the whole write, it stopped the desktop (the panel asks the booted
+    // slot on every refresh).
+    let (root_device, root_lba, root_sectors, current) = {
+        let mut guard = LAYOUT.lock();
+        let layout = guard.as_mut().ok_or(Error::NoSlots)?;
+        let booted = layout.booted.ok_or(Error::NoSlots)?;
+        let (esp_device, esp_lba) = layout.esp.as_mut().ok_or(Error::NoSlots)?;
+        let current = read_state(esp_device, *esp_lba).ok_or(Error::NoSlots)?;
+        *LAST_STATE.lock() = Some(current);
+        let target = current.active.other();
+        if target == booted {
+            // The active slot is already the other one: an update is written
+            // and waits for the restart. A second one would go over the
+            // running system (03.12: refused, not just commented).
+            return Err(Error::AlreadyPending);
+        }
+        let (_, root_device, root_lba, root_sectors) = layout
+            .roots
+            .iter()
+            .find(|(slot, ..)| *slot == target)
+            .ok_or(Error::NoTargetSlot)?;
+        (root_device.clone(), *root_lba, *root_sectors, current)
+    };
+    let target = current.active.other();
+    INFO.lock().target = Some(target);
 
     kprintln!("  sysupdate   : writing FossAi {version} into slot {}", target.name());
 
     // --- шаг 1: образ корня в неактивный раздел ---------------------------
-    let (_, root_device, root_lba, root_sectors) = layout
-        .roots
-        .iter()
-        .find(|(slot, ..)| *slot == target)
-        .ok_or(Error::NoTargetSlot)?;
-    let mut root_device = root_device.clone();
-    let root_lba = *root_lba;
+    let mut root_device = root_device;
     let sector = u64::from(root_device.sector_size());
     let capacity = root_sectors * sector;
     if image.size > capacity {
@@ -407,22 +748,41 @@ pub fn apply(path: &str) -> Result<Slot, Error> {
         // системы, которую мы переносим.
         return Err(Error::Corrupt("root image"));
     }
+    // Progress over all three parts: Settings shows one bar for «запись в
+    // слот», the part named under it.
+    let all = image.size + kernel.size + initrd.size;
+    set_phase(user_abi::UPDATE_PHASE_WRITING, None, None, "");
+    PART.store(0, Ordering::Relaxed);
+    set_done(0, all);
     stream(&*node, header.payload_offset() + image.offset, &image, "root image", |offset, chunk| {
         root_device
             .write(root_lba + offset / sector, chunk)
-            .map_err(Error::Disk)
+            .map_err(Error::Disk)?;
+        set_done(offset + chunk.len() as u64, all);
+        Ok(())
     })?;
     root_device.flush().map_err(Error::Disk)?;
     kprintln!("  sysupdate   : root image written, {} MiB", image.size / (1024 * 1024));
 
     // --- шаг 2: ядро и образ RAM-диска на ESP ------------------------------
+    // The FAT volume of the ESP has other writers (the slot record, the
+    // screen mode, the boot log): they all go under the layout's lock.
+    let mut guard = LAYOUT.lock();
+    let layout = guard.as_mut().ok_or(Error::NoSlots)?;
+    let (esp_device, esp_lba) = layout.esp.as_mut().ok_or(Error::NoSlots)?;
     let mut esp = esp_device.clone();
     let esp_lba = *esp_lba;
-    for (blob, name, what) in [
+    let mut base = image.size;
+    for (part, (blob, name, what)) in [
         (kernel, kernel_name(target), "kernel"),
         (initrd, initrd_name(target), "initrd"),
-    ] {
-        write_esp_file(&*node, &header, &mut esp, esp_lba, name, blob, what)?;
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        PART.store(part as u8 + 1, Ordering::Relaxed);
+        write_esp_file(&*node, &header, &mut esp, esp_lba, name, blob, what, base, all)?;
+        base += blob.size;
         kprintln!("  sysupdate   : {what} written to \\{name}");
     }
 
@@ -430,6 +790,8 @@ pub fn apply(path: &str) -> Result<Slot, Error> {
     let mut next = current;
     next.switch_to_new();
     write_state(esp_device, esp_lba, &next).map_err(Error::Disk)?;
+    *LAST_STATE.lock() = Some(next);
+    set_done(all, all);
     kprintln!(
         "  sysupdate   : slot {} is now active with {} attempt(s); reboot to use it",
         next.active.name(),
@@ -551,6 +913,8 @@ fn write_esp_file(
     name: &str,
     blob: Blob,
     what: &'static str,
+    base: u64,
+    all: u64,
 ) -> Result<(), Error> {
     let mut volume = disk::fat32::open(esp, esp_lba).map_err(Error::Disk)?;
     let reservation = volume.reserve_file(esp, name, blob.size).map_err(Error::Disk)?;
@@ -577,6 +941,7 @@ fn write_esp_file(
                 written += left;
             }
         }
+        set_done(base + offset + chunk.len() as u64, all);
         Ok(())
     })?;
 
@@ -625,6 +990,9 @@ fn stream(
         sink(done, chunk)?;
         done += read as u64;
         offset += read as u64;
+        // Give the processor away between pieces (03.12): the desktop and
+        // the terminal stay alive while the slot is written.
+        crate::sched::yield_now();
     }
 
     // Сумма проверяется первой: она ловит порчу и обрыв, и её отказ значит

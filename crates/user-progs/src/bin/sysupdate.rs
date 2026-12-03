@@ -4,6 +4,8 @@
 //!   sysupdate check [путь]   что предлагает сервер и новее ли оно нашего
 //!   sysupdate get   [путь]   скачать и проверить, ничего не устанавливая
 //!   sysupdate apply [файл]   поставить скачанное в свободный слот
+//!   sysupdate install [путь] check + get + apply одной командой — то, что
+//!                            делает «Скачать и установить» в «Параметрах»
 //!   sysupdate driver vvvv:dddd [путь]
 //!                            скачать драйвер устройства из каталога
 //!   sysupdate drivers [путь] скачать каталог драйверов, проверить подпись и
@@ -66,6 +68,17 @@
 //! `config_path`). Ровно тот случай, ради которого умолчания и заведены: адреса
 //! репозиториев и набор корней приезжают с образом, а машина, которой нужны
 //! другие, кладёт свои файлы в `/etc`, и обновление образа их не трогает.
+//!
+//! # Язык и ход работы (03.12)
+//!
+//! Роман: «`sysupdate apply` — просто повисает экран и потом пишет
+//! по-английски». Теперь всё, что программа говорит человеку, — по-русски
+//! (язык системы; другого в ней пока нет), а ход скачивания и записи в слот
+//! идёт одной строкой, переписываемой через `\r`: проценты и этап. Запись в
+//! слот ядро делает в своей задаче (`UPDATE_START`), программа только
+//! спрашивает, где оно (`UPDATE_STATUS`), — стол при этом живой. О том же
+//! программа сообщает ядру (`UPDATE_REPORT`), и «Параметры» показывают
+//! проверку, скачивание и запись тем же прогрессом, что и терминал.
 
 #![no_std]
 #![no_main]
@@ -74,8 +87,8 @@ use osupdate::drivers::{self, Catalogue};
 use osupdate::index::{self, Index};
 use osupdate::keys::{self, Trusted};
 use user_progs::{
-    Args, ERR_UPDATE_REFUSED, FileWriter, Line, SLOT_B, apply_update, close, config_path, error,
-    exit, http, open, println, read, time_now, uid,
+    Args, ERR_UPDATE_REFUSED, FileWriter, Line, close, config_path, error, exit, http, open,
+    println, read, sleep_ms, time_now, uid, update_report, update_start, update_status,
 };
 
 /// Имя файла настроек.
@@ -176,6 +189,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "check" => exit(check(argument)),
         "get" => exit(get(argument)),
         "apply" => exit(apply(argument.unwrap_or(CACHE_FILE))),
+        "install" => exit(install(argument)),
         "driver" => exit(driver(argument, args.get(3))),
         "drivers" => exit(keep_catalogue(argument)),
         _ => {
@@ -186,11 +200,45 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
 }
 
 fn usage() {
-    println("usage: sysupdate check|get [repository path]");
-    println("       sysupdate apply [file]");
-    println("       sysupdate driver vvvv:dddd [repository path]");
-    println("       sysupdate drivers [repository path]");
-    println("  the servers are named in /etc/update.cfg, or in the image defaults");
+    println("использование: sysupdate check|get|install [путь в репозитории]");
+    println("               sysupdate apply [файл]");
+    println("               sysupdate driver vvvv:dddd [путь в репозитории]");
+    println("               sysupdate drivers [путь в репозитории]");
+    println("  check — есть ли обновление; install — скачать и установить;");
+    println("  серверы перечислены в /etc/update.cfg или в умолчаниях образа");
+}
+
+/// Сказать ядру, что делает программа (`UPDATE_REPORT`): «Параметры»
+/// показывают это человеку. Отказ (не root, старое ядро) — не ошибка
+/// программы: терминал всё равно видит то же самое.
+fn report(phase: &str, version: &str, size: u64, error: &str) {
+    let mut text = Text::new();
+    let _ = text.push("phase=")
+        && text.push(phase)
+        && text.push("\tversion=")
+        && text.push(version)
+        && text.push("\tsize=")
+        && text.push_u64(size)
+        && text.push("\terror=")
+        && text.push(error);
+    let _ = update_report(text.as_str());
+}
+
+/// Ход скачивания для «Параметров».
+fn report_bytes(done: u64, total: u64) {
+    let mut text = Text::new();
+    let _ = text.push("phase=downloading\tdone=") && text.push_u64(done) && text.push("\ttotal=") && text.push_u64(total);
+    let _ = update_report(text.as_str());
+}
+
+/// Строка хода, переписываемая на месте: `\r`, текст, стереть хвост.
+fn progress_line(line: &mut Line) {
+    line.str("\x1b[K").send();
+}
+
+/// Мегабайты для человека: целые, но не ноль у непустого.
+fn mib(bytes: u64) -> u64 {
+    if bytes == 0 { 0 } else { (bytes / (1024 * 1024)).max(1) }
 }
 
 /// Строка адреса, собираемая по кусочкам.
@@ -219,6 +267,21 @@ impl Text {
 
     fn push_u16(&mut self, mut value: u16) -> bool {
         let mut digits = [0u8; 5];
+        let mut at = digits.len();
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        // SAFETY: в `digits` записаны только цифры ASCII.
+        self.push(unsafe { core::str::from_utf8_unchecked(&digits[at..]) })
+    }
+
+    fn push_u64(&mut self, mut value: u64) -> bool {
+        let mut digits = [0u8; 20];
         let mut at = digits.len();
         loop {
             at -= 1;
@@ -267,16 +330,16 @@ struct Servers {
 fn servers(override_path: Option<&str>) -> Option<Servers> {
     let Some(path) = config_path(CONFIG) else {
         Line::to_log()
-            .str("sysupdate: no ")
+            .str("sysupdate: нет ")
             .str(CONFIG)
-            .str(" in /etc nor in the image defaults")
+            .str(" ни в /etc, ни в умолчаниях образа")
             .end();
         return None;
     };
     let fd = open(path.as_str());
     if fd < 0 {
         Line::to_log()
-            .str("sysupdate: cannot read ")
+            .str("sysupdate: не прочитать ")
             .str(path.as_str())
             .end();
         return None;
@@ -287,11 +350,11 @@ fn servers(override_path: Option<&str>) -> Option<Servers> {
     let got = read(fd, buffer);
     close(fd);
     if got <= 0 {
-        error("sysupdate: the configuration file is empty\n");
+        error("sysupdate: файл настроек пуст\n");
         return None;
     }
     let Ok(text) = core::str::from_utf8(&buffer[..got as usize]) else {
-        error("sysupdate: the configuration file is not text\n");
+        error("sysupdate: файл настроек — не текст\n");
         return None;
     };
 
@@ -321,13 +384,13 @@ fn servers(override_path: Option<&str>) -> Option<Servers> {
                 if value.starts_with("http://") || value.starts_with("https://") {
                     // Полный адрес — сам себе репозиторий.
                     if out.len == MAX_SERVERS {
-                        error("sysupdate: more server= lines than this system will hold\n");
+                        error("sysupdate: строк server= больше, чем помещается в список\n");
                         continue;
                     }
                     let entry = &mut out.list[out.len];
                     entry.base.len = 0;
                     if !entry.base.push(value) {
-                        error("sysupdate: that repository address is too long\n");
+                        error("sysupdate: адрес репозитория слишком длинный\n");
                         continue;
                     }
                     if !value.ends_with('/') && !entry.base.push("/") {
@@ -364,7 +427,7 @@ fn servers(override_path: Option<&str>) -> Option<Servers> {
             ok = ok && entry.base.push("/");
         }
         if !ok {
-            error("sysupdate: that repository path is too long\n");
+            error("sysupdate: путь в репозитории слишком длинный\n");
             return None;
         }
         if out.len == MAX_SERVERS {
@@ -376,12 +439,12 @@ fn servers(override_path: Option<&str>) -> Option<Servers> {
     }
 
     if out.len == 0 {
-        error("sysupdate: no server= line in the configuration\n");
+        error("sysupdate: в настройках нет ни одной строки server=\n");
         return None;
     }
     for index in 0..out.len {
         Line::new()
-            .str("sysupdate: repository ")
+            .str("sysupdate: репозиторий ")
             .str(out.list[index].base.as_str())
             .end();
     }
@@ -403,14 +466,14 @@ fn trusted_roots() -> Option<x509::Store<'static>> {
     let got = read(fd, text_buffer);
     close(fd);
     let Ok(text) = core::str::from_utf8(&text_buffer[..got.max(0) as usize]) else {
-        error("sysupdate: ca.pem is not text\n");
+        error("sysupdate: ca.pem — не текст\n");
         return None;
     };
     // SAFETY: статик принадлежит этой задаче, см. пояснение в `servers`.
     let der = unsafe { &mut *core::ptr::addr_of_mut!(CA_DER) };
     match x509::Store::parse_pem(text, der) {
         Ok(store) if store.is_empty() => {
-            error("sysupdate: ca.pem holds no certificate\n");
+            error("sysupdate: в ca.pem нет ни одного сертификата\n");
             None
         }
         Ok(store) => Some(store),
@@ -488,7 +551,7 @@ fn offer(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option<
             server: index,
         };
         if image.version.len() > offer.version.len() || image.file.len() > offer.file.len() {
-            error("sysupdate: the index entry names things too long to be real\n");
+            error("sysupdate: запись индекса слишком длинная, чтобы быть настоящей\n");
             continue;
         }
         offer.version_len = image.version.len();
@@ -498,13 +561,14 @@ fn offer(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option<
         return Some(offer);
     }
 
-    println("sysupdate: no repository in the configuration offered an update");
+    println("sysupdate: ни один репозиторий не ответил — проверить обновления не удалось");
     None
 }
 
 /// Подписанный файл репозитория: имена двух файлов и как считать хеш.
 struct SignedFiles {
-    /// Как файл называется в строках журнала: «index», «driver catalogue».
+    /// Как файл называется в строках журнала, в родительном падеже:
+    /// «индекса», «каталога драйверов».
     what: &'static str,
     file: &'static str,
     signature: &'static str,
@@ -512,14 +576,14 @@ struct SignedFiles {
 }
 
 const INDEX_FILES: SignedFiles = SignedFiles {
-    what: "index",
+    what: "индекса",
     file: "index",
     signature: "index.sig",
     digest: index::digest,
 };
 
 const CATALOGUE_FILES: SignedFiles = SignedFiles {
-    what: "driver catalogue",
+    what: "каталога драйверов",
     file: drivers::FILE,
     signature: drivers::SIGNATURE_FILE,
     digest: drivers::digest,
@@ -543,14 +607,14 @@ fn signed_text(
     let mut signature_text = [0u8; 256];
     let signature_len = fetch_into(server, files.signature, &mut signature_text, trust)?;
     let Ok(signature_text) = core::str::from_utf8(&signature_text[..signature_len]) else {
-        Line::to_log().str("sysupdate: ").str(files.signature).str(" is not text").end();
+        Line::to_log().str("sysupdate: ").str(files.signature).str(" — не текст").end();
         return None;
     };
     let Some(signature) = index::parse_signature(signature_text) else {
         Line::to_log()
-            .str("sysupdate: ")
+            .str("sysupdate: в ")
             .str(files.signature)
-            .str(" does not hold an ed25519 signature")
+            .str(" нет подписи ed25519")
             .end();
         return None;
     };
@@ -560,13 +624,13 @@ fn signed_text(
     let digest = (files.digest)(text.as_bytes());
     if !trusted.verifies(&digest, &signature) {
         Line::to_log()
-            .str("sysupdate: the ")
+            .str("sysupdate: подпись ")
             .str(files.what)
-            .str(" signature does not match any key this system trusts")
+            .str(" не совпадает ни с одним доверенным ключом")
             .end();
         return None;
     }
-    Line::new().str("sysupdate: the ").str(files.what).str(" is signed by a key this system trusts").end();
+    Line::new().str("sysupdate: подпись ").str(files.what).str(" верна — ключ из доверенных").end();
     Some(text)
 }
 
@@ -575,9 +639,9 @@ fn trusted_keys() -> Option<Trusted> {
     let fd = open(KEYS);
     if fd < 0 {
         Line::to_log()
-            .str("sysupdate: this system trusts no update keys (no ")
+            .str("sysupdate: система не доверяет ни одному ключу обновлений (нет ")
             .str(KEYS)
-            .str("); refusing")
+            .str(") — отказ")
             .end();
         return None;
     }
@@ -588,13 +652,13 @@ fn trusted_keys() -> Option<Trusted> {
     let text = match core::str::from_utf8(&buffer[..got.max(0) as usize]) {
         Ok(text) => text,
         Err(_) => {
-            error("sysupdate: /os-keys is not text\n");
+            error("sysupdate: /os-keys — не текст\n");
             return None;
         }
     };
     let trusted = Trusted::parse(text);
     if trusted.is_empty() {
-        error("sysupdate: /os-keys lists no usable key; refusing\n");
+        error("sysupdate: в /os-keys нет ни одного годного ключа — отказ\n");
         return None;
     }
     Some(trusted)
@@ -612,7 +676,7 @@ fn fetch_text(
     match core::str::from_utf8(&buffer[..len]) {
         Ok(text) => Some(text),
         Err(_) => {
-            error("sysupdate: the index is not text\n");
+            error("sysupdate: индекс — не текст\n");
             None
         }
     }
@@ -627,7 +691,7 @@ fn fetch_into(
 ) -> Option<usize> {
     let mut url = Text::new();
     if !server.url(name, &mut url) {
-        error("sysupdate: that path is too long\n");
+        error("sysupdate: путь слишком длинный\n");
         return None;
     }
     let mut filled = 0usize;
@@ -650,7 +714,7 @@ fn fetch_into(
                 Line::to_log()
                     .str("sysupdate: ")
                     .str(name)
-                    .str(" is larger than this system will read")
+                    .str(" больше, чем система согласна прочитать")
                     .end();
             } else {
                 complain(name, err);
@@ -676,16 +740,20 @@ fn with_buffers<T>(body: impl FnOnce(&mut http::Buffers<'_>) -> T) -> T {
 /// Сказать про отказ HTTP вслух и с числом там, где число есть.
 fn complain(name: &str, err: http::Error) {
     let mut line = Line::to_log();
-    line.str("sysupdate: ").str(name).str(": ").str(err.text());
+    line.str("sysupdate: ").str(name).str(": ").str(err.text_ru());
     if let http::Error::Status(code) = err {
         line.str(" (").signed(i64::from(code)).str(")");
     }
     if let http::Error::Short { got, want } = err {
         line.str(" (")
             .signed(got as i64)
-            .str(" of ")
+            .str(" из ")
             .signed(want as i64)
-            .str(" bytes)");
+            .str(" байт)");
+    }
+    // TLS names its exact step in its own words: they are kept.
+    if let http::Error::Tls(_) = err {
+        line.str(": ").str(err.text());
     }
     line.end();
 }
@@ -695,7 +763,7 @@ fn prepare(path: Option<&str>) -> Option<(Servers, Option<http::Trust<'static>>)
     let servers = servers(path)?;
     let roots = trusted_roots();
     let trust = roots.map(|roots| {
-        println("sysupdate: https is available; the roots come from ca.pem");
+        println("sysupdate: https доступен, корни сертификатов — из ca.pem");
         // SAFETY: статик принадлежит этой задаче, см. пояснение в `servers`.
         let buffers = unsafe { &mut *core::ptr::addr_of_mut!(TLS_IO) };
         // Часы нужны, чтобы проверять сроки действия сертификатов. Ноль
@@ -703,46 +771,55 @@ fn prepare(path: Option<&str>) -> Option<(Servers, Option<http::Trust<'static>>)
         // этом надо вслух, а не молча пропустить проверку.
         let now = time_now() as i64;
         if now == 0 {
-            println("sysupdate: this system does not know the date; certificate dates unchecked");
+            println("sysupdate: система не знает даты — сроки сертификатов не проверяются");
         }
         http::Trust { buffers, roots, now }
     });
     if trust.is_none() {
-        println("sysupdate: no ca.pem, so https repositories will be skipped");
+        println("sysupdate: нет ca.pem — репозитории по https пропускаются");
     }
     Some((servers, trust))
 }
 
 /// `check`: что предлагает сервер и новее ли оно нашего.
 fn check(path: Option<&str>) -> i64 {
-    let Some((servers, mut trust)) = prepare(path) else { return 1 };
-    let Some(offer) = offer(&servers, &mut trust) else { return 1 };
+    report("checking", "", 0, "");
+    let Some((servers, mut trust)) = prepare(path) else {
+        report("failed", "", 0, "Нет настроек серверов обновлений (update.cfg)");
+        return 1;
+    };
+    let Some(offer) = offer(&servers, &mut trust) else {
+        report("failed", "", 0, "Не удалось связаться с сервером обновлений");
+        return 1;
+    };
 
     Line::new()
-        .str("sysupdate: the server offers FossAi ")
+        .str("sysupdate: сервер предлагает FossAi ")
         .str(offer.version())
-        .str(" for ")
+        .str(" для ")
         .str(ARCH)
         .str(", ")
-        .num(offer.size / (1024 * 1024))
-        .str(" MiB")
+        .num(mib(offer.size))
+        .str(" МБ")
         .end();
 
     match installed_version() {
         Some(installed) => {
             let have = installed.as_str();
             Line::new()
-                .str("sysupdate: this system runs ")
+                .str("sysupdate: установлена FossAi ")
                 .str(have)
                 .end();
             if osupdate::newer(offer.version(), have) {
-                println("sysupdate: that is newer; run 'sysupdate get' to download it");
+                println("sysupdate: это новее — скачать и установить: sysupdate install");
+                report("found", offer.version(), offer.size, "");
                 0
             } else {
                 // Не ошибка: «новее ничего нет» — это нормальный, самый частый
                 // ответ. Код возврата всё-таки отличается от нуля, потому что
                 // спрашивать об этом будет не только человек.
-                println("sysupdate: nothing newer is offered");
+                println("sysupdate: новее ничего нет — система обновлена");
+                report("uptodate", have, 0, "");
                 3
             }
         }
@@ -751,7 +828,8 @@ fn check(path: Option<&str>) -> i64 {
             // Ставить в таком состоянии нельзя: запрет отката держится именно на
             // этом сравнении, и «версия неизвестна, ставим что дают» открыло бы
             // ровно ту дверь, которую он закрывает.
-            println("sysupdate: this system does not say which version it is; refusing");
+            println("sysupdate: система не знает своей версии (/os-release) — отказ");
+            report("failed", "", 0, "Система не знает своей версии (/os-release)");
             1
         }
     }
@@ -759,28 +837,58 @@ fn check(path: Option<&str>) -> i64 {
 
 /// `get`: скачать и проверить, ничего не устанавливая.
 fn get(path: Option<&str>) -> i64 {
-    if uid() != 0 {
-        println("sysupdate: only root downloads updates");
-        return 1;
+    match fetch_update(path) {
+        Ok(_) => {
+            println("sysupdate: установить в свободный слот: sysupdate apply");
+            0
+        }
+        Err(code) => code,
     }
-    let Some((servers, mut trust)) = prepare(path) else { return 1 };
-    let Some(offer) = offer(&servers, &mut trust) else { return 1 };
+}
+
+/// `install`: проверить, скачать и записать в свободный слот одной командой
+/// (03.12) — «Скачать и установить» в «Параметрах» зовёт именно её.
+fn install(path: Option<&str>) -> i64 {
+    match fetch_update(path) {
+        Ok(()) => apply(CACHE_FILE),
+        Err(code) => code,
+    }
+}
+
+/// Найти обновление, скачать и сверить его — общее у `get` и `install`.
+/// `Err` — код возврата программы (3 — новее ничего нет).
+fn fetch_update(path: Option<&str>) -> Result<(), i64> {
+    if uid() != 0 {
+        println("sysupdate: скачивать обновления может только root");
+        return Err(1);
+    }
+    report("checking", "", 0, "");
+    let Some((servers, mut trust)) = prepare(path) else {
+        report("failed", "", 0, "Нет настроек серверов обновлений (update.cfg)");
+        return Err(1);
+    };
+    let Some(offer) = offer(&servers, &mut trust) else {
+        report("failed", "", 0, "Не удалось связаться с сервером обновлений");
+        return Err(1);
+    };
 
     match installed_version() {
         Some(installed) if !osupdate::newer(offer.version(), installed.as_str()) => {
             Line::new()
-                .str("sysupdate: the server offers ")
+                .str("sysupdate: сервер предлагает ")
                 .str(offer.version())
-                .str(" and this system runs ")
+                .str(", а установлена ")
                 .str(installed.as_str())
                 .end();
-            println("sysupdate: nothing to do");
-            return 3;
+            println("sysupdate: новее ничего нет — делать нечего");
+            report("uptodate", installed.as_str(), 0, "");
+            return Err(3);
         }
         Some(_) => {}
         None => {
-            println("sysupdate: this system does not say which version it is; refusing");
-            return 1;
+            println("sysupdate: система не знает своей версии (/os-release) — отказ");
+            report("failed", "", 0, "Система не знает своей версии (/os-release)");
+            return Err(1);
         }
     }
 
@@ -793,26 +901,30 @@ fn get(path: Option<&str>) -> i64 {
     // Образ берётся у **того же** репозитория, который отдал подписанный индекс:
     // взять индекс у одного, а файл у другого значило бы проверять хеш не того,
     // что качали.
+    report("downloading", offer.version(), offer.size, "");
     let server = &servers.list[offer.server];
-    if !download(server, offer.file(), offer.size, &offer.sha256, CACHE_FILE, &mut trust) {
-        return 1;
+    if let Err(reason) = download(server, offer.file(), offer.size, &offer.sha256, CACHE_FILE, &mut trust, true) {
+        report("failed", offer.version(), offer.size, reason);
+        return Err(1);
     }
 
     Line::new()
-        .str("sysupdate: downloaded and verified ")
+        .str("sysupdate: скачано и проверено: FossAi ")
         .str(offer.version())
-        .str(" into ")
+        .str(" → ")
         .str(CACHE_FILE)
         .end();
-    println("sysupdate: run 'sysupdate apply' to put it into the free slot");
-    0
+    report("verifying", offer.version(), offer.size, "");
+    Ok(())
 }
 
 /// Скачать файл репозитория в `target` и сверить с подписанной записью.
 ///
 /// Размер и SHA-256 — из подписанного индекса или каталога. Не сошлось или
-/// оборвалось — файл убирается и возвращается `false`: оставленный, он
-/// выглядел бы как готовая загрузка.
+/// оборвалось — файл убирается и возвращается причина словами: оставленный,
+/// он выглядел бы как готовая загрузка. `tell` — сообщать ход ядру для
+/// «Параметров» (образ системы; драйверы качает служба, не человек).
+#[allow(clippy::too_many_arguments)]
 fn download(
     server: &Server,
     file: &str,
@@ -820,38 +932,38 @@ fn download(
     sha256: &[u8; 32],
     target: &str,
     trust: &mut Option<http::Trust<'static>>,
-) -> bool {
+    tell: bool,
+) -> Result<(), &'static str> {
     let fd = create_truncated(target);
     if fd < 0 {
         Line::to_log()
-            .str("sysupdate: cannot write ")
+            .str("sysupdate: не записать ")
             .str(target)
             .end();
-        return false;
+        return Err("Не удалось записать файл на диск (/var)");
     }
 
     let mut url = Text::new();
     if !server.url(file, &mut url) {
-        error("sysupdate: that path is too long\n");
+        error("sysupdate: путь слишком длинный\n");
         close(fd);
-        return false;
+        return Err("Адрес файла обновления слишком длинный");
     }
 
     Line::new()
-        .str("sysupdate: downloading ")
+        .str("sysupdate: скачивание ")
         .str(file)
         .str(" (")
-        .num(size)
-        .str(" bytes)")
+        .num(mib(size))
+        .str(" МБ)")
         .end();
 
     let mut hasher = fpk::Hasher::new();
     let mut written = 0u64;
     let mut failed = false;
-    // Отчёт о ходе — каждые четыре мегабайта. Молчащая на десять минут
-    // программа неотличима от повисшей, а мерить надо тем, что видно снаружи:
-    // строкой в журнале.
-    let mut reported = 0u64;
+    // Ход — строкой, переписываемой на месте (03.12), на каждый новый
+    // процент: молчащая на десять минут программа неотличима от повисшей.
+    let mut shown = u64::MAX;
     // SAFETY: статик принадлежит этой задаче: программа однопоточная, и буфер
     // нужен только на время этой загрузки.
     let mut output = FileWriter::new(fd, unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) });
@@ -867,19 +979,28 @@ fn download(
                 return false;
             }
             written += chunk.len() as u64;
-            if written - reported >= 4 * 1024 * 1024 {
-                reported = written;
-                Line::new()
-                    .str("sysupdate: ")
-                    .num(written / (1024 * 1024))
-                    .str(" of ")
-                    .num(size / (1024 * 1024))
-                    .str(" MiB")
-                    .end();
+            let percent = if size == 0 { 100 } else { written.min(size) * 100 / size };
+            if percent != shown {
+                shown = percent;
+                progress_line(
+                    Line::new()
+                        .str("\rСкачивание: ")
+                        .num(percent)
+                        .str("% (")
+                        .num(written / (1024 * 1024))
+                        .str(" из ")
+                        .num(mib(size))
+                        .str(" МБ)"),
+                );
+                if tell {
+                    report_bytes(written, size);
+                }
             }
             true
         })
     });
+    // The progress line ends here: what follows starts on a line of its own.
+    println("");
     // Хвост из буфера — до закрытия: недописанный, он выглядел бы как
     // обрыв загрузки, а размер сошёлся бы.
     if result.is_ok() && !output.flush() {
@@ -889,36 +1010,40 @@ fn download(
     close(fd);
 
     if let Err(err) = result {
-        if failed {
-            println("sysupdate: writing to /var failed; is there room left?");
-        } else {
-            complain(file, err);
-        }
         // Недокачанный файл убирается: оставленный, он выглядит как готовое
         // обновление, и следующий `apply` наткнётся на него, а не на отказ.
         let _ = user_progs::remove(target);
-        return false;
+        if failed {
+            println("sysupdate: запись в /var не удалась — хватает ли места на диске?");
+            return Err("Не хватает места на диске для загрузки");
+        }
+        complain(file, err);
+        return Err(match err {
+            http::Error::Status(_) => "Сервер обновлений отказал в загрузке файла",
+            http::Error::Tls(_) => "Не удалось установить защищённое соединение с сервером",
+            _ => "Загрузка оборвалась: сервер обновлений не отвечает",
+        });
     }
 
     if written != size {
         Line::new()
-            .str("sysupdate: got ")
+            .str("sysupdate: получено ")
             .num(written)
-            .str(" bytes and the index promised ")
+            .str(" байт, а индекс обещал ")
             .num(size)
             .end();
         let _ = user_progs::remove(target);
-        return false;
+        return Err("Размер скачанного не совпал с подписанным индексом");
     }
     if hasher.finish() != *sha256 {
         // Подпись контейнера проверит ядро (или `pkg` у драйвера), но сказать
         // об этом надо здесь и сейчас: хеш из **подписанного** индекса не
         // сошёлся, значит по дороге приехало не то, что выложили.
-        println("sysupdate: the download does not match the sha256 in the signed index");
+        println("sysupdate: скачанное не сходится с SHA-256 из подписанного индекса");
         let _ = user_progs::remove(target);
-        return false;
+        return Err("Скачанный файл не совпал с контрольной суммой — загрузка испорчена");
     }
-    true
+    Ok(())
 }
 
 /// `driver`: скачать драйвер устройства из каталога драйверов (Д4).
@@ -927,7 +1052,7 @@ fn download(
 /// предложил (обычный ответ, как «новее ничего нет» у `check`), 1 — отказ.
 fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
     if uid() != 0 {
-        println("sysupdate: only root downloads drivers");
+        println("sysupdate: скачивать драйверы может только root");
         return 1;
     }
     let Some(id) = id else {
@@ -935,7 +1060,7 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
         return 2;
     };
     let Some((vendor, device)) = fpk::parse_drive(id) else {
-        Line::new().str("sysupdate: '").str(id).str("' is not vendor:device").end();
+        Line::new().str("sysupdate: '").str(id).str("' — не vendor:device").end();
         return 2;
     };
     let Some((servers, mut trust)) = prepare(path) else { return 1 };
@@ -954,32 +1079,32 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
             }
         };
         Line::new()
-            .str("sysupdate: the catalogue offers ")
+            .str("sysupdate: каталог предлагает ")
             .str(found.package)
             .str(" ")
             .str(found.version)
-            .str(" for ")
+            .str(" для ")
             .str(id)
             .end();
 
         let _ = user_progs::mkdir(CACHE_DIR, 0o755);
         let _ = user_progs::mkdir(CACHE_DRIVERS, 0o755);
         // Пакет — у того же репозитория, что отдал подписанный каталог.
-        if !download(server, found.file, found.size, &found.sha256, DRIVER_FILE, &mut trust) {
+        if download(server, found.file, found.size, &found.sha256, DRIVER_FILE, &mut trust, false).is_err() {
             continue;
         }
         Line::new()
-            .str("sysupdate: downloaded and verified ")
+            .str("sysupdate: скачано и проверено: ")
             .str(found.package)
             .str(" ")
             .str(found.version)
-            .str(" into ")
+            .str(" → ")
             .str(DRIVER_FILE)
             .end();
         return 0;
     }
 
-    Line::new().str("sysupdate: no repository offered a driver for ").str(id).end();
+    Line::new().str("sysupdate: ни один репозиторий не предложил драйвер для ").str(id).end();
     3
 }
 
@@ -995,7 +1120,7 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
 /// Код возврата: 0 — положен, 1 — ни один репозиторий не отдал годного.
 fn keep_catalogue(path: Option<&str>) -> i64 {
     if uid() != 0 {
-        println("sysupdate: only root keeps the driver catalogue");
+        println("sysupdate: каталог драйверов сохраняет только root");
         return 1;
     }
     let Some((servers, mut trust)) = prepare(path) else { return 1 };
@@ -1028,51 +1153,116 @@ fn keep_catalogue(path: Option<&str>) -> i64 {
         }
         if done != bytes.len() {
             let _ = user_progs::remove(CATALOGUE_FILE);
-            Line::to_log().str("sysupdate: cannot write ").str(CATALOGUE_FILE).end();
+            Line::to_log().str("sysupdate: не записать ").str(CATALOGUE_FILE).end();
             return 1;
         }
         Line::new()
-            .str("sysupdate: the driver catalogue lists ")
-            .num(records as u64)
-            .str(" driver(s) for ")
+            .str("sysupdate: драйверов в каталоге для ")
             .str(ARCH)
-            .str("; kept in ")
+            .str(": ")
+            .num(records as u64)
+            .str("; каталог сохранён в ")
             .str(CATALOGUE_FILE)
             .end();
         return 0;
     }
 
-    println("sysupdate: no repository offered a driver catalogue");
+    println("sysupdate: ни один репозиторий не отдал каталог драйверов");
     1
 }
 
 /// `apply`: отдать файл ядру.
+///
+/// С 03.12 запись идёт в задаче ядра (`UPDATE_START`), а программа раз в
+/// четверть секунды спрашивает, где она, и переписывает строку хода: этап и
+/// проценты. Раньше вызов стоял в ядре минутами, терминал молчал, а стол
+/// замирал — ядро держало замок разметки, который спрашивает панель.
 fn apply(path: &str) -> i64 {
-    Line::new().str("sysupdate: applying ").str(path).end();
-    println("sysupdate: this takes a while; the machine stays usable meanwhile");
-    let result = apply_update(path);
-    match result {
-        slot if slot >= 0 => {
-            Line::new()
-                .str("sysupdate: slot ")
-                .str(if slot == SLOT_B { "B" } else { "A" })
-                .str(" is active from the next boot")
-                .end();
-            println("sysupdate: reboot to use it; the previous slot returns by itself if it fails");
-            0
+    if uid() != 0 {
+        println("sysupdate: устанавливать обновления может только root");
+        return 1;
+    }
+    Line::new().str("sysupdate: установка ").str(path).str(" в свободный слот").end();
+    println("sysupdate: это займёт несколько минут; компьютером можно пользоваться");
+    match update_start(path) {
+        0 => {}
+        user_abi::ERR_IN_PROGRESS => {
+            println("sysupdate: обновление уже устанавливается");
+            return 1;
+        }
+        user_abi::ERR_EXISTS => {
+            println("sysupdate: обновление уже записано и ждёт перезапуска системы (reboot)");
+            return 1;
         }
         ERR_UPDATE_REFUSED => {
-            // Причина уже напечатана ядром — оно единственное её знает целиком.
-            println("sysupdate: the system refused this update; the reason is in the log above");
-            1
+            Line::new().str("sysupdate: файл обновления не открыть: ").str(path).end();
+            report("failed", "", 0, "Файл обновления не найден");
+            return 1;
         }
         code => {
-            Line::to_log()
-                .str("sysupdate: apply failed with code ")
-                .signed(code)
-                .end();
-            1
+            Line::to_log().str("sysupdate: установка не началась (код ").signed(code).str(")").end();
+            return 1;
         }
+    }
+
+    let mut text = [0u8; 256];
+    let mut shown = (u8::MAX, u8::MAX, u32::MAX);
+    loop {
+        let status = update_status(&mut text);
+        let phase = ((status >> 56) & 0xff) as u8;
+        let part = ((status >> 48) & 0xff) as u8;
+        let slot = if status & (1 << 16) != 0 { "B" } else { "A" };
+        let permille = (status & 0xffff) as u32;
+        let words = {
+            let len = text.iter().position(|byte| *byte == 0).unwrap_or(text.len());
+            core::str::from_utf8(&text[..len]).unwrap_or("")
+        };
+        match phase {
+            user_abi::UPDATE_PHASE_PENDING => {
+                println("");
+                Line::new()
+                    .str("sysupdate: готово — FossAi ")
+                    .str(words)
+                    .str(" записана в слот ")
+                    .str(slot)
+                    .end();
+                println("sysupdate: обновление будет применено при перезапуске системы (команда reboot)");
+                println("sysupdate: если новая версия не загрузится, система сама вернётся к прежней");
+                return 0;
+            }
+            user_abi::UPDATE_PHASE_FAILED => {
+                println("");
+                Line::new().str("sysupdate: обновление не установлено: ").str(words).end();
+                return 1;
+            }
+            user_abi::UPDATE_PHASE_WRITING => {
+                let percent = permille / 10;
+                if shown != (phase, part, percent) {
+                    shown = (phase, part, percent);
+                    progress_line(
+                        Line::new()
+                            .str("\rЗапись в слот ")
+                            .str(slot)
+                            .str(": ")
+                            .str(match part {
+                                0 => "образ системы",
+                                1 => "ядро",
+                                _ => "образ RAM-диска",
+                            })
+                            .str(" — ")
+                            .num(u64::from(percent))
+                            .str("%"),
+                    );
+                }
+            }
+            _ => {
+                if shown.0 != phase {
+                    shown = (phase, part, 0);
+                    progress_line(Line::new().str("\rПроверка подписи обновления…"));
+                }
+            }
+        }
+        sleep_ms(250);
     }
 }
 

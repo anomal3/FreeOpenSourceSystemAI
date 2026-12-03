@@ -173,7 +173,7 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         SYS_NETINFO => netinfo(a0, a1),
         SYS_RESOLVE => resolve(a0, a1, a2),
         SYS_RANDOM => random(a0, a1),
-        SYS_UPDATE => update(a0, a1),
+        SYS_UPDATE => update(a0, a1, a2),
         SYS_MMAP => mmap(a0, a1, a2),
         SYS_MUNMAP => munmap(a0, a1),
         user_abi::SYS_MPROTECT => mprotect(a0, a1, a2),
@@ -991,15 +991,61 @@ fn copy_path<'a>(ptr: usize, len: usize, buffer: &'a mut [u8; MAX_PATH]) -> Resu
 /// Причину знает ядро, и знает целиком — вплоть до имени куска, чей хеш не
 /// сошёлся; превращать её в число значило бы завести второй словарь отказов
 /// ради того, чтобы программа перевела его обратно в слова, но хуже.
-fn update(ptr: usize, len: usize) -> i64 {
+fn update(ptr: usize, len: usize, mode: usize) -> i64 {
+    // Where the update is (03.12): anyone may ask, the answer is packed
+    // into the result and the words go into the caller's buffer.
+    if mode == user_abi::UPDATE_STATUS {
+        let progress = crate::slot::progress();
+        let text = if progress.phase == user_abi::UPDATE_PHASE_FAILED { &progress.error } else { &progress.version };
+        if len > 0 {
+            let mut cut = text.len().min(len);
+            while !text.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            if !space::copy_to_user(ptr, &text.as_bytes()[..cut]) {
+                return ERR_BAD_ADDRESS;
+            }
+            if cut < len && !space::copy_to_user(ptr + cut, &[0]) {
+                return ERR_BAD_ADDRESS;
+            }
+        }
+        let slot_b = i64::from(progress.target == Some(slots::Slot::B));
+        return (i64::from(progress.phase) << 56) | (i64::from(progress.part) << 48) | (slot_b << 16) | i64::from(progress.permille());
+    }
     if !super::credentials().is_root() {
         return ERR_PERMISSION;
+    }
+    if mode == user_abi::UPDATE_REPORT {
+        if len == 0 || len > 1024 || !space::user_can(ptr, len, PageFlags::READ) {
+            return ERR_BAD_ADDRESS;
+        }
+        // SAFETY: the range was checked by the program's tables, readable to it.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+        let mut copy = [0u8; 1024];
+        copy[..len].copy_from_slice(bytes);
+        let Ok(text) = core::str::from_utf8(&copy[..len]) else { return ERR_BAD_PATH };
+        crate::slot::report(text);
+        return 0;
     }
     let mut buffer = [0u8; MAX_PATH];
     let path = match copy_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
+    if mode == user_abi::UPDATE_START {
+        return match crate::slot::start(path, super::credentials()) {
+            Ok(()) => 0,
+            Err(crate::slot::Error::Busy) => user_abi::ERR_IN_PROGRESS,
+            Err(crate::slot::Error::AlreadyPending) => user_abi::ERR_EXISTS,
+            Err(err) => {
+                crate::kprintln!("  sysupdate   : {err}");
+                ERR_UPDATE_REFUSED
+            }
+        };
+    }
+    if mode != user_abi::UPDATE_BLOCKING {
+        return user_abi::ERR_UNSUPPORTED;
+    }
     match crate::slot::apply(path) {
         // Номер, а не буква: через регистр результата уезжает число. Обратно в
         // букву его переводит программа — тем же соответствием, что записано в
