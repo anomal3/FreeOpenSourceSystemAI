@@ -507,6 +507,9 @@ fn describe(driver: &str) -> (&'static str, &'static str, &'static str) {
 
 /// The state as `key value` lines.
 fn show(out: &mut Vec<String>) {
+    // The Wi-Fi network's name (03.12, the tile of «Сетевые подключения»):
+    // asked before the interface lock — the Wi-Fi task takes its own.
+    let ssid = crate::wifi::connected();
     let guard = INTERFACE.lock();
     let Some(iface) = guard.as_ref().filter(|iface| iface.device.name() != LOOPBACK_NAME) else {
         out.push(String::from("none"));
@@ -521,6 +524,9 @@ fn show(out: &mut Vec<String>) {
     out.push(format!("driver {driver}"));
     out.push(format!("device {device}"));
     out.push(format!("kind {kind}"));
+    if let Some(ssid) = ssid.filter(|_| kind == "wireless") {
+        out.push(format!("ssid {ssid}"));
+    }
     out.push(format!("mac {:02X}-{:02X}-{:02X}-{:02X}-{:02X}-{:02X}", m[0], m[1], m[2], m[3], m[4], m[5]));
     out.push(format!("enabled {}", u8::from(iface.cfg.enabled)));
     let link = iface.device.link();

@@ -118,6 +118,13 @@ impl Info {
     fn state_text(&self) -> String {
         if !self.enabled() {
             String::from("Отключено")
+        } else if self.get("kind") == "wireless" {
+            // Wi-Fi (03.12): the network's name, as Windows shows it.
+            match (self.get("ssid"), self.ip("address")) {
+                ("", _) => String::from("Нет подключения"),
+                (ssid, Some(address)) => format!("{ssid} · {address}"),
+                (ssid, None) => format!("{ssid} · получение адреса…"),
+            }
         } else if self.cable_out() {
             String::from(if self.get("kind") == "wireless" { "Нет подключения" } else { "Сетевой кабель не подключен" })
         } else if let Some(address) = self.ip("address") {
@@ -1760,9 +1767,16 @@ impl Ncpa {
                     _ if info.enabled() => "Подключено",
                     _ => "Отключено",
                 };
+                // Wi-Fi (03.12): the network's name in place of IPv6, which
+                // the stack does not speak anyway.
+                let second = if info.get("kind") == "wireless" {
+                    ("SSID:", String::from(if info.get("ssid").is_empty() { "—" } else { info.get("ssid") }))
+                } else {
+                    ("IPv6-подключение:", String::from("Не поддерживается"))
+                };
                 let rows = [
                     ("IPv4-подключение:", String::from(info.ipv4_text())),
-                    ("IPv6-подключение:", String::from("Не поддерживается")),
+                    second,
                     ("Состояние среды:", String::from(media)),
                     ("Длительность:", duration_text(info.num("uptime"))),
                     ("Скорость:", speed_text(&info)),
