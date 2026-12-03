@@ -873,6 +873,29 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
             "var/lib/drvd/declined",
             "var/lib/drvd/negative",
         ],
+        // The WCN7850 firmware package (03.12): installed by `drvd` for the
+        // fake 17cb:1107, so the next run installs it again.
+        "ath12k-pkg" => &[
+            "opt/wifi-ath12k/bin/ath12kfw",
+            "opt/wifi-ath12k/bin",
+            "opt/wifi-ath12k/lib/firmware/ath12k/WCN7850/hw2.0/amss.bin",
+            "opt/wifi-ath12k/lib/firmware/ath12k/WCN7850/hw2.0/m3.bin",
+            "opt/wifi-ath12k/lib/firmware/ath12k/WCN7850/hw2.0/board-2.bin",
+            "opt/wifi-ath12k/lib/firmware/ath12k/WCN7850/hw2.0",
+            "opt/wifi-ath12k/lib/firmware/ath12k/WCN7850",
+            "opt/wifi-ath12k/lib/firmware/ath12k",
+            "opt/wifi-ath12k/lib/firmware",
+            "opt/wifi-ath12k/lib",
+            "opt/wifi-ath12k/share/licenses/wifi-ath12k/Notice.txt",
+            "opt/wifi-ath12k/share/licenses/wifi-ath12k/LICENSE.QualcommAtheros_ath10k",
+            "opt/wifi-ath12k/share/licenses/wifi-ath12k",
+            "opt/wifi-ath12k/share/licenses",
+            "opt/wifi-ath12k/share",
+            "opt/wifi-ath12k",
+            "var/lib/pkg/wifi-ath12k.pkg",
+            "var/lib/drvd/declined",
+            "var/lib/drvd/negative",
+        ],
         // Свой `update.cfg` кладёт стенд (`placed_on_state`); `ca.pem` стенда,
         // оставленный сценариями с репозиторием на хосте, не знает настоящих
         // корней GitHub — нужен эталон образа.
@@ -4107,7 +4130,10 @@ pub const ALL: &[Scenario] = &[
     Scenario {
         name: "ath12k-pkg",
         about: "Qualcomm WCN7850 Wi-Fi (03.12): пакет прошивки wifi-ath12k на носителе, drvd выбирает его по 17cb:1107 (устройство подставлено в перепись - QEMU такой карты не умеет), ставит и запускает ath12kfw; ядро без карты не ломается.",
-        target: Target::Live,
+        // Installed system: the package goes to `/opt` on the state
+        // partition (the live root of QEMU is read-only; on Roman's live
+        // stick `/opt` is in RAM and the same path works).
+        target: Target::Installed,
         usb_only: false,
         tablet: false,
         ohci: false,
