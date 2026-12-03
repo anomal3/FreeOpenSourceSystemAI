@@ -21713,3 +21713,119 @@ kernel can read; trying the ...`; медиаклавиши - `media key volume u
 LAN в `net::init`). Дальше всё делает ядро: задача `wifi` (опрос карты, таймеры
 станции), карта сетевого стека, автоподключение к сохранённым сетям, состояние
 для трея и «Параметров».
+
+## Wi-Fi Qualcomm ath12k (03.12) - WCN7850 / FastConnect 7800 на ПК Романа - **написано по Linux, на железе не проверено; ждём LOG.TXT**
+
+Роман: «на ПК стоит Qualcomm FastConnect 7800 Wi-Fi 7 (WCN7850)» -
+`PCI\VEN_17CB&DEV_1107&SUBSYS_E0F7105B&REV_01` на плате MSI. В Linux это
+`ath12k`, PCIe, WCN7850 hw2.0. Подсистема `105b:e0f7` - модуль Foxconn; его
+калибровка есть в `board-2.bin` linux-firmware (имя
+`bus=pci,vendor=17cb,device=1107,subsystem-vendor=105b,subsystem-device=e0f7,qmi-chip-id=2,qmi-board-id=255`,
+проверяется и тестом, и `cargo xtask ath12k-firmware`).
+
+### Как устроено
+
+Карта - отдельный компьютер: хост грузит ей прошивку и дальше говорит
+сообщениями. Драйвер **в ядре** (`crates/kernel/src/net/ath12k/`, сеть
+остаётся встроенной - веха «драйверы», Д1; прошивке нужны мегабайты памяти
+DMA, программе-драйверу их не дать), прошивка - **в пакете**. Логика без
+железа - крейт `crates/ath12k` (тесты на хосте, `xtask check`).
+
+| слой | крейт | ядро | что делает |
+|---|---|---|---|
+| PCIe | - | `hw.rs` | BAR 0 (2 МиБ) с окном `0x310c` для адресов выше 512 КиБ; сброс SoC как `ath12k_pci_sw_reset` (LTSSM, hot reset `0x1e40304`, WLAON, global reset `0x3008`, MHI reset); ASPM выключается на время загрузки |
+| MHI | `mhi.rs` | `mhi.rs` | BHI: первые 512 КиБ `amss.bin` (SBL) → READY → контексты/кольца → M0 → после EE SBL весь `amss.bin` по BHIe (12 сегментов по 512 КиБ + таблица) → EE AMSS (mission) → каналы 20/21 (IPCR), device wake |
+| QRTR | `qrtr.rs` | `fw.rs` | HELLO, NEW_SERVER службы WLFW 0x45, DATA, RESUME_TX |
+| QMI | `qmi.rs` | `fw.rs` | PHY_CAP, IND_REGISTER, HOST_CAP, REQUEST_MEM → память прошивке (сегменты, выравнивание 64 КиБ; при нехватке - «пустой ответ», прошивка просит мельче), FW_MEM_READY, CAP (chip/board id, версия), регуляторная БД и board data из `board-2.bin` (`bdf.rs`, вариант из SMBIOS 0xF8), M3 (`m3.bin` в DMA), FW_READY, WLAN_INI/CFG (CE и 36 теневых регистров)/MODE |
+| CE/HTC | `ce.rs`, `hal.rs`, `htc.rs` | `ce.rs` | 9 медных пайпов (src/dst/status кольца SRNG, указатели через теневые регистры), HTC READY, сервисы HTT и WMI, кредиты |
+| WMI | `wmi.rs` | `wlan.rs` | service ready (+ext/ext2) → INIT → READY (MAC) → DBS → регуляторные правила прошивки → список каналов → vdev станции (native wifi) → поиск прошивкой, кадры маяков через MGMT_RX; подключение: peer (WCN7850 хочет peer до vdev start), HTT PEER_MAP, vdev start, кадры auth/assoc через WMI_MGMT_TX, peer assoc, vdev up, ключи INSTALL_KEY (сначала парный), AUTHORIZE |
+| DP | `dp.rs` | `dp.rs` | кольца TCL/WBM/REO/RXDMA, HTT, очереди REO на точку - EAPOL и данные |
+| общий слой | `crates/wifi` | `radio.rs` | `wifi::radio::Radio` («offload»: прошивка ищет сама, ключи в карте, `join`); запросы станции в очередь задачи `ath12k` |
+
+Прерываний нет: одна задача `ath12k` опрашивает кольца (1 мс, когда ждёт, 2 мс
+в покое). Карта пишет указатели колец в память хоста и без MSI.
+
+### Пакет `wifi-ath12k`
+
+`xtask/src/ath12k.rs`: linux-firmware, фиксированная ревизия `13c0f740`
+(«ath12k: WCN7850 hw2.0: update board-2.bin», прошивка
+WLAN.HMT.1.1.c7-00108), размеры и SHA-256 вшиты. В пакете:
+`lib/firmware/ath12k/WCN7850/hw2.0/{amss.bin,m3.bin,board-2.bin}`,
+`share/licenses/wifi-ath12k/{LICENSE.QualcommAtheros_ath10k,Notice.txt}`
+(лицензия Qualcomm разрешает распространять неизменённым для их чипов),
+программа `bin/ath12kfw`; `drives=17cb:1107`, `driver=bin/ath12kfw`,
+подписан ключом выпуска. Скачать руками: `cargo xtask ath12k-firmware`;
+сборка образа качает сама, без сети собирается без пакета. Пакет едет в
+`/media` живой системы, на носитель (`\FREEOS\PKG\ATH12K.FPK`, установщик
+кладёт его в `/media` всегда) и в каталог драйверов (`repo --drivers`).
+
+Путь на машине: ядро при загрузке находит карту (`ath12k : 0000:..
+17cb:1107 subsystem 105b:e0f7: Qualcomm FastConnect 7800 ...`) и ждёт
+прошивку; `drvd` видит устройство без драйвера (перепись: «ath12k is in this
+kernel and waits for its firmware»), ставит пакет с `/media` без сети и
+запускает `ath12kfw 17cb:1107 <место>` → `ath12k start /opt/wifi-ath12k/lib/firmware`.
+Ядро и само смотрит каждые 3 с первые 10 минут (`/opt/wifi-ath12k/...`,
+`/lib/firmware/...`) - живая флешка ставит пакеты не сразу.
+
+### Что Роман должен увидеть в LOG.TXT (по порядку) и что прислать
+
+Все строки драйвера начинаются с `ath12k      :`. Прислать весь LOG.TXT;
+если застряло - ещё вывод `ath12k diag` (в терминале/оболочке).
+
+1. `... 17cb:1107 subsystem 105b:e0f7: Qualcomm FastConnect 7800 (WCN7850 hw2.0, Wi-Fi 7)`
+2. `firmware /opt/wifi-ath12k/lib/firmware/ath12k/WCN7850/hw2.0: amss.bin 6090816 bytes, m3.bin 299660 bytes, board-2.bin 3055432 bytes`
+3. `BAR 0 2048 KiB, SoC hw version 2.x` → `reset: LTSSM ..., PCIe hot reset ...` → `reset: SoC global reset done`
+4. `MHI: version ..., EE PBL state RESET ...` → `BHI: boot loader (512 KiB) taken in N ms` → `BHIe: 6090816 bytes of amss.bin in 12 segments` → `MHI: READY in N ms ...; M0 requested` → `MHI: execution environment SBL` → `BHIe: firmware image taken` → `MHI: mission mode (AMSS)` → `MHI: channels 20/21 (IPCR) started`
+5. `QRTR: HELLO from node N` → `QRTR: NEW_SERVER service 0x45 ...`
+6. `QMI: PHY capability ...`, `QMI: indications registered`, `QMI: host capabilities accepted`, `QMI: the firmware asks for K segments, X KiB`, `QMI: firmware memory ready`, `QMI: chip id Some(2) ... board id Some(255) ... fw version ...`, `QMI: regulatory database ... downloaded`, `QMI: board data (... bytes) for 'bus=pci,...e0f7...' downloaded`, `QMI: M3 image ... accepted`, `QMI: FIRMWARE READY`, `QMI: CE configuration (36 shadow registers) taken, mission mode on`
+7. `CE: 9 pipes programmed`, `HTC: READY, N credits`, `HTC: service 0x0300 ...`, `HTC: service 0x0100 ...`, `HTC: setup complete`
+8. `WMI: service ready - ... RF chains`, `WMI: READY, address xx:..`, `WMI: regulatory domain '..'`, `WMI: radio started, N channels ...`, `READY: the card scans`
+9. Поиск: `scan started on N channels` → `scan done (reason 0): N beacons/probe responses`. Из оболочки: `ath12k scan` печатает сети (имя, канал, dBm, защита).
+10. Подключение: `joining <bssid> on channel ..`, `HTT: peer .. mapped to id ..`, `vdev started ...`, `management frame subtype 11/0 ...`, `associated with ... (AID ..)`, `pairwise key 0 installed`, `group key .. installed`, `access point authorized`; дальше DHCP общего слоя (`dhcp: lease ...`).
+
+**Если застряло** (`FAILED: ...` в журнале; `ath12k status` повторяет последние
+40 строк): `ath12k diag` - регистры MHI/BHI (EXECENV, STATUS, ERRCODE), указатели
+медных пайпов, счётчики WMI и путь данных; `ath12k start` - повторить подъём
+(сначала снова сброс SoC); `pci` - что видит перепись; `drvd status`. Прислать
+LOG.TXT и вывод `ath12k diag`. Типичное: «BHI ... not taken» - карта не
+приняла загрузчик (смотреть ERRCODE); «no WLFW service in 15 s» - прошивка не
+поднялась (EE в diag); «board data ... not in board-2.bin» - другая
+подсистема, строка перечислит похожие имена; «no SERVICE_READY» - HTC/CE
+(указатели в diag).
+
+### Проверка без железа
+
+- `cargo test -p ath12k` - 86 тестов: MHI (элементы, контексты, BHIe),
+  QRTR (байты HELLO, v2), QMI (байты запросов по таблицам Linux), выбор
+  board data (имя Романа), SRNG/теневые регистры, CE/HTC, WMI (смещения
+  сверены с C-структурами Linux), DP (дескрипторы, HTT).
+- Сценарий **`ath12k-pkg`** (установленная система; QEMU такой карты не умеет):
+  `devices fake 17cb:1107` подставляет устройство без драйвера в перепись,
+  `drvd` находит `/media/wifi-ath12k-1.0.fpk`, `pkg` проверяет подпись и
+  ставит, `ath12kfw` спрашивает ядро и получает «no WCN7850 on the bus»,
+  кончается нулём; прошивка и лицензия лежат в `/opt/wifi-ath12k`. Ядро без
+  карты не ломается (`ath12k status`: «no WCN7850 on this machine»).
+
+### Не сделано / ограничения
+
+- **Не проверено на железе вообще** - первый прогон Романа покажет, где встало.
+- Подключение - только устаревшие скорости (peer assoc без HT/VHT/HE/EHT
+  полей: до 54 Мбит/с); 6 ГГц нет (в общем слое нет диапазона 6 ГГц);
+  MSI не используется (опрос); энергосбережение карты выключено (device wake
+  навсегда); ath11k (WCN6855/QCA2066 `17cb:1103`) - только названа в журнале:
+  транспорт тот же, HAL/прошивка другие.
+- WPA3: пакеты SAE идут через WMI_MGMT_TX как обычная аутентификация;
+  PMF-флаг в peer assoc не ставится - проверить на железе.
+- `ath12k start` после сбоя не возвращает память прошлой попытки (карта
+  могла в неё писать).
+- Путь данных (`dp.rs`, ~3,3 МиБ): нет колец команд/статуса REO (нет проверки
+  повтора PN и сброса очередей при удалении точки), фрагменты отбрасываются,
+  ADDBA общий слой отклоняет (окно 1), сигнал у кадров данных не приходит -
+  берётся от маяков.
+- **Связка с общим слоем:** драйвер готовит `radio::Ath12kRadio`
+  (`wifi::radio::Radio`), но вызов `crate::wifi::pc::register(Box::new(radio::Ath12kRadio))`
+  - одна строка в `register_radio()` (`net/ath12k/mod.rs`) - ставится, когда
+  ядро общего слоя (`crate::wifi::pc`, ветка агента Wi-Fi) будет в main; до
+  этого карта ищет сети по `ath12k scan`, а трей и «Параметры» её не видят.
+- С воткнутым кабелем LAN (RTL8125) сеть остаётся на кабеле - так решает
+  общий слой («кабель первым»); проверять Wi-Fi - с выдернутым кабелем.
