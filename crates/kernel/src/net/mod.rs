@@ -36,6 +36,7 @@ pub mod dns;
 pub mod e1000;
 pub mod igc;
 pub mod intel_gbe;
+pub mod sky2;
 pub mod r8169;
 pub mod eth;
 pub mod icmp;
