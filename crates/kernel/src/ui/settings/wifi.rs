@@ -79,7 +79,7 @@ impl SettingsView {
                 n => format!("Найдено сетей: {n}"),
             };
             let value = if self.net.wifi_list { "Скрыть" } else { "Показать" };
-            y = row(pass, x, y, w, Some(Fi::List), "Показать доступные сети", &count, Ctl::NavValue(value), Some(Deed::WifiList));
+            y = row(pass, x, y, w, Some(Fi::List), "Показать доступные сети", &count, Ctl::Fold(value, self.net.wifi_list), Some(Deed::WifiList));
             if self.net.wifi_list {
                 y = self.wifi_networks(pass, x, y, w, &nets);
             }
@@ -173,31 +173,32 @@ impl SettingsView {
             Some(link) => {
                 y = pass.group(x, y, w, "Подключение");
                 let quality = if link.quality > 0 { format!("{} % ({} дБм)", link.quality, link.signal_dbm) } else { String::from("—") };
-                let channel = format!("{}", link.channel);
                 let cipher = if link.group_cipher.is_empty() || link.group_cipher == link.cipher {
                     String::from(link.cipher)
                 } else {
                     format!("{} · групповое {}", link.cipher, link.group_cipher)
                 };
-                y = row(pass, x, y, w, None, "SSID", "", Ctl::Value(&link.ssid), None);
-                y = row(pass, x, y, w, None, "Протокол", "", Ctl::Value(link.protocol), None);
-                y = row(pass, x, y, w, None, "Тип безопасности", "", Ctl::Value(link.security), None);
-                y = row(pass, x, y, w, None, "Шифрование", "", Ctl::Value(&cipher), None);
-                y = row(pass, x, y, w, None, "Диапазон сети", "", Ctl::Value(link.band), None);
-                y = row(pass, x, y, w, None, "Канал сети", "", Ctl::Value(&channel), None);
-                y = row(pass, x, y, w, None, "Качество сигнала", "", Ctl::Value(&quality), None);
-                y = row(pass, x, y, w, None, "Точка доступа (BSSID)", "", Ctl::Mono(&mac_text(link.bssid)), None);
+                // One card of «name: value» lines, as the properties of a
+                // Windows network — compact enough for 1280×720.
+                let mut lines: alloc::vec::Vec<(&str, String)> = alloc::vec![
+                    ("SSID", link.ssid.clone()),
+                    ("Протокол", String::from(link.protocol)),
+                    ("Тип безопасности", String::from(link.security)),
+                    ("Шифрование", cipher),
+                    ("Диапазон сети", String::from(link.band)),
+                    ("Канал сети", format!("{}", link.channel)),
+                    ("Качество сигнала", quality),
+                    ("Точка доступа (BSSID)", mac_text(link.bssid)),
+                ];
                 match wifi_address() {
                     Some(status) => {
-                        let address = format!("{}/{}", status.address, status.netmask.prefix().unwrap_or(0));
-                        let gateway = if status.gateway.is_unspecified() { String::from("нет") } else { format!("{}", status.gateway) };
-                        let dns = if status.dns.is_unspecified() { String::from("нет") } else { format!("{}", status.dns) };
-                        y = row(pass, x, y, w, None, "IPv4-адрес", "", Ctl::Mono(&address), None);
-                        y = row(pass, x, y, w, None, "Шлюз IPv4", "", Ctl::Mono(&gateway), None);
-                        y = row(pass, x, y, w, None, "DNS-серверы IPv4", "", Ctl::Mono(&dns), None);
+                        lines.push(("IPv4-адрес", format!("{}/{}", status.address, status.netmask.prefix().unwrap_or(0))));
+                        lines.push(("Шлюз IPv4", if status.gateway.is_unspecified() { String::from("нет") } else { format!("{}", status.gateway) }));
+                        lines.push(("DNS-серверы IPv4", if status.dns.is_unspecified() { String::from("нет") } else { format!("{}", status.dns) }));
                     }
-                    None => y = row(pass, x, y, w, None, "IPv4-адрес", "", Ctl::Value("ещё не получен (DHCP)"), None),
+                    None => lines.push(("IPv4-адрес", String::from("ещё не получен (DHCP)"))),
                 }
+                y = info_card(pass, x, y, w, &lines);
                 if let Some(saved) = crate::wifi::known().into_iter().find(|k| k.ssid == link.ssid) {
                     y = row(
                         pass,
@@ -219,16 +220,15 @@ impl SettingsView {
             }
         }
         y = pass.group(x, y, w, "Адаптер");
-        match crate::wifi::adapter() {
-            Some((driver, product, mac)) => {
-                y = row(pass, x, y, w, None, "Описание", "", Ctl::Value(product), None);
-                y = row(pass, x, y, w, None, "Драйвер", "", Ctl::Mono(driver), None);
-                row(pass, x, y, w, None, "Физический адрес (MAC)", "", Ctl::Mono(&mac_text(mac)), None);
-            }
-            None => {
-                row(pass, x, y, w, None, "Описание", "", Ctl::Value("Встроенный модуль Wi-Fi"), None);
-            }
-        }
+        let lines = match crate::wifi::adapter() {
+            Some((driver, product, mac)) => alloc::vec![
+                ("Описание", String::from(product)),
+                ("Драйвер", String::from(driver)),
+                ("Физический адрес (MAC)", mac_text(mac)),
+            ],
+            None => alloc::vec![("Описание", String::from("Встроенный модуль Wi-Fi"))],
+        };
+        info_card(pass, x, y, w, &lines);
     }
 
     /// A network chosen in the list: open it (the second click folds it).
@@ -275,6 +275,30 @@ impl SettingsView {
             Err(err) => Report::bad(format!("к «{ssid}» не подключиться: {err}")),
         });
     }
+}
+
+/// A card of «name — value» lines (the properties of a connection): names in
+/// a column on the left, values beside them. Returns `y` of the next item.
+fn info_card(pass: &mut Pass, x: i32, y: i32, w: u32, lines: &[(&str, String)]) -> i32 {
+    let ctx = pass.ctx;
+    let p = ctx.palette;
+    let step = line_h(ctx, Role::Body) + ctx.px(10) as i32;
+    let pad = ctx.px(14) as i32;
+    let h = (pad * 2 + step * lines.len() as i32 - ctx.px(10) as i32).max(0) as u32;
+    let rect = Rect::new(x, y, w, h);
+    if super::kit::hero_card(pass, rect) {
+        let label_x = x + ctx.px(18) as i32;
+        let value_x = x + (w * 2 / 5).max(ctx.px(200)).min(w / 2) as i32;
+        let label_room = (value_x - label_x - ctx.px(12) as i32).max(0) as u32;
+        let value_room = (rect.right() - ctx.px(18) as i32 - value_x).max(0) as u32;
+        let mut ty = y + pad;
+        for (label, value) in lines {
+            pass.text(Role::Body, label_x, ty, label_room, label, p.ink3);
+            pass.text(Role::Body, value_x, ty, value_room, value, p.ink);
+            ty += step;
+        }
+    }
+    y + (h + ctx.px(4)) as i32
 }
 
 /// A network row: the fan with its bars and the lock, the name, what it is

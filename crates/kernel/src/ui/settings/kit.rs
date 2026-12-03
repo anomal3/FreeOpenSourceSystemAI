@@ -162,6 +162,9 @@ pub(super) enum Ctl<'a> {
     Nav,
     /// Значение и стрелка.
     NavValue(&'a str),
+    /// A row that opens below itself (03.12, «Показать доступные сети»): the
+    /// text and a chevron down, or up when open.
+    Fold(&'a str, bool),
     /// Переключатель.
     Toggle(bool),
     /// Кружок выбора: одно из нескольких.
@@ -259,6 +262,16 @@ pub(super) fn row(
         }
         Ctl::Nav => {
             right = chevron(pass, rect, right);
+        }
+        Ctl::Fold(text, open) => {
+            let size = ctx.px(18);
+            let icon = if open { Fi::ChevronUp } else { Fi::ChevronDown };
+            pass.icon(icon, right - size as i32, rect.y + (rect.h as i32 - size as i32) / 2, size, p.ink4);
+            right -= (size + ctx.px(12)) as i32;
+            let room = (w / 3).min(ctx.face(Role::Body).width(text));
+            let tx = right - room as i32;
+            pass.text(Role::Body, tx, paint::baseline(ctx, Role::Body, rect), room, text, value_ink);
+            right = tx - ctx.px(16) as i32;
         }
         Ctl::NavValue(text) => {
             right = chevron(pass, rect, right);

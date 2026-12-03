@@ -1913,7 +1913,9 @@ const WIFI_UI_STEPS: &[Step] = &[
     Step::Click,
     Step::Await("desktop     : wi-fi flyout: joining 'FossAiTest' (auto 1)", 15_000),
     Step::Await("wifi        : connected to 'FossAiTest' (WPA2-Personal, channel 6", 60_000),
-    Step::AwaitAny("dhcp: lease 192.168.77.10/24", 120_000),
+    // The test access point counts its leases up: whatever number, after
+    // this join.
+    Step::Await("dhcp: lease 192.168.77.", 120_000),
     Step::Wait(2_500),
     Step::Shot("06-flyout-connected"),
     Step::Line("wifi known"),
@@ -1924,7 +1926,20 @@ const WIFI_UI_STEPS: &[Step] = &[
     Step::Await("desktop     : tray popup closed", 15_000),
     Step::Wait(1_000),
     Step::Shot("07-tray-connected"),
-    // «Параметры» → «Сеть» → «Wi-Fi».
+    // Quick settings: the Wi-Fi tile is live, with the network's name.
+    Step::Aim(aim::Aim::TrayBell),
+    Step::Click,
+    Step::Await("desktop     : tray popup Quick opened", 15_000),
+    Step::Wait(1_000),
+    Step::Shot("07a-quick-settings"),
+    Step::Aim(aim::Aim::Empty),
+    Step::Click,
+    Step::Await("desktop     : tray popup closed", 15_000),
+    // «Параметры» → «Сеть» (the Wi-Fi row first) → «Wi-Fi».
+    Step::Line("ui open settings network"),
+    Step::Await("desktop     : settings opened on Network", 15_000),
+    Step::Wait(2_000),
+    Step::Shot("07b-settings-network"),
     Step::Line("ui open settings wifi"),
     Step::Await("desktop     : settings opened on Wifi", 15_000),
     Step::Wait(2_000),
@@ -1947,8 +1962,9 @@ const WIFI_UI_STEPS: &[Step] = &[
     // «Забыть» of the first (only) saved network: the connection goes too.
     Step::Key("tab"),
     Step::Key("ret"),
-    Step::Await("settings    : wi-fi forget 'FossAiTest'", 15_000),
+    // The kernel says «forgot» before «Параметры» write their line.
     Step::Await("wifi        : forgot 'FossAiTest'", 15_000),
+    Step::AwaitAny("settings    : wi-fi forget 'FossAiTest'", 15_000),
     Step::Wait(2_000),
     Step::Shot("12-settings-forgotten"),
     Step::Absent("KERNEL PANIC"),
