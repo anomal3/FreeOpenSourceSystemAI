@@ -53,6 +53,14 @@ pub struct Stats {
     pub tx_dropped: u64,
 }
 
+impl Stats {
+    /// All zero, for statics (03.12, the Wi-Fi card's counters).
+    #[must_use]
+    pub const fn default_const() -> Self {
+        Self { rx_frames: 0, rx_bytes: 0, rx_dropped: 0, tx_frames: 0, tx_bytes: 0, tx_dropped: 0 }
+    }
+}
+
 /// Чем карта может отказать в отправке.
 ///
 /// Три причины, и это не упрощение: отказ карты интересует стек только тем,

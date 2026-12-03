@@ -4,12 +4,14 @@
 //!
 //! # Locks
 //!
-//! [`DEVICE`] holds the radio and the station. The network task reaches it
-//! from under the interface lock (`Port::send`/`receive`), so the Wi-Fi task
-//! never takes the interface lock while holding [`DEVICE`]: it collects
-//! events under the lock and acts on them (attach to the stack, remember the
-//! network) after letting it go. The desktop never takes [`DEVICE`]: it
-//! reads [`SNAPSHOT`], which the task refreshes.
+//! The radio and the station live in [`DEVICE`], a sleeping [`Mutex`] that
+//! only the Wi-Fi task takes: SAE and PBKDF2 cost milliseconds, and under a
+//! spin lock that would be milliseconds with interrupts off (the first run
+//! measured 4.5 ms). Everything else talks to the task through small spin
+//! locks: the network stack's card ([`Port`]) through the frame queues
+//! [`TX`]/[`RX`] (it is called from under the interface spin lock, where a
+//! mutex is forbidden), the desktop and the shell through [`COMMANDS`] and
+//! the [`SNAPSHOT`] the task refreshes.
 
 use alloc::boxed::Box;
 use alloc::collections::VecDeque;
@@ -18,31 +20,48 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use wifi::bss::Bss;
-use wifi::radio::{Radio, RadioError};
+use wifi::radio::Radio;
 use wifi::station::{ConnectRequest, Event, LinkInfo, Phase, Station};
 
 use crate::kprintln;
 use crate::net::card::{Card, CardError, FRAME_MAX, Stats};
-use crate::sync::SpinLock;
+use crate::sync::{Mutex, SpinLock};
 
 struct Device {
     radio: Box<dyn Radio>,
     station: Station,
-    /// Ethernet frames for the network stack.
-    rx: VecDeque<Vec<u8>>,
-    stats: Stats,
     /// The Wi-Fi switch («Wi-Fi» in the flyout and «Параметры»).
     enabled: bool,
     /// The connection asked for: remembered with its password when it works.
     pending: Option<(String, String, bool)>,
 }
 
-static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
+/// What others ask the task to do.
+enum Command {
+    Scan,
+    Connect { ssid: String, password: String, auto: bool },
+    Disconnect,
+    Enable(bool),
+    Country(String),
+}
+
+static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
 static PRESENT: AtomicBool = AtomicBool::new(false);
-/// A scan or join asked from outside the task (the desktop, the shell).
-static ASK_SCAN: AtomicBool = AtomicBool::new(false);
+static COMMANDS: SpinLock<VecDeque<Command>> = SpinLock::new(VecDeque::new());
+/// Ethernet frames from the stack to the air, and back.
+static TX: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
+static RX: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
+static STATS: SpinLock<Stats> = SpinLock::new(Stats::default_const());
+/// Connected (keys in place) and 802.11n — for `Port::link`.
+static LINK_UP: AtomicBool = AtomicBool::new(false);
+static LINK_HT: AtomicBool = AtomicBool::new(false);
 /// When to look for saved networks again while not connected.
 static NEXT_AUTO: AtomicU64 = AtomicU64::new(0);
+/// The user disconnected: no automatic join before this time.
+static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
+
+/// Frames waiting for the air at most (more — the stack hears «busy»).
+const QUEUE: usize = 256;
 
 /// What the desktop shows — a copy, refreshed by the task.
 #[derive(Clone)]
@@ -108,7 +127,7 @@ pub unsafe fn probe(rsdp: u64) {
     // SAFETY: the caller's contract.
     unsafe {
         crate::pci::for_each(&root, |device| {
-            if device.class == 0x02 && device.subclass == 0x80 {
+            if device.class == 0x02 && device.subclass == 0x80 && crate::devices::claimed_by(device.address).is_none() {
                 seen.push((device.address, device.vendor, device.device));
             }
             true
@@ -129,12 +148,7 @@ pub fn register(radio: Box<dyn Radio>) {
     }
     let station = Station::new(&*radio, rng);
     let mac = radio.address();
-    kprintln!(
-        "  wifi        : {} ({}), address {}",
-        radio.name(),
-        radio.product(),
-        crate::net::eth::Display(mac)
-    );
+    kprintln!("  wifi        : {} ({}), address {}", radio.name(), radio.product(), crate::net::eth::Display(mac));
     let caps = radio.caps();
     kprintln!(
         "  wifi        : bands{}{}, {}{}",
@@ -143,9 +157,9 @@ pub fn register(radio: Box<dyn Radio>) {
         if caps.ht_caps.is_some() { "802.11n" } else { "802.11a/b/g" },
         if caps.hw_scan { ", firmware scan" } else { "" }
     );
-    *DEVICE.lock() = Some(Device { radio, station, rx: VecDeque::new(), stats: Stats::default(), enabled: true, pending: None });
+    *DEVICE.lock() = Some(Device { radio, station, enabled: true, pending: None });
     refresh();
-    ASK_SCAN.store(true, Ordering::Release);
+    ask(Command::Scan);
     match crate::sched::spawn_daemon("wifi", task) {
         Ok(id) => kprintln!("  wifi        : task {id}, regulatory domain 00 until access points say otherwise"),
         Err(err) => kprintln!("  wifi        : the task did not start: {err}"),
@@ -153,70 +167,41 @@ pub fn register(radio: Box<dyn Radio>) {
     super::bump();
 }
 
+fn ask(command: Command) {
+    COMMANDS.lock().push_back(command);
+}
+
 /// Look for networks now («Обновить»).
 pub fn scan() {
-    ASK_SCAN.store(true, Ordering::Release);
+    ask(Command::Scan);
 }
 
 /// Join a network; `auto` — join it by itself next time.
 pub fn connect(ssid: &str, password: &str, auto: bool) -> Result<(), &'static str> {
-    let mut guard = DEVICE.lock();
-    let dev = guard.as_mut().ok_or("нет адаптера Wi-Fi")?;
-    if !dev.enabled {
+    let Some(snap) = snapshot() else { return Err("нет адаптера Wi-Fi") };
+    if !snap.enabled {
         return Err("Wi-Fi выключен");
     }
-    let now = crate::time::uptime_ms();
-    dev.pending = Some((String::from(ssid), String::from(password), auto));
-    let req = ConnectRequest { ssid: ssid.as_bytes().to_vec(), password: password.as_bytes().to_vec(), bssid: None };
-    dev.station.connect(now, &mut *dev.radio, req);
-    drop(guard);
     *LAST_ERROR.lock() = None;
-    kprintln!("  wifi        : joining '{ssid}'");
-    refresh();
-    super::bump();
+    ask(Command::Connect { ssid: String::from(ssid), password: String::from(password), auto });
     Ok(())
 }
 
 /// Leave the network («Отключиться»): no automatic join until asked.
 pub fn disconnect() {
-    let mut guard = DEVICE.lock();
-    let Some(dev) = guard.as_mut() else { return };
-    let now = crate::time::uptime_ms();
-    dev.pending = None;
-    dev.station.disconnect(now, &mut *dev.radio);
-    drop(guard);
     // The user said no: do not come back by ourselves for a while.
-    NEXT_AUTO.store(crate::time::uptime_ms() + 10 * 60_000, Ordering::Release);
+    QUIET_UNTIL.store(crate::time::uptime_ms() + 10 * 60_000, Ordering::Release);
+    ask(Command::Disconnect);
 }
 
 /// The Wi-Fi switch.
 pub fn set_enabled(on: bool) {
-    let mut guard = DEVICE.lock();
-    let Some(dev) = guard.as_mut() else { return };
-    if dev.enabled == on {
-        return;
-    }
-    let now = crate::time::uptime_ms();
-    if !on {
-        dev.station.disconnect(now, &mut *dev.radio);
-    }
-    let _ = dev.radio.set_power(on);
-    dev.enabled = on;
-    drop(guard);
-    kprintln!("  wifi        : switched {}", if on { "on" } else { "off" });
-    if on {
-        ASK_SCAN.store(true, Ordering::Release);
-    }
-    refresh();
-    super::bump();
+    ask(Command::Enable(on));
 }
 
 /// Set the regulatory domain by hand (`wifi country RU|00`).
 pub fn set_country(code: &str) {
-    let mut guard = DEVICE.lock();
-    let Some(dev) = guard.as_mut() else { return };
-    dev.station.country = wifi::regdom::Country::from_code(code.as_bytes());
-    dev.station.country_fixed = true;
+    ask(Command::Country(String::from(code)));
 }
 
 /// Is `name` the driver name of our card (the network stack's adapter list).
@@ -231,10 +216,20 @@ pub fn product() -> &'static str {
     SNAPSHOT.lock().as_ref().map_or("Беспроводной адаптер", |s| s.product)
 }
 
+/// Copy the state for the desktop (the task, or `register`).
 fn refresh() {
     let guard = DEVICE.lock();
     let Some(dev) = guard.as_ref() else { return };
     let station = &dev.station;
+    let link = station.link();
+    LINK_UP.store(link.is_some(), Ordering::Release);
+    LINK_HT.store(link.as_ref().is_some_and(|l| l.ht), Ordering::Release);
+    let joining = match station.phase() {
+        Phase::Authenticating | Phase::Associating | Phase::Handshake | Phase::Scanning => {
+            station.target().map(|s| String::from_utf8_lossy(&s).into_owned())
+        }
+        _ => None,
+    };
     let snap = Snapshot {
         driver: dev.radio.name(),
         product: dev.radio.product(),
@@ -243,12 +238,8 @@ fn refresh() {
         phase: station.phase(),
         scanning: station.scanning(),
         networks: station.table.networks(),
-        link: station.link(),
-        joining: match station.phase() {
-            Phase::Authenticating | Phase::Associating | Phase::Handshake => station.target().map(|s| String::from_utf8_lossy(&s).into_owned()),
-            Phase::Scanning => station.target().map(|s| String::from_utf8_lossy(&s).into_owned()),
-            _ => None,
-        },
+        link,
+        joining,
         last_error: LAST_ERROR.lock().clone(),
         country: station.country.code(),
         counters: station.stats,
@@ -258,13 +249,66 @@ fn refresh() {
     *SNAPSHOT.lock() = Some(snap);
 }
 
-/// The task: radio, station timers, events.
+/// Carry out what was asked; returns whether anything was.
+fn run_commands(now: u64) -> bool {
+    let mut any = false;
+    loop {
+        let Some(command) = COMMANDS.lock().pop_front() else { return any };
+        any = true;
+        let mut guard = DEVICE.lock();
+        let Some(dev) = guard.as_mut() else { return any };
+        match command {
+            Command::Scan if dev.enabled && dev.station.phase() != Phase::Scanning => {
+                dev.station.scan(now, &mut *dev.radio, &[]);
+            }
+            Command::Scan => {}
+            Command::Connect { ssid, password, auto } => {
+                if !dev.enabled {
+                    continue;
+                }
+                dev.pending = Some((ssid.clone(), password.clone(), auto));
+                let req = ConnectRequest { ssid: ssid.as_bytes().to_vec(), password: password.into_bytes(), bssid: None };
+                drop(guard);
+                kprintln!("  wifi        : joining '{ssid}'");
+                let mut guard = DEVICE.lock();
+                if let Some(dev) = guard.as_mut() {
+                    dev.station.connect(now, &mut *dev.radio, req);
+                }
+            }
+            Command::Disconnect => {
+                dev.pending = None;
+                dev.station.disconnect(now, &mut *dev.radio);
+            }
+            Command::Enable(on) => {
+                if dev.enabled != on {
+                    if !on {
+                        dev.station.disconnect(now, &mut *dev.radio);
+                    }
+                    let _ = dev.radio.set_power(on);
+                    dev.enabled = on;
+                    drop(guard);
+                    kprintln!("  wifi        : switched {}", if on { "on" } else { "off" });
+                    if on {
+                        ask(Command::Scan);
+                    }
+                }
+            }
+            Command::Country(code) => {
+                dev.station.country = wifi::regdom::Country::from_code(code.as_bytes());
+                dev.station.country_fixed = true;
+            }
+        }
+    }
+}
+
+/// The task: commands, radio, station timers, frame queues, events.
 fn task() {
     let mut buf = alloc::vec![0u8; 4096];
     let mut refreshed_at = 0u64;
     let mut next_background = crate::time::uptime_ms() + 60_000;
     loop {
         let now = crate::time::uptime_ms();
+        let commanded = run_commands(now);
         let mut events = Vec::new();
         let mut frames = 0usize;
         let mut busy = false;
@@ -273,25 +317,40 @@ fn task() {
             let mut guard = DEVICE.lock();
             let Some(dev) = guard.as_mut() else { return };
             if dev.enabled {
-                if ASK_SCAN.swap(false, Ordering::AcqRel) && dev.station.phase() != Phase::Scanning {
-                    dev.station.scan(now, &mut *dev.radio, &[]);
-                }
                 dev.station.poll(now, &mut *dev.radio);
                 dev.radio.tick(now);
+                // Received: management to the station, data to the stack.
                 let mut eth = Vec::new();
                 for _ in 0..64 {
                     let Some(info) = dev.radio.receive(&mut buf) else { break };
                     let len = info.len.min(buf.len());
                     dev.station.on_frame(now, &mut *dev.radio, &buf[..len], &info, &mut eth);
                 }
-                for frame in eth {
-                    if dev.rx.len() < 256 && frame.len() <= FRAME_MAX {
-                        dev.stats.rx_frames += 1;
-                        dev.stats.rx_bytes += frame.len() as u64;
-                        dev.rx.push_back(frame);
-                        frames += 1;
-                    } else {
-                        dev.stats.rx_dropped += 1;
+                if !eth.is_empty() {
+                    let mut rx = RX.lock();
+                    let mut stats = STATS.lock();
+                    for frame in eth {
+                        if rx.len() < QUEUE && frame.len() <= FRAME_MAX {
+                            stats.rx_frames += 1;
+                            stats.rx_bytes += frame.len() as u64;
+                            rx.push_back(frame);
+                            frames += 1;
+                        } else {
+                            stats.rx_dropped += 1;
+                        }
+                    }
+                }
+                // To send: what the stack queued.
+                for _ in 0..64 {
+                    let Some(frame) = TX.lock().pop_front() else { break };
+                    let result = dev.station.send(&mut *dev.radio, &frame);
+                    let mut stats = STATS.lock();
+                    match result {
+                        Ok(()) => {
+                            stats.tx_frames += 1;
+                            stats.tx_bytes += frame.len() as u64;
+                        }
+                        Err(_) => stats.tx_dropped += 1,
                     }
                 }
                 while let Some(event) = dev.station.next_event() {
@@ -300,25 +359,25 @@ fn task() {
                 busy = dev.station.phase() != Phase::Idle || dev.station.scanning();
                 connected = dev.station.phase() == Phase::Connected;
             } else {
-                ASK_SCAN.store(false, Ordering::Release);
+                TX.lock().clear();
             }
         }
         if frames > 0 {
             crate::net::on_interrupt();
         }
-        let had_events = !events.is_empty();
+        let had_events = !events.is_empty() || commanded;
         for event in events {
             on_event(event, now);
         }
         if !connected && now >= next_background {
             // Windows looks around about once a minute when not connected.
             next_background = now + 60_000;
-            ASK_SCAN.store(true, Ordering::Release);
+            ask(Command::Scan);
         }
         let auto_at = NEXT_AUTO.load(Ordering::Acquire);
         if !connected && !busy && auto_at != 0 && now >= auto_at {
             NEXT_AUTO.store(0, Ordering::Release);
-            ASK_SCAN.store(true, Ordering::Release);
+            ask(Command::Scan);
         }
         if had_events || now.saturating_sub(refreshed_at) >= 500 {
             refreshed_at = now;
@@ -334,10 +393,9 @@ fn task() {
 fn on_event(event: Event, now: u64) {
     match event {
         Event::ScanDone => {
-            let count = SNAPSHOT.lock().as_ref().map_or(0, |s| s.networks.len());
             let (found, country) = {
                 let guard = DEVICE.lock();
-                guard.as_ref().map_or((count, "00"), |d| (d.station.table.networks().len(), d.station.country.code()))
+                guard.as_ref().map_or((0, "00"), |d| (d.station.table.networks().len(), d.station.country.code()))
             };
             kprintln!("  wifi        : scan done, {found} network(s), domain {country}");
             auto_join();
@@ -364,6 +422,8 @@ fn on_event(event: Event, now: u64) {
                 }
             }
             *LAST_ERROR.lock() = None;
+            LINK_UP.store(true, Ordering::Release);
+            RX.lock().clear();
             crate::net::attach_wifi(Box::new(Port { name, mac }));
         }
         Event::Failed(failure) => {
@@ -380,6 +440,7 @@ fn on_event(event: Event, now: u64) {
             } else {
                 kprintln!("  wifi        : disconnected, reason {reason}");
             }
+            LINK_UP.store(false, Ordering::Release);
             crate::net::detach_wifi();
             // Not by the user (reason 3 is ours): look for it again soon.
             if lost || reason != wifi::station::REASON_LEAVING {
@@ -392,19 +453,19 @@ fn on_event(event: Event, now: u64) {
 /// After a scan, not connected: join the loudest saved network marked
 /// «Подключаться автоматически».
 fn auto_join() {
-    let snapshot = {
+    if QUIET_UNTIL.load(Ordering::Acquire) > crate::time::uptime_ms() {
+        return; // the user disconnected a moment ago
+    }
+    let networks = {
         let guard = DEVICE.lock();
         let Some(dev) = guard.as_ref() else { return };
-        if !dev.enabled || dev.station.phase() != Phase::Idle || dev.pending.is_some() {
+        if !dev.enabled || dev.station.phase() != Phase::Idle || dev.pending.is_some() || !COMMANDS.lock().is_empty() {
             return;
         }
         dev.station.table.networks()
     };
-    if NEXT_AUTO.load(Ordering::Acquire) > crate::time::uptime_ms() + 60_000 {
-        return; // the user disconnected a moment ago
-    }
     let saved = super::saved_networks();
-    for bss in snapshot.iter() {
+    for bss in &networks {
         let name = bss.name();
         if let Some(known) = saved.iter().find(|k| k.ssid == name && k.auto) {
             kprintln!("  wifi        : '{name}' is saved, joining by itself");
@@ -417,7 +478,6 @@ fn auto_join() {
 /// Lines for `wifi` in the shell.
 #[must_use]
 pub fn status_lines() -> Vec<String> {
-    refresh();
     let Some(s) = snapshot() else { return alloc::vec![String::from("wifi: no Wi-Fi card")] };
     let mut out = Vec::new();
     out.push(alloc::format!("wifi: {} ({}), {}, domain {}", s.driver, s.product, if s.enabled { "on" } else { "off" }, s.country));
@@ -456,7 +516,8 @@ pub fn status_lines() -> Vec<String> {
 // The card of the network stack
 // ---------------------------------------------------------------------------
 
-/// Wi-Fi as a network card: Ethernet frames in and out through the station.
+/// Wi-Fi as a network card: Ethernet frames go through queues to the Wi-Fi
+/// task and the station.
 pub struct Port {
     name: &'static str,
     mac: [u8; 6],
@@ -472,36 +533,29 @@ impl Card for Port {
     }
 
     fn send(&mut self, frame: &[u8]) -> Result<(), CardError> {
-        let mut guard = DEVICE.lock();
-        let Some(dev) = guard.as_mut() else { return Err(CardError::Stopped) };
-        match dev.station.send(&mut *dev.radio, frame) {
-            Ok(()) => {
-                dev.stats.tx_frames += 1;
-                dev.stats.tx_bytes += frame.len() as u64;
-                Ok(())
-            }
-            Err(RadioError::Busy) => {
-                dev.stats.tx_dropped += 1;
-                Err(CardError::Busy)
-            }
-            Err(_) => {
-                dev.stats.tx_dropped += 1;
-                Err(CardError::Stopped)
-            }
+        if !LINK_UP.load(Ordering::Acquire) {
+            STATS.lock().tx_dropped += 1;
+            return Err(CardError::Stopped);
         }
+        let mut tx = TX.lock();
+        if tx.len() >= QUEUE {
+            drop(tx);
+            STATS.lock().tx_dropped += 1;
+            return Err(CardError::Busy);
+        }
+        tx.push_back(frame.to_vec());
+        Ok(())
     }
 
     fn receive(&mut self, frame: &mut [u8; FRAME_MAX]) -> Option<usize> {
-        let mut guard = DEVICE.lock();
-        let dev = guard.as_mut()?;
-        let data = dev.rx.pop_front()?;
+        let data = RX.lock().pop_front()?;
         let len = data.len().min(FRAME_MAX);
         frame[..len].copy_from_slice(&data[..len]);
         Some(len)
     }
 
     fn stats(&self) -> Stats {
-        DEVICE.lock().as_ref().map_or_else(Stats::default, |dev| dev.stats)
+        *STATS.lock()
     }
 
     /// The Wi-Fi task wakes the network task when it queued frames.
@@ -510,12 +564,9 @@ impl Card for Port {
     }
 
     fn link(&self) -> Option<(bool, u32)> {
-        let guard = DEVICE.lock();
-        let dev = guard.as_ref()?;
-        let link = dev.station.link();
-        // Rate of the association: what the radio offered (no rate
-        // reports from drivers yet) — 802.11n one stream 65, g/a 54.
-        Some((link.is_some(), if link.as_ref().is_some_and(|l| l.ht) { 65 } else { 54 }))
+        // Rate of the association: what the radio offered (no rate reports
+        // from drivers yet) — 802.11n one stream 65, g/a 54.
+        Some((LINK_UP.load(Ordering::Acquire), if LINK_HT.load(Ordering::Acquire) { 65 } else { 54 }))
     }
 
     fn wireless(&self) -> bool {

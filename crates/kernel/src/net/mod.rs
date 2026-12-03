@@ -495,7 +495,12 @@ unsafe fn probe(rsdp: u64) {
                     // пишется драйвер, а по словам «сеть не работает» — ничего.
                     //
                     // SAFETY: см. выше.
-                    let others = unsafe { e1000::undriven(&root) };
+                    // Cards some driver took (the harness's Wi-Fi air,
+                    // 03.12) are driven, not «without a driver».
+                    let others: alloc::vec::Vec<_> = unsafe { e1000::undriven(&root) }
+                        .into_iter()
+                        .filter(|(at, _, _)| crate::devices::claimed_by(*at).is_none())
+                        .collect();
                     if others.is_empty() {
                         crate::kprintln!("  network     : no network card attached to this machine");
                     } else {
