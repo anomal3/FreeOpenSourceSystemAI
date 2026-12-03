@@ -92,7 +92,13 @@ const WAIT_SLICE_MS: u64 = 500;
 /// GitHub занимает под тысячу знаков вместе с подписью. Предел существует
 /// потому, что заголовок приходит **до** того, как стало известно хоть
 /// что-нибудь.
-const MAX_HEADER: usize = 4 * 1024;
+///
+/// С 03.12 — шестнадцать: GitHub отвечает на `releases/latest/download/…`
+/// заголовком в пять с половиной килобайт (одна `Content-Security-Policy` —
+/// четыре), а хранилище ассетов — в пять и семь десятых, и запасной канал
+/// обновлений и каталога драйверов молча не работал («the answer header is too
+/// long to be one»). Буфер — в куче, а не на стеке программы.
+const MAX_HEADER: usize = 16 * 1024;
 
 /// Сколько переходов по `Location` клиент готов сделать.
 ///
@@ -101,7 +107,10 @@ const MAX_HEADER: usize = 4 * 1024;
 pub const MAX_REDIRECTS: usize = 4;
 
 /// Сколько знаков помещается в адрес.
-pub const MAX_URL: usize = 1024;
+///
+/// Две тысячи (03.12): `Location` хранилища ассетов GitHub с подписью и JWT —
+/// больше тысячи знаков.
+pub const MAX_URL: usize = 2048;
 
 /// Чем кончилась попытка забрать файл.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -504,7 +513,7 @@ fn exchange(
     // получить ответ у собеседников, читающих до `FIN`. HTTP этого и не требует
     // — конец запроса виден по пустой строке.
 
-    let mut header = [0u8; MAX_HEADER];
+    let mut header = alloc::vec![0u8; MAX_HEADER];
     let (body_start, filled) = read_header(&mut wire, io, &mut header)?;
     // Разбирает крейт `http` — тот же самый, которым читает запросы наш сервер
     // и который фаззится на хосте. Своего разбора здесь больше нет намеренно:
@@ -765,7 +774,7 @@ impl Wire<'_, '_, '_> {
 fn read_header(
     wire: &mut Wire<'_, '_, '_>,
     io: &mut Buffers<'_>,
-    header: &mut [u8; MAX_HEADER],
+    header: &mut [u8],
 ) -> Result<(usize, usize), Error> {
     let deadline = uptime_ms() + HEADER_TIMEOUT_MS;
     let mut filled = 0usize;
@@ -903,7 +912,7 @@ fn post_exchange(
         }
     }
 
-    let mut header = [0u8; MAX_HEADER];
+    let mut header = alloc::vec![0u8; MAX_HEADER];
     let (body_start, filled) = read_header(&mut wire, io, &mut header)?;
     let parsed = http::Response::parse(&header[..body_start]).map_err(|_| Error::NotHttp)?;
     let status = parsed.status;
