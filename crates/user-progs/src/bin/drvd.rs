@@ -148,6 +148,11 @@ const RESTART_WINDOW_MS: u64 = 5 * 60_000;
 
 const CENSUS_LIMIT: usize = 16 * 1024;
 
+/// Буфер манифеста — статик, а не куча: манифест бывает до двух мегабайт, а
+/// куча программы меньше (первый прогон 03.12 падал на этом выделении).
+/// Программа однопоточна, буфер занят только на время разбора.
+static mut MANIFEST: [u8; fpk::MAX_MANIFEST] = [0; fpk::MAX_MANIFEST];
+
 #[cfg(target_arch = "x86_64")]
 const ARCH: &str = "x86_64";
 #[cfg(target_arch = "aarch64")]
@@ -1093,7 +1098,8 @@ fn with_registry<T>(file: &str, body: impl FnOnce(&Manifest<'_>) -> Option<T>) -
     if fd < 0 {
         return None;
     }
-    let mut buffer = vec![0u8; fpk::MAX_MANIFEST];
+    // SAFETY: см. `MANIFEST`.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
     let mut filled = 0usize;
     while filled < buffer.len() {
         let got = read(fd, &mut buffer[filled..]);
@@ -1177,7 +1183,8 @@ fn on_media(vendor: u16, device: u16) -> Option<String> {
     }
     let mut entry = Dirent::default();
     let mut result = None;
-    let mut buffer = vec![0u8; fpk::MAX_MANIFEST];
+    // SAFETY: см. `MANIFEST`.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
     while readdir(dir, &mut entry) {
         let Some(file) = entry.name() else { continue };
         if !file.ends_with(".fpk") {

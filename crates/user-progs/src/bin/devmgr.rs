@@ -599,9 +599,14 @@ fn driver_packages() -> Vec<DriverPackage> {
     }
     close(dir);
     for name in names {
-        let Some(bytes) = read_bytes(&format!("{REGISTRY}/{name}.pkg"), fpk::MAX_MANIFEST) else {
+        // Пакеты-драйверы малы; запись больше 256 КиБ — пакет с тысячами
+        // файлов, и держать её в куче окна незачем.
+        let Some(bytes) = read_bytes(&format!("{REGISTRY}/{name}.pkg"), 256 * 1024) else {
             continue;
         };
+        if bytes.len() >= 256 * 1024 {
+            continue;
+        }
         // Запись реестра — манифест без контейнера; заголовок только ради
         // разбора (так читает реестр и `pkg`).
         let header = fpk::Header {
