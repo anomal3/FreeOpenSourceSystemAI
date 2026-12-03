@@ -685,7 +685,6 @@ impl SettingsView {
         // The running version with its build (Roman: «0.9» alone said nothing).
         let current = format!("FossAi {}", crate::version_text());
         let booted = match crate::slot::booted() {
-            Some(slot) if crate::slot::update_boot() => format!("Загружена со слота {} — обновление установлено при этой загрузке", slot.name()),
             Some(slot) => format!("Загружена со слота {}", slot.name()),
             None => String::from("Живая система: обновляется установленная"),
         };
@@ -1968,7 +1967,7 @@ fn update_look(now: &crate::slot::Progress) -> UpdateLook {
         UPDATE_PHASE_FOUND => UpdateLook {
             tone: Tone::Accent,
             title: format!("Доступно обновление: {version}"),
-            sub: format!("Размер {}. Пишется в свободный слот — эта система продолжает работать", mib_text(now.size)),
+            sub: format!("Размер {} · ставится в свободный слот", mib_text(now.size)),
             bar: None,
             button: Some(("Скачать и установить", Deed::InstallUpdate)),
         },
