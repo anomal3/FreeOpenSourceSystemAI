@@ -20727,7 +20727,9 @@ pub const ALL: &[Scenario] = &[
     Scenario {
         name: "driver-github",
         about: "Каталог драйверов с GitHub Releases (releases/latest/download): подпись каталога, пакет edu и его SHA-256, сохранённый каталог для «Необязательных обновлений драйверов». Нужен интернет на хосте.",
-        target: Target::Live,
+        // Установленная: у живой системы в QEMU `/var/cache` не пишется
+        // («cannot write /var/cache/drivers/driver.fpk», 03.12).
+        target: Target::Installed,
         usb_only: false,
         tablet: false,
         ohci: false,
@@ -20747,7 +20749,8 @@ pub const ALL: &[Scenario] = &[
         memory: "",
         extra: &[],
         steps: &[
-            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("init: 'drvd' finished", BOOT),
+            Step::AwaitAny(PROMPT, BOOT),
             Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
             Step::Wait(2_000),
             Step::Line("echo server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/ > /etc/update.cfg"),
@@ -20762,6 +20765,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("sysupdate: the driver catalogue lists 1 driver(s) for x86_64; kept in /var/cache/drivers/catalogue", 180_000),
             Step::Await("tty         : foreground released", 120_000),
             Step::Shot("github-catalogue"),
+            // Свой `update.cfg` убирается: дальше по цепочке — образ.
+            Step::Line("rm /etc/update.cfg"),
+            Step::Line("rm /var/cache/drivers/driver.fpk"),
+            Step::Wait(1_000),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 15_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
