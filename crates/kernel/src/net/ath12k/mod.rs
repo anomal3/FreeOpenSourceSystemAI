@@ -356,7 +356,14 @@ fn run(bar: &hw::Bar, mhi: &mut mhi::Mhi, files: &fw::Files, ids: &fw::Ids, card
     ce.start(bar, &mut log)?;
     // Data path rings before HTC (Linux `ath12k_dp_cmn_device_init`).
     let dp = match dp::Dp::new(&mut log) {
-        Ok(mut dp) => match dp.start(bar, &mut log) {
+        Ok(mut dp) => match {
+            // Cookie conversion lives in the card's CMEM (QMI dev_mem[0]).
+            if let Some(mem) = booted.cap.dev_mem.as_ref().map(|m| m[0]).filter(|m| m.size != 0) {
+                log(alloc::format!("CMEM at {:#x}, {} KiB", mem.start, mem.size / 1024));
+                dp.set_cmem(mem.start, mem.size);
+            }
+            dp.start(bar, &mut log)
+        } {
             Ok(()) => Some(dp),
             Err(err) => {
                 log(alloc::format!("data path not started: {err}; scanning works, connecting will not"));

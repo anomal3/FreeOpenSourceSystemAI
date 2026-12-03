@@ -46,6 +46,7 @@ pub struct Wlan<'a> {
     mgmt_busy: [bool; MGMT_SLOTS],
     scanning: bool,
     scan_results: u32,
+    htt_version: Option<(u8, u8)>,
     pub counters: Counters,
 }
 
@@ -105,6 +106,7 @@ impl<'a> Wlan<'a> {
             mgmt_busy: [false; MGMT_SLOTS],
             scanning: false,
             scan_results: 0,
+            htt_version: None,
             counters: Counters::default(),
         };
         // 1-3. Service ready, (available), ext, ext2.
@@ -175,12 +177,28 @@ impl<'a> Wlan<'a> {
         this.send(&wmi::pdev_set_hw_mode(PDEV, wmi::hw_mode::DBS), log)?;
 
         // HTT: version and the firmware-programmed rings.
-        if let Some(dp) = this.dp.as_ref() {
-            let messages = dp.htt_setup_messages();
-            for message in &messages {
-                this.htc.send_htt(this.bar, this.ce, message)?;
+        if let Some(messages) = this.dp.as_ref().map(Dp::htt_setup_messages) {
+            if let Some(dp) = this.dp.as_ref() {
+                log(dp.describe_htt_setup());
             }
-            log(alloc::format!("HTT: {} setup messages sent", messages.len()));
+            if let Some((version, rest)) = messages.split_first() {
+                this.htc.send_htt(this.bar, this.ce, version)?;
+                this.htt_version = None;
+                let until = crate::time::uptime_ms() + 3_000;
+                while this.htt_version.is_none() && crate::time::uptime_ms() < until {
+                    this.poll(log);
+                    crate::sched::sleep_ms(1);
+                }
+                match this.htt_version {
+                    Some((major, _)) if major != 3 => log(alloc::format!("HTT: version major {major}, Linux wants 3; going on")),
+                    Some(_) => {}
+                    None => log(String::from("HTT: no VERSION_CONF in 3 s; sending the ring setup anyway")),
+                }
+                for message in rest {
+                    this.htc.send_htt(this.bar, this.ce, message)?;
+                }
+                log(alloc::format!("HTT: {} ring setup messages sent", rest.len()));
+            }
         }
 
         // 7. Regulatory: the firmware tells its country and rules.
@@ -250,7 +268,9 @@ impl<'a> Wlan<'a> {
                 let channel = radio::channel_of(frame.freq_mhz)
                     .or_else(|| self.peer.as_ref().map(|p| p.bss.channel))
                     .unwrap_or(wifi::radio::Channel::new(1));
-                let info = RxInfo { len: frame.frame.len(), signal_dbm: frame.signal_dbm, channel, decrypted: true };
+                // The data path carries no signal strength; the beacons' is used.
+                let signal = if frame.signal_dbm == 0 { -50 } else { frame.signal_dbm };
+                let info = RxInfo { len: frame.frame.len(), signal_dbm: signal, channel, decrypted: frame.decrypted };
                 radio::deliver(frame.frame, info);
             }
         }
@@ -259,7 +279,10 @@ impl<'a> Wlan<'a> {
     fn htt(&mut self, message: &[u8], log: &mut impl FnMut(String)) {
         let Some(dp) = self.dp.as_mut() else { return };
         match dp.on_htt(message, log) {
-            HttNote::Version { major, minor } => log(alloc::format!("HTT: version {major}.{minor}")),
+            HttNote::Version { major, minor } => {
+                log(alloc::format!("HTT: version {major}.{minor}"));
+                self.htt_version = Some((major, minor));
+            }
             HttNote::PeerMap { peer_id, mac, ast_hash } => {
                 log(alloc::format!("HTT: peer {} mapped to id {peer_id} (AST hash {ast_hash:#x})", mac_str(mac)));
                 if let Some(peer) = self.peer.as_mut().filter(|p| p.bss.bssid == mac) {
@@ -389,7 +412,7 @@ impl<'a> Wlan<'a> {
         for _ in 0..32 {
             let Some(request) = radio::next_request() else { return };
             let result = match request {
-                Request::Tx(frame, _opts) => self.transmit(&frame, log),
+                Request::Tx(frame, opts) => self.transmit(&frame, opts.hw_key.is_some(), log),
                 Request::Scan(scan) => self.scan(&scan, log),
                 Request::Join(join) => self.join(join, log),
                 Request::Key { cipher, pairwise, index, key, peer } => self.key(cipher, pairwise, index, &key, peer, log),
@@ -435,12 +458,12 @@ impl<'a> Wlan<'a> {
         }
     }
 
-    fn transmit(&mut self, frame: &[u8], log: &mut impl FnMut(String)) -> Result<(), String> {
+    fn transmit(&mut self, frame: &[u8], protect: bool, log: &mut impl FnMut(String)) -> Result<(), String> {
         let kind = frame.first().map_or(0, |b| (b >> 2) & 3);
         if kind == 2 {
             self.counters.data_tx += 1;
             return match self.dp.as_mut() {
-                Some(dp) => dp.tx(self.bar, frame, log),
+                Some(dp) => dp.tx_with(self.bar, frame, protect, log),
                 None => {
                     self.counters.data_tx_dropped += 1;
                     if self.counters.data_tx_dropped <= 3 {
@@ -647,6 +670,11 @@ impl<'a> Wlan<'a> {
         if let Ok(Event::VdevInstallKeyComplete(done)) = wmi::parse_event(&raw) {
             if done.status != 0 {
                 return Err(alloc::format!("key {index} refused by the firmware (status {})", done.status));
+            }
+        }
+        if pairwise {
+            if let Some(dp) = self.dp.as_mut() {
+                dp.set_protect(true);
             }
         }
         log(alloc::format!("{} key {index} installed", if pairwise { "pairwise" } else { "group" }));
