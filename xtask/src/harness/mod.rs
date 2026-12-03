@@ -3735,6 +3735,18 @@ fn prepare_drives(
             if !forgotten.is_empty() {
                 forget_on_state(&disk, forgotten)?;
             }
+            // Файлы, которые сценарию нужны от root (03.12): оболочка стенда —
+            // uid 1000, и в `/etc` она не пишет.
+            let placed = scenarios::placed_on_state(scenario.name);
+            if !placed.is_empty() {
+                let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                for (path, text) in placed {
+                    if fs.write_file_path(path, text.as_bytes(), 0o644, 0, 0)?.is_some() {
+                        say!("стенд: гостю положен /{path}");
+                    }
+                }
+                fs.finish()?;
+            }
             // Обновление кладётся в образ **до** запуска — так же, как человек
             // положил бы его туда с флешки. Почему не через установочный
             // носитель, сказано в заголовке `crate::diskfile`.

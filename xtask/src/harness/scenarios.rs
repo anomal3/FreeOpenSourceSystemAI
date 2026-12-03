@@ -851,9 +851,30 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
             "var/lib/drvd/declined",
             "var/lib/drvd/negative",
         ],
-        // Свой `update.cfg` сценарий пишет от имени оболочки (uid 1000), а
-        // файл, оставленный стендом прежним сценариям, принадлежит root.
-        "driver-github" => &["etc/update.cfg"],
+        // Свой `update.cfg` кладёт стенд (`placed_on_state`); `ca.pem` стенда,
+        // оставленный сценариями с репозиторием на хосте, не знает настоящих
+        // корней GitHub — нужен эталон образа.
+        "driver-github" => &["etc/update.cfg", "etc/ca.pem"],
+        _ => &[],
+    }
+}
+
+/// Файлы, которые стенд кладёт на раздел состояния гостя перед сценарием
+/// (03.12): путь и содержимое, от root — как правка администратора. Оболочка
+/// стенда работает от uid 1000 и в `/etc` не пишет.
+#[must_use]
+pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
+    match name {
+        // GitHub Releases — первым: сценарий проверяет запасной канал. Дальше
+        // — серверы эталона образа, чтобы сценарии дальше по цепочке находили
+        // свои (файл остаётся на диске).
+        "driver-github" => &[(
+            "etc/update.cfg",
+            "# Written by the harness (driver-github): GitHub Releases first.\n\
+             server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/\n\
+             server=https://game.blueboxproduction.ru/freeos/\n\
+             server=http://game.blueboxproduction.ru/freeos/\n",
+        )],
         _ => &[],
     }
 }
@@ -15666,8 +15687,9 @@ pub const ALL: &[Scenario] = &[
             Step::Click,
             Step::Await("devmgr: asked drvd to find a driver for 1234:11e8", 15_000),
             Step::Await("drvd: asked to find a driver for 1234:11e8", 15_000),
-            Step::Await("edudrv: serving the card at ", 30_000),
-            Step::Await("devmgr: driver of 1234:11e8: a driver program active, package edu 1.0 (drvd running)", 15_000),
+            // Строка драйвера (`edudrv: serving`) и строка окна идут
+            // вперемежку — ждётся окно.
+            Step::Await("devmgr: driver of 1234:11e8: a driver program active, package edu 1.0 (drvd running)", 30_000),
             Step::Wait(1_500),
             Step::Shot("devmgr-edu-running"),
             Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button remove")),
@@ -15683,8 +15705,7 @@ pub const ALL: &[Scenario] = &[
             Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button find")),
             Step::Click,
             Step::Await("drvd: 1234:11e8 is driven by /media/edu-1.0.fpk; installing it", 30_000),
-            Step::Await("edudrv: serving the card at ", 60_000),
-            Step::Await("devmgr: driver of 1234:11e8: a driver program active, package edu 1.0 (drvd running)", 15_000),
+            Step::Await("devmgr: driver of 1234:11e8: a driver program active, package edu 1.0 (drvd running)", 60_000),
             Step::Aim(Aim::Close("Device Manager")),
             Step::Click,
             Step::Await("devmgr: closing on request", 15_000),
@@ -20878,8 +20899,6 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny(PROMPT, BOOT),
             Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
             Step::Wait(2_000),
-            Step::Line("echo server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/ > /etc/update.cfg"),
-            Step::Wait(1_000),
             Step::Line("sysupdate driver 1234:11e8"),
             Step::Await("sysupdate: repository https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/", 30_000),
             Step::Await("sysupdate: the driver catalogue is signed by a key this system trusts", 180_000),
@@ -20890,10 +20909,6 @@ pub const ALL: &[Scenario] = &[
             Step::Await("sysupdate: the driver catalogue lists 1 driver(s) for x86_64; kept in /var/cache/drivers/catalogue", 180_000),
             Step::Await("tty         : foreground released", 120_000),
             Step::Shot("github-catalogue"),
-            // Свой `update.cfg` убирается: дальше по цепочке — образ.
-            Step::Line("rm /etc/update.cfg"),
-            Step::Line("rm /var/cache/drivers/driver.fpk"),
-            Step::Wait(1_000),
             Step::Line("exit"),
             Step::Await("finishing the session", 15_000),
             Step::Absent("KERNEL PANIC"),
