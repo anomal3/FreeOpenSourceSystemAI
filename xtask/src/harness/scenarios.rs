@@ -851,6 +851,9 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
             "var/lib/drvd/declined",
             "var/lib/drvd/negative",
         ],
+        // Свой `update.cfg` сценарий пишет от имени оболочки (uid 1000), а
+        // файл, оставленный стендом прежним сценариям, принадлежит root.
+        "driver-github" => &["etc/update.cfg"],
         _ => &[],
     }
 }

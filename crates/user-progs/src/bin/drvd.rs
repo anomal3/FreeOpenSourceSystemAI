@@ -254,6 +254,7 @@ fn watch() -> i64 {
         book.requests();
         book.reap();
         book.restart_due();
+        book.catalogue_done();
         if changed || tick % SCAN_TICKS == 0 {
             book.rescan();
             book.retry_offline();
@@ -387,6 +388,8 @@ struct Book {
     catalogue_count: usize,
     /// Когда наблюдатель последний раз ходил за каталогом (время работы).
     catalogue_tried_ms: u64,
+    /// `sysupdate drivers`, который ещё идёт (ноль — не идёт).
+    catalogue_task: i64,
     dirty: bool,
 }
 
@@ -919,9 +922,32 @@ impl Book {
                 return;
             }
         }
+        if self.catalogue_task > 0 {
+            return;
+        }
         self.catalogue_tried_ms = now_ms.max(1);
         println("drvd: asking the repository for the driver catalogue");
-        let code = wait(spawn("/bin/sysupdate drivers"));
+        // Не ждём: сервер может молчать минутами, а наблюдатель тем временем
+        // перезапускает драйверы (03.12: `driver-edu` пропустил перезапуск,
+        // пока служба ждала каталог). Конец забирает `catalogue_done`.
+        let task = spawn("/bin/sysupdate drivers");
+        if task < 0 {
+            println(&format!("drvd: cannot start sysupdate ({task})"));
+            return;
+        }
+        self.catalogue_task = task;
+    }
+
+    /// Пришёл ли каталог, за которым пошёл `refresh_catalogue`.
+    fn catalogue_done(&mut self) {
+        if self.catalogue_task <= 0 {
+            return;
+        }
+        let code = wait_now(self.catalogue_task);
+        if code == ERR_AGAIN {
+            return;
+        }
+        self.catalogue_task = 0;
         if code == 0 {
             self.catalogue_time = time_now().max(1);
         } else {
@@ -1059,7 +1085,13 @@ fn census() -> Vec<OnBus> {
 /// Есть ли у сети адрес прямо сейчас.
 fn network_up() -> bool {
     let mut info = NetInfo::default();
-    netinfo(&mut info) >= 0 && info.present != 0 && info.address != 0
+    netinfo(&mut info) >= 0 && info.present != 0 && usable(&info)
+}
+
+/// Годится ли адрес, чтобы спрашивать сеть: не петля (`lo` есть и у машины без
+/// карты — 03.12 служба пошла за каталогом с `-net none`) и со шлюзом.
+fn usable(info: &NetInfo) -> bool {
+    info.address != 0 && info.gateway != 0 && info.address >> 24 != 127 && info.address & 0xFF != 127
 }
 
 /// Есть ли сеть, у которой можно что-то спросить; карта есть, а адреса ещё
@@ -1069,14 +1101,14 @@ fn network_ready(wait_ms: u64) -> bool {
     if netinfo(&mut info) < 0 || info.present == 0 {
         return false;
     }
-    if info.address != 0 {
+    if usable(&info) {
         return true;
     }
     println("drvd: waiting for the network to get an address");
     let deadline = uptime_ms() + wait_ms;
     while uptime_ms() < deadline {
         sleep_ms(500);
-        if netinfo(&mut info) >= 0 && info.address != 0 {
+        if netinfo(&mut info) >= 0 && usable(&info) {
             return true;
         }
     }
