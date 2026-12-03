@@ -65,6 +65,11 @@ webp = { path = "../webp" }
 # «Запись экрана» (22.11, `screenrec`): кодер JPEG и запись AVI (MJPEG);
 # с 23.11 — H.264 + Opus в MP4 (кодеры на C, см. `build.rs`).
 screencast = { path = "../screencast" }
+# Device Manager names Broadcom, Marvell and Aquantia network cards by PCI ID
+# (03.12): the same tables the kernel drivers use.
+bcm-nic = { path = "../bcm-nic" }
+yukon-nic = { path = "../yukon-nic" }
+aq-nic = { path = "../aq-nic" }
 # `log`, `floor`, `sqrtf` для кодеров на C в `screenrec` (23.11): своей libm
 # у программы на Rust нет. Та же версия, что у `raster` и `clr-vm`.
 libm = "0.2"

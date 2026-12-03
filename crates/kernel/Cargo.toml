@@ -86,6 +86,11 @@ rtl-nic = { path = "../rtl-nic" }
 intel-nic = { path = "../intel-nic" }
 # Qualcomm Atheros / Killer LAN (alx, atl1c): ID table, descriptors, PHY, EEPROM (host tests).
 atheros-nic = { path = "../atheros-nic" }
+# Broadcom tg3, Marvell sky2, Aquantia atlantic (03.12): ID tables, registers,
+# descriptors, firmware words (host tests).
+bcm-nic = { path = "../bcm-nic" }
+yukon-nic = { path = "../yukon-nic" }
+aq-nic = { path = "../aq-nic" }
 # Realtek HD-audio: codec names, EAPD coefficients, board fix-ups, auto-mute (host tests).
 hda-quirks = { path = "../hda-quirks" }
 # Intel display Gen9+: platforms, VBT, GMBUS/AUX encoding, port maps (host tests).

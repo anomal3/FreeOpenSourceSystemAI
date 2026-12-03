@@ -763,7 +763,12 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // point (open, WPA2, TKIP group, WPA3-SAE, wrong passwords).
     // `atheros-nic` (03.12): no Atheros/Killer card in QEMU at all (alx,
     // atl1c) — descriptors, PHY words and the EEPROM/OTP reads only here.
-    for package in ["atheros-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots", "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask"] {
+    // `bcm-nic`, `yukon-nic`, `aq-nic` (03.12): QEMU has no Broadcom tg3,
+    // Marvell sky2 or Aquantia atlantic card at all.
+    for package in [
+        "aq-nic", "atheros-nic", "bcm-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots",
+        "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask", "yukon-nic",
+    ] {
         let mut cmd = cargo();
         cmd.arg("test").arg("--package").arg(package);
         util::run(&mut cmd, &format!("cargo test ({package})"))?;

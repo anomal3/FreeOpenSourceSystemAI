@@ -1,0 +1,10 @@
+[package]
+name = "yukon-nic"
+description = "Marvell Yukon-2 sky2 (88E8053/8055/8056/8057/8059/8071 and the rest of the family): PCI ID table, chip IDs, register map, list elements and status ring - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

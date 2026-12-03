@@ -191,6 +191,10 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
         (vendor, model, ..) if crate::net::atl1c::supports(vendor, model) => Some("atl1c"),
         (vendor, model, ..) if crate::net::igc::supports(vendor, model) => Some("igc"),
         (vendor, model, ..) if crate::net::alx::supports(vendor, model) => Some("alx"),
+        // Broadcom tg3, Marvell sky2, Aquantia atlantic (03.12).
+        (vendor, model, ..) if bcm_nic::ids::supports(vendor, model) => bcm_nic::ids::driver_for(vendor, model),
+        (vendor, model, ..) if yukon_nic::ids::supports(vendor, model) => yukon_nic::ids::driver_for(vendor, model),
+        (vendor, model, ..) if aq_nic::ids::supports(vendor, model) => aq_nic::ids::driver_for(vendor, model),
         (0x1234, 0x1111, ..) => Some("bochs vbe"),
         (_, _, 0x01, 0x06, 0x01) => Some("ahci"),
         (_, _, 0x01, 0x08, 0x02) => Some("nvme"),

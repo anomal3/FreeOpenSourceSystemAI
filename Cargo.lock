@@ -104,6 +104,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "330a5ed07fa54e4702c9d6c4174f74427fc0ef6e214bbd677ae50a5099946470"
 
 [[package]]
+name = "aq-nic"
+version = "0.9.0"
+
+[[package]]
 name = "atheros-nic"
 version = "0.9.0"
 
@@ -118,6 +122,10 @@ name = "base64"
 version = "0.22.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+
+[[package]]
+name = "bcm-nic"
+version = "0.9.0"
 
 [[package]]
 name = "bit_field"
@@ -718,7 +726,9 @@ name = "kernel"
 version = "0.9.0"
 dependencies = [
  "aml",
+ "aq-nic",
  "atheros-nic",
+ "bcm-nic",
  "boot-info",
  "btrfs",
  "calendar",
@@ -747,6 +757,7 @@ dependencies = [
  "usb-hid",
  "user-abi",
  "wpa",
+ "yukon-nic",
 ]
 
 [[package]]
@@ -1365,7 +1376,9 @@ version = "0.9.0"
 name = "user-progs"
 version = "0.9.0"
 dependencies = [
+ "aq-nic",
  "atheros-nic",
+ "bcm-nic",
  "calendar",
  "clr-vm",
  "fpk",
@@ -1385,6 +1398,7 @@ dependencies = [
  "user-abi",
  "webp",
  "x509",
+ "yukon-nic",
  "zune-jpeg",
 ]
 
@@ -1576,6 +1590,10 @@ checksum = "e17bb3549cc1321ae1296b9cdc2698e2b6cb1992adfa19a8c72e5b7a738f44cd"
 dependencies = [
  "time",
 ]
+
+[[package]]
+name = "yukon-nic"
+version = "0.9.0"
 
 [[package]]
 name = "zeroize"

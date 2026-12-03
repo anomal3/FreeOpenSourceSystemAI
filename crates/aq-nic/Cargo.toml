@@ -1,0 +1,10 @@
+[package]
+name = "aq-nic"
+description = "Aquantia/Marvell AQtion atlantic (AQC100/107/108/109/111/112 on the A1 firmware interface, AQC113/114/115/116 on A2): PCI ID table, register map, firmware mailbox words, descriptors - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

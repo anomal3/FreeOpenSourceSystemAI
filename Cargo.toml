@@ -3,10 +3,12 @@ resolver = "2"
 members = [
     "xtask",
     "crates/aml",
+    "crates/aq-nic",
     "crates/atheros-nic",
     "crates/boot-bare",
     "crates/boot-info",
     "crates/boot-uefi",
+    "crates/bcm-nic",
     "crates/btrfs",
     "crates/calendar",
     "crates/clr-meta",
@@ -47,6 +49,7 @@ members = [
     "crates/wifi",
     "crates/wpa",
     "crates/x509",
+    "crates/yukon-nic",
 ]
 
 # Bare-metal crates cannot be built for the host triple. A bare `cargo build`

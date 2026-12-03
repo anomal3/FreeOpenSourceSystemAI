@@ -415,6 +415,8 @@ fn pci_vendor(id: &str) -> Option<&'static str> {
         "8086" => "Intel",
         "10ec" => "Realtek",
         "14e4" => "Broadcom",
+        "11ab" | "1148" => "Marvell",
+        "1d6a" => "Aquantia",
         "168c" | "17cb" => "Qualcomm",
         "1969" => "Qualcomm Atheros",
         "15b7" => "Western Digital",
@@ -451,7 +453,9 @@ fn pci_model(id: &str) -> Option<&'static str> {
 }
 
 /// Network cards by the drivers' own ID tables (03.12): Intel e1000e/igb/igc
-/// and Qualcomm Atheros/Killer, named as Windows names them.
+/// and Qualcomm Atheros/Killer; Broadcom tg3, Marvell sky2 and Aquantia
+/// atlantic (also the models the kernel names but does not run) - named
+/// as Windows names them.
 fn network_card(id: &str) -> Option<&'static str> {
     let (vendor, device) = id.split_once(':')?;
     let vendor = u16::from_str_radix(vendor, 16).ok()?;
@@ -459,6 +463,9 @@ fn network_card(id: &str) -> Option<&'static str> {
     intel_nic::igc::product(vendor, device)
         .or_else(|| intel_nic::ids::lookup(vendor, device).map(|model| model.product))
         .or_else(|| atheros_nic::ids::lookup(vendor, device).map(|model| model.product))
+        .or_else(|| bcm_nic::ids::lookup(vendor, device).map(|model| model.product))
+        .or_else(|| yukon_nic::ids::lookup(vendor, device).map(|model| model.product))
+        .or_else(|| aq_nic::ids::lookup(vendor, device).map(|model| model.product))
 }
 
 fn list_devices() -> Vec<Device> {

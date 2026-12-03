@@ -1,0 +1,10 @@
+[package]
+name = "bcm-nic"
+description = "Broadcom NetXtreme/NetLink tg3 (BCM5705-5787, 5761, 5784, 57780, 5717-5720, 57765, 5762/5725/5727): PCI ID table, ASIC revisions, register map, send/receive/return/status block formats - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
