@@ -153,17 +153,18 @@ fn netcfg(args: &str) -> Result<String, String> {
     let line = if args.is_empty() { String::from("netcfg") } else { format!("netcfg {args}") };
     let mut buffer = vec![0u8; user_abi::KERNEL_COMMAND_OUT];
     let mut got = kernel_command(&line, &mut buffer);
-    // The kernel shell is busy for a moment — ask again.
-    for _ in 0..5 {
-        if got != user_abi::ERR_AGAIN {
-            break;
-        }
-        user_progs::sleep_ms(60);
+    // The kernel shell is busy for a moment — ask again. A change by a user
+    // who is not root waits here for the confirmation at the desktop (04.12,
+    // UAC): up to two minutes.
+    let until = monotonic_ms() + 120_000;
+    while got == user_abi::ERR_AGAIN && monotonic_ms() < until {
+        user_progs::sleep_ms(100);
         got = kernel_command(&line, &mut buffer);
     }
     if got < 0 {
         return Err(match got {
-            user_abi::ERR_PERMISSION => String::from("Изменять параметры сети может только администратор (root)"),
+            user_abi::ERR_PERMISSION => String::from("Действие отменено: нужны права администратора"),
+            user_abi::ERR_AGAIN => String::from("Подтверждение не получено"),
             code => format!("Команда не выполнена: код {code}"),
         });
     }
@@ -1710,7 +1711,7 @@ impl App for Ncpa {
                     text.push_str(" · Выбран 1 элемент");
                 }
                 if !self.root {
-                    text.push_str(" · Изменять параметры может только администратор (root)");
+                    text.push_str(" · Изменения требуют подтверждения");
                 }
                 text
             }
@@ -1921,7 +1922,7 @@ impl Ncpa {
                         y += line_h - ctx.px(2) as i32;
                     }
                 } else if !self.root {
-                    paint::text(inner, s, Role::Caption, body.x, l.error_y, "Изменить параметры может только администратор (root).", p.ink4);
+                    paint::text(inner, s, Role::Caption, body.x, l.error_y, "Изменение потребует подтверждения администратора.", p.ink4);
                 }
                 button(inner, s, l.ok, Weight::Primary, "ОК", true, bg);
                 button(inner, s, l.cancel, Weight::Normal, "Отмена", true, bg);

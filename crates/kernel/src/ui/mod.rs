@@ -55,6 +55,7 @@ pub mod dragdrop;
 pub mod ending;
 pub mod icons;
 pub mod lock;
+pub mod uac;
 /// First-run setup after the installation (29.11).
 pub mod oobe;
 pub mod look;
@@ -2632,6 +2633,7 @@ pub fn tick() {
             }
         }
         desktop.refresh_lock_clock();
+        desktop.sync_uac();
         framegap::step(&"watch hung", || watch_hung(desktop));
         // Wi-Fi включается отдельной задачей: сменилось состояние —
         // перерисовать шторку и «Параметры», которые о нём говорят.
@@ -2879,6 +2881,15 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
                 kprintln!("  desktop     : wrong password");
             }
         }
+        return None;
+    }
+    // The administrator confirmation (04.12, `uac`) has the keyboard while it
+    // is shown; the serial line stays the shell's.
+    if desktop.confirming() && !event.mods.contains(Modifiers::SERIAL) {
+        if event.pressed {
+            desktop.uac_key(event.code, keymap::char_for(event));
+        }
+        META_ARMED.store(false, Ordering::Relaxed);
         return None;
     }
     // «Ножницы» (28.11): while the overlay is up every key is its own (Esc
@@ -4403,6 +4414,12 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
             }
             _ => {}
         }
+        return;
+    }
+
+    // 0-uac (04.12). The confirmation takes every press.
+    if desktop.confirming() {
+        desktop.uac_click(x, y);
         return;
     }
 

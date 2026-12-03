@@ -364,6 +364,8 @@ pub struct Compositor {
     ending: Option<super::ending::Screen>,
     /// Экран блокировки (72h-4) и его готовая картинка во весь экран.
     lock: Option<(super::lock::Lock, Surface)>,
+    /// The administrator confirmation (04.12, `uac`) over the dimmed desktop.
+    uac: Option<(super::uac::Prompt, Surface)>,
     /// Screensaver (22.11, `saver`): over everything, the lock screen too.
     saver: Option<super::saver::Shown>,
     /// «Ножницы» (28.11, Win+Shift+S): the frozen desktop under a dimmed
@@ -608,6 +610,7 @@ impl Compositor {
             splash: super::launch::Splash::default(),
             known_packages: None,
             lock: None,
+            uac: None,
             saver: None,
             snip: None,
             reported_focus: None,
@@ -2540,6 +2543,70 @@ impl Compositor {
             }
             self.known_packages = Some(packages.into_iter().map(|launcher| launcher.name).collect());
         }
+    }
+
+    /// Is the administrator confirmation on the screen.
+    #[must_use]
+    pub const fn confirming(&self) -> bool {
+        self.uac.is_some()
+    }
+
+    /// Show the confirmation a program waits for, take it down when the
+    /// program stopped asking (04.12).
+    pub fn sync_uac(&mut self) {
+        let wanted = if self.lock.is_some() || self.ending.is_some() { None } else { super::uac::wanted() };
+        match wanted {
+            None => {
+                if self.uac.take().is_some() {
+                    self.repaint_all();
+                }
+            }
+            Some(_) if self.uac.is_some() => {}
+            Some(command) => {
+                let primary = self.primary;
+                let (Some(under), Some(mut surface)) = (self.grab(primary), Surface::new(primary.w, primary.h, Color::rgb(0, 0, 0))) else {
+                    return;
+                };
+                let mut prompt = super::uac::Prompt::new(command, under);
+                prompt.draw(&mut surface, self.scale);
+                self.uac = Some((prompt, surface));
+                if self.hw_cursor {
+                    let (x, y) = self.pointer.position();
+                    crate::display::cursor_visible(true, x, y);
+                }
+                self.repaint_all();
+            }
+        }
+    }
+
+    pub fn uac_key(&mut self, code: crate::input::KeyCode, ch: Option<char>) {
+        let Some((prompt, _)) = self.uac.as_mut() else {
+            return;
+        };
+        let outcome = prompt.key(code, ch);
+        self.after_uac(outcome);
+    }
+
+    pub fn uac_click(&mut self, x: i32, y: i32) {
+        let (px, py) = (self.primary.x, self.primary.y);
+        let Some((prompt, _)) = self.uac.as_mut() else {
+            return;
+        };
+        let outcome = prompt.click(x - px, y - py);
+        self.after_uac(outcome);
+    }
+
+    fn after_uac(&mut self, outcome: super::uac::Outcome) {
+        match outcome {
+            super::uac::Outcome::Nothing => return,
+            super::uac::Outcome::Close => self.uac = None,
+            super::uac::Outcome::Redraw => {
+                if let Some((prompt, surface)) = self.uac.as_mut() {
+                    prompt.draw(surface, self.scale);
+                }
+            }
+        }
+        self.repaint_all();
     }
 
     /// Закрыть стол экраном блокировки (Win+L).
@@ -6208,6 +6275,7 @@ impl Compositor {
         if !DIRECT.load(core::sync::atomic::Ordering::Relaxed)
             || theme::is_mobile()
             || self.lock.is_some()
+            || self.uac.is_some()
             || self.snip.is_some()
             || self.ending.is_some()
             || self.flight.is_some()
@@ -6712,6 +6780,7 @@ impl Compositor {
         let eligible = window.is_some()
             && self.focused_app() == Some(c.app)
             && self.lock.is_none()
+            && self.uac.is_none()
             && self.start.is_none()
             && !self.menu_open()
             && !self.context.as_ref().is_some_and(|menu| menu.is_open())
@@ -7006,6 +7075,23 @@ impl Compositor {
                 back.blit_from(picture, (part.x, part.y + dy), part.translate(-p.x, -p.y));
             }
             if !theme::is_mobile() && !self.hw_cursor {
+                self.pointer.draw(back, dy);
+            }
+            return;
+        }
+        // The administrator confirmation (04.12): the dimmed picture and the
+        // card on the primary monitor, the others black. `grab` is taken
+        // before the card exists, so it never sees itself.
+        if let Some((_, picture)) = self.uac.as_ref() {
+            let p = self.primary;
+            if self.outputs.len() > 1 {
+                back.fill(Rect::new(band.x, band.y + dy, band.w, band.h), Color::rgb(0, 0, 0));
+            }
+            let part = band.intersect(&p);
+            if !part.is_empty() {
+                back.blit_from(picture, (part.x, part.y + dy), part.translate(-p.x, -p.y));
+            }
+            if pointer && !theme::is_mobile() && !self.hw_cursor {
                 self.pointer.draw(back, dy);
             }
             return;

@@ -1850,7 +1850,16 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
         || text.trim().starts_with("ui deskicons")
         || crate::net::adapter::is_read_only(text);
     if !super::credentials().is_root() && !open_window && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
-        return ERR_PERMISSION;
+        // 04.12: a change of the network adapter is asked of the person at the
+        // desktop (`ui::uac`); everything else stays root's.
+        if !crate::net::adapter::is_change(text) {
+            return ERR_PERMISSION;
+        }
+        match crate::ui::uac::gate(crate::sched::current().as_u32(), text.trim()) {
+            crate::ui::uac::Verdict::Run => {}
+            crate::ui::uac::Verdict::Wait => return ERR_AGAIN,
+            crate::ui::uac::Verdict::Refused => return ERR_PERMISSION,
+        }
     }
     let text = alloc::string::String::from(text);
     let Some(output) = crate::shell::run_captured(&text) else {

@@ -850,6 +850,46 @@ fn priority_check() {
     }
 }
 
+/// The link of the card in use as last seen: 0 — not known, 1 — down, 2 — up.
+static LINK_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// The cable of the card in use (04.12, Roman: «выключен, потом включаю —
+/// адрес не назначается»): when the link comes back, the address of an adapter
+/// on DHCP is dropped (it may be another network) and `/bin/dhcp` is asked for
+/// a lease at once. Called by the network task about once a second.
+fn link_watch() {
+    use core::sync::atomic::Ordering;
+    let renew = {
+        let mut guard = INTERFACE.lock();
+        let Some(iface) = guard.as_mut() else { return };
+        if iface.device.name() == LOOPBACK_NAME || iface.device.wireless() {
+            LINK_SEEN.store(0, Ordering::Relaxed);
+            return;
+        }
+        let Some((up, _)) = iface.device.link() else { return };
+        let before = LINK_SEEN.swap(if up { 2 } else { 1 }, Ordering::Relaxed);
+        if before == 2 && !up {
+            crate::kprintln!("  network     : {}: cable out", iface.device.name());
+        }
+        let back = before == 1 && up;
+        if back && iface.cfg.enabled && iface.cfg.dhcp {
+            crate::kprintln!("  network     : {}: cable in, asking for an address", iface.device.name());
+            iface.address = Ipv4::UNSPECIFIED;
+            iface.netmask = Ipv4::UNSPECIFIED;
+            iface.gateway = Ipv4::UNSPECIFIED;
+            iface.table = arp::Table::new();
+            iface.cfg.lease = None;
+            HAS_ADDRESS.store(false, Ordering::Release);
+            true
+        } else {
+            false
+        }
+    };
+    if renew {
+        adapter::renew_now();
+    }
+}
+
 /// When the priority was last looked at.
 static PRIORITY_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
@@ -1626,6 +1666,7 @@ pub fn service_task() {
         if now.saturating_sub(PRIORITY_AT.load(Ordering::Relaxed)) >= 1_000 {
             PRIORITY_AT.store(now, Ordering::Relaxed);
             priority_check();
+            link_watch();
         }
 
         // Как ждать — решает карта, а не эта задача.

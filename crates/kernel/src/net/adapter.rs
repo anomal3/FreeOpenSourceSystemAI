@@ -635,6 +635,18 @@ pub fn command(argument: &str) -> Vec<String> {
     out
 }
 
+/// Is the shell line a `netcfg` change — what a user who is not root may do
+/// after confirming it at the desktop (04.12, `ui::uac`). Only one line.
+#[must_use]
+pub fn is_change(line: &str) -> bool {
+    let line = line.trim();
+    if line.chars().any(|ch| ch.is_control() || matches!(ch, ';' | '|' | '&' | '>' | '<' | '$' | '`')) {
+        return false;
+    }
+    let mut words = line.split_whitespace();
+    words.next() == Some("netcfg") && matches!(words.next(), Some("ipv4" | "dns" | "enable" | "on" | "disable" | "off" | "renew" | "rename"))
+}
+
 /// Is the shell line a read-only `netcfg` (allowed to every user).
 #[must_use]
 pub fn is_read_only(line: &str) -> bool {
