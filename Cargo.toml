@@ -77,7 +77,11 @@ default-members = ["xtask"]
 # драйверы): драйверы Realtek LAN/HDA и Intel, установщик в стиле Windows 11 с
 # компонентами, первая настройка (OOBE) с ПИН-кодом и конфиденциальностью,
 # баг-трекер и экран паники с дампом, обновления по домену
-# game.blueboxproduction.ru, ИИ-агенты, RDP, ветка AMD.
+# game.blueboxproduction.ru, ИИ-агенты, RDP, ветка AMD. Предрелиз 0.9.<сборка>
+# от 03.12.2026 (версию снова не поднимали): сетевые драйверы Intel, Killer,
+# Atheros, Broadcom, Marvell, Aquantia, Wi-Fi ПК (Qualcomm WCN7850 и Atheros
+# AR92xx), пакеты драйверов и «Диспетчер устройств», USB, обновление из
+# «Параметров» с прогрессом, как Windows Update.
 version = "0.9.0"
 edition = "2024"
 license = "GPL-3.0-only"

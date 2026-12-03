@@ -229,3 +229,20 @@ fn an_index_signature_does_not_sign_a_catalogue() {
     let parsed = index::parse_signature(&text).expect("строка подписи общая");
     assert!(trusted.verifies(&drivers::digest(bytes), &parsed));
 }
+
+/// Machines in the field (03.12): 0.9.1155 installers wrote `version=0.9.0`
+/// into `/os-release`, the 0.9.1160 update wrote `0.9.1160`; the next
+/// pre-release `0.9.<build>` has to be newer than both, and the harness test
+/// versions `0.10`/`0.11` newer than any `0.9.<build>` - otherwise those
+/// machines would refuse the release as a rollback.
+#[test]
+fn a_new_build_is_newer_than_the_systems_in_the_field() {
+    assert!(crate::newer("0.9.1164", "0.9.0"));
+    assert!(crate::newer("0.9.1164", "0.9.1160"));
+    assert!(crate::newer("0.9.1161", "0.9.1160"));
+    assert!(!crate::newer("0.9.1160", "0.9.1164"));
+    assert!(!crate::newer("0.9.1164", "0.9.1164"));
+    assert!(crate::newer("0.10", "0.9.1164"));
+    assert!(crate::newer("0.11", "0.10"));
+    assert!(!crate::newer("0.9", "0.9.1160"));
+}
