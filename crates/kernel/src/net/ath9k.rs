@@ -270,6 +270,26 @@ impl Ath9k {
     ///
     /// See [`probe`].
     unsafe fn bring_up(device: &Device) -> Result<Self, String> {
+        // pci_enable_device: the function must be in D0, or every register
+        // reads all ones (firmware may leave an unused Wi-Fi card in D3hot).
+        let mut pm = None;
+        device.for_each_capability(|id, offset| {
+            if id == 0x01 {
+                pm = Some(offset);
+                return false;
+            }
+            true
+        });
+        if let Some(cap) = pm {
+            let pmcsr = device.config32(cap + 4);
+            if pmcsr & 0x3 != 0 {
+                log!("power state D{} -> D0", pmcsr & 0x3);
+                // SAFETY: PMCSR of this function's PM capability; the state
+                // bits written as D0, PME status (write-1-to-clear) cleared.
+                unsafe { device.write_config32(cap + 4, pmcsr & !0x3) };
+                delay_us(10_000);
+            }
+        }
         // ath_pci_probe: cache line size, latency timer, bus master, PCI
         // retry timeout off.
         // SAFETY: standard header registers of this function.
@@ -879,13 +899,15 @@ impl Radio for Ath9k {
         let s = &self.stats;
         let mut lines = Vec::new();
         lines.push(format!(
-            "ath9k {} at {} (168c:{:04x}), {} {} rev {}, MAC {}",
+            "ath9k {} at {} (168c:{:04x}), MAC {} rev {}, EEPROM {} v{}.{}, address {}",
             self.product,
             self.address,
             self.device_id,
             self.chip.srev.name(),
-            self.chip.eep.kind.name(),
             self.chip.srev.revision,
+            self.chip.eep.kind.name(),
+            self.chip.eep.major(),
+            self.chip.eep.minor(),
             mac_text(self.chip.mac)
         ));
         let chan = self.channel.map_or(String::from("none"), |c| format!("{} ({} MHz)", c.number, c.mhz()));
