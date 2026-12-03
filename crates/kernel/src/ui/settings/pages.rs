@@ -723,12 +723,12 @@ impl SettingsView {
         y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Подпись обновлений", "Ставится только образ с доверенной подписью", Ctl::Value("Обязательна"), None);
         y = row(pass, x, y, w, Some(Fi::Folder), "Что сохраняется", "/etc, /home, /var, /opt живут на разделе состояния", Ctl::Mono("state"), None);
         y = pass.group(x, y, w, "Серверы");
-        let servers = update_servers();
+        let servers = &self.cache.update_servers;
         if servers.is_empty() {
             y = pass.note(x, y, w, "В update.cfg не задан ни один сервер.");
         }
         for server in servers {
-            y = row(pass, x, y, w, Some(Fi::Globe), &server, "", Ctl::None, None);
+            y = row(pass, x, y, w, Some(Fi::Globe), server, "", Ctl::None, None);
         }
         pass.note(x, y + ctx.px(4) as i32, w, "То же из терминала: sysupdate check, sysupdate install.");
     }
@@ -1967,7 +1967,7 @@ fn update_look(now: &crate::slot::Progress) -> UpdateLook {
         UPDATE_PHASE_FOUND => UpdateLook {
             tone: Tone::Accent,
             title: format!("Доступно обновление: {version}"),
-            sub: format!("Размер {} · ставится в свободный слот", mib_text(now.size)),
+            sub: format!("Размер {} · устанавливается при перезагрузке", mib_text(now.size)),
             bar: None,
             button: Some(("Скачать и установить", Deed::InstallUpdate)),
         },
@@ -2002,8 +2002,11 @@ fn update_look(now: &crate::slot::Progress) -> UpdateLook {
         },
         UPDATE_PHASE_PENDING => UpdateLook {
             tone: Tone::Warn,
-            title: String::from("Требуется перезагрузка"),
-            sub: format!("Обновление {version} будет применено при перезапуске системы"),
+            // Like Windows (Roman, 03.12): downloaded and checked while the
+            // system runs; the kernel and the slot are written on the black
+            // restart screen, where there is no desktop to freeze.
+            title: String::from("Обновление будет установлено при перезагрузке"),
+            sub: format!("{version} скачано и проверено"),
             bar: None,
             button: Some(("Перезагрузить сейчас", Deed::Restart)),
         },
@@ -2057,7 +2060,7 @@ pub(super) fn update_moved() -> bool {
 
 /// Серверы обновлений из `update.cfg` — в том порядке, в каком их пробует
 /// `sysupdate`.
-fn update_servers() -> Vec<String> {
+pub(super) fn update_servers() -> Vec<String> {
     let Some((bytes, _)) = config::read("update.cfg", 4096) else {
         return Vec::new();
     };

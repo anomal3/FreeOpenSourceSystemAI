@@ -1182,8 +1182,7 @@ fn apply(path: &str) -> i64 {
         println("sysupdate: устанавливать обновления может только root");
         return 1;
     }
-    Line::new().str("sysupdate: установка ").str(path).str(" в свободный слот").end();
-    println("sysupdate: это займёт несколько минут; компьютером можно пользоваться");
+    Line::new().str("sysupdate: проверка ").str(path).str(" перед установкой").end();
     match update_start(path) {
         0 => {}
         user_abi::ERR_IN_PROGRESS => {
@@ -1191,7 +1190,7 @@ fn apply(path: &str) -> i64 {
             return 1;
         }
         user_abi::ERR_EXISTS => {
-            println("sysupdate: обновление уже записано и ждёт перезапуска системы (reboot)");
+            println("sysupdate: обновление уже ждёт и будет установлено при перезагрузке (reboot)");
             return 1;
         }
         ERR_UPDATE_REFUSED => {
@@ -1219,14 +1218,17 @@ fn apply(path: &str) -> i64 {
         };
         match phase {
             user_abi::UPDATE_PHASE_PENDING => {
+                // Like Windows (03.12): checked now, written into the slot
+                // on the black restart screen, where nothing freezes.
                 println("");
                 Line::new()
-                    .str("sysupdate: готово — FossAi ")
+                    .str("sysupdate: FossAi ")
                     .str(words)
-                    .str(" записана в слот ")
+                    .str(" проверено; обновление будет установлено при перезагрузке (в слот ")
                     .str(slot)
+                    .str(")")
                     .end();
-                println("sysupdate: обновление будет применено при перезапуске системы (команда reboot)");
+                println("sysupdate: перезагрузите компьютер (команда reboot) — установка пойдёт на экране перезагрузки");
                 println("sysupdate: если новая версия не загрузится, система сама вернётся к прежней");
                 return 0;
             }

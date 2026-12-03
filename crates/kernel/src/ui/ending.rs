@@ -33,8 +33,10 @@ const LAG_MS: u64 = 110;
 const DOTS: u64 = 5;
 
 /// Picture size, points at scale 1: the circle above, the words below.
-const ART_W: u32 = 420;
-const ART_H: u32 = 150;
+/// Wide and tall enough for two note lines (03.12: «Идёт установка
+/// обновления FossAi 0.9.N — NN%» and «Пожалуйста, не выключайте компьютер»).
+const ART_W: u32 = 600;
+const ART_H: u32 = 190;
 const RING: u32 = 24;
 const DOT: u32 = 7;
 
@@ -98,9 +100,13 @@ impl Screen {
         }
         let words = Rect::new(0, px(RING * 2 + DOT * 2 + 18) as i32, bounds.w, px(36));
         paint::text_centered(ctx, art, Role::Heading, words, title, white);
-        if !note.is_empty() {
-            let line = Rect::new(0, words.bottom(), bounds.w, px(26));
-            paint::text_centered(ctx, art, Role::Body, line, &note, Color::rgb(0xB0, 0xB0, 0xB0));
+        // A note of several lines is split at '\n' (the update's percent and
+        // «не выключайте» under it).
+        let mut top = words.bottom();
+        for text in note.split('\n').filter(|text| !text.is_empty()) {
+            let line = Rect::new(0, top, bounds.w, px(26));
+            paint::text_centered(ctx, art, Role::Body, line, text, Color::rgb(0xB0, 0xB0, 0xB0));
+            top = line.bottom();
         }
     }
 

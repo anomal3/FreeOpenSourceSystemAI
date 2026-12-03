@@ -226,8 +226,7 @@ pub fn confirm(rolled_back: bool) {
 #[must_use]
 pub fn describe() -> Vec<alloc::string::String> {
     let mut out = Vec::new();
-    let booted = LAYOUT.lock().as_ref().and_then(|layout| layout.booted);
-    let Some(slot) = booted else {
+    let Some(slot) = booted() else {
         out.push(alloc::format!("this system has no A/B slots"));
         return out;
     };
@@ -318,7 +317,7 @@ impl Error {
             }
             Self::WrongArch { image } => alloc::format!("Обновление собрано для {image}, а этот компьютер — {ARCH}"),
             Self::Busy => String::from("Обновление уже устанавливается"),
-            Self::AlreadyPending => String::from("Обновление уже записано и ждёт перезапуска системы"),
+            Self::AlreadyPending => String::from("Обновление уже скачано и будет установлено при перезагрузке"),
         }
     }
 }
@@ -481,7 +480,7 @@ pub const fn phase_name(phase: u8) -> &'static str {
     }
 }
 
-/// The file an update task writes (see [`start`]).
+/// The file an update task checks and stages (see [`start`]).
 static JOB: Mutex<Option<Box<dyn Node>>> = Mutex::new(None);
 
 /// Write the update from `path` in a kernel task and return at once
@@ -509,8 +508,8 @@ pub fn start(path: &str, cred: crate::vfs::perm::Credentials) -> Result<(), Erro
 
 fn job_task() {
     let Some(node) = JOB.lock().take() else { return };
-    match run(&*node) {
-        Ok(slot) => kprintln!("  sysupdate   : the update task finished; slot {} from the next boot", slot.name()),
+    match run(node) {
+        Ok(slot) => kprintln!("  sysupdate   : the update task finished; slot {} is written on the next restart", slot.name()),
         Err(err) => kprintln!("  sysupdate   : {err}"),
     }
 }
@@ -570,7 +569,7 @@ impl core::fmt::Display for Error {
                 "this update is built for {image} and this machine is {ARCH}"
             ),
             Self::Busy => f.write_str("another update is being written right now"),
-            Self::AlreadyPending => f.write_str("an update is already written and waits for the restart"),
+            Self::AlreadyPending => f.write_str("an update already waits for the restart"),
         }
     }
 }
@@ -588,9 +587,10 @@ impl core::fmt::Display for Error {
 /// отведённое стендом время.
 const CHUNK: usize = 256 * 1024;
 
-/// Применить обновление системы из контейнера.
+/// Применить обновление системы из контейнера: проверить и поставить в
+/// ожидание перезагрузки (03.12, см. [`Staged`]); пишется оно на выходе.
 ///
-/// Порядок шагов задан тем, что должно пережить выключение на каждом из них:
+/// Порядок шагов записи задан тем, что должно пережить выключение на каждом из них:
 ///
 /// 1. Образ корня — в **неактивный** слот. Активный при этом работает, и
 ///    выключение посреди записи не стоит ничего: указатель ещё не переключён.
@@ -602,30 +602,118 @@ pub fn apply(path: &str) -> Result<Slot, Error> {
     if APPLYING.load(Ordering::Acquire) {
         return Err(Error::Busy);
     }
+    if update_pending() {
+        return Err(Error::AlreadyPending);
+    }
     let node = open_update(path, crate::user::session::credentials())?;
-    run(&*node)
+    run(node)
 }
 
+/// An update checked and waiting for the restart (03.12, Roman: «как в
+/// Windows»). While the system runs nothing of it is written: the root image,
+/// the kernel and the initrd go into the free slot on the black «Перезагрузка»
+/// / «Завершение работы» screen ([`install_staged`] from `power::shut_down`),
+/// where programs are closed and there is no desktop to freeze. Written
+/// while the desktop ran, the slot froze it for minutes: the writer took the
+/// disk's lock over and over and the desktop, reading a file under the lock
+/// of its volume, never got its turn.
+struct Staged {
+    node: Box<dyn Node>,
+    plan: Plan,
+}
+
+/// What [`check`] found in a container: enough to write it later.
+struct Plan {
+    header: Header,
+    image: Blob,
+    kernel: Blob,
+    initrd: Blob,
+    version: alloc::string::String,
+    target: Slot,
+}
+
+static STAGED: Mutex<Option<Staged>> = Mutex::new(None);
+
 /// [`apply`] of an open file, with the progress kept for Settings: one
-/// update at a time, the phase moves to «pending» or «failed» at the end.
-fn run(node: &dyn Node) -> Result<Slot, Error> {
+/// update at a time; checked, it waits for the restart («pending»), refused -
+/// «failed» with the reason.
+fn run(node: Box<dyn Node>) -> Result<Slot, Error> {
     if APPLYING.swap(true, Ordering::AcqRel) {
         return Err(Error::Busy);
     }
     set_phase(user_abi::UPDATE_PHASE_VERIFYING, None, None, "");
-    let result = write_slot(node);
+    let result = check(&*node);
+    APPLYING.store(false, Ordering::Release);
+    match result {
+        Ok(plan) => {
+            let target = plan.target;
+            kprintln!(
+                "  sysupdate   : FossAi {} is checked and staged; it is written into slot {} on the next restart or shutdown",
+                plan.version,
+                target.name()
+            );
+            *STAGED.lock() = Some(Staged { node, plan });
+            INFO.lock().target = Some(target);
+            set_phase(user_abi::UPDATE_PHASE_PENDING, None, None, "");
+            Ok(target)
+        }
+        Err(err) => {
+            set_phase(user_abi::UPDATE_PHASE_FAILED, None, None, &err.russian());
+            Err(err)
+        }
+    }
+}
+
+/// The version of the update waiting for the restart, if one waits.
+#[must_use]
+pub fn staged_version() -> Option<alloc::string::String> {
+    STAGED.lock().as_ref().map(|staged| staged.plan.version.clone())
+}
+
+/// Write the staged update into the free slot and make it the active one
+/// (`power::shut_down`, before the volumes are flushed). `show` gets the
+/// per mille of all of it after every piece. `None` - nothing was staged.
+pub fn install_staged(show: &mut dyn FnMut(u32)) -> Option<Result<Slot, Error>> {
+    let staged = STAGED.lock().take()?;
+    if APPLYING.swap(true, Ordering::AcqRel) {
+        *STAGED.lock() = Some(staged);
+        return Some(Err(Error::Busy));
+    }
+    force_phase(user_abi::UPDATE_PHASE_WRITING, "");
+    let started = crate::time::uptime_ms();
+    let result = write_slot(&*staged.node, &staged.plan, show);
     APPLYING.store(false, Ordering::Release);
     match &result {
         Ok(slot) => {
-            INFO.lock().target = Some(*slot);
-            set_phase(user_abi::UPDATE_PHASE_PENDING, None, None, "");
+            kprintln!(
+                "  sysupdate   : FossAi {} installed into slot {} in {} s",
+                staged.plan.version,
+                slot.name(),
+                crate::time::uptime_ms().saturating_sub(started) / 1000
+            );
+            force_phase(user_abi::UPDATE_PHASE_PENDING, "");
         }
-        Err(err) => set_phase(user_abi::UPDATE_PHASE_FAILED, None, None, &err.russian()),
+        Err(err) => {
+            kprintln!("  sysupdate   : the update was not installed: {err}");
+            force_phase(user_abi::UPDATE_PHASE_FAILED, &err.russian());
+        }
     }
-    result
+    Some(result)
 }
 
-fn write_slot(node: &dyn Node) -> Result<Slot, Error> {
+/// Move to `phase` past the «pending stays» rule of [`set_phase`]: the
+/// staged update is being written now, or it failed.
+fn force_phase(phase: u8, error: &str) {
+    let mut info = INFO.lock();
+    info.error = alloc::string::String::from(error);
+    DONE.store(0, Ordering::Relaxed);
+    TOTAL.store(0, Ordering::Relaxed);
+    PHASE.store(phase, Ordering::Release);
+}
+
+/// Everything that can be said about a container without writing a byte:
+/// signature, architecture, version, the free slot and its size.
+fn check(node: &dyn Node) -> Result<Plan, Error> {
     let mut head = [0u8; fpk::HEADER_SIZE];
     read_exact(&*node, 0, &mut head)?;
     let header = Header::parse(&head).map_err(Error::Container)?;
@@ -705,38 +793,8 @@ fn write_slot(node: &dyn Node) -> Result<Slot, Error> {
         info.size = header.payload_offset() + image.size + kernel.size + initrd.size;
     }
 
-    // The layout is locked only to read what is needed (03.12): the root
-    // image - the long part, minutes - is written without it. Held through
-    // the whole write, it stopped the desktop (the panel asks the booted
-    // slot on every refresh).
-    let (root_device, root_lba, root_sectors, current) = {
-        let mut guard = LAYOUT.lock();
-        let layout = guard.as_mut().ok_or(Error::NoSlots)?;
-        let booted = layout.booted.ok_or(Error::NoSlots)?;
-        let (esp_device, esp_lba) = layout.esp.as_mut().ok_or(Error::NoSlots)?;
-        let current = read_state(esp_device, *esp_lba).ok_or(Error::NoSlots)?;
-        *LAST_STATE.lock() = Some(current);
-        let target = current.active.other();
-        if target == booted {
-            // The active slot is already the other one: an update is written
-            // and waits for the restart. A second one would go over the
-            // running system (03.12: refused, not just commented).
-            return Err(Error::AlreadyPending);
-        }
-        let (_, root_device, root_lba, root_sectors) = layout
-            .roots
-            .iter()
-            .find(|(slot, ..)| *slot == target)
-            .ok_or(Error::NoTargetSlot)?;
-        (root_device.clone(), *root_lba, *root_sectors, current)
-    };
+    let (root_device, _, root_sectors, current) = free_slot()?;
     let target = current.active.other();
-    INFO.lock().target = Some(target);
-
-    kprintln!("  sysupdate   : writing FossAi {version} into slot {}", target.name());
-
-    // --- шаг 1: образ корня в неактивный раздел ---------------------------
-    let mut root_device = root_device;
     let sector = u64::from(root_device.sector_size());
     let capacity = root_sectors * sector;
     if image.size > capacity {
@@ -748,21 +806,71 @@ fn write_slot(node: &dyn Node) -> Result<Slot, Error> {
         // системы, которую мы переносим.
         return Err(Error::Corrupt("root image"));
     }
-    // Progress over all three parts: Settings shows one bar for «запись в
-    // слот», the part named under it.
+    Ok(Plan { header, image, kernel, initrd, version: alloc::string::String::from(version), target })
+}
+
+/// The free slot: its root partition (device, first sector, sectors) and the
+/// slot record now. The layout is locked only for this.
+fn free_slot() -> Result<(Shared, u64, u64, State), Error> {
+    let mut guard = LAYOUT.lock();
+    let layout = guard.as_mut().ok_or(Error::NoSlots)?;
+    let booted = layout.booted.ok_or(Error::NoSlots)?;
+    let (esp_device, esp_lba) = layout.esp.as_mut().ok_or(Error::NoSlots)?;
+    let current = read_state(esp_device, *esp_lba).ok_or(Error::NoSlots)?;
+    *LAST_STATE.lock() = Some(current);
+    let target = current.active.other();
+    if target == booted {
+        // The active slot is already the other one: an update is written
+        // and waits for the restart. A second one would go over the
+        // running system (03.12: refused, not just commented).
+        return Err(Error::AlreadyPending);
+    }
+    let (_, root_device, root_lba, root_sectors) = layout
+        .roots
+        .iter()
+        .find(|(slot, ..)| *slot == target)
+        .ok_or(Error::NoTargetSlot)?;
+    Ok((root_device.clone(), *root_lba, *root_sectors, current))
+}
+
+/// Write a checked container into the free slot and switch to it (on the
+/// way down, see [`Staged`]).
+fn write_slot(node: &dyn Node, plan: &Plan, show: &mut dyn FnMut(u32)) -> Result<Slot, Error> {
+    let Plan { header, image, kernel, initrd, ref version, target } = *plan;
+    let (mut root_device, root_lba, _, current) = free_slot()?;
+    if current.active.other() != target {
+        return Err(Error::AlreadyPending);
+    }
+    INFO.lock().target = Some(target);
+    kprintln!("  sysupdate   : writing FossAi {version} into slot {}", target.name());
+
+    // --- шаг 1: образ корня в неактивный раздел ---------------------------
+    let sector = u64::from(root_device.sector_size());
+    // Progress over all three parts: one bar on the restart screen.
     let all = image.size + kernel.size + initrd.size;
-    set_phase(user_abi::UPDATE_PHASE_WRITING, None, None, "");
+    let mut tell = |done: u64| {
+        set_done(done, all);
+        show((done.min(all) * 1000 / all.max(1)) as u32);
+    };
     PART.store(0, Ordering::Relaxed);
-    set_done(0, all);
-    stream(&*node, header.payload_offset() + image.offset, &image, "root image", |offset, chunk| {
+    tell(0);
+    let mut since = crate::time::uptime_ms();
+    stream(node, header.payload_offset() + image.offset, &image, "root image", |offset, chunk| {
         root_device
             .write(root_lba + offset / sector, chunk)
             .map_err(Error::Disk)?;
-        set_done(offset + chunk.len() as u64, all);
+        tell(offset + chunk.len() as u64);
         Ok(())
     })?;
     root_device.flush().map_err(Error::Disk)?;
-    kprintln!("  sysupdate   : root image written, {} MiB", image.size / (1024 * 1024));
+    // How long each part took (03.12: ~7 min for 214 MB in QEMU).
+    let took = |since: &mut u64| {
+        let now = crate::time::uptime_ms();
+        let spent = now.saturating_sub(*since);
+        *since = now;
+        spent
+    };
+    kprintln!("  sysupdate   : root image written, {} MiB in {} ms", image.size / (1024 * 1024), took(&mut since));
 
     // --- шаг 2: ядро и образ RAM-диска на ESP ------------------------------
     // The FAT volume of the ESP has other writers (the slot record, the
@@ -781,9 +889,9 @@ fn write_slot(node: &dyn Node) -> Result<Slot, Error> {
     .enumerate()
     {
         PART.store(part as u8 + 1, Ordering::Relaxed);
-        write_esp_file(&*node, &header, &mut esp, esp_lba, name, blob, what, base, all)?;
+        write_esp_file(node, &header, &mut esp, esp_lba, name, blob, what, base, &mut tell)?;
         base += blob.size;
-        kprintln!("  sysupdate   : {what} written to \\{name}");
+        kprintln!("  sysupdate   : {what} written to \\{name}, {} KiB in {} ms", blob.size / 1024, took(&mut since));
     }
 
     // --- шаг 3: переключение указателя -------------------------------------
@@ -791,7 +899,7 @@ fn write_slot(node: &dyn Node) -> Result<Slot, Error> {
     next.switch_to_new();
     write_state(esp_device, esp_lba, &next).map_err(Error::Disk)?;
     *LAST_STATE.lock() = Some(next);
-    set_done(all, all);
+    tell(all);
     kprintln!(
         "  sysupdate   : slot {} is now active with {} attempt(s); reboot to use it",
         next.active.name(),
@@ -914,7 +1022,7 @@ fn write_esp_file(
     blob: Blob,
     what: &'static str,
     base: u64,
-    all: u64,
+    tell: &mut dyn FnMut(u64),
 ) -> Result<(), Error> {
     let mut volume = disk::fat32::open(esp, esp_lba).map_err(Error::Disk)?;
     let reservation = volume.reserve_file(esp, name, blob.size).map_err(Error::Disk)?;
@@ -941,7 +1049,7 @@ fn write_esp_file(
                 written += left;
             }
         }
-        set_done(base + offset + chunk.len() as u64, all);
+        tell(base + offset + chunk.len() as u64);
         Ok(())
     })?;
 

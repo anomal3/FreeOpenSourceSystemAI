@@ -715,6 +715,10 @@ struct Cache {
     /// Что каталог драйверов предлагает устройствам машины (03.12, файл
     /// службы `drvd`).
     drivers: pages::DriverOffers,
+    /// Servers of `update.cfg` (03.12): read when the page opens, not on
+    /// every redraw - the card redraws with each percent of an update, and
+    /// a read of /etc under the desktop's lock waited for the disk.
+    update_servers: Vec<String>,
 }
 
 /// Высота и ширина окна, которые оно видело последними: клавиатуре нужна
@@ -872,6 +876,7 @@ impl SettingsView {
             Section::Update | Section::Recovery => {
                 self.cache.slots = crate::slot::state();
                 self.cache.drivers = pages::driver_offers();
+                self.cache.update_servers = pages::update_servers();
             }
             Section::Display => self.displays.reload(),
             _ => {}

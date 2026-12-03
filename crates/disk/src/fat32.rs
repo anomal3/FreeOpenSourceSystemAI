@@ -703,12 +703,35 @@ impl Volume {
     /// Идёт по цепочке, а не по отрезку: файл мог быть записан не этим крейтом.
     /// Предел на длину обхода обязателен — испорченная таблица с петлёй иначе
     /// крутила бы этот цикл вечно.
+    ///
+    /// A sector of the table is read once and written once (into every copy)
+    /// for all the entries of the chain in it (03.12): entry by entry, the
+    /// 96 MB initrd of an update cost ~100 000 requests to the disk and three
+    /// minutes in QEMU.
     fn free_chain(&mut self, dev: &mut dyn BlockDevice, first: u32) -> Result<u32> {
+        let per_sector = self.geometry.fat_entries_per_sector();
+        let sector_bytes = self.geometry.sector_size;
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
+        let mut held: Option<u32> = None;
         let mut cluster = first;
         let mut freed = 0u32;
         while cluster >= ROOT_CLUSTER && cluster <= self.geometry.max_cluster() {
-            let next = self.fat_get(dev, cluster)?;
-            self.fat_set(dev, cluster, 0)?;
+            let sector_index = cluster / per_sector;
+            if held != Some(sector_index) {
+                if let Some(old) = held {
+                    self.write_fat_sector(dev, old, &buf[..sector_bytes])?;
+                }
+                dev.read(
+                    self.geometry.fat_lba(0) + u64::from(sector_index),
+                    &mut buf[..sector_bytes],
+                )?;
+                held = Some(sector_index);
+            }
+            let at = ((cluster % per_sector) * 4) as usize;
+            let raw = u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]);
+            let next = raw & ENTRY_MASK;
+            // Free: the entry is zero, its reserved high bits stay.
+            put_u32(&mut buf, at, raw & !ENTRY_MASK);
             freed += 1;
             self.free_clusters = self.free_clusters.saturating_add(1);
             if freed > self.geometry.cluster_count {
@@ -716,7 +739,18 @@ impl Volume {
             }
             cluster = next;
         }
+        if let Some(old) = held {
+            self.write_fat_sector(dev, old, &buf[..sector_bytes])?;
+        }
         Ok(freed)
+    }
+
+    /// A sector of the table into every copy of it.
+    fn write_fat_sector(&self, dev: &mut dyn BlockDevice, sector_index: u32, bytes: &[u8]) -> Result<()> {
+        for index in 0..FAT_COUNT {
+            dev.write(self.geometry.fat_lba(index) + u64::from(sector_index), bytes)?;
+        }
+        Ok(())
     }
 
     /// Найти `count` свободных кластеров подряд.
@@ -764,15 +798,34 @@ impl Volume {
     }
 
     /// Связать `count` кластеров подряд, начиная с `first`, в одну цепочку.
+    ///
+    /// A sector of the table at a time (03.12, see [`Volume::free_chain`]).
     fn link_run(&mut self, dev: &mut dyn BlockDevice, first: u32, count: u32) -> Result<()> {
         let last = first
             .checked_add(count - 1)
             .filter(|last| *last <= self.geometry.max_cluster())
             .ok_or(Error::NoSpace)?;
-        for cluster in first..=last {
-            let value = if cluster == last { END_OF_CHAIN } else { cluster + 1 };
-            self.fat_set(dev, cluster, value)?;
-            self.free_clusters = self.free_clusters.saturating_sub(1);
+        let per_sector = self.geometry.fat_entries_per_sector();
+        let sector_bytes = self.geometry.sector_size;
+        let mut buf = [0u8; MAX_SECTOR_SIZE];
+        let mut cluster = first;
+        while cluster <= last {
+            let sector_index = cluster / per_sector;
+            dev.read(
+                self.geometry.fat_lba(0) + u64::from(sector_index),
+                &mut buf[..sector_bytes],
+            )?;
+            let sector_last = ((sector_index + 1) * per_sector - 1).min(last);
+            while cluster <= sector_last {
+                let value = if cluster == last { END_OF_CHAIN } else { cluster + 1 };
+                let at = ((cluster % per_sector) * 4) as usize;
+                let reserved =
+                    u32::from_le_bytes([buf[at], buf[at + 1], buf[at + 2], buf[at + 3]]) & !ENTRY_MASK;
+                put_u32(&mut buf, at, reserved | (value & ENTRY_MASK));
+                self.free_clusters = self.free_clusters.saturating_sub(1);
+                cluster += 1;
+            }
+            self.write_fat_sector(dev, sector_index, &buf[..sector_bytes])?;
         }
         Ok(())
     }
@@ -1553,6 +1606,28 @@ mod tests {
             .read_to_end(&mut seen)
             .expect("чтение чужим драйвером");
         assert_eq!(seen, short);
+    }
+
+    /// A file over many sectors of the table (03.12: the chain is freed and
+    /// linked a table sector at a time) is replaced again and again: three
+    /// copies would not fit the 64 MiB volume together, so each replacement
+    /// must really free the one before, and another driver reads the last.
+    #[test]
+    fn a_big_file_is_replaced_twice_and_its_chain_freed_by_sectors() {
+        let (mut dev, mut volume) = formatted();
+        let size = 25 * 1024 * 1024u32;
+        let make = |step: u32| -> Vec<u8> { (0..size).map(|index| (index.wrapping_mul(step) % 251) as u8).collect() };
+        volume.write_file_path(&mut dev, "initrd-a.img", &make(1)).expect("первый");
+        volume.finish(&mut dev).expect("завершение");
+        drop(volume);
+        let mut reopened = open(&mut dev, 0).expect("том открывается заново");
+        reopened.replace_file_path(&mut dev, "initrd-a.img", &make(3)).expect("вторая версия");
+        let last = make(7);
+        reopened.replace_file_path(&mut dev, "initrd-a.img", &last).expect("третья версия на месте второй");
+        let fs = mount(&dev);
+        let mut seen = Vec::new();
+        fs.root_dir().open_file("initrd-a.img").expect("файл на месте").read_to_end(&mut seen).expect("чтение чужим драйвером");
+        assert!(seen == last, "содержимое третьей версии");
     }
 
     /// Том, размеченный однажды, открывается заново — и файл переписывается на

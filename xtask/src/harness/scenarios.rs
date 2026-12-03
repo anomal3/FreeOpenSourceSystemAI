@@ -20753,12 +20753,15 @@ pub const ALL: &[Scenario] = &[
             // корня, ядра и сорока мегабайт initrd в слот, а рядом на машине
             // работают ещё два гостя. Семи минут не хватило на исправной
             // записи; вопрос, на который отвечает срок, — «не повисло ли».
-            Step::Await("sysupdate   : root image written", 900_000),
-            Step::Await("записана в слот B", 900_000),
+            // Since 03.12 `apply` only checks and stages; the slot is
+            // written on the way down (`power::install_update`).
+            Step::Await("при перезагрузке (в слот B", 120_000),
 
             // Попытка первая. Загрузчик тратит попытку, ядро стартует, а корень
             // слота не монтируется — значит подтверждать нечего.
             Step::Line("reboot"),
+            Step::Await("sysupdate   : root image written", 900_000),
+            Step::Await(" installed into slot B in ", 900_000),
             Step::Await("[slot] booting slot B", BOOT),
             // От загрузчика до корня — вся загрузка ядра, и срок у неё общий
             // (`BOOT`). Шестидесяти секунд хватало, пока initrd не повёз Mono
@@ -20861,12 +20864,15 @@ pub const ALL: &[Scenario] = &[
             // на машине, где рядом идут ещё два гостя, семи минут на initrd не
             // хватило: сценарий упал на исправной записи, которая шла себе
             // дальше.
+            // Checked and staged (03.12); written on the way down.
+            Step::Await("при перезагрузке (в слот B", 120_000),
+
+            Step::Line("reboot"),
+            Step::Await("power       : installing the update FossAi 0.10", 60_000),
             Step::Await("sysupdate   : root image written", 900_000),
             Step::Await("sysupdate   : kernel written", 600_000),
             Step::Await("sysupdate   : initrd written", 900_000),
-            Step::Await("записана в слот B", 120_000),
-
-            Step::Line("reboot"),
+            Step::Await(" installed into slot B in ", 120_000),
             // Загрузка со второго слота: другое ядро, другой initrd, другой
             // корень — и всё это заказано одним файлом.
             Step::Await("[slot] booting slot B", BOOT),
@@ -20995,12 +21001,12 @@ pub const ALL: &[Scenario] = &[
             // качавшая программа: она в третьем кольце, а в слот пишет ядро.
             Step::Line("sysupdate apply"),
             Step::Await("signature checks out against one of", 120_000),
+            Step::Await("при перезагрузке (в слот", 120_000),
+
+            Step::Line("reboot"),
             Step::Await("sysupdate   : root image written", 900_000),
             Step::Await("sysupdate   : kernel written", 600_000),
             Step::Await("sysupdate   : initrd written", 900_000),
-            Step::Await("записана в слот", 120_000),
-
-            Step::Line("reboot"),
             // Загрузка с другого слота — и версия, приехавшая по сети.
             Step::Await("root        : ext2 at LBA", BOOT),
             Step::Await(PROMPT, 120_000),
@@ -21024,7 +21030,7 @@ pub const ALL: &[Scenario] = &[
     // и этот сценарий проходит его до конца.
     Scenario {
         name: "update-ui",
-        about: "Обновление из «Параметров» (03.12): «Проверить наличие обновлений» → найдено 0.11 → «Скачать и установить» с полосой и процентами (скачивание, подпись, запись в слот) → «Требуется перезагрузка», бейдж на кнопке питания «Пуска» и «Обновить и перезагрузить» → «Установка обновления… FossAi 0.11» на экране загрузки → «О системе» с новой сборкой.",
+        about: "Обновление из «Параметров» (03.12): «Проверить наличие обновлений» → найдено 0.11 → «Скачать и установить» с полосой и процентами (скачивание, подпись) → «Обновление будет установлено при перезагрузке», бейдж на кнопке питания «Пуска» → «Обновить и перезагрузить» → чёрный экран «Перезагрузка» с «Идёт установка обновления FossAi 0.11 — NN%» → «Установка обновления… FossAi 0.11» на экране загрузки → «О системе» с новой сборкой.",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -21073,25 +21079,37 @@ pub const ALL: &[Scenario] = &[
             Step::Await("sysupdate   : phase downloading 0.11", 120_000),
             Step::Wait(5_000),
             Step::Shot("update-ui-3-download"),
-            Step::Await("sysupdate   : writing FossAi 0.11 into slot ", 1_800_000),
-            Step::Wait(4_000),
-            Step::Shot("update-ui-4-writing"),
-            Step::Await("sysupdate   : the update task finished; slot ", 900_000),
+            // Like Windows (Roman, 03.12): while the desktop runs the update
+            // is only downloaded and checked - nothing is written into the
+            // slot (that froze the desktop for minutes in 0.9.1165).
+            Step::Await("sysupdate   : FossAi 0.11 is checked and staged", 1_800_000),
+            Step::Await("sysupdate   : the update task finished; slot ", 60_000),
+            Step::Absent("sysupdate   : writing FossAi 0.11 into slot "),
             Step::Wait(2_500),
-            Step::Shot("update-ui-5-pending"),
-            // «Пуск»: бейдж на кнопке питания и «Обновить и …».
+            Step::Shot("update-ui-4-pending"),
+            // «Пуск»: бейдж на кнопке питания и «Обновить и …» - the desktop
+            // answers at once.
             Step::Key("f1"),
             Step::Await("desktop     : menu opened", 15_000),
             Step::Await("desktop     : start spot power at ", 15_000),
             Step::Aim(aim::Aim::Spot("power")),
             Step::Click,
             Step::Await("desktop     : start power menu opened", 15_000),
+            Step::Await("desktop     : start spot pop:2 at ", 15_000),
             Step::Wait(800),
-            Step::Shot("update-ui-6-power"),
-            Step::Key("esc"),
-            Step::Key("esc"),
-            Step::Await("desktop     : menu closed", 15_000),
-            Step::Line("reboot"),
+            Step::Shot("update-ui-5-power"),
+            // «Обновить и перезагрузить»: programs close, and on the black
+            // «Перезагрузка» screen the slot is written with the percent.
+            Step::Aim(aim::Aim::Spot("pop:2")),
+            Step::Click,
+            Step::Await("power       : confirmed in the start menu", 15_000),
+            Step::Await("power       : installing the update FossAi 0.11 before the restart", 60_000),
+            Step::Await("power       : update 10%", 300_000),
+            Step::Wait(1_000),
+            Step::Shot("update-ui-6-installing"),
+            Step::Await("sysupdate   : FossAi 0.11 installed into slot ", 900_000),
+            // The percent stayed on the screen the whole write: no screen-off.
+            Step::Absent("power       : screen off after"),
             // Первая загрузка нового слота: экран загрузки говорит об этом.
             Step::Await("[slot] booting slot ", BOOT),
             Step::Await("slot        : first boot of the update 0.11 (slot ", BOOT),

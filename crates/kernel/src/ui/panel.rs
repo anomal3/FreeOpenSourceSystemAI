@@ -2656,8 +2656,8 @@ static POWER_ROWS: [(&str, PopAct, bool, &str); 3] = [
 ];
 
 /// The same while an update waits for the restart (03.12, like Windows):
-/// the written slot is the active one already, so any restart applies it -
-/// the rows say so.
+/// any restart or shutdown writes it on the black ending screen
+/// (`power::install_update`) - the rows say so.
 static POWER_ROWS_UPDATE: [(&str, PopAct, bool, &str); 3] = [
     ("Спящий режим", PopAct::Sleep, false, "пока нет"),
     ("Обновить и завершить работу", PopAct::PowerOff(false), true, ""),

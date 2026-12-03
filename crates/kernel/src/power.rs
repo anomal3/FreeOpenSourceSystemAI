@@ -266,6 +266,10 @@ pub fn can_power_off() -> bool {
 pub fn shut_down(restart: bool) {
     announce!("  {}", if restart { "restarting" } else { "shutting down" });
 
+    // An update waits (03.12, like Windows): it is written now, before the
+    // volumes are flushed - its file lives on the state partition.
+    install_update(restart);
+
     // Счётчики ext2 живут в памяти редактора; без сброса том останется с
     // неверным числом свободных блоков — это чинится `fsck`, но чинить нечего,
     // если сбросить вовремя. `None` означает «корень не с диска» (живой ISO), и
@@ -338,6 +342,66 @@ pub fn shut_down(restart: bool) {
     // и работать ей дальше — с вытеснением, как раньше.
     sched::set_preemption(true);
     announce!("  power       : the machine refused to go down");
+}
+
+/// Write the update waiting for the restart (03.12, Roman: «как в Windows»):
+/// `sysupdate` and «Параметры» only download and check it while the desktop
+/// runs; the slot - root image, kernel, initrd on the ESP, the switch - is
+/// written here, on the black «Перезагрузка» / «Завершение работы» screen,
+/// with «Идёт установка обновления FossAi … — NN%» and «Пожалуйста, не
+/// выключайте компьютер» under the title. Programs are closed by now (or
+/// the terminal asked for `reboot`), so nothing waits for the disk behind
+/// the writer. A failed write leaves the slot record as it was: the machine
+/// comes up on the version it ran.
+/// An update is being written on the way down: the screen does not go dark
+/// and no screensaver comes over the percent (in QEMU the write took ~7 min
+/// and the 300 s screen-off blanked it).
+static INSTALLING: AtomicBool = AtomicBool::new(false);
+
+fn install_update(restart: bool) {
+    let Some(version) = crate::slot::staged_version() else { return };
+    let screen = crate::ui::show_ending(restart);
+    announce!("  power       : installing the update FossAi {version} before the {}", if restart { "restart" } else { "shutdown" });
+    let note = |percent: u32| alloc::format!("Идёт установка обновления FossAi {version} — {percent}%\nПожалуйста, не выключайте компьютер");
+    if screen {
+        crate::ui::ending_note(&note(0));
+    }
+    let mut shown = u32::MAX;
+    let mut logged = u32::MAX;
+    let mut at = 0u64;
+    INSTALLING.store(true, Ordering::Relaxed);
+    let result = crate::slot::install_staged(&mut |permille| {
+        let percent = permille / 10;
+        let now = crate::time::uptime_ms();
+        // The spinner turns with the pieces; the words change with the
+        // percent. At most ~10 frames a second.
+        if screen && (percent != shown || now.saturating_sub(at) >= 100) && now.saturating_sub(at) >= 50 {
+            shown = percent;
+            at = now;
+            crate::ui::ending_note(&note(percent));
+        }
+        if percent / 10 != logged {
+            logged = percent / 10;
+            kprintln!("  power       : update {}%", logged * 10);
+        }
+    });
+    INSTALLING.store(false, Ordering::Relaxed);
+    match result {
+        Some(Ok(_)) => {
+            if screen {
+                crate::ui::ending_note(&note(100));
+            }
+        }
+        Some(Err(err)) => {
+            announce!("  power       : the update was not installed: {err}");
+            if screen {
+                let words = alloc::format!("Не удалось установить обновление: {}\nКомпьютер загрузит прежнюю версию", err.russian());
+                crate::ui::ending_note(&words);
+                sched::sleep_ms(4_000);
+            }
+        }
+        None => {}
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -507,6 +571,9 @@ pub fn idle_tick() -> bool {
         return true;
     }
 
+    if INSTALLING.load(Ordering::Relaxed) {
+        return false;
+    }
     let now = crate::time::uptime_ms();
     // Фото заставки переводятся заранее, в фоне (`ui::saver::prepare_tick`).
     crate::ui::saver::prepare_tick(now.saturating_sub(last));

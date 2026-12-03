@@ -2466,6 +2466,27 @@ pub fn ending_tick(note: Option<&str>) -> usize {
     .unwrap_or(0)
 }
 
+/// The black ending screen for an update installed on the way down (03.12)
+/// when no graceful ending put it up (`reboot` in the terminal, the power
+/// button). `false` - no desktop to show it on.
+pub fn show_ending(restart: bool) -> bool {
+    with_desktop_waiting(|desktop| {
+        desktop.begin_ending(restart);
+        desktop.present();
+    })
+    .is_some()
+}
+
+/// A new note on the ending screen without waiting for the desktop (03.12):
+/// the update writer calls it between pieces and must not stand behind a
+/// frame.
+pub fn ending_note(note: &str) {
+    let _ = with_desktop(|desktop| {
+        desktop.ending_tick(Some(note));
+        desktop.present();
+    });
+}
+
 pub fn set_screen_off(off: bool) -> bool {
     let status = if off { None } else { Some(status_now()) };
     with_desktop(|desktop| {
