@@ -339,6 +339,9 @@ pub enum Step {
     /// A real RDP client (FreeRDP 3 in Docker, 29.11) against the forwarded
     /// port: logon, frames, input (see `rdpclient.rs`).
     Rdp(RdpRun),
+    /// 03.12: the real `mstsc` of the Windows host on the forwarded port
+    /// (see `mstsc.rs`): logon, picture, keyboard.
+    Mstsc(MstscRun),
     /// Позвать **настоящий** `sftp` или `scp` с хоста (фаза 38c).
     ///
     /// Как и [`Step::Ssh`], в проверке не участвует ни строчки нашего кода на
@@ -554,6 +557,25 @@ pub struct RdpRun {
     pub shot: &'static str,
     /// A guest shot (a [`Step::Shot`] name) the client shot must match pixel
     /// by pixel (90 % within ±12 per channel); empty — no comparison.
+    pub same_as: &'static str,
+    pub timeout_ms: u64,
+}
+
+/// One session of the real `mstsc` (03.12, [`Step::Mstsc`]).
+pub struct MstscRun {
+    pub user: &'static str,
+    pub password: &'static str,
+    /// CredSSP allowed (`enablecredsspsupport:i:1`, the default of mstsc).
+    pub nla: bool,
+    /// Lines: `sleep S`, `shot NAME`, `click X Y`, `move X Y`, `type TEXT`,
+    /// `key SENDKEYS`, `close` (coordinates of the remote desktop).
+    pub actions: &'static str,
+    /// Must be / must not be in the driver's output (`mstsc: ...`).
+    pub expect: &'static [&'static str],
+    pub absent: &'static [&'static str],
+    /// A shot that must show a desktop; empty — none.
+    pub shot: &'static str,
+    /// A guest shot the client shot must match (90 % of points); empty — no.
     pub same_as: &'static str,
     pub timeout_ms: u64,
 }
@@ -3491,6 +3513,102 @@ pub const ALL: &[Scenario] = &[
             Step::Line("ui open settings remote"),
             Step::Wait(3_000),
             Step::Shot("03-settings-remote"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "rdp-mstsc",
+        about: "Удалённый рабочий стол с настоящим mstsc этого ПК (03.12, только Windows; окно mstsc открывается на экране): первый вход по TLS с паролем из Client Info при включённом CredSSP (как у Романа), кадр совпадает с экраном гостя; второй — NLA, набор текста в «Блокнот» с клавиатуры mstsc и Ctrl+S; третий — сразу снова, после закрытого окна (повторное подключение).",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 3389,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("rdpd: started", 30_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            // The account of the `rdp` scenario: `test`, password `Passw0rd`.
+            Step::Line("echo test:1001:1001:0750:/tmp:fnv1a64-64:0000000000001234:403a413ab4857b55 > /etc/passwd"),
+            Step::Wait(800),
+            Step::Line("echo enabled=1 > /etc/rdp.cfg"),
+            Step::AwaitAny("rdpd: listening on port 3389", 30_000),
+            Step::Wait(1_500),
+            Step::Shot("01-guest"),
+            // No NT hash yet: mstsc offers CredSSP, the service picks TLS and
+            // mstsc passes the saved password in Client Info. Before the
+            // 03.12 fix it stopped right here, joining channels in a loop.
+            Step::Line("echo rdp: next client"),
+            Step::Mstsc(MstscRun {
+                user: "test",
+                password: "Passw0rd",
+                nla: true,
+                actions: "sleep 10\nshot tls\nsleep 1\n",
+                expect: &["mstsc: session window"],
+                absent: &["mstsc: ERROR"],
+                shot: "tls",
+                same_as: "01-guest",
+                timeout_ms: 120_000,
+            }),
+            Step::Expect("rdpd: 'test' logged on (TLS, password)"),
+            Step::Expect("rdpd: NT hash for NLA saved for 'test'"),
+            Step::Expect("rdpd: frame 1: "),
+            Step::AwaitAny("remote      : session ended", 30_000),
+            // With the hash: NLA (CredSSP/NTLMv2), then the keyboard of mstsc.
+            Step::Line("rm /tmp/rdp.txt"),
+            Step::Wait(800),
+            Step::Line("run -b /bin/notepad /tmp/rdp.txt"),
+            Step::Await("notepad: new file /tmp/rdp.txt", 30_000),
+            Step::Wait(1_500),
+            Step::Line("echo rdp: next client"),
+            Step::Mstsc(MstscRun {
+                user: "test",
+                password: "Passw0rd",
+                nla: true,
+                actions: "sleep 10\nmove 300 200\nsleep 1\ntype hello from mstsc\nsleep 1\nkey ^s\nsleep 3\nshot nla\n",
+                expect: &["mstsc: session window", "mstsc: typed 'hello from mstsc'"],
+                absent: &["mstsc: ERROR"],
+                shot: "nla",
+                same_as: "",
+                timeout_ms: 150_000,
+            }),
+            Step::Expect("rdpd: NLA: 'test' (domain '') authenticated with NTLMv2"),
+            Step::AwaitAny("notepad: saved /tmp/rdp.txt", 20_000),
+            Step::Line("cat /tmp/rdp.txt"),
+            Step::Await("hello from mstsc", 15_000),
+            Step::AwaitAny("remote      : session ended", 30_000),
+            // Straight again (reconnect after the window was closed). With
+            // CredSSP off and no server authentication mstsc asks for the old
+            // RDP security without TLS, which the service does not speak.
+            Step::Line("echo rdp: next client"),
+            Step::Mstsc(MstscRun {
+                user: "test",
+                password: "Passw0rd",
+                nla: true,
+                actions: "sleep 10\nshot again\nsleep 1\n",
+                expect: &["mstsc: session window"],
+                absent: &["mstsc: ERROR"],
+                shot: "again",
+                same_as: "",
+                timeout_ms: 120_000,
+            }),
+            Step::AwaitAny("remote      : session ended", 30_000),
+            Step::Shot("02-guest-after"),
+            Step::Absent("handshake took too long"),
             Step::Absent("KERNEL PANIC"),
         ],
     },

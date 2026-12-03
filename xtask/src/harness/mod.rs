@@ -34,6 +34,7 @@ mod datavol;
 mod keys;
 mod monitor;
 mod qmp;
+mod mstsc;
 mod rdpclient;
 mod scenarios;
 mod serial;
@@ -1719,6 +1720,48 @@ fn play(
                         say!("             совпало {same} из {total} точек со снимком гостя '{}'", run.same_as);
                         if same * 10 < total * 9 {
                             bail!("шаг {index}: картинка клиента не совпадает с экраном гостя ({same} из {total})");
+                        }
+                    }
+                }
+                shots.extend(outcome.shots);
+            }
+            Step::Mstsc(run) => {
+                let Some(port) = hostfwd else {
+                    bail!("шаг {index}: сценарий не пробрасывает порт, стучаться некуда");
+                };
+                say!("  [{at:>6} мс] шаг {index}: mstsc на 127.0.0.1:{port} как '{}' (CredSSP {})", run.user, if run.nla { "вкл" } else { "выкл" });
+                // The session size the guest shows (GOP mode of the stand): without it
+                // mstsc opens an 800x600 window with scrollbars.
+                let outcome = mstsc::run(port, run.user, run.password, run.nla, run.actions, (1280, 720), prefix, index, patience(run.timeout_ms))
+                    .with_context(|| format!("шаг {index}"))?;
+                for line in outcome.log.lines() {
+                    say!("             {}", line.trim());
+                }
+                for needle in run.expect {
+                    if !outcome.log.contains(needle) {
+                        bail!("шаг {index}: в выводе mstsc нет \"{needle}\"");
+                    }
+                }
+                for needle in run.absent {
+                    if outcome.log.contains(needle) {
+                        bail!("шаг {index}: в выводе mstsc есть \"{needle}\", а его быть не должно");
+                    }
+                }
+                if !run.shot.is_empty() {
+                    let Some(png) = outcome.shots.iter().find(|p| p.to_string_lossy().ends_with(&format!("-mstsc-{}.png", run.shot))) else {
+                        bail!("шаг {index}: mstsc не снят '{}'", run.shot);
+                    };
+                    let colors = rdpclient::colors(png)?;
+                    say!("             снимок mstsc {} — {colors} цвет(ов)", png.display());
+                    if colors < 64 {
+                        bail!("шаг {index}: в окне mstsc {colors} цвет(ов) — стол не пришёл");
+                    }
+                    if !run.same_as.is_empty() {
+                        let guest = paths::shot_png(&paths::test_dir().join(format!("{prefix}-{}.ppm", run.same_as)));
+                        let (same, total) = rdpclient::compare(png, &guest)?;
+                        say!("             совпало {same} из {total} точек со снимком гостя '{}'", run.same_as);
+                        if same * 10 < total * 9 {
+                            bail!("шаг {index}: картинка mstsc не совпадает с экраном гостя ({same} из {total})");
                         }
                     }
                 }
