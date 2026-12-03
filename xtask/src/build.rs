@@ -767,9 +767,12 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // Marvell sky2 or Aquantia atlantic card at all.
     // `ath12k` (03.12): the Qualcomm WCN7850 Wi-Fi card is not in QEMU; MHI,
     // QRTR, QMI, board data, CE/HTC, WMI and the data path are proven here.
+    // `ath9k-hw` (03.12): QEMU has no Atheros Wi-Fi; the AR9002 initvals,
+    // EEPROM maps, PDADC curves, synthesizer words and descriptors are proven
+    // here against vectors of a literal transcription of the Linux C.
     for package in [
-        "aq-nic", "ath12k", "atheros-nic", "bcm-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots",
-        "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask", "yukon-nic",
+        "aq-nic", "ath12k", "ath9k-hw", "atheros-nic", "bcm-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic",
+        "slots", "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask", "yukon-nic",
     ] {
         let mut cmd = cargo();
         cmd.arg("test").arg("--package").arg(package);

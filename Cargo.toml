@@ -6,6 +6,7 @@ members = [
     "crates/aq-nic",
     "crates/ath12k",
     "crates/atheros-nic",
+    "crates/ath9k-hw",
     "crates/boot-bare",
     "crates/boot-info",
     "crates/boot-uefi",

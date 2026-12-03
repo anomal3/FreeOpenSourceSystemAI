@@ -1,0 +1,14 @@
+[package]
+name = "ath9k-hw"
+description = "Qualcomm Atheros ath9k Wi-Fi (AR9002 family: AR9280/AR9285/AR9287): PCI IDs, register map, initvals, EEPROM (4k/def/9287), synthesizer, reset and calibration sequences over a register-access trait, AR5416 descriptors and rates - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+# The register values, initvals and sequences are transcribed from Linux
+# drivers/net/wireless/ath/ath9k (ISC licence, see src/lib.rs); the crate as a
+# whole is distributed with the rest of the system.
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[lints]
+workspace = true
