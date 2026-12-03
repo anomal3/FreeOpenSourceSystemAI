@@ -115,6 +115,9 @@ pub fn record(change: Change, source: &'static str, kind: &'static str, (vendor,
     };
     // Печать — без замка: журнал идёт и в последовательный порт.
     kprintln!("  usb-events  : #{generation} {line}");
+    // Перепись устройств изменилась: служба `drvd` (она ждёт поколения
+    // переписи) узнаёт об этом сразу, а не обходом раз в 5 с (03.12).
+    crate::devices::changed();
 }
 
 /// События после `generation` (того, что читающий видел в прошлый раз), по
