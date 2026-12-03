@@ -841,11 +841,15 @@ pub fn phone_ramdisk(name: &str) -> bool {
 #[must_use]
 pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
     match name {
-        "driver-edu" | "driver-net" | "pkg" => &[
+        "driver-edu" | "driver-net" | "driver-hotplug" | "pkg" => &[
             "opt/edu/bin/edudrv",
             "opt/edu/bin",
             "opt/edu",
             "var/lib/pkg/edu.pkg",
+            // Память службы `drvd` (03.12): «удалено человеком» и «в
+            // репозитории нет» прошлого прогона не решают за этот.
+            "var/lib/drvd/declined",
+            "var/lib/drvd/negative",
         ],
         _ => &[],
     }
@@ -15454,14 +15458,45 @@ pub const ALL: &[Scenario] = &[
             Step::Await("edudrv: 10! = 3628800 by interrupt", 30_000),
             // Физический адрес от ядра верен: карта прочитала и записала туда.
             Step::Await("edudrv: 64 bytes went to the card and back by DMA", 30_000),
-            // Устройство отдаётся на пути выхода программы.
-            Step::Await("is free again", 15_000),
+            // С 03.12 драйвер службы остаётся с картой — настоящий драйвер
+            // живёт, пока живо устройство, — а за ним смотрит наблюдатель
+            // `drvd watch`, запущенный проходом при загрузке.
+            Step::Await("edudrv: serving the card at ", 15_000),
+            Step::AwaitAny("drvd: watching for new devices and for drivers that stop", BOOT),
             // Приглашение могло появиться раньше, чем `drvd` закончил.
             Step::AwaitAny(PROMPT, BOOT),
             Step::Line("irq driver0"),
             Step::Await("driver0 woke the system", 15_000),
+            // Перезапуск упавшего драйвера (03.12): снятый драйвер служба
+            // поднимает снова через 1, 2, 4 с; четвёртое падение за пять
+            // минут — больше не поднимает. Устройство отдаётся на пути выхода
+            // программы.
+            Step::Line("kill edudrv"),
+            Step::Await("is free again", 15_000),
+            Step::Await("starting it again in 1 s (1 of 3)", 15_000),
+            Step::Await("drvd: started /opt/edu/bin/edudrv for 1234:11e8", 15_000),
+            Step::Await("edudrv: serving the card at ", 30_000),
+            Step::Line("kill edudrv"),
+            Step::Await("starting it again in 2 s (2 of 3)", 15_000),
+            Step::Await("edudrv: serving the card at ", 30_000),
+            Step::Line("kill edudrv"),
+            Step::Await("starting it again in 4 s (3 of 3)", 15_000),
+            Step::Await("edudrv: serving the card at ", 30_000),
+            Step::Line("kill edudrv"),
+            Step::Await("stopped 4 times in 5 min", 15_000),
+            Step::Await("is free again", 15_000),
+            Step::Wait(2_000),
             // Второй запуск: место, вектор и карта отданы и берутся заново.
             Step::Line("run /opt/edu/bin/edudrv"),
+            Step::Await("edudrv: 64 bytes went to the card and back by DMA", 30_000),
+            Step::Await("/opt/edu/bin/edudrv: exited with code 0", 30_000),
+            // Линия INTx (03.12): та же карта, но без MSI — ядро гасит линию
+            // у устройства битом `Interrupt Disable` и открывает её снова на
+            // следующем ожидании программы.
+            Step::Line("run /opt/edu/bin/edudrv intx"),
+            Step::Await("INTx -> GSI ", 30_000),
+            Step::Await("edudrv: interrupts come by the INTx line", 30_000),
+            Step::Await("edudrv: 10! = 3628800 by interrupt", 30_000),
             Step::Await("edudrv: 64 bytes went to the card and back by DMA", 30_000),
             Step::Await("/opt/edu/bin/edudrv: exited with code 0", 30_000),
             // Тот же драйвер из пакета без права `devices`: устройство ему не
@@ -15484,6 +15519,56 @@ pub const ALL: &[Scenario] = &[
             Step::Await("cannot remove /opt/edu/bin/edudrv", 30_000),
             Step::Await("pkg: edu stays installed: 1 file(s) could not be removed", 30_000),
             Step::Await(PROMPT, 30_000),
+            // Диспетчер устройств (03.12), вкладка «Драйвер»: пакет `edu`
+            // стоит, служба сдалась после четырёх падений. «Найти драйвер»
+            // (просьба человека — файлом службе) поднимает его снова,
+            // «Удалить пакет» с подтверждением снимает пакет, и служба больше
+            // не ищет драйвер сама — до следующего «Найти драйвер», которое
+            // ставит его снова с носителя.
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("window      : 'Device Manager' at", 30_000),
+            Step::Wait(1_500),
+            Step::Key("slash"),
+            Step::Type("11e8"),
+            Step::Key("ret"),
+            Step::Await("devmgr: selected pci ", 15_000),
+            Step::Key("tab"),
+            Step::Await("devmgr: driver of 1234:11e8: - none, package edu 1.0 (drvd failed)", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("devmgr-edu-failed"),
+            Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button find")),
+            Step::Click,
+            Step::Await("devmgr: asked drvd to find a driver for 1234:11e8", 15_000),
+            Step::Await("drvd: asked to find a driver for 1234:11e8", 15_000),
+            Step::Await("edudrv: serving the card at ", 30_000),
+            Step::Await("devmgr: driver of 1234:11e8: a driver program active, package edu 1.0 (drvd running)", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("devmgr-edu-running"),
+            Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button remove")),
+            Step::Click,
+            Step::Wait(1_000),
+            Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button remove")),
+            Step::Click,
+            Step::Await("devmgr: asked drvd to remove edu", 15_000),
+            Step::Await("drvd: edu removed; its devices stay without a driver", 60_000),
+            Step::Await("devmgr: driver of 1234:11e8: - none, no package (drvd declined)", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("devmgr-edu-removed"),
+            Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button find")),
+            Step::Click,
+            Step::Await("drvd: 1234:11e8 is driven by /media/edu-1.0.fpk; installing it", 30_000),
+            Step::Await("edudrv: serving the card at ", 60_000),
+            Step::Await("devmgr: driver of 1234:11e8: a driver program active, package edu 1.0 (drvd running)", 15_000),
+            Step::Aim(Aim::Close("Device Manager")),
+            Step::Click,
+            Step::Await("devmgr: closing on request", 15_000),
+            // «Параметры → Обновление»: без сети каталог не проверялся.
+            Step::Line("ui open settings update"),
+            Step::Await("desktop     : settings opened on Update", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("settings-update-drivers"),
+            Step::Key("alt-f4"),
+            Step::Wait(1_000),
             Step::Line("exit"),
             Step::Await("finishing the session", 15_000),
             Step::Absent("KERNEL PANIC"),
@@ -20483,7 +20568,8 @@ pub const ALL: &[Scenario] = &[
             // И скачанный драйвер работает с картой: прерывание и DMA.
             Step::Await("edudrv: 10! = 3628800 by interrupt", 30_000),
             Step::Await("edudrv: 64 bytes went to the card and back by DMA", 30_000),
-            Step::Await("is free again", 15_000),
+            // С 03.12 драйвер службы остаётся с картой.
+            Step::Await("edudrv: serving the card at ", 15_000),
             Step::AwaitAny(PROMPT, BOOT),
             Step::Wait(2_000),
 
@@ -20511,6 +20597,171 @@ pub const ALL: &[Scenario] = &[
             Step::Await("finishing the session", 15_000),
             Step::Absent("KERNEL PANIC"),
             Step::Absent("WARNING"),
+        ],
+    },
+    // Горячее подключение (03.12): карта `edu` вставляется в корневой порт
+    // PCIe работающей машины (`device_add`). Ядро само этого не замечает —
+    // обход шины службой `drvd` раз в пять секунд находит новую функцию за
+    // мостом; адресов у неё нет (прошивка её не видела), и ядро ставит BAR в
+    // окно моста, которое прошивка оставила под горячую замену
+    // (`mem-reserve`). Драйвер приезжает с `/media`. Вторая вставка —
+    // `pci-testdev`, драйвера которому нет нигде: сеть стенда — репозиторий
+    // хоста, отказ каталога запоминается (`drvd scan` больше не спрашивает,
+    // «Найти драйвер» спрашивает). Каталог в сети предлагает `edu`, когда
+    // человек его удалил, — это видно в «Параметрах → Обновление».
+    Scenario {
+        name: "driver-hotplug",
+        about: "Драйверы-пакеты (03.12): горячее подключение PCIe (BAR в окно моста), служба drvd ставит драйвер с носителя, отказ каталога помнится, «Необязательные обновления драйверов» в «Параметрах», диспетчер устройств.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        // Репозиторий на хосте с каталогом драйверов и `/etc/update.cfg`
+        // гостя — как у `driver-net`: устройство без драйвера в сценарии с
+        // сетью отправляет `drvd` по адресам из `update.cfg`.
+        host_repo: true,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[
+            "-device",
+            "pcie-root-port,id=rp1,chassis=5,slot=1,mem-reserve=2M",
+            "-device",
+            "pcie-root-port,id=rp2,chassis=6,slot=2,mem-reserve=2M",
+        ],
+        steps: &[
+            Step::AwaitAny("init: 'drvd' finished", BOOT),
+            Step::AwaitAny("drvd: watching for new devices and for drivers that stop", 30_000),
+            Step::AwaitAny(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::Wait(2_000),
+            Step::Plug("edu,bus=rp1,id=hotedu,dma_mask=0xffffffffffffffff"),
+            Step::Await("drvd: 1234:11e8 appeared at ", 30_000),
+            Step::Await("drvd: 1234:11e8 is driven by /media/edu-1.0.fpk; installing it", 30_000),
+            Step::Await("hot-plugged, BAR0 ", 60_000),
+            Step::Await("edudrv: 10! = 3628800 by interrupt", 30_000),
+            Step::Await("edudrv: 64 bytes went to the card and back by DMA", 30_000),
+            Step::Await("edudrv: serving the card at ", 15_000),
+            // Каталог в сети служба смотрит, только когда в машине есть
+            // устройство, которому пакет мог бы пригодиться: теперь есть.
+            Step::Await("drvd: the driver catalogue offers 0 driver(s) for the devices of this machine", 120_000),
+            Step::Plug("pci-testdev,bus=rp2,id=hottest"),
+            Step::Await("drvd: 1b36:0005 appeared at ", 30_000),
+            Step::Await("drvd: 1b36:0005 is neither installed nor on /media; asking the repository", 30_000),
+            Step::Await("drvd: no driver for 1b36:0005 anywhere", 300_000),
+            Step::Wait(2_000),
+            // Обход по просьбе (как «Обновить» диспетчера): отказ каталога
+            // помнится сутки, сеть не спрашивается.
+            Step::Line("run /bin/drvd scan"),
+            Step::Await("drvd: asked the service to scan", 15_000),
+            Step::Await("drvd: 1b36:0005 was not in the repository ", 30_000),
+            // Человек удаляет драйвер — служба не ищет его сама, а каталог
+            // предлагает его в «Необязательных обновлениях драйверов».
+            Step::Line("run /bin/drvd remove edu"),
+            Step::Await("drvd: edu removed; its devices stay without a driver", 60_000),
+            Step::Await("drvd: offer install edu 1.0 for 1234:11e8", 30_000),
+            Step::Wait(2_000),
+            Step::Line("ui open settings update"),
+            Step::Await("desktop     : settings opened on Update", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("settings-optional-drivers"),
+            Step::Key("alt-f4"),
+            Step::Wait(1_000),
+            // Диспетчер устройств: у `pci-testdev` драйвера нет, «Найти
+            // драйвер» спрашивает каталог мимо памяти отказов.
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("window      : 'Device Manager' at", 30_000),
+            Step::Wait(1_500),
+            Step::Key("slash"),
+            Step::Type("0005"),
+            Step::Key("ret"),
+            Step::Await("devmgr: selected pci ", 15_000),
+            Step::Key("tab"),
+            Step::Await("devmgr: driver of 1b36:0005: - none, no package (drvd not-asked)", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("devmgr-testdev"),
+            Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button find")),
+            Step::Click,
+            Step::Await("drvd: asked to find a driver for 1b36:0005", 15_000),
+            Step::Await("drvd: no driver for 1b36:0005 anywhere", 300_000),
+            Step::Await("devmgr: driver of 1b36:0005: - none, no package (drvd missing)", 15_000),
+            // Карта `edu`: удалена человеком; «Найти драйвер» ставит её снова.
+            Step::Key("esc"),
+            Step::Key("slash"),
+            Step::Type("11e8"),
+            Step::Key("ret"),
+            Step::Await("devmgr: driver of 1234:11e8: - none, no package (drvd declined)", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("devmgr-edu-offer"),
+            Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button find")),
+            Step::Click,
+            Step::Await("drvd: 1234:11e8 is driven by /media/edu-1.0.fpk; installing it", 30_000),
+            Step::Await("edudrv: serving the card at ", 60_000),
+            Step::Await("devmgr: driver of 1234:11e8: a driver program active, package edu 1.0 (drvd running)", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("devmgr-edu-hotplugged"),
+            Step::Aim(Aim::Close("Device Manager")),
+            Step::Click,
+            Step::Await("devmgr: closing on request", 15_000),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 15_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Запасной канал каталога драйверов (03.12): GitHub Releases. В
+    // `/etc/update.cfg` живой системы — только он; каталог подписан ключом
+    // выпуска (тем же, что в `/os-keys` образа), пакет `edu` качается с
+    // перенаправлением на хранилище ассетов и сверяется с SHA-256 каталога.
+    // Нужен интернет на хосте.
+    Scenario {
+        name: "driver-github",
+        about: "Каталог драйверов с GitHub Releases (releases/latest/download): подпись каталога, пакет edu и его SHA-256, сохранённый каталог для «Необязательных обновлений драйверов». Нужен интернет на хосте.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::Wait(2_000),
+            Step::Line("echo server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/ > /etc/update.cfg"),
+            Step::Wait(1_000),
+            Step::Line("sysupdate driver 1234:11e8"),
+            Step::Await("sysupdate: repository https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/", 30_000),
+            Step::Await("sysupdate: the driver catalogue is signed by a key this system trusts", 180_000),
+            Step::Await("sysupdate: the catalogue offers edu 1.0 for 1234:11e8", 60_000),
+            Step::Await("sysupdate: downloaded and verified edu 1.0 into /var/cache/drivers/driver.fpk", 180_000),
+            Step::Await("tty         : foreground released", 120_000),
+            Step::Line("sysupdate drivers"),
+            Step::Await("sysupdate: the driver catalogue lists 1 driver(s) for x86_64; kept in /var/cache/drivers/catalogue", 180_000),
+            Step::Await("tty         : foreground released", 120_000),
+            Step::Shot("github-catalogue"),
+            Step::Absent("KERNEL PANIC"),
         ],
     },
     Scenario {
