@@ -1259,10 +1259,16 @@ impl Controller {
                 // Признак завершения сброса снимается явно, иначе он останется
                 // стоять и следующий сброс будет неотличим от этого.
                 // SAFETY: см. выше.
+                // `CSC` - here as well (03.12): QEMU ignores the change bits
+                // of a write that starts a reset, so the one written with
+                // `PR` above stayed, and the first rescan took every device
+                // found at boot for a replugged one.
                 unsafe {
                     self.regs.write_portsc(
                         port,
-                        (status & !regs::PORTSC_RW1C_MASK) | regs::PORTSC_RESET_CHANGE,
+                        (status & !regs::PORTSC_RW1C_MASK)
+                            | regs::PORTSC_RESET_CHANGE
+                            | (status & regs::PORTSC_CONNECT_CHANGE),
                     );
                 }
                 sleep_ms(PORT_RECOVERY_MS);
@@ -1502,17 +1508,12 @@ impl Controller {
     /// удался); дверной звонок ему больше не звонит.
     unsafe fn forget(&mut self, index: usize) {
         let slot = self.devices[index].slot;
-        {
+        // The bus event goes out after the slot and the memory are given
+        // back: whoever reads the counter then sees the device fully gone.
+        let gone = {
             let device = &self.devices[index];
-            super::events::record(
-                super::events::Change::Gone,
-                "xhci",
-                device.kind(),
-                device.identity,
-                device.place.name(device.port),
-                alloc::string::String::new(),
-            );
-        }
+            (device.kind(), device.identity, device.place.name(device.port))
+        };
         let handle = UsbHandle { controller: self.index, serial: self.devices[index].serial };
         if self.devices[index].storage.is_some() {
             super::storage::gone(handle);
@@ -1525,6 +1526,7 @@ impl Controller {
         let device = self.devices.remove(index);
         // SAFETY: см. `free_device`.
         unsafe { free_device(&device) };
+        super::events::record(super::events::Change::Gone, "xhci", gone.0, gone.1, gone.2, alloc::string::String::new());
     }
 
     /// Забыть устройство на порту `port` хаба `hub` и всё, что за ним.
