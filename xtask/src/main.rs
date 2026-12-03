@@ -16,6 +16,7 @@
 mod out;
 
 mod arch;
+mod ath12k;
 mod btrfsfix;
 mod build;
 mod cbuild;
@@ -146,6 +147,9 @@ enum Command {
     Phone(PhoneArgs),
     /// Принести прошивку тачскрина телефона: чужая, в хранилище её нет.
     PhoneFirmware,
+    /// Fetch the Qualcomm WCN7850 Wi-Fi firmware (linux-firmware, fixed
+    /// revision, SHA-256) for the driver package `wifi-ath12k`.
+    Ath12kFirmware,
     /// Снять экран телефона по кабелю в PNG (`oem shot` + `get_staged`).
     /// Том ext2 с браузером OBSOS для раздела `cache` телефона (10.11.2026):
     /// в `boot` вместе с ядром он не помещается. Записать —
@@ -956,6 +960,12 @@ fn real_main() -> Result<()> {
 
         Command::PhoneFirmware => {
             phone::fetch_firmware()?;
+        }
+
+        Command::Ath12kFirmware => {
+            if !ath12k::fetch()? {
+                anyhow::bail!("the ath12k firmware did not download");
+            }
         }
 
         Command::PhoneShot { out } => {

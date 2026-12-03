@@ -567,6 +567,8 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     .filter(|c| *c != '-')
                     .collect::<String>()
                     .to_uppercase();
+                // `wifi-ath12k` (03.12) has a name of its own on FAT.
+                let short = if package.file_name == crate::ath12k::FILE_NAME { String::from(crate::ath12k::ESP_NAME) } else { short };
                 if short.len() > 8 {
                     // Приложения Craft: с 29.11 — компоненты установщика
                     // (шаг «Компоненты»), на носитель под 8.3-именем

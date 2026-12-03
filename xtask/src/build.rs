@@ -396,7 +396,7 @@ pub const USER_PROGRAMS: [&str; 70] = [
 /// программой, которая и так лежит на диске. Собираются они вместе со всеми
 /// (`cargo build --bins` строит их в любом случае), а вот в initrd и на
 /// установочный носитель не попадают.
-pub const PACKAGED_PROGRAMS: [&str; 2] = ["greet", "edudrv"];
+pub const PACKAGED_PROGRAMS: [&str; 3] = ["greet", "edudrv", "ath12kfw"];
 
 /// Собрать программы, исполняющиеся вне ядра.
 ///
@@ -765,8 +765,10 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // atl1c) — descriptors, PHY words and the EEPROM/OTP reads only here.
     // `bcm-nic`, `yukon-nic`, `aq-nic` (03.12): QEMU has no Broadcom tg3,
     // Marvell sky2 or Aquantia atlantic card at all.
+    // `ath12k` (03.12): the Qualcomm WCN7850 Wi-Fi card is not in QEMU; MHI,
+    // QRTR, QMI, board data, CE/HTC, WMI and the data path are proven here.
     for package in [
-        "aq-nic", "atheros-nic", "bcm-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots",
+        "aq-nic", "ath12k", "atheros-nic", "bcm-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic", "slots",
         "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask", "yukon-nic",
     ] {
         let mut cmd = cargo();

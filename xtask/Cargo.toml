@@ -89,6 +89,9 @@ rcgen = "0.13"
 # (`cargo xtask clr-check`): проверяет его чужой читатель, а не он сам себя.
 clr-meta = { path = "../crates/clr-meta" }
 clr-vm = { path = "../crates/clr-vm", features = ["std"] }
+# Board data lookup in `board-2.bin` (03.12): `cargo xtask ath12k-firmware`
+# checks that the fetched file knows Roman's card with the kernel's own code.
+ath12k = { path = "../crates/ath12k" }
 
 [lints]
 workspace = true

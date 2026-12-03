@@ -688,7 +688,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 26] = [
+const PACKAGES: [(&CStr16, &str); 27] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Программа WinForms пакетом (фаза N8).
@@ -697,6 +697,10 @@ const PACKAGES: [(&CStr16, &str); 26] = [
     (cstr16!("\\FREEOS\\PKG\\EDU.FPK"), "edu-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EDUNODEV.FPK"), "edu-nodev-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EDURAW.FPK"), "edu-raw-1.0.fpk"),
+    // Firmware of the Qualcomm WCN7850 Wi-Fi card with its driver program
+    // (03.12): `drvd` installs it from `/media` for `17cb:1107`; on the medium
+    // only if `xtask` could fetch linux-firmware.
+    (cstr16!("\\FREEOS\\PKG\\ATH12K.FPK"), "wifi-ath12k-1.0.fpk"),
     // Doom на SDL2 с данными Freedoom (фаза 68d) — едет, только если собран
     // `cargo xtask thirdparty`.
     (cstr16!("\\FREEOS\\PKG\\FREEDOOM.FPK"), "freedoom-0.13.fpk"),

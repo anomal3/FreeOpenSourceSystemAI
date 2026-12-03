@@ -141,6 +141,11 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         ("edu-nodev-1.0.fpk", edu_nodev.finish()),
         ("edu-raw-1.0.fpk", edu_raw.finish()),
     ];
+    // Firmware of the Qualcomm WCN7850 Wi-Fi card (03.12) - if fetched (or
+    // fetchable now); `drvd` installs it from `/media` for `17cb:1107`.
+    if let Some(wifi) = crate::ath12k::package(arch, release)? {
+        samples.push((crate::ath12k::FILE_NAME, wifi));
+    }
     if let Some(game) = freedoom(arch)? {
         samples.push(("freedoom-0.13.fpk", game));
     }
@@ -533,7 +538,11 @@ pub fn edu_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
 
 /// Пакеты-драйверы, которые уезжают в каталог драйверов репозитория (Д4).
 pub fn drivers(arch: Arch, release: bool) -> Result<Vec<Vec<u8>>> {
-    Ok(vec![edu_driver(arch, release)?])
+    let mut out = vec![edu_driver(arch, release)?];
+    if let Some(wifi) = crate::ath12k::package(arch, release)? {
+        out.push(wifi);
+    }
+    Ok(out)
 }
 
 /// Содержимое текстового файла в пакете `hello`.

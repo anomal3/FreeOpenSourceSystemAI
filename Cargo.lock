@@ -1563,6 +1563,7 @@ name = "xtask"
 version = "0.9.0"
 dependencies = [
  "anyhow",
+ "ath12k",
  "btrfs",
  "clap",
  "clr-meta",
