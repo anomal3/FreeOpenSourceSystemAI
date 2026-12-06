@@ -17,6 +17,7 @@
 
 ### Выпуск, установщик, ISO
 - Выпуск двух ISO (Live и Installer, гибридные, для Ventoy/ВМ/флешки): план и ход работы — [docs/ISO_PLAN.md](docs/ISO_PLAN.md).
+- Проверить на ноутбуке Романа (ThinkPad P52) Installer ISO 0.9.1197: экран установщика через GOP Blt; если снова не так - прислать \FREEOS\GOP.TXT с ESP флешки ([docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md), раздел Installer: GOP robustness).
 - ISO, этап 5: живая система с CD (ATAPI в ядре) пока без пакетов; опция zstd вместо deflate; проверка на железе — Ventoy (обычный режим и Memdisk), Rufus в режиме DD, balenaEtcher, окно El Torito на настоящей прошивке — [06.12](docs/roadmap/2026-12-06.md).
 - Установка рядом с Windows: удаление, форматирование и расширение отдельных разделов «на месте» (сейчас только на весь диск) — [29.11](docs/roadmap/2026-11-29.md).
 - Первая загрузка сама ставит пакеты с носителя (`packages=` в `/etc/install.cfg`); проверка установки пакетов целиком в QEMU и на железе — [29.11](docs/roadmap/2026-11-29.md), [06.12](docs/roadmap/2026-12-06.md).
