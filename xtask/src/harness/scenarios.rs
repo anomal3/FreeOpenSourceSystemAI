@@ -10722,10 +10722,18 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("iso-installed-desktop"),
             Step::Line("whoami"),
             Step::Await("roman", 15_000),
-            // The bench skips the first-start installation (`oobe nopackages`):
-            // run it by hand, exactly what a person gets after the OOBE.
-            Step::Line("ui oobe packages"),
-            Step::Await("oobe        : packages done, 0 failed", 2_400_000),
+            // The bench marks the installer programs installed (oobe nopackages):
+            // install them as the first start does, pkg install NAME from /media.
+            Step::Line("pkg install proton"),
+            Step::Await("pkg: installed proton 11", 900_000),
+            Step::Line("pkg install obs"),
+            Step::Await("pkg: installed obs 30", 600_000),
+            Step::Line("pkg install vlc"),
+            Step::Await("pkg: installed vlc 3.0", 600_000),
+            Step::Line("pkg install nodejs"),
+            Step::Await("pkg: installed nodejs 24", 600_000),
+            Step::Line("pkg install chromium"),
+            Step::Await("pkg: installed chromium 150", 600_000),
             Step::Line("ls /opt"),
             Step::Await("proton", 15_000),
             Step::Expect("obs"),
