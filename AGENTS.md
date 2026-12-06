@@ -31,7 +31,7 @@
 - ACPI/AML — `crates/aml`; PCI — `kernel/src/pci.rs`.
 - AHCI, NVMe, virtio; FAT32, ext2, btrfs, exFAT — `kernel/src/{block,fs}`, `crates/{ext2,btrfs}`.
 - Права `uid`/`gid`/`mode`; подтверждение действий администратора (UAC, пока только сеть) — `kernel/src/ui/uac.rs`.
-- Экран паники с дампом, отчёты об ошибках — `panicdump.rs`, `bin/bugreport.rs`, `tools/bugtracker`.
+- Экран паники с дампом, отчёты об ошибках — `panicdump.rs`, `bin/bugreport.rs`, `tools/bugtracker`. Отчёт без сети: подписанный файл `.fbr` на рабочий стол (`bugreport save`) и загрузка на странице трекера (`/api/upload`) — [docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md).
 
 ### Рабочий стол
 - Свой композитор, окна, Snap, «Пуск», панель задач, трей, уведомления, темы — `kernel/src/ui`.

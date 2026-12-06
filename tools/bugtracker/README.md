@@ -9,6 +9,8 @@ FreeOS only adds two path prefixes to it through `snippets/freeos-*.conf`).
 | `https://game.blueboxproduction.ru/bugs/` | open list of reports, grouped by signature; `/bugs/g/<group>`, `/bugs/r/<id>`, `/bugs/r/<id>/dump` |
 | `POST /bugs/api/report` | JSON from `/bin/bugreport` (also over plain HTTP). Max 512 KiB, 6 per minute and 40 per hour per address, 5000 per day overall. |
 
+| `POST /bugs/api/upload` | A signed `.fbr` report file (raw body, or the first file of multipart). Max 256 KiB, 2 MiB inflated; 20 per hour and 100 per day per address, 500 per day overall; answers JSON with a Russian `error`. |
+
 ## Bug tracker
 
 `server.py` — Python 3 standard library only (http.server + sqlite3).
@@ -84,3 +86,23 @@ checks the size and sha256 of every image the index names before the index
 goes live, keeps the previous one as `index.prev`/`index.sig.prev`, and removes
 images no index names any more. Rollback: on the server
 `cd /var/www/html/freeos && cp index.prev index && cp index.sig.prev index.sig`.
+
+## Report files (.fbr, 07.12)
+
+`bugreport save` (Settings -> Privacy -> "Сохранить отчёт в файл") writes the same report that is sent, as
+`FossAi-report-<machine8>-<YYYYMMDD-HHMM>.fbr` on the Desktop, for machines without a network. The person
+attaches it on the page ("Прикрепить отчёт") from any computer; `POST /api/upload` checks it and the report
+goes the usual way (dedup, group, GitHub issue), marked `source='file'` ("загружен файлом").
+
+Format: `FBR1` | version u8 (1) | flags u8 (bit 0 = zlib) | key id u16 LE | inflated length u32 LE |
+packed length u32 LE | zlib(JSON) | HMAC-SHA256 (32 bytes) over everything before it. The JSON is the client's
+report plus `nonce` (32 hex) and `created` (unix time); a nonce is accepted once, the same (machine, content
+hash) is a duplicate.
+
+Key: `cargo xtask` makes `build/keys/report-entropy` (git-ignored), derives the 32-byte key into
+`build/keys/report-hmac.bin` (compiled into `/bin/bugreport` with `include_bytes!`, see `user-progs/build.rs`)
+and `build/keys/report-hmac.hex` (one line `1:<64 hex>`). The server reads `FREEOS_BUGS_KEYS` (default
+`/etc/freeos-bugs.keys`, root:freeos-bugs 0640), one `<key id>:<hex>` per line, loaded on each upload.
+Install or add a key: `scp build\keys\report-hmac.hex root@server:/etc/freeos-bugs.keys` (first time), later
+releases with a new key: append its line with a new id. Rotation: the client's `REPORT_KEY_ID` and the line
+go together; keep old lines so files from old versions are still accepted. Never print or commit the key.
