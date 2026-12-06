@@ -44,6 +44,29 @@ use crate::paths;
 /// Приставка, отделяющая это выведение ключа от любого другого по тому же файлу.
 const DOMAIN: &[u8] = b"freeos update signing key v1";
 
+/// The key of `.fbr` bug report files (07.12, `bugreport save`, the tracker's
+/// `/api/upload`): 32 bytes derived from `build/keys/report-entropy`, written
+/// next to it as `report-hmac.bin` (embedded into `/bin/bugreport` by
+/// `include_bytes!`, see `user-progs/build.rs`) and `report-hmac.hex` (what the
+/// tracker's key list takes). It is a shared secret inside every image, so it
+/// only keeps casual forgers out; see docs/roadmap/2026-12-06.md.
+pub fn report_key() -> Result<[u8; 32]> {
+    let source = ensure_entropy("report-entropy")?;
+    let raw = std::fs::read(&source).with_context(|| format!("не удалось прочитать {}", source.display()))?;
+    let mut hasher = fpk::Hasher::new();
+    hasher.update(b"fossai bug report file key v1");
+    hasher.update(&raw);
+    let key: [u8; 32] = hasher.finish();
+    let dir = paths::build_dir().join("keys");
+    let bin = dir.join("report-hmac.bin");
+    if std::fs::read(&bin).ok().as_deref() != Some(&key[..]) {
+        std::fs::write(&bin, key).with_context(|| format!("не удалось записать {}", bin.display()))?;
+        std::fs::write(dir.join("report-hmac.hex"), format!("1:{}\n", hex(&key)))
+            .context("не удалось записать report-hmac.hex")?;
+    }
+    Ok(key)
+}
+
 /// Чем подписан образ, который стенд считает годным.
 pub fn release() -> Result<SigningKey> {
     key("update-entropy")

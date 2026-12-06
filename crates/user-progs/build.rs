@@ -7,6 +7,13 @@ use std::path::PathBuf;
 
 fn main() {
     println!("cargo:rustc-check-cfg=cfg(screenrec_media)");
+    println!("cargo:rustc-check-cfg=cfg(report_key)");
+    // The key of .fbr bug report files (xtask `keys::report_key`), if made.
+    let key = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default()).join("../../build/keys/report-hmac.bin");
+    println!("cargo:rerun-if-changed={}", key.display());
+    if key.is_file() {
+        println!("cargo:rustc-cfg=report_key");
+    }
     let arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();
     let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
     if os != "none" {

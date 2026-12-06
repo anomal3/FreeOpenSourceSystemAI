@@ -414,6 +414,8 @@ pub fn build_user_programs(arch: Arch, release: bool) -> Result<Vec<PathBuf>> {
         bail!("нет компоновочного сценария программ: {}", script.display());
     }
 
+    // The key of the bug report files is embedded into /bin/bugreport.
+    crate::keys::report_key()?;
     let mut cmd = cargo();
     cmd.arg("build")
         .arg("--package")

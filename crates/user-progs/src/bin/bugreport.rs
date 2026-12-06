@@ -80,6 +80,8 @@ const SPOOL: &str = "/var/spool/bugreport";
 const MACHINE_FILE: &str = "/var/lib/bugreport/machine";
 /// `<unix time> <content hash>` of the last report the tracker has.
 const LAST_FILE: &str = "/var/lib/bugreport/last";
+/// The same for the last `.fbr` file made on this machine.
+const LAST_FILE_SAVED: &str = "/var/lib/bugreport/last-file";
 /// What Settings shows (read by the kernel, `panicdump::bug_ui`).
 const UI_FILE: &str = "/var/lib/bugreport/ui";
 /// One report from the button per machine per hour.
@@ -145,6 +147,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
             }
         }
         "report" => report_now(),
+        // Report without a network (07.12): a signed .fbr file for the Desktop.
+        "save" => save_file(args.get(2)),
+        "fbr-check" => fbr_check(args.get(2).unwrap_or("")),
+        "fbr-hex" => fbr_hex(args.get(2).unwrap_or("")),
         "machineid" => {
             println(&machine_id());
             0
@@ -203,21 +209,7 @@ fn report_gated() -> i64 {
     if read_text(PANIC, 16).is_some() {
         let _ = send_panic();
     }
-    let mut crashes = kernel_lines("dmesg crashed");
-    crashes.extend(kernel_lines("dmesg killed by"));
-    crashes.retain(|line| line.contains("crashed:") || line.contains("killed by"));
-    let skip = crashes.len().saturating_sub(20);
-    let mut text = String::from("Отчёт отправлен из «Параметры → Конфиденциальность».");
-    if crashes.is_empty() {
-        text.push_str("\nСбоев программ в журнале этой загрузки нет.");
-    } else {
-        text.push_str("\nПоследние сбои программ:");
-        for line in &crashes[skip..] {
-            text.push('\n');
-            text.push_str(&scrub(line));
-        }
-    }
-    let rep = report(Kind::Manual, Some(&text));
+    let rep = settings_report();
     let now = user_progs::time_now();
     let (last_time, last_hash) = read_last();
     let done = |kind: &str, next: u64, said: &str| {
@@ -262,7 +254,28 @@ fn report_gated() -> i64 {
     }
 }
 
+/// The report of the Settings page (the button and the file): the hardware
+/// and the recent crashes of programs, as a manual report.
+fn settings_report() -> Report {
+    let mut crashes = kernel_lines("dmesg crashed");
+    crashes.extend(kernel_lines("dmesg killed by"));
+    crashes.retain(|line| line.contains("crashed:") || line.contains("killed by"));
+    let skip = crashes.len().saturating_sub(20);
+    let mut text = String::from("Отчёт создан в «Параметры → Конфиденциальность».");
+    if crashes.is_empty() {
+        text.push_str("\nСбоев программ в журнале этой загрузки нет.");
+    } else {
+        text.push_str("\nПоследние сбои программ:");
+        for line in &crashes[skip..] {
+            text.push('\n');
+            text.push_str(&scrub(line));
+        }
+    }
+    report(Kind::Manual, Some(&text))
+}
+
 const MSG_DUP: &str = "Такой отчёт уже есть — повторно не отправляем";
+const MSG_SAVED: &str = "Отчёт сохранён на рабочем столе. Скопируйте его на флешку и отправьте с другого компьютера на https://game.blueboxproduction.ru/bugs/ (кнопка «Прикрепить отчёт»)";
 
 #[derive(Debug, PartialEq, Eq)]
 enum Gate {
@@ -290,17 +303,44 @@ fn read_last() -> (u64, String) {
     (time, words.next().unwrap_or("").to_string())
 }
 
+/// The same record for the last file made by `save`.
+fn read_last_file() -> (u64, String) {
+    let text = read_text(LAST_FILE_SAVED, 128).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    let time = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    (time, words.next().unwrap_or("").to_string())
+}
+
 fn save_last(now: u64, hash: &str) {
     make_dirs();
     let _ = save(LAST_FILE, format!("{now} {hash}").as_bytes());
 }
 
 /// The file Settings reads: `state=sending|idle`, `at`, `next` (when the
-/// button works again, 0 = now), `kind=ok|dup|wait|error`, `text`.
-fn ui_write(sending: bool, at: u64, next: u64, kind: &str, text: &str) {
+/// send button works again, 0 = now), `fnext` (the same for the file button),
+/// `what=send|file` (which button the line belongs to),
+/// `kind=ok|dup|wait|error|saved`, `text`.
+fn ui_put(sending: bool, at: u64, next: u64, fnext: u64, what: &str, kind: &str, text: &str) {
     make_dirs();
-    let body = format!("state={}\nat={at}\nnext={next}\nkind={kind}\ntext={text}\n", if sending { "sending" } else { "idle" });
+    let body = format!(
+        "state={}\nat={at}\nnext={next}\nfnext={fnext}\nwhat={what}\nkind={kind}\ntext={text}\n",
+        if sending { "sending" } else { "idle" }
+    );
     let _ = save(UI_FILE, body.as_bytes());
+}
+
+/// Until when the button of the other kind stays grey (0 = not at all).
+fn next_after(record: (u64, String)) -> u64 {
+    let now = user_progs::time_now();
+    if record.0 > 0 && record.0 + RATE_SECS > now { record.0 + RATE_SECS } else { 0 }
+}
+
+fn ui_write(sending: bool, at: u64, next: u64, kind: &str, text: &str) {
+    ui_put(sending, at, next, next_after(read_last_file()), "send", kind, text);
+}
+
+fn ui_write_file(sending: bool, at: u64, fnext: u64, kind: &str, text: &str) {
+    ui_put(sending, at, next_after(read_last()), fnext, "file", kind, text);
 }
 
 fn ui_test(kind: &str, minutes: u64) -> i64 {
@@ -311,6 +351,9 @@ fn ui_test(kind: &str, minutes: u64) -> i64 {
         "dup" => ui_write(false, now, now + RATE_SECS, "dup", MSG_DUP),
         "wait" => ui_write(false, now, now + minutes * 60, "wait", &format!("Следующий отчёт можно отправить через {minutes} мин")),
         "error" => ui_write(false, now, 0, "error", "Ошибка: нет связи с сервером"),
+        "fsaved" => ui_write_file(false, now, now + RATE_SECS, "saved", MSG_SAVED),
+        "fsaving" => ui_write_file(true, now, 0, "", ""),
+        "ferror" => ui_write_file(false, now, 0, "error", "Не удалось записать файл на рабочий стол"),
         _ => return usage(),
     }
     println(&format!("bugreport: ui state '{kind}' written"));
@@ -409,7 +452,7 @@ fn selftest() -> i64 {
 }
 
 fn usage() -> i64 {
-    println("usage: bugreport [boot] | hw | panic | crash <line> | manual <text> | report | ping | machineid | selftest | uistate <sending|ok|dup|wait|error> | show [hw|panic|crash|manual] | flush");
+    println("usage: bugreport [boot] | hw | panic | crash <line> | manual <text> | report | save [dir] | fbr-check <file> | fbr-hex <file> | ping | machineid | selftest | uistate <sending|ok|dup|wait|error> | show [hw|panic|crash|manual] | flush");
     println("  reports go to the server= of /etc/bugreport.cfg (or the image defaults)");
     2
 }
@@ -748,6 +791,210 @@ fn scrub_word(word: &str) -> String {
 fn looks_like_ipv4(text: &str) -> bool {
     let parts: Vec<&str> = text.split('.').collect();
     parts.len() == 4 && parts.iter().all(|part| !part.is_empty() && part.len() <= 3 && part.parse::<u16>().is_ok_and(|n| n < 256))
+}
+
+// ── Report file (.fbr, 07.12) ────────────────────────────────────────────────
+//
+// `FBR1` | version u8 (1) | flags u8 (bit 0: zlib) | key id u16 LE |
+// inflated length u32 LE | packed length u32 LE | packed JSON | HMAC-SHA256
+// (32 bytes) over everything before it. The JSON is the report that would be
+// sent, plus `nonce` (16 random bytes, hex) and `created` (unix time). The key
+// is made at build time (`build/keys/report-hmac.bin`, xtask) and compiled in:
+// every image carries it, so the tag keeps out edited and hand-made files, not
+// a person who takes the key out of an image.
+
+#[cfg(report_key)]
+const REPORT_KEY: &[u8] = include_bytes!("../../../../build/keys/report-hmac.bin");
+#[cfg(not(report_key))]
+const REPORT_KEY: &[u8] = &[];
+const REPORT_KEY_ID: u16 = 1;
+const FBR_HEAD: usize = 16;
+const FBR_MAX: usize = 256 * 1024;
+const FBR_INFLATED_MAX: usize = 2 * 1024 * 1024;
+
+/// The file for a JSON report, or `None` without a build key or when too large.
+fn fbr_encode(json: &str, nonce: &[u8; 16], created: u64) -> Option<Vec<u8>> {
+    if REPORT_KEY.is_empty() {
+        return None;
+    }
+    let body = json.trim_start().strip_prefix('{')?;
+    let payload = format!("{{\"nonce\":\"{}\",\"created\":{created},{body}", hex(nonce));
+    let packed = miniz_oxide::deflate::compress_to_vec_zlib(payload.as_bytes(), 9);
+    let mut out = Vec::with_capacity(FBR_HEAD + packed.len() + 32);
+    out.extend_from_slice(b"FBR1");
+    out.push(1);
+    out.push(1);
+    out.extend_from_slice(&REPORT_KEY_ID.to_le_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    out.extend_from_slice(&(packed.len() as u32).to_le_bytes());
+    out.extend_from_slice(&packed);
+    let tag = tls::hkdf::hmac(REPORT_KEY, &[&out]);
+    out.extend_from_slice(&tag);
+    (out.len() <= FBR_MAX).then_some(out)
+}
+
+/// Check a file the way the tracker does; the JSON inside, or what is wrong.
+fn fbr_decode(bytes: &[u8]) -> Result<String, &'static str> {
+    if REPORT_KEY.is_empty() {
+        return Err("no key in this build");
+    }
+    if bytes.len() < FBR_HEAD + 32 || &bytes[..4] != b"FBR1" || bytes[4] != 1 || bytes[5] & 1 == 0 {
+        return Err("not a report file");
+    }
+    if u16::from_le_bytes([bytes[6], bytes[7]]) != REPORT_KEY_ID {
+        return Err("unknown key id");
+    }
+    let raw = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let packed = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+    if bytes.len() != FBR_HEAD + packed + 32 || raw > FBR_INFLATED_MAX {
+        return Err("lengths do not match");
+    }
+    let (body, tag) = bytes.split_at(FBR_HEAD + packed);
+    let want = tls::hkdf::hmac(REPORT_KEY, &[body]);
+    if want.iter().zip(tag).fold(0u8, |acc, (a, b)| acc | (a ^ b)) != 0 {
+        return Err("bad tag");
+    }
+    let json = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&body[FBR_HEAD..], FBR_INFLATED_MAX).map_err(|_| "bad deflate")?;
+    if json.len() != raw {
+        return Err("inflated length differs");
+    }
+    String::from_utf8(json).map_err(|_| "not UTF-8")
+}
+
+fn read_bytes(path: &str, limit: usize) -> Option<Vec<u8>> {
+    let fd = open(path);
+    if fd < 0 {
+        return None;
+    }
+    let mut buffer = vec![0u8; limit];
+    let mut got = 0usize;
+    while got < buffer.len() {
+        let step = read(fd, &mut buffer[got..]);
+        if step <= 0 {
+            break;
+        }
+        got += step as usize;
+    }
+    close(fd);
+    buffer.truncate(got);
+    Some(buffer)
+}
+
+/// A file, or the first `.fbr` of a directory.
+fn fbr_path(path: &str) -> String {
+    let mut names = list(path);
+    names.sort();
+    match names.iter().find(|name| name.ends_with(".fbr")) {
+        Some(name) => format!("{}/{name}", path.trim_end_matches('/')),
+        None => path.to_string(),
+    }
+}
+
+/// `bugreport fbr-check <file>`: the tag, the inflate and the fields.
+fn fbr_check(path: &str) -> i64 {
+    let path = fbr_path(path);
+    let path = path.as_str();
+    let Some(bytes) = read_bytes(path, FBR_MAX + 1) else {
+        println(&format!("bugreport: cannot read {path}"));
+        return 1;
+    };
+    let magic = String::from_utf8_lossy(&bytes[..bytes.len().min(4)]).to_string();
+    match fbr_decode(&bytes) {
+        Ok(json) => {
+            let ok = json.contains("\"nonce\":\"") && json.contains("\"created\":") && json.contains("\"machine\":\"");
+            println(&format!("bugreport: file ok, magic {magic}, {} bytes, {} bytes of JSON, fields {}", bytes.len(), json.len(), if ok { "ok" } else { "MISSING" }));
+            0
+        }
+        Err(why) => {
+            println(&format!("bugreport: file FAILED ({why}), magic {magic}"));
+            1
+        }
+    }
+}
+
+/// `bugreport fbr-hex <file>`: the file as hex lines (the QEMU harness reads
+/// the serial log; used to hand a real file to the tracker's test).
+fn fbr_hex(path: &str) -> i64 {
+    let path = fbr_path(path);
+    let path = path.as_str();
+    let Some(bytes) = read_bytes(path, FBR_MAX + 1) else {
+        println(&format!("bugreport: cannot read {path}"));
+        return 1;
+    };
+    println("FBRHEX-BEGIN");
+    for chunk in bytes.chunks(48) {
+        println(&format!("FBRHEX {}", hex(chunk)));
+    }
+    println("FBRHEX-END");
+    0
+}
+
+fn mkdir_all(path: &str) {
+    let mut at = 0;
+    while let Some(next) = path[at + 1..].find('/') {
+        at += 1 + next;
+        let _ = user_progs::mkdir(&path[..at], 0o755);
+    }
+    let _ = user_progs::mkdir(path, 0o755);
+}
+
+/// `FossAi-report-<machine8>-<YYYYMMDD-HHMM>.fbr` (UTC).
+fn fbr_name(machine: &str, now: u64) -> String {
+    let (y, m, d) = calendar::civil_from_days((now / 86_400) as i64);
+    let secs = now % 86_400;
+    format!("FossAi-report-{}-{y:04}{m:02}{d:02}-{:02}{:02}.fbr", machine.get(..8).unwrap_or("unknown"), secs / 3600, secs % 3600 / 60)
+}
+
+/// "Settings → Privacy → Save the report to a file": the same report that the
+/// button sends, as a `.fbr` file in `dir` (the Desktop). One per hour, never
+/// the same content twice, and not what the tracker already has.
+fn save_file(dir: Option<&str>) -> i64 {
+    let dir = dir.map(|d| d.trim_end_matches('/')).filter(|d| d.starts_with('/')).unwrap_or("/root/Desktop");
+    let started = user_progs::time_now();
+    ui_write_file(true, started, 0, "", "");
+    let rep = settings_report();
+    let now = user_progs::time_now();
+    let (last_time, last_hash) = read_last_file();
+    let (_, sent_hash) = read_last();
+    let done = |kind: &str, next: u64, said: &str| {
+        println(&format!("bugreport: {said}"));
+        ui_write_file(false, now, next, kind, said);
+    };
+    match gate(now, last_time, &last_hash, &rep.hash) {
+        Gate::Wait(minutes) => {
+            done("wait", last_time + RATE_SECS, &format!("Следующий файл можно сохранить через {minutes} мин"));
+            return 0;
+        }
+        Gate::Dup => {
+            done("dup", now + RATE_SECS, "Такой отчёт уже сохранён в файл — повторно не сохраняем");
+            return 0;
+        }
+        Gate::Go => {}
+    }
+    if !rep.hash.is_empty() && sent_hash == rep.hash {
+        done("dup", now + RATE_SECS, "Такой отчёт уже отправлен на сервер — файл не нужен");
+        return 0;
+    }
+    let mut nonce = [0u8; 16];
+    if !user_progs::random(&mut nonce) {
+        nonce = md5_hex(format!("{now}{}", rep.json.len()).as_bytes()).as_bytes()[..16].try_into().unwrap_or([7; 16]);
+    }
+    let Some(file) = fbr_encode(&rep.json, &nonce, now) else {
+        done("error", 0, "Не удалось подготовить файл отчёта");
+        return 1;
+    };
+    mkdir_all(dir);
+    let path = format!("{dir}/{}", fbr_name(&machine_id(), now));
+    if let Err(code) = save(&path, &file) {
+        println(&format!("bugreport: cannot write {path}: error {code}"));
+        done("error", 0, "Не удалось записать файл на рабочий стол");
+        return 1;
+    }
+    let _ = user_progs::chmod(&path, 0o666);
+    println(&format!("bugreport: file {path} ({} bytes)", file.len()));
+    let _ = save(LAST_FILE_SAVED, format!("{now} {}", rep.hash).as_bytes());
+    done("saved", now + RATE_SECS, MSG_SAVED);
+    0
 }
 
 // ── Sending ──────────────────────────────────────────────────────────────────
