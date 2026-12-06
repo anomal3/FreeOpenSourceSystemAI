@@ -96,7 +96,8 @@ pub enum Target {
 
 impl Target {
     pub const fn needs_installer(self) -> bool {
-        matches!(self, Target::Installer | Target::IsoInstaller | Target::IsoInstallerCd)
+        // The single release ISO (07.12) carries the installer in every ISO scenario.
+        matches!(self, Target::Installer | Target::Iso | Target::IsoUsb | Target::IsoInstaller | Target::IsoInstallerCd)
     }
 
     /// Работает ли сценарий с тем самым диском, на который ставил установщик.
@@ -10267,10 +10268,11 @@ pub const ALL: &[Scenario] = &[
             Step::Key("ret"),
             Step::AwaitAny("[choice] picked live", 15_000),
             Step::AwaitAny("[choice] starting the live loader", 15_000),
+            // `Await` is a cursor in the live stream: it goes before the `AwaitAny` steps that read past it.
+            Step::Await("FossAi bootloader", BOOT),
             Step::AwaitAny("[iso] volume", 30_000),
             Step::AwaitAny("not on the ESP, taking FREEOS/KERNEL.ELF from the ISO tree", 30_000),
             Step::AwaitAny("not on the ESP, taking FREEOS/INITRD.IMG from the ISO tree", 120_000),
-            Step::Await("FossAi bootloader", BOOT),
             Step::Await(crate::version::KERNEL_BANNER, 90_000),
             Step::Await(PROMPT, 90_000),
             Step::Wait(4_000),
