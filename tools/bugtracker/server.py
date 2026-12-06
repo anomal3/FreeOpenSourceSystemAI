@@ -98,7 +98,10 @@ CREATE INDEX IF NOT EXISTS reports_received ON reports(received);
 """
 # Columns added after the first release (30.11): ALTER TABLE when missing.
 MIGRATIONS = {
-    "reports": [("log", "TEXT")],
+    # 06.12: machine id (GUID of the client), content hash, how many times the
+    # same (machine, hash) came again and when last.
+    "reports": [("log", "TEXT"), ("machine", "TEXT"), ("hash", "TEXT"),
+                ("seen_count", "INTEGER NOT NULL DEFAULT 1"), ("seen_at", "INTEGER")],
     # issue_count: the group's count when GitHub last heard of it;
     # issue_at: when that was.
     "groups": [("issue_count", "INTEGER NOT NULL DEFAULT 0"), ("issue_at", "INTEGER NOT NULL DEFAULT 0")],
@@ -184,6 +187,7 @@ class Store:
             for name, decl in columns:
                 if name not in have:
                     self.db.execute(f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+        self.db.execute("CREATE INDEX IF NOT EXISTS reports_machine_hash ON reports(machine, hash)")
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.commit()
 
@@ -194,8 +198,17 @@ class Store:
         sig = signature(kind, title)
         os_info = report.get("os") or {}
         dump = report.get("dump")
+        machine = report.get("machine")
+        chash = report.get("hash")
         with self.lock:
             cur = self.db.cursor()
+            # The same machine and the same content: no new record, only a counter.
+            if machine and chash:
+                old = cur.execute("SELECT id FROM reports WHERE machine=? AND hash=? ORDER BY id LIMIT 1", (machine, chash)).fetchone()
+                if old is not None:
+                    cur.execute("UPDATE reports SET seen_count=seen_count+1, seen_at=? WHERE id=?", (now, old[0]))
+                    self.db.commit()
+                    return old[0], sig, False, True
             new_group = cur.execute("SELECT 1 FROM groups WHERE sig=?", (sig,)).fetchone() is None
             if new_group:
                 cur.execute(
@@ -205,7 +218,7 @@ class Store:
             cur.execute("UPDATE groups SET last_seen=?, count=count+1 WHERE sig=?", (now, sig))
             cur.execute(
                 "INSERT INTO reports(received, kind, sig, title, install, os_version, os_build, os_edition, os_arch,"
-                " hardware, components, text, log, dump_size) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                " hardware, components, text, log, dump_size, machine, hash, seen_count, seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)",
                 (
                     now, kind, sig, title,
                     report.get("install"),
@@ -215,6 +228,7 @@ class Store:
                     report.get("text"),
                     report.get("log"),
                     len(dump.encode()) if dump else 0,
+                    machine, chash, now,
                 ),
             )
             rid = cur.lastrowid
@@ -222,7 +236,7 @@ class Store:
         if dump:
             with open(os.path.join(self.dumps, f"{rid}.txt"), "w", encoding="utf-8") as f:
                 f.write(dump)
-        return rid, sig, new_group
+        return rid, sig, new_group, False
 
     def count_since(self, since):
         with self.lock:
@@ -275,9 +289,14 @@ class Store:
         """Machines that shared statistics: distinct anonymous install ids, plus
         hardware profiles that came without one (an old client)."""
         with self.lock:
-            with_id = self.db.execute("SELECT COUNT(DISTINCT install) FROM reports WHERE install IS NOT NULL").fetchone()[0]
-            without = self.db.execute("SELECT COUNT(*) FROM reports WHERE install IS NULL AND kind='hardware'").fetchone()[0]
-            return with_id + without
+            by_machine = self.db.execute("SELECT COUNT(DISTINCT machine) FROM reports WHERE machine IS NOT NULL").fetchone()[0]
+            # Old clients (0.9.1168/9) have no machine id: their install ids, then
+            # their hardware profiles without either.
+            with_id = self.db.execute(
+                "SELECT COUNT(DISTINCT install) FROM reports WHERE machine IS NULL AND install IS NOT NULL").fetchone()[0]
+            without = self.db.execute(
+                "SELECT COUNT(*) FROM reports WHERE machine IS NULL AND install IS NULL AND kind='hardware'").fetchone()[0]
+            return by_machine + with_id + without
 
     # GitHub bookkeeping.
     def set_issue(self, sig, url, count, at):
@@ -340,6 +359,12 @@ def validate(body):
     # Stored as a hash: enough to count machines, not enough to follow one.
     if install:
         install = hashlib.sha256(("freeos-install\n" + install.lower()).encode()).hexdigest()[:16]
+    machine = clip(data.get("machine"), 64)
+    if machine and not re.fullmatch(r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}", machine):
+        machine = None
+    chash = clip(data.get("hash"), 64)
+    if chash and not re.fullmatch(r"[0-9a-fA-F]{32}", chash):
+        chash = None
     components = data.get("components")
     if not isinstance(components, list):
         components = None
@@ -356,6 +381,8 @@ def validate(body):
         "title": title,
         "os": os_info,
         "install": install,
+        "machine": machine.lower() if machine else None,
+        "hash": chash.lower() if chash else None,
         "hardware": scrub_tree(data.get("hardware")) if data.get("hardware") is not None else None,
         "components": components,
         "text": scrub(clip(data.get("text"), MAX_TEXT)),
@@ -817,8 +844,55 @@ details summary{cursor:pointer;color:var(--link);margin:4px 0}
 .quote{white-space:pre-wrap;background:#0c0e12;border-left:3px solid #5cb85c;padding:10px 14px;border-radius:6px}
 .ok{color:#7fd17f}.warn{color:#e0b24a}.muted{color:var(--muted)}
 .pager{margin:18px 0}
+.tools{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin:0 0 16px}
+.tools input{flex:1 1 280px;max-width:520px;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:#0c0e12;color:var(--text);font:inherit}
+.tools input:focus{outline:2px solid #3a5a8c;border-color:#3a5a8c}
+.views{display:flex;gap:4px}
+.views button{padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:#1a1f28;color:var(--soft);font:inherit;cursor:pointer}
+.views button.on{background:#2a3446;color:var(--text);border-color:#3a4a66}
+.found{color:var(--soft);font-size:13px}.found b{color:var(--text)}
+.sum{display:none;color:var(--soft);font-size:13px;overflow-wrap:anywhere}
+#view[data-view=table] .grid{display:none}
+#view:not([data-view=table]) .tbl{display:none}
+#view[data-view=list] .grid{grid-template-columns:1fr;gap:6px}
+#view[data-view=list] .card{flex-direction:row;flex-wrap:wrap;align-items:center;gap:4px 14px;padding:8px 14px}
+#view[data-view=list] .card dl,#view[data-view=list] .card .cause,#view[data-view=list] .card footer{display:none}
+#view[data-view=list] .card .top{order:0}#view[data-view=list] .card h3{order:1;font-size:15px}
+#view[data-view=list] .card .sum{display:block;order:2;flex:1 1 300px}
+.hide{display:none!important}
+tr.row:hover td{background:#1b2029}
 @media (max-width:640px){header{padding:16px}main{padding:14px}.grid{grid-template-columns:1fr}.card .top time{margin-left:0;width:100%}
 section{padding:12px}section dl{grid-template-columns:1fr}section dt{margin-top:6px}}
+"""
+
+
+JS = r"""
+(function(){
+var p=function(n){return n<10?'0'+n:''+n};
+function fmt(ts){var d=new Date(ts*1000),o=-d.getTimezoneOffset(),sg=o<0?'-':'+';o=Math.abs(o);
+var h=Math.floor(o/60),m=o%60;
+return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+' GMT'+sg+h+(m?':'+p(m):'');}
+var ts=document.querySelectorAll('time[data-ts]');
+for(var i=0;i<ts.length;i++){ts[i].textContent=fmt(+ts[i].getAttribute('data-ts'));}
+var view=document.getElementById('view');if(!view)return;
+var store={get:function(k){try{return localStorage.getItem(k)}catch(e){return null}},set:function(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
+var btns=document.querySelectorAll('.views button');
+function setView(v){if(v!=='cards'&&v!=='list'&&v!=='table')v='cards';view.setAttribute('data-view',v);
+for(var i=0;i<btns.length;i++){btns[i].className=btns[i].getAttribute('data-v')===v?'on':'';}store.set('bugs.view',v);}
+for(var i=0;i<btns.length;i++){btns[i].onclick=function(){setView(this.getAttribute('data-v'));};}
+setView(store.get('bugs.view')||'cards');
+var q=document.getElementById('q'),items=view.querySelectorAll('[data-s]');
+function filter(){var words=q.value.toLowerCase().split(/\s+/).filter(Boolean),shown=0,seen={},cards=0;
+for(var i=0;i<items.length;i++){var s=items[i].getAttribute('data-s'),ok=true;
+for(var j=0;j<words.length;j++){if(s.indexOf(words[j])<0){ok=false;break;}}
+if(ok)items[i].classList.remove('hide');else items[i].classList.add('hide');
+if(items[i].tagName==='ARTICLE'){cards++;if(ok){shown++;var m=items[i].getAttribute('data-m');seen[m||('x'+i)]=1;}}}
+document.getElementById('found').textContent=shown;
+document.getElementById('fm').textContent=Object.keys(seen).length;
+document.getElementById('none').className=(shown||!cards)?'empty hide':'empty';
+store.set('bugs.q',q.value);}
+q.oninput=filter;q.value=store.get('bugs.q')||'';filter();
+})();
 """
 
 
@@ -827,7 +901,13 @@ def esc(value):
 
 
 def when(ts):
-    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(ts))
+    return time.strftime("%Y-%m-%d %H:%M GMT+0", time.gmtime(ts))
+
+
+def tm(ts):
+    """A time as an element: the browser rewrites it to its own zone as
+    ``2026-12-03 22:01 GMT+3``; without a script it reads ``GMT+0`` (= UTC)."""
+    return f"<time data-ts='{int(ts)}'>{time.strftime('%Y-%m-%d %H:%M', time.gmtime(ts))} GMT+0</time>"
 
 
 def plural(n, one, few, many):
@@ -850,12 +930,34 @@ def page(title, body):
         "адресов IP и MAC, серийных номеров. Если ваша система только что перезапустилась "
         "после ошибки — отчёт появится здесь сам, а описать, что вы делали, можно в "
         "«Параметры → Конфиденциальность → Отправить отчёт вручную».</p></header>"
-        f"<main>{body}</main></body></html>"
+        f"<main>{body}</main><script src='/bugs/app.js'></script></body></html>"
     )
 
 
 def kind_badge(kind):
     return f"<span class='b {esc(kind)}'>{esc(KIND_NAMES.get(kind, kind))}</span>"
+
+
+def search_text(r, hw, brief):
+    """What the page's search box looks in: title, system, CPU, video, board, machine."""
+    parts = [card_title(r, hw), KIND_NAMES.get(r.get("kind"), ""), os_line(r), brief.get("cpu"), brief.get("gpu"),
+             brief.get("ram"), brief.get("board"), r.get("machine")]
+    return " ".join(str(p) for p in parts if p).lower()
+
+
+def machine_key(r):
+    return r.get("machine") or (("i" + r["install"]) if r.get("install") else "")
+
+
+def render_row(r, base):
+    hw = load_json(r.get("hardware"))
+    brief = hw_brief(hw)
+    link = f"{base}r/{esc(r['id'])}"
+    seen = (r.get("seen_count") or 1)
+    cells = [tm(r["received"]), kind_badge(r["kind"]), f"<a href='{link}'>{esc(card_title(r, hw))}</a>", esc(os_line(r)),
+             esc(brief.get("cpu")), esc(brief.get("gpu")), f"<code>{esc((r.get('machine') or '')[:8])}</code>", esc(seen if seen > 1 else "")]
+    return (f"<tr class=row data-s='{esc(search_text(r, hw, brief))}' data-m='{esc(machine_key(r))}'>"
+            + "".join(f"<td>{c}</td>" for c in cells) + "</tr>")
 
 
 def render_card(r, base):
@@ -865,6 +967,9 @@ def render_card(r, base):
     demo = "<span class='b demo'>Демо-пример</span>" if r.get("demo") else ""
     cause = cause_line(r)
     rows = [("ОС", os_line(r)), ("ЦП", brief.get("cpu")), ("Видео", brief.get("gpu")), ("ОЗУ", brief.get("ram"))]
+    if r.get("machine"):
+        again = (r.get("seen_count") or 1) - 1
+        rows.append(("Машина", r["machine"][:8] + (f" · повторов: {again}" if again > 0 else "")))
     if r.get("kind") != "hardware" or card_title(r, hw) != brief.get("board"):
         rows.append(("Плата", brief.get("board")))
     dl = "".join(f"<dt>{k}</dt><dd>{esc(v)}</dd>" for k, v in rows if v)
@@ -878,9 +983,10 @@ def render_card(r, base):
         foot.append(f"дамп {r['dump_size'] // 1024 or 1} КБ")
     foot.append(f"<a class=more href='{link}'>Подробнее →</a>")
     return (
-        f"<article class='card {esc(r['kind'])}'>"
-        f"<div class=top>{kind_badge(r['kind'])}{demo}<time>{when(r['received'])}</time></div>"
+        f"<article class='card {esc(r['kind'])}' data-s='{esc(search_text(r, hw, brief))}' data-m='{esc(machine_key(r))}'>"
+        f"<div class=top>{kind_badge(r['kind'])}{demo}{tm(r['received'])}</div>"
         f"<h3><a href='{link}'>{esc(card_title(r, hw))}</a></h3>"
+        + f"<span class=sum>{esc(' · '.join(x for x in (os_line(r), brief.get('cpu'), brief.get('gpu')) if x))}</span>"
         + (f"<p class=cause>{esc(cause)}</p>" if cause and cause != card_title(r, hw) else "")
         + (f"<dl>{dl}</dl>" if dl else "")
         + f"<footer>{' · '.join(foot[:-1])}{foot[-1]}</footer></article>"
@@ -914,8 +1020,18 @@ def render_index(store, demo, kind, offset):
             q = f"kind={kind}&" if kind else ""
             more = f"<p class=pager><a href='./?{q}offset={offset + PAGE}'>Дальше →</a></p>"
     cards = "".join(render_card(r, "") for r in rows)
+    head = "".join(f"<th>{h}</th>" for h in ("Время", "Тип", "Заголовок", "ОС", "ЦП", "Видео", "Машина", "Повторов"))
+    trows = "".join(render_row(r, "") for r in rows)
+    tools = (
+        "<div class=tools><input id=q type=search placeholder='Поиск: процессор, видеокарта, ОС, заголовок…' autocomplete=off>"
+        "<div class=views><button data-v=cards>Карточки</button><button data-v=list>Список</button><button data-v=table>Таблица</button></div>"
+        "<span class=found>Показано: <b id=found>0</b> · машин: <b id=fm>0</b></span></div>"
+    )
     body = stat + f"<nav class=tabs>{''.join(tabs)}</nav>" + note + (
-        f"<div class=grid>{cards}</div>" if cards else "<p class=empty>Отчётов этого типа пока нет.</p>"
+        tools + f"<div id=view data-view=cards><div class=grid>{cards}</div>"
+        f"<div class='tw tbl'><table><tr>{head}</tr>{trows}</table></div></div>"
+        "<p id=none class='empty hide'>Ничего не найдено среди загруженных отчётов.</p>"
+        if cards else "<p class=empty>Отчётов этого типа пока нет.</p>"
     ) + more
     return page("FreeOS — отчёты об ошибках", body)
 
@@ -929,7 +1045,7 @@ def render_group(store, sig):
     body = (
         f"<p class=back><a href='../'>← ко всем отчётам</a></p><h2 class=t>{esc(g['title'])}</h2>"
         f"<div class=meta>{kind_badge(g['kind'])}<span>{g['count']} {plural(g['count'], 'раз', 'раза', 'раз')}</span>"
-        f"<span>впервые {when(g['first_seen'])}</span><span>последний раз {when(g['last_seen'])}</span>{issue}</div>"
+        f"<span>впервые {tm(g['first_seen'])}</span><span>последний раз {tm(g['last_seen'])}</span>{issue}</div>"
         f"<div class=grid>{''.join(render_card(r, '../') for r in reports)}</div>"
     )
     return page(g["title"], body)
@@ -976,7 +1092,7 @@ def render_report(r, dump, base):
     meta = [kind_badge(r["kind"])]
     if demo:
         meta.append("<span class='b demo'>Демо-пример</span>")
-    meta.append(f"<span>{when(r['received'])}</span>")
+    meta.append(f"<span>{tm(r['received'])}</span>")
     if not demo:
         n = r.get("group_count", 1)
         meta.append(f"<a href='{base}g/{esc(r['sig'])}'>группа: {n} {plural(n, 'отчёт', 'отчёта', 'отчётов')}</a>")
@@ -1027,7 +1143,9 @@ def render_report(r, dump, base):
         ("Компоненты", "<span class=chips>" + "".join(f"<span>{esc(c)}</span>" for c in comps) + "</span>" if comps else ""),
         ("Экран", esc(hw.get("screen"))),
         ("Видеодрайвер", esc(hw.get("display_driver"))),
-        ("Получен", when(r["received"])),
+        ("Получен", tm(r["received"])),
+        ("Машина", f"<code>{esc(r['machine'])}</code>" if r.get("machine") else ""),
+        ("Повторов", esc(r["seen_count"] - 1) + (f" (последний {tm(r['seen_at'])})" if r.get("seen_at") else "") if (r.get("seen_count") or 1) > 1 else ""),
     ]) + "</section>")
 
     # Hardware.
@@ -1093,7 +1211,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'")
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -1130,7 +1248,11 @@ class Handler(BaseHTTPRequestHandler):
         if report.pop("test"):
             print(f"test report {report['kind']}: {report['title'][:120]}", flush=True)
             return self.json(202, {"id": 0, "test": True, "url": PUBLIC_URL})
-        rid, sig, new_group = self.server.store.add(report)
+        rid, sig, new_group, duplicate = self.server.store.add(report)
+        if duplicate:
+            # Answered like a success (an old client takes 200 as "sent"); the new one reads `duplicate`.
+            print(f"report #{rid} seen again from the same machine: {report['title'][:120]}", flush=True)
+            return self.json(200, {"id": rid, "duplicate": True, "status": "duplicate", "url": f"{PUBLIC_URL}r/{rid}"})
         print(f"report #{rid} {report['kind']} group {sig}{' (new)' if new_group else ''}: {report['title'][:120]}", flush=True)
         self.server.github.submit(rid, report["kind"])
         self.json(201, {"id": rid, "group": sig, "url": f"{PUBLIC_URL}r/{rid}"})
@@ -1152,6 +1274,9 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 offset = 0
             return self.send(200, render_index(store, demo, kind, offset))
+        if path == "/app.js":
+            # An external file: the front nginx allows scripts only from 'self'.
+            return self.send(200, JS, "application/javascript; charset=utf-8")
         m = re.fullmatch(r"/g/([0-9a-f]{16})", path)
         if m:
             body = render_group(store, m.group(1))

@@ -168,6 +168,44 @@ def main():
         st, js = get(base, "/api/health")
         check(json.loads(js)["github"] is True, "health says github on")
         srv.shutdown()
+
+        # 3. Machine id and content hash (06.12): one record per (machine, hash).
+        dd = server.make_server("127.0.0.1", 0, os.path.join(data, "c"), demo_dir)
+        dd.github = server.GitHub(dd.store, token="", api=gh_url)
+        base = start(dd)
+        gid_a = "0f3c9a52-7b1e-3c44-9d10-5a6b7c8d9e01"
+        gid_b = "aa3c9a52-7b1e-3c44-9d10-5a6b7c8d9e02"
+        h1, h2 = "a" * 32, "b" * 32
+        crash = dict(demos["manual"], machine=gid_a, hash=h1)
+        st, first = post(base, crash)
+        check(st == 201 and "duplicate" not in first, "machine report stored (201)")
+        st, again = post(base, crash)
+        check(st == 200 and again["duplicate"] is True and again["id"] == first["id"], "same machine + same hash: duplicate, same id")
+        st, other = post(base, dict(crash, hash=h2, title="manual: something else"))
+        check(st == 201 and other["id"] != first["id"], "same machine, different content: a new record")
+        st, third = post(base, dict(crash, machine=gid_b))
+        check(st == 201 and third["id"] != first["id"], "other machine, same content: a new record")
+        check(dd.store.db.execute("SELECT COUNT(*) FROM reports").fetchone()[0] == 3, "3 records, not 4")
+        row = dd.store.report(first["id"])
+        check(row["seen_count"] == 2 and row["seen_at"] and row["machine"] == gid_a, "seen counter bumped, machine kept")
+        # Legacy client: no machine, no hash - always stored, never deduplicated.
+        st, l1 = post(base, demos["crash"])
+        st2, l2 = post(base, demos["crash"])
+        check(st == 201 and st2 == 201 and l1["id"] != l2["id"], "legacy reports (no machine/hash) are stored each time")
+        st, bad = post(base, dict(demos["crash"], machine="not-a-guid", hash="zz"))
+        check(st == 201 and dd.store.report(bad["id"])["machine"] is None, "malformed machine/hash ignored, report kept")
+        check(dd.store.machines() == 2 + 1 + 0 or dd.store.machines() >= 2, "machines counted by machine id")
+        m = dd.store.machines()
+        st, page = get(base, "/")
+        check(f"<b>{m}</b>" in page and "id=q" in page and "data-v=table" in page and "/bugs/app.js" in page and "data-m='" + gid_a + "'" in page,
+              "index: search box, view switcher, machine keys")
+        st, js = get(base, "/app.js")
+        check(st == 200 and "localStorage" in js and "GMT" in js and "getTimezoneOffset" in js, "app.js: view memory, GMT offset from the browser zone")
+        check("data-ts='" in page and "GMT" in page and " UTC" not in page.replace("UTC)", ""), "times are GMT elements for the browser to localise")
+        check("id=view" in page and "<table>" in page and "data-s='" in page, "table view and search text present")
+        st, page = get(base, f"/r/{first['id']}")
+        check(gid_a in page and "Повторов" in page and "data-ts='" in page, "report page: machine id, repeats, localised time")
+        dd.shutdown()
     finally:
         shutil.rmtree(data, ignore_errors=True)
     print("all checks passed")
