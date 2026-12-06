@@ -707,7 +707,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 27] = [
+const PACKAGES: [(&CStr16, &str); 28] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Программа WinForms пакетом (фаза N8).
@@ -763,6 +763,10 @@ const PACKAGES: [(&CStr16, &str); 27] = [
     (cstr16!("\\FREEOS\\PKG\\GRIDCRAF.FPK"), "gridcraft.fpk"),
     (cstr16!("\\FREEOS\\PKG\\MAILCRAF.FPK"), "mailcraft.fpk"),
     (cstr16!("\\FREEOS\\PKG\\CRAFTUPD.FPK"), "craftupd.fpk"),
+    // Synthetic big file of the ISO tests (`FOSSAI_ISO_BIGTEST_MIB`, scenario
+    // `iso-installer-big`): proves reads far beyond the firmware's 128 MiB
+    // window of the El Torito ESP. Not on a real medium.
+    (cstr16!("\\FREEOS\\PKG\\BIGTEST.FPK"), "bigtest-1.0.fpk"),
 ];
 
 /// Размер файла по данным файловой системы.

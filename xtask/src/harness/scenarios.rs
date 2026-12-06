@@ -2462,7 +2462,12 @@ const AI_BUN_STEPS: &[Step] = &[
 ];
 
 /// Steps of the `install` scenario; `iso-install` runs the same steps from the ISO.
-const INSTALL_STEPS: &[Step] = &[
+/// The install steps as a macro: the ISO scenarios put their own checks of the
+/// medium in front (`install_steps!(Step::..., Step::...,)`).
+macro_rules! install_steps {
+    ($($extra:expr,)* ; $($post:expr,)*) => {
+        &[
+            $($extra,)*
     Step::Await("FossAi installer", BOOT),
     Step::Await("[disk]", 30_000),
     // Место на корне сверяется с комплектом при перечислении дисков,
@@ -2641,7 +2646,11 @@ const INSTALL_STEPS: &[Step] = &[
     Step::Await("oobe        : reset (setup pending again)", 15_000),
     Step::Wait(1_000),
     Step::Absent("KERNEL PANIC"),
-];
+            $($post,)*
+        ]
+    };
+}
+const INSTALL_STEPS: &[Step] = install_steps!(;);
 
 pub const ALL: &[Scenario] = &[
     Scenario {
@@ -10170,7 +10179,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "iso-usb",
-        about: "Гибридный ISO, записанный на флешку как есть (DD): прошивка читает GPT из системной области ISO и грузит ESP, ядро видит флешку (USB, сектор 512), ставит пакеты Live и пишет настройки в раздел журнала за концом тома ISO.",
+        about: "Гибридный ISO, записанный на флешку как есть (DD): прошивка читает GPT из системной области ISO и грузит ESP, ядро видит флешку (USB, сектор 512), монтирует дерево ISO 9660 и ставит из него пакеты Live, пишет настройки в раздел журнала за концом тома ISO.",
         target: Target::IsoUsb,
         usb_only: false,
         tablet: false,
@@ -10195,7 +10204,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await(crate::version::KERNEL_BANNER, 60_000),
             Step::Await(PROMPT, BOOT),
             Step::AwaitAny("stick-log   : live settings file \\FREEOS\\SETTINGS.DAT (256 KiB)", 60_000),
-            Step::AwaitAny("live pkg    : installing /usb", 120_000),
+            // Stage 2: the packages are not on the ESP any more - the kernel
+            // mounts the ISO 9660 tree of the same stick and installs from it.
+            Step::AwaitAny("usb-storage : ISO 9660 volume 'FOSSAI LIVE", 120_000),
+            Step::AwaitAny("live pkg    : installing /iso-usb/FREEOS/PKG/", 120_000),
             Step::AwaitAny("pkg: installed craftupd 0.1, ", 300_000),
             Step::Wait(3_000),
             Step::Shot("iso-usb-desktop"),
@@ -10615,7 +10627,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "iso-installer-cd",
-        about: "ISO установщика в приводе (CD): установщик стартует, видит носитель (SATA, 2048, только чтение, «install media») и не предлагает его целью. Копирование с CD ещё не работает: OVMF отдаёт ESP из El Torito окном ~128 МиБ, а нагрузка в FAT больше (этап 2 плана ISO).",
+        about: "ISO установщика в приводе (CD): установщик берёт нагрузку из дерева ISO 9660 носителя (BlockIo; окно ESP ~128 МиБ не мешает), не предлагает носитель целью и устанавливает на пустой диск; цепочка iso-installer-cd,installed.",
         target: Target::IsoInstallerCd,
         usb_only: false,
         tablet: false,
@@ -10629,17 +10641,50 @@ pub const ALL: &[Scenario] = &[
         host_repo: false,
         host_site: false,
         arches: &[Arch::X86_64],
-        reboots: false,
+        reboots: true,
         updates: false,
         big_file: false,
         ssh_key: false,
         memory: "",
         extra: &[],
-        steps: &[
-            Step::Await("FossAi installer", BOOT),
-            Step::Await("read-only, install media", 30_000),
-            Step::Absent("KERNEL PANIC"),
-        ],
+        steps: install_steps!(
+            Step::AwaitAny("[payload] ISO 9660 volume 'FOSSAI INSTALLER", BOOT),
+            Step::AwaitAny("read-only, install media", BOOT),
+            Step::AwaitAny("[payload] program \\FREEOS\\BIN\\VDSO", BOOT),
+            ;
+            Step::AwaitAny("[install] copying package -> /media/hello-1.0.fpk", BOOT),
+        ),
+    },
+    Scenario {
+        name: "iso-installer-big",
+        about: "ISO установщика в приводе (CD): установщик берёт нагрузку из дерева ISO 9660 носителя (BlockIo; окно ESP ~128 МиБ не мешает), не предлагает носитель целью и устанавливает на пустой диск; плюс синтетический файл 200 МиБ в дереве ISO (дальше окна ESP) копируется в /media.",
+        target: Target::IsoInstallerCd,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: true,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: install_steps!(
+            Step::AwaitAny("[payload] ISO 9660 volume 'FOSSAI INSTALLER", BOOT),
+            Step::AwaitAny("read-only, install media", BOOT),
+            Step::AwaitAny("[payload] program \\FREEOS\\BIN\\VDSO", BOOT),
+            ;
+            Step::AwaitAny("[install] copying package -> /media/bigtest-1.0.fpk (209715200 bytes)", 1_800_000),
+            Step::Absent("cannot read"),
+        ),
     },
     Scenario {
         name: "installed",

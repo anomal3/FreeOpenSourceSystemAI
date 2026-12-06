@@ -3777,7 +3777,16 @@ fn prepare_drives(
             Drive::Image(image::build_iso(built, image::Kind::Installer)?),
             Drive::Image(image::prepare_target(arch, built.release, target_disk_mib(), true)?),
         ],
-        Target::IsoInstallerCd => vec![Drive::Cdrom(image::build_iso(built, image::Kind::Installer)?)],
+        // The installer ISO as a CD (ISO plan, stage 2): installs onto a blank
+        // disk, the payload is read from the ISO 9660 tree through BlockIo.
+        Target::IsoInstallerCd => {
+            let big = if scenario.name == "iso-installer-big" { 200 } else { 0 };
+            image::ISO_BIGTEST_MIB.store(big, std::sync::atomic::Ordering::Relaxed);
+            vec![
+                Drive::Cdrom(image::build_iso(built, image::Kind::Installer)?),
+                Drive::Image(image::prepare_target(arch, built.release, target_disk_mib(), true)?),
+            ]
+        }
         Target::Installed => {
             let disk = prepare_installed_disk(arch, built.release)?;
             // The console window at boot, as on the live ESP (25.11, see
