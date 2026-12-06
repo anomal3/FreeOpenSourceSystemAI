@@ -232,6 +232,10 @@ pub struct BugUi {
     pub kind: String,
     /// The result line in Russian.
     pub text: String,
+    /// The line and `sending` belong to the «Сохранить в файл» button (07.12).
+    pub file: bool,
+    /// Minutes until the file button works again (0 = now).
+    pub file_wait_minutes: u64,
 }
 
 /// Read the file again; `true` if what the page shows may have changed.
@@ -257,23 +261,33 @@ pub fn bug_ui_mark_sending() {
     *BUG_UI_TEXT.lock() = alloc::format!("state=sending\nat={at}\nnext=0\nkind=\ntext=\n");
 }
 
+/// The file button was pressed.
+pub fn bug_ui_mark_saving() {
+    let at = crate::time::now_unix().unwrap_or(0);
+    *BUG_UI_TEXT.lock() = alloc::format!("state=sending\nat={at}\nnext=0\nfnext=0\nwhat=file\nkind=\ntext=\n");
+}
+
 /// Parse the cached file against the clock (`now` unix seconds, 0 = unknown).
 #[must_use]
 pub fn bug_ui_parse(text: &str, now: u64) -> BugUi {
     let get = |key: &str| text.lines().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('='))).unwrap_or("");
     let number = |key: &str| get(key).trim().parse::<u64>().unwrap_or(0);
-    let (at, next) = (number("at"), number("next"));
+    let (at, next, fnext) = (number("at"), number("next"), number("fnext"));
+    let file = get("what") == "file";
     // A sender that died leaves "sending" behind: believe it for three minutes.
     let sending = get("state") == "sending" && (now == 0 || at == 0 || now.saturating_sub(at) < 180);
     let wait_minutes = if now > 0 && next > now { (next - now).div_ceil(60) } else { 0 };
+    let file_wait_minutes = if now > 0 && fnext > now { (fnext - now).div_ceil(60) } else { 0 };
     let kind = String::from(get("kind"));
     // The «wait» line counts down with the clock, not with the minutes it was written with.
-    let text = if kind == "wait" && wait_minutes > 0 {
+    let text = if kind == "wait" && file && file_wait_minutes > 0 {
+        alloc::format!("Следующий файл можно сохранить через {file_wait_minutes} мин")
+    } else if kind == "wait" && !file && wait_minutes > 0 {
         alloc::format!("Следующий отчёт можно отправить через {wait_minutes} мин")
     } else {
         String::from(get("text"))
     };
-    BugUi { sending, wait_minutes, kind, text }
+    BugUi { sending, wait_minutes, kind, text, file, file_wait_minutes }
 }
 
 /// The state of the report button now.

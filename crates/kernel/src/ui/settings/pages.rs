@@ -1560,21 +1560,53 @@ pub(super) fn bug_reports(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
     // line under the title is the answer of the last try.
     let ui = crate::panicdump::bug_ui();
     let blurb = "Оборудование, версия и недавние сбои программ — даже при выключенной отправке";
-    let desc = if ui.sending {
+    let desc = if ui.sending && !ui.file {
         "Отправляется…"
-    } else if ui.text.is_empty() {
+    } else if ui.text.is_empty() || ui.file {
         blurb
     } else {
         ui.text.as_str()
     };
-    let ctl = if ui.sending {
+    let ctl = if ui.sending && !ui.file {
         Ctl::Disabled("Отправляется…")
     } else if ui.wait_minutes > 0 {
-        Ctl::Disabled(if matches!(ui.kind.as_str(), "ok" | "dup") { "Отправлено" } else { "Отправить" })
+        Ctl::Disabled(if !ui.file && matches!(ui.kind.as_str(), "ok" | "dup") { "Отправлено" } else { "Отправить" })
     } else {
         Ctl::Button("Отправить", Weight::Primary)
     };
     y = row(pass, x, y, w, Some(Fi::Globe), "Отправить отчёт сейчас", desc, ctl, Some(Deed::SendReport));
+    // Without a network (07.12): the same report as a signed file for the Desktop.
+    let file_desc = if ui.sending && ui.file {
+        "Сохраняется…"
+    } else if ui.file && ui.kind == "saved" {
+        "Сохранено на рабочем столе"
+    } else if ui.file && !ui.text.is_empty() {
+        ui.text.as_str()
+    } else {
+        "Без сети: файл .fbr на рабочем столе, его можно отправить с другого компьютера"
+    };
+    let file_ctl = if ui.sending && ui.file {
+        Ctl::Disabled("Сохраняется…")
+    } else if ui.file_wait_minutes > 0 {
+        Ctl::Disabled(if ui.file && ui.kind == "saved" { "Сохранено" } else { "Сохранить" })
+    } else {
+        Ctl::Button("Сохранить", Weight::Normal)
+    };
+    y = row(pass, x, y, w, Some(Fi::FileText), "Сохранить отчёт в файл", file_desc, file_ctl, Some(Deed::SaveReport));
+    if ui.file && ui.kind == "saved" && !ui.text.is_empty() {
+        // Three short lines: a note does not wrap.
+        let (first, rest) = ui.text.split_once(". ").unwrap_or((ui.text.as_str(), ""));
+        let (second, third) = rest.split_once(" на https").unwrap_or((rest, ""));
+        let mut y2 = y + ctx.px(2) as i32;
+        y2 = pass.note(x, y2, w, &format!("{first}."));
+        if !second.is_empty() {
+            y2 = pass.note(x, y2 - ctx.px(6) as i32, w, second);
+        }
+        if !third.is_empty() {
+            y2 = pass.note(x, y2 - ctx.px(6) as i32, w, &format!("на https{third}"));
+        }
+        y = y2;
+    }
     if crate::panicdump::file_exists(crate::panicdump::TEXT_PATH) {
         let code = crate::panicdump::last_code().unwrap_or_default();
         let desc = format!("Система перезапускалась после ошибки ядра · {code}");

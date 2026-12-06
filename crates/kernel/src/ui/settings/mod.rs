@@ -449,6 +449,8 @@ enum Deed {
     HearSound(super::sounds::Cue),
     /// «Отправить отчёт сейчас» (29.11, `bugreport report` as root).
     SendReport,
+    /// «Сохранить отчёт в файл» (07.12): `bugreport save <рабочий стол>`.
+    SaveReport,
     /// «Что уже отправлено»: `/var/log/bugreport.log` in Notepad.
     ShowSent,
     /// «Последний сбой системы» → «Подробнее»: `/var/crash/panic.txt`.
@@ -1560,6 +1562,21 @@ impl SettingsView {
                     self.report = match crate::panicdump::spawn_bugreport("report") {
                         Ok(_) => {
                             crate::panicdump::bug_ui_mark_sending();
+                            None
+                        }
+                        Err(err) => Some(Report::bad(format!("bugreport не запустился: {err}"))),
+                    };
+                }
+            }
+            Deed::SaveReport => {
+                let ui = crate::panicdump::bug_ui();
+                if ui.sending || ui.file_wait_minutes > 0 {
+                    self.report = None;
+                } else {
+                    let line = format!("save {}", super::context::desktop_dir());
+                    self.report = match crate::panicdump::spawn_bugreport(&line) {
+                        Ok(_) => {
+                            crate::panicdump::bug_ui_mark_saving();
                             None
                         }
                         Err(err) => Some(Report::bad(format!("bugreport не запустился: {err}"))),
