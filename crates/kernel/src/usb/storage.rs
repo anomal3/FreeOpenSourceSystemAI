@@ -216,7 +216,11 @@ fn live_packages(mount: &str) {
         // Зависимые — после того, от чего зависят: `proton` стоит на
         // `debian`, `tmnf` — на `proton` (16.11: Proton с игрой на флешке).
         // По пути `pkg` зависимостей не тянет — порядок держим здесь.
-        let rank = LIVE_ORDER.iter().position(|n| *n == stem).unwrap_or(LIVE_ORDER.len());
+        // Only the live set: the single release ISO (07.12) carries the installer's
+        // other packages in the same `FREEOS/PKG`, and those stay on the medium.
+        let Some(rank) = LIVE_ORDER.iter().position(|n| *n == stem) else {
+            continue;
+        };
         queue.push((rank, alloc::format!("{dir}/{}", entry.name), String::from(stem)));
     }
     if queue.is_empty() {
@@ -238,8 +242,9 @@ fn live_packages(mount: &str) {
 /// 23.11: сначала Debian, Proton и OBS Studio (`obs`, своя glibc), потом
 /// игра и остальное — пакеты ставятся строго по одному, память `/opt`
 /// растёт только под распакованное.
-const LIVE_ORDER: [&str; 12] =
-    ["debian", "proton", "obs", "vlc", "chromium", "nodejs", "tmnf", "obsos", "gridcraf", "wordcraf", "pdfcraft", "mailcraf"];
+const LIVE_ORDER: [&str; 13] = [
+    "debian", "proton", "obs", "vlc", "chromium", "nodejs", "tmnf", "obsos", "gridcraf", "wordcraf", "pdfcraft", "mailcraf", "craftupd",
+];
 
 static LIVE_QUEUE: SpinLock<Vec<String>> = SpinLock::new(Vec::new());
 static LIVE_RUNNING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);

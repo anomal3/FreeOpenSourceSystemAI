@@ -43,7 +43,9 @@ const GSP2: usize = 0x0011_1000;
 const SEC2: usize = 0x0084_0000;
 const SEC2_2: usize = 0x0084_1000;
 
-const FIRMWARE_DIR: [&str; 4] = ["/usb", "/usb1", "/usb2", "/usb3"];
+// The single release ISO (07.12) keeps the firmware only in its ISO 9660 tree (`/iso-usb*`).
+const FIRMWARE_DIR: [&str; 8] =
+    ["/usb", "/usb1", "/usb2", "/usb3", "/iso-usb", "/iso-usb1", "/iso-usb2", "/iso-usb3"];
 
 /// Сообщения: по 63 ячейки на очередь, ячейка — страница GSP.
 const SLOTS: u32 = 63;

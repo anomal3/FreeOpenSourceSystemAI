@@ -25,7 +25,8 @@ pub(super) const SMC_IMAGE_ADDRESS: u32 = 0x20000;
 pub(super) const SMC_IMAGE_LIMIT: usize = 0x20000;
 /// `PPSMC_MSG_Test` — сообщение, запускающее проверку образа (`smu7_ppsmc.h`).
 pub(super) const PPSMC_MSG_TEST: u32 = 0x100;
-pub(super) const FIRMWARE_DIR: [&str; 4] = ["/usb", "/usb1", "/usb2", "/usb3"];
+pub(super) const FIRMWARE_DIR: [&str; 8] =
+    ["/usb", "/usb1", "/usb2", "/usb3", "/iso-usb", "/iso-usb1", "/iso-usb2", "/iso-usb3"];
 
 impl Window {
     pub(super) fn smc_write(&self, ix: u32, value: u32) {
