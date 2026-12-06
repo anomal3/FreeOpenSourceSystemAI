@@ -723,39 +723,46 @@ fn assemble(payload: &[Payload], kind: Kind) -> Result<Vec<u8>> {
         .map_err(|err| anyhow::anyhow!("не удалось завершить том FAT32: {err}"))?;
 
     if let Some(range) = logs {
-        let mut logs = fat32::format(
-            &mut dev,
-            range,
-            &fat32::FormatOptions {
-                label: "FOSSAI LOGS",
-                volume_id: (seed >> 16) as u32 ^ 0x1065_a1a1,
-                timestamp: fat32::Timestamp::EPOCH,
-            },
-        )
-        .map_err(|err| anyhow::anyhow!("не удалось отформатировать раздел журнала: {err}"))?;
-        let file = log_file();
-        logs.write_file_path(&mut dev, &file.path, &file.data)
-            .map_err(|err| anyhow::anyhow!("не удалось записать журнал-заготовку: {err}"))?;
-        // Раскладка мониторов живой системы (16.11): корень только для
-        // чтения, и ядро переписывает этот файл на месте.
-        logs.write_file_path(&mut dev, "FREEOS/LAYOUT.TXT", &vec![b' '; 4096])
-            .map_err(|err| anyhow::anyhow!("не удалось записать файл раскладки: {err}"))?;
-        // Настройки живой системы (21.11): два снимка по 128 КиБ, ядро
-        // переписывает их на месте (`usb::stick_settings`). Пробелы — «снимка
-        // ещё нет».
-        // Снимки экрана AMD-теста (25.11): ядро пишет в этот файл кадры с монитора (`display::amd::shots`).
-        // Только в тестовом образе (`FOSSAI_AMD_RADV`): в обычном это 24 МиБ впустую.
-        if std::env::var("FOSSAI_AMD_RADV").is_ok_and(|v| v == "1" || v == "2") {
-            logs.write_file_path(&mut dev, "FREEOS/SHOTS.BIN", &vec![0u8; 24 * 1024 * 1024])
-                .map_err(|err| anyhow::anyhow!("не удалось записать файл снимков: {err}"))?;
-        }
-        logs.write_file_path(&mut dev, "FREEOS/SETTINGS.DAT", &vec![b' '; 256 * 1024])
-            .map_err(|err| anyhow::anyhow!("не удалось записать файл настроек: {err}"))?;
-        logs.finish(&mut dev)
-            .map_err(|err| anyhow::anyhow!("не удалось завершить раздел журнала: {err}"))?;
+        format_logs(&mut dev, range, seed)?;
     }
 
     Ok(dev.into_vec())
+}
+
+/// Раздел журнала живого носителя: FAT32 с файлами, которые ядро переписывает
+/// на месте. Общий для образа диска и гибридного ISO.
+fn format_logs(dev: &mut MemDisk, range: gpt::Range, seed: u64) -> Result<()> {
+    let mut logs = fat32::format(
+        dev,
+        range,
+        &fat32::FormatOptions {
+            label: "FOSSAI LOGS",
+            volume_id: (seed >> 16) as u32 ^ 0x1065_a1a1,
+            timestamp: fat32::Timestamp::EPOCH,
+        },
+    )
+    .map_err(|err| anyhow::anyhow!("не удалось отформатировать раздел журнала: {err}"))?;
+    let file = log_file();
+    logs.write_file_path(dev, &file.path, &file.data)
+        .map_err(|err| anyhow::anyhow!("не удалось записать журнал-заготовку: {err}"))?;
+    // Раскладка мониторов живой системы (16.11): корень только для
+    // чтения, и ядро переписывает этот файл на месте.
+    logs.write_file_path(dev, "FREEOS/LAYOUT.TXT", &vec![b' '; 4096])
+        .map_err(|err| anyhow::anyhow!("не удалось записать файл раскладки: {err}"))?;
+    // Настройки живой системы (21.11): два снимка по 128 КиБ, ядро
+    // переписывает их на месте (`usb::stick_settings`). Пробелы — «снимка
+    // ещё нет».
+    // Снимки экрана AMD-теста (25.11): ядро пишет в этот файл кадры с монитора (`display::amd::shots`).
+    // Только в тестовом образе (`FOSSAI_AMD_RADV`): в обычном это 24 МиБ впустую.
+    if std::env::var("FOSSAI_AMD_RADV").is_ok_and(|v| v == "1" || v == "2") {
+        logs.write_file_path(dev, "FREEOS/SHOTS.BIN", &vec![0u8; 24 * 1024 * 1024])
+            .map_err(|err| anyhow::anyhow!("не удалось записать файл снимков: {err}"))?;
+    }
+    logs.write_file_path(dev, "FREEOS/SETTINGS.DAT", &vec![b' '; 256 * 1024])
+        .map_err(|err| anyhow::anyhow!("не удалось записать файл настроек: {err}"))?;
+    logs.finish(dev)
+        .map_err(|err| anyhow::anyhow!("не удалось завершить раздел журнала: {err}"))?;
+    Ok(())
 }
 
 /// Размер ESP под заданный объём полезной нагрузки.
@@ -990,7 +997,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     // El Torito на секционную раскладку — исправленный код собрал тот же файл,
     // и загрузка «по-прежнему» не работала.
     // Ревизия 3 — файл `\FREEOS\BUILD` с номером сборки (0.8).
-    const ISO_FORMAT_REVISION: u32 = 3;
+    const ISO_FORMAT_REVISION: u32 = 4;
     let stamp = format!("iso-format={ISO_FORMAT_REVISION}
 {}", stamp_text(&payload, kind));
     let build = version::resolve_build(&stamp_path, &stamp)?;
@@ -1002,22 +1009,49 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         return Ok(path);
     }
 
-    // Том FAT32 собирается без разметки вокруг: внутри ISO он не раздел, а
-    // просто образ, который прошивка монтирует целиком. Ровно то же делает
-    // «суперфлоппи» — носитель без таблицы разделов.
+    // Том FAT32 собирается без разметки вокруг: внутри ISO он лежит как есть,
+    // и на него же указывают запись El Torito и раздел ESP гибридной GPT.
     payload.push(build_file(build.number));
     if kind == Kind::System {
         payload.push(live_file());
+        payload.push(display_file());
+        payload.push(boot_cfg_file());
     }
+    let count = payload.len();
+    let seed = content_hash(&payload);
     let boot = assemble_fat(&payload)?;
+
+    // Зеркало малого в дереве ISO9660 (режим ISO в Rufus, Ventoy): загрузчик и
+    // файлы прямо в `\FREEOS`. Пакеты и подкаталоги не дублируются - они
+    // остаются только на ESP, иначе ISO вырастет вдвое.
+    let mirror: Vec<(String, Vec<u8>)> = payload
+        .iter()
+        .filter(|file| {
+            file.path.starts_with("EFI/")
+                || file.path.strip_prefix("FREEOS/").is_some_and(|rest| !rest.contains('/'))
+        })
+        .map(|file| (file.path.clone(), file.data.clone()))
+        .collect();
+    drop(payload);
 
     let readme = iso_readme(arch, kind);
     let label = volume_label();
-    let bytes = iso9660::build(&iso9660::Options {
+    let application = format!(
+        "FOSSAI {} {}",
+        if kind == Kind::System { "LIVE" } else { "INSTALLER" },
+        build.number
+    );
+    let mut files: Vec<(&str, &[u8])> = vec![("README.TXT", readme.as_bytes())];
+    files.extend(mirror.iter().map(|(path, data)| (path.as_str(), data.as_slice())));
+    let iso = iso9660::build_image(&iso9660::Options {
         label: &label,
+        application: &application,
         boot_image: &boot,
-        files: &[("README.TXT", readme.as_bytes())],
+        files: &files,
     });
+    let boot_len = boot.len();
+    drop(boot);
+    let bytes = hybridize(iso, boot_len, kind == Kind::System, seed)?;
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -1030,8 +1064,8 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         .with_context(|| format!("не удалось записать слепок {}", stamp_path.display()))?;
 
     say!(
-        "iso: {} файл(ов) -> {} ({} МиБ, ISO 9660 + El Torito/EFI)",
-        payload.len(),
+        "iso: {} файл(ов) -> {} ({} МиБ, гибрид: ISO 9660 + El Torito/EFI + GPT)",
+        count,
         path.display(),
         bytes.len() / (1024 * 1024),
     );
@@ -1039,6 +1073,55 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         paths::iso_image(kind.slug(), number, arch, built.release)
     });
     Ok(path)
+}
+
+/// Превращает ISO в гибрид: защитный MBR и GPT в системной области, раздел ESP
+/// на том же образе FAT32, что и в El Torito, раздел журнала (у живого
+/// носителя) за концом тома ISO и резервная GPT в хвосте файла.
+///
+/// Так тот же файл грузится и приводом (El Torito), и после записи на флешку
+/// «как есть» (прошивка читает GPT и берёт ESP).
+fn hybridize(iso: iso9660::Image, boot_len: usize, logs: bool, seed: u64) -> Result<Vec<u8>> {
+    let sector = SECTOR_SIZE as u64;
+    let iso_sectors = (iso.bytes.len() as u64) / sector;
+    let esp_first = (iso.boot_sector * iso9660::SECTOR_SIZE) as u64 / sector;
+    let esp_last = esp_first + boot_len as u64 / sector - 1;
+    let logs_range = logs.then(|| {
+        let first_lba = iso_sectors.div_ceil(2048) * 2048;
+        gpt::Range { first_lba, last_lba: first_lba + LOGS_PART_BYTES / sector - 1 }
+    });
+    let end = logs_range.map_or(iso_sectors, |range| range.last_lba + 1);
+    let total = (end + gpt::backup_sectors(SECTOR_SIZE)).div_ceil(2048) * 2048;
+
+    let mut bytes = iso.bytes;
+    bytes.resize((total * sector) as usize, 0);
+    let mut dev = MemDisk::from_vec(bytes)
+        .context("не удалось обернуть ISO в диск для разметки")?;
+
+    let mut partitions = vec![PartitionSpec {
+        type_guid: gpt::ESP_TYPE,
+        unique_guid: Guid::from_entropy(expand(seed, b"freeos-esp-guid")),
+        first_lba: esp_first,
+        last_lba: esp_last,
+        attributes: 0,
+        name: "FreeOS ESP",
+    }];
+    if let Some(range) = logs_range {
+        partitions.push(PartitionSpec {
+            type_guid: BASIC_DATA_TYPE,
+            unique_guid: Guid::from_entropy(expand(seed, b"freeos-logs-guid")),
+            first_lba: range.first_lba,
+            last_lba: range.last_lba,
+            attributes: 0,
+            name: "FossAi logs",
+        });
+    }
+    gpt::write(&mut dev, Guid::from_entropy(expand(seed, b"freeos-disk-guid")), &partitions)
+        .map_err(|err| anyhow::anyhow!("не удалось записать GPT в системную область ISO: {err}"))?;
+    if let Some(range) = logs_range {
+        format_logs(&mut dev, range, seed)?;
+    }
+    Ok(dev.into_vec())
 }
 
 /// Можно ли обойтись без пересборки — и если да, довести дело до конца.

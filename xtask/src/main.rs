@@ -347,6 +347,10 @@ struct ImageArgs {
     /// Собрать установочный носитель, а не образ готовой системы.
     #[arg(long)]
     installer: bool,
+    /// Собрать гибридный ISO (El Torito + GPT для записи на флешку) вместо
+    /// сырого образа диска; то же, что `cargo xtask iso`.
+    #[arg(long)]
+    iso: bool,
     /// Положить открытый ключ SSH (`.pub`) в `\FREEOS\SSHKEYS`: живая
     /// система впустит по нему `live` (фаза 68o). Образ становится личным.
     #[arg(long)]
@@ -722,6 +726,12 @@ fn real_main() -> Result<()> {
                 installer: args.installer,
             })?;
             print_built(&built);
+            if args.iso {
+                let path = image::build_iso(&built, kind)?;
+                say!();
+                say!("ISO готов (привод ВМ или запись на флешку «как есть»): {}", path.display());
+                return Ok(());
+            }
             let path = image::build_with_key(&built, kind, args.live_key.as_deref())?;
             image::describe(args.arch, &path, kind);
         }
