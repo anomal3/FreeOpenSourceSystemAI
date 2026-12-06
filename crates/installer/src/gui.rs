@@ -52,6 +52,11 @@ pub enum Ctl {
     Yes,
     No,
     Reboot,
+    /// The start window of the single release ISO (07.12): the two cards and
+    /// the language switch.
+    ChoiceLive,
+    ChoiceInstall,
+    ChoiceLang,
 }
 
 impl Ctl {
@@ -82,6 +87,9 @@ impl Ctl {
             Ctl::Yes => "yes".into(),
             Ctl::No => "no".into(),
             Ctl::Reboot => "reboot".into(),
+            Ctl::ChoiceLive => "choice-live".into(),
+            Ctl::ChoiceInstall => "choice-install".into(),
+            Ctl::ChoiceLang => "choice-lang".into(),
         }
     }
 }

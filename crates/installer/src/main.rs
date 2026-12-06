@@ -37,6 +37,7 @@ extern crate alloc;
 mod account;
 mod activity;
 mod bootentry;
+mod choice;
 mod components;
 mod disks;
 mod gui;
@@ -192,6 +193,22 @@ fn main() -> Status {
         logln!("[boot] no framebuffer, giving up");
         return Status::UNSUPPORTED;
     };
+
+    // The single release ISO (07.12) starts with a choice: run the system from the
+    // medium or install it. Only a medium that carries the live loader asks.
+    if choice::offered() {
+        let mut failed = false;
+        loop {
+            match choice::run(&mut display, failed) {
+                choice::Pick::Install => break,
+                choice::Pick::Live => {
+                    choice::start_live();
+                    // Back here: the loader could not start the system.
+                    failed = true;
+                }
+            }
+        }
+    }
 
     let payload = match payload::probe() {
         Ok(payload) => payload,

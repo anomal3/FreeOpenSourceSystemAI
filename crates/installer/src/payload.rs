@@ -861,7 +861,7 @@ fn find_iso() -> Option<iso9660::Reader<UefiDisk>> {
             disk.block_size,
             if disk.is_install_media { ", boot medium" } else { "" }
         );
-        if !application.starts_with("FOSSAI INSTALLER") {
+        if !(application.starts_with("FOSSAI INSTALLER") || application.starts_with("FOSSAI RELEASE")) {
             continue;
         }
         let same_build = boot_build.is_some_and(|build| application.ends_with(&build.to_string()));

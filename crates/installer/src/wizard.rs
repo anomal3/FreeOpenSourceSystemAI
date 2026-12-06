@@ -284,7 +284,9 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
     let views = disks.iter().map(View::read).collect();
     let mut st = St {
         page: Page::Language,
-        lang: 0,
+        // The language picked in the start window of the release ISO (0 = English
+        // when there was none).
+        lang: crate::choice::start_lang().min(LANGUAGES.len() - 1),
         // UTC+03:00: what the test bench chose before (three steps down from
         // UTC) and Moscow time.
         zone: (3 - crate::ui::TIMEZONE_MIN) as usize,
