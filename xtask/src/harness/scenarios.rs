@@ -2469,7 +2469,9 @@ macro_rules! install_steps {
     ($($extra:expr,)* ; $($post:expr,)*) => {
         &[
             $($extra,)*
-    Step::Await("FossAi installer", BOOT),
+    // AwaitAny: the ISO scenarios put the start window steps in front, and those read past
+    // this line of the log.
+    Step::AwaitAny("FossAi installer", BOOT),
     Step::Await("[disk]", 30_000),
     // Место на корне сверяется с комплектом при перечислении дисков,
     // до стирания (27.11): переполнение - честный отказ «нужно X,
