@@ -160,17 +160,14 @@ pub fn payload_hash(data: &[u8]) -> u64 {
 /// How the heavy payload of an ISO is packed (stage 3). `None` = stored as
 /// plain files, `Some(level)` = `.FZC` containers made with deflate `level`.
 ///
-/// Measured (docs/roadmap/2026-12-06.md, stage 3): see the notes there. Dev
-/// builds store, `-r` compresses. `FOSSAI_ISO_STORE=1` forces stored, `=0`
-/// forces compressed (any profile); `FOSSAI_ISO_LEVEL` picks the deflate level
-/// (1-10, default 9).
-fn iso_pack(release: bool) -> Option<u8> {
-    let compress = match std::env::var("FOSSAI_ISO_STORE").ok().as_deref() {
-        Some("1") => false,
-        Some("0") => true,
-        _ => release,
-    };
-    if !compress {
+/// Compression is the default for every build: measured on the PC (Ryzen 7
+/// 9700X, 16 threads, level 9) the chunks go through at ~200 MB/s, so a 350 MiB
+/// package takes under 2 s and a 5 GiB release set about half a minute (about
+/// two minutes on 4 cores). `FOSSAI_ISO_STORE=1` stores the packages plain for
+/// the fastest iterations; `FOSSAI_ISO_LEVEL` picks the deflate level (1-10,
+/// default 9).
+fn iso_pack(_release: bool) -> Option<u8> {
+    if std::env::var("FOSSAI_ISO_STORE").is_ok_and(|value| value == "1") {
         return None;
     }
     Some(std::env::var("FOSSAI_ISO_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(9u8).clamp(1, 10))

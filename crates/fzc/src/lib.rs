@@ -570,6 +570,36 @@ mod tests {
         assert_eq!(got, data);
     }
 
+    /// Speed and ratio on a real file (`FZC_BENCH_FILE=build\\pkg\\obs.fpk cargo
+    /// test -p fzc --features encode --release -- --ignored --nocapture`):
+    /// single thread, level 9, whole-chunk decode as the installer does it.
+    #[test]
+    #[ignore = "needs FZC_BENCH_FILE"]
+    fn bench_real_file() {
+        let Ok(path) = std::env::var("FZC_BENCH_FILE") else { return };
+        let mut data = std::fs::read(path).unwrap();
+        data.truncate(256 << 20);
+        let started = std::time::Instant::now();
+        let file = encode(&data, DEFAULT_CHUNK, 9);
+        let enc = started.elapsed().as_secs_f64();
+        let mut src: &[u8] = &file;
+        let mut reader = Reader::open(&mut src, 1).unwrap();
+        let mut out = vec![0u8; data.len()];
+        let started = std::time::Instant::now();
+        assert_eq!(reader.read_at(&mut src, 0, &mut out).unwrap(), data.len());
+        let dec = started.elapsed().as_secs_f64();
+        assert!(out == data);
+        let mb = data.len() as f64 / 1e6;
+        std::println!(
+            "{:.0} MB -> {:.0} MB (ratio {:.3}); encode {:.1} MB/s, decode+crc {:.1} MB/s",
+            mb,
+            file.len() as f64 / 1e6,
+            file.len() as f64 / data.len() as f64,
+            mb / enc,
+            mb / dec
+        );
+    }
+
     #[test]
     fn small_cache_still_serves_scattered_reads() {
         let data = pseudo(4096 * 8, 21, false);
