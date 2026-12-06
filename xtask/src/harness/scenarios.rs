@@ -10223,12 +10223,14 @@ pub const ALL: &[Scenario] = &[
             // Stage 3: the packages are `.FZC` containers shown as `.FPK`
             // (release builds compress by default); reading them inflates chunks.
             Step::AwaitAny("isofs       : fzc container at", 120_000),
-            Step::AwaitAny("pkg: installed craftupd 0.1, ", 300_000),
+            // Craft is in the live set of a dev build, the release set has Debian first:
+            // any package that finished is enough.
+            Step::AwaitAny(".FPK done, code Some(0)", 300_000),
             Step::Absent("checksum mismatch"),
             Step::Wait(3_000),
             Step::Shot("iso-usb-desktop"),
             Step::Line("ls /opt"),
-            Step::Await("gridcraft", 15_000),
+            Step::AwaitOneOf(&["gridcraft", "debian"], 15_000),
             Step::Absent("could not write \\FREEOS\\SETTINGS.DAT"),
             Step::Absent("panicked at"),
             Step::Absent("KERNEL PANIC"),
