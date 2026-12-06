@@ -57,8 +57,14 @@ pub enum Target {
     /// Тот же живой ISO, записанный на флешку «как есть» (DD): подключён USB-диском
     /// (`-device usb-storage`), прошивка читает гибридную GPT с разделом ESP.
     IsoUsb,
-    /// ISO установщика приводом (CD) и чистый диск, на который он ставит.
+    /// ISO установщика записан на флешку «как есть» (подключён диском virtio с
+    /// сектором 512, как `Target::IsoUsb`) и рядом чистый диск, на который он ставит.
     IsoInstaller,
+    /// ISO установщика приводом (CD), без диска-цели. Прошивка OVMF отдаёт ESP
+    /// из El Torito окном около 128 МиБ (65535 блоков по 2 КиБ), и пока
+    /// полезная нагрузка лежит в FAT целиком, установка с CD невозможна
+    /// (этап 2 плана ISO: чтение ISO9660 через BlockIo).
+    IsoInstallerCd,
     /// Система грузится с каталога хоста, а рядом подключён диск, на который
     /// ставил установщик.
     ///
@@ -90,7 +96,7 @@ pub enum Target {
 
 impl Target {
     pub const fn needs_installer(self) -> bool {
-        matches!(self, Target::Installer | Target::IsoInstaller)
+        matches!(self, Target::Installer | Target::IsoInstaller | Target::IsoInstallerCd)
     }
 
     /// Работает ли сценарий с тем самым диском, на который ставил установщик.
@@ -118,7 +124,8 @@ impl Target {
             Target::Installed => "диск после установки",
             Target::Iso => "загрузочный ISO в приводе",
             Target::IsoUsb => "гибридный ISO на USB-диске",
-            Target::IsoInstaller => "ISO установщика в приводе и чистый диск",
+            Target::IsoInstaller => "ISO установщика как диск (DD) и чистый диск",
+            Target::IsoInstallerCd => "ISO установщика в приводе",
             Target::LiveAndDisk => "каталог хоста плюс диск после установки",
             Target::LiveAndBtrfs => "каталог хоста плюс диск с томом btrfs",
             Target::DeviceTree => "ядро без прошивки, машина описана деревом устройств",
@@ -10584,7 +10591,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "iso-install",
-        about: "ISO установщика в приводе (CD): те же шаги, что в `install` (экраны, копирование, загрузочная запись, первая настройка), затем установленная система грузится с диска; цепочка iso-install,installed.",
+        about: "ISO установщика, записанный на флешку как есть (диск с сектором 512): те же шаги, что в `install` (экраны, копирование, загрузочная запись, первая настройка), затем установленная система грузится с диска; цепочка iso-install,installed.",
         target: Target::IsoInstaller,
         usb_only: false,
         tablet: false,
@@ -10605,6 +10612,34 @@ pub const ALL: &[Scenario] = &[
         memory: "",
         extra: &[],
         steps: INSTALL_STEPS,
+    },
+    Scenario {
+        name: "iso-installer-cd",
+        about: "ISO установщика в приводе (CD): установщик стартует, видит носитель (SATA, 2048, только чтение, «install media») и не предлагает его целью. Копирование с CD ещё не работает: OVMF отдаёт ESP из El Torito окном ~128 МиБ, а нагрузка в FAT больше (этап 2 плана ISO).",
+        target: Target::IsoInstallerCd,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await("FossAi installer", BOOT),
+            Step::Await("read-only, install media", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
     },
     Scenario {
         name: "installed",
