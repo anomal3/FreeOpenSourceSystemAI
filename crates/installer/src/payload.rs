@@ -15,6 +15,7 @@
 //! разделение: [`probe`] спрашивает у файловой системы размеры, [`Payload::read`]
 //! читает файл в память непосредственно перед записью.
 
+use alloc::string::ToString;
 use alloc::vec::Vec;
 
 use uefi::boot::{self, ScopedProtocol};
@@ -22,7 +23,9 @@ use uefi::proto::media::file::{Directory, File, FileAttribute, FileInfo, FileMod
 use uefi::proto::media::fs::SimpleFileSystem;
 use uefi::{CStr16, Status, cstr16};
 
+use crate::disks::{self, UefiDisk};
 use crate::logln;
+use disk::iso9660;
 
 /// Имя загрузчика в стандартном пути removable media.
 ///
@@ -89,9 +92,19 @@ impl What {
 
 /// Открытый установочный носитель вместе с описью.
 pub struct Payload {
-    root: Directory,
-    _fs: ScopedProtocol<SimpleFileSystem>,
+    src: Source,
     pub items: Vec<Item>,
+}
+
+/// Where the files come from (ISO plan, stage 2).
+enum Source {
+    /// The ISO 9660 volume of the boot medium, read through BlockIo: the heavy
+    /// payload of a hybrid ISO lives there, not on the small ESP (the firmware
+    /// shows the El Torito ESP of a CD as a window of ~128 MiB).
+    Iso(iso9660::Reader<UefiDisk>),
+    /// The FAT volume of the image the installer started from (the old `.img`
+    /// medium and the fallback).
+    Fs { root: Directory, _fs: ScopedProtocol<SimpleFileSystem> },
 }
 
 /// Отказ при подготовке или чтении.
@@ -125,14 +138,20 @@ impl What {
 
 /// Открыть установочный носитель и снять опись.
 pub fn probe() -> Result<Payload, Error> {
-    let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|err| {
-        logln!("[payload] no SimpleFileSystem on the boot device: {err:?}");
-        Error::NoVolume
-    })?;
-    let mut root = fs.open_volume().map_err(|err| {
-        logln!("[payload] cannot open the volume root: {err:?}");
-        Error::NoVolume
-    })?;
+    let mut src = match find_iso() {
+        Some(reader) => Source::Iso(reader),
+        None => {
+            let mut fs = boot::get_image_file_system(boot::image_handle()).map_err(|err| {
+                logln!("[payload] no SimpleFileSystem on the boot device: {err:?}");
+                Error::NoVolume
+            })?;
+            let root = fs.open_volume().map_err(|err| {
+                logln!("[payload] cannot open the volume root: {err:?}");
+                Error::NoVolume
+            })?;
+            Source::Fs { root, _fs: fs }
+        }
+    };
 
     // Пути на носителе и пути на целевом ESP различаются намеренно. На
     // носителе загрузчик лежит в `\FREEOS`, потому что стандартный путь
@@ -158,7 +177,7 @@ pub fn probe() -> Result<Payload, Error> {
 
     let mut items = Vec::new();
     for (source, target, what) in sources {
-        let size = stat(&mut root, source, what)?;
+        let size = stat(&mut src, source, what)?;
         logln!("[payload] {} {source}: {size} bytes", what.tag());
         items.push(Item { source, target, what, size });
     }
@@ -168,7 +187,7 @@ pub fn probe() -> Result<Payload, Error> {
     // из-за них установку значило бы оценить программы дороже учётной записи и
     // настроек, ради которых всё и затевалось.
     for (source, target) in PROGRAMS {
-        match stat(&mut root, source, What::Program) {
+        match stat(&mut src, source, What::Program) {
             Ok(size) => {
                 logln!("[payload] program {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Program, size });
@@ -179,7 +198,7 @@ pub fn probe() -> Result<Payload, Error> {
 
     // Ключи обновления. Их отсутствие установку не срывает — система без них
     // работает, просто обновиться не сможет, и скажет об этом словами.
-    match stat(&mut root, cstr16!("\\FREEOS\\OSKEYS"), What::Keys) {
+    match stat(&mut src, cstr16!("\\FREEOS\\OSKEYS"), What::Keys) {
         Ok(size) => {
             logln!("[payload] update keys: {size} bytes");
             items.push(Item {
@@ -195,7 +214,7 @@ pub fn probe() -> Result<Payload, Error> {
     // Эталонные настройки. Их отсутствие установку не срывает: система без
     // описания служб загрузится и скажет, что супервизировать нечего.
     for (source, target) in DEFAULTS {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] default settings {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -207,7 +226,7 @@ pub fn probe() -> Result<Payload, Error> {
     // Своя среда .NET (фаза N5a): базовая библиотека и образцы — файлы образа,
     // как и эталонные настройки, и ставятся тем же шагом.
     for (source, target) in DOTNET {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] .NET runtime file {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -218,7 +237,7 @@ pub fn probe() -> Result<Payload, Error> {
 
     // Образец сценария на Lua — тем же шагом и по той же причине, что настройки.
     for (source, target) in LUA {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] lua sample {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -231,7 +250,7 @@ pub fn probe() -> Result<Payload, Error> {
     // настройки. Их отсутствие установку не срывает: без них не заработает
     // только `/bin/mono`, а там, где её не собирали, нет и её самой.
     for (source, target) in MONO.into_iter().chain(MONO_LIB) {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] mono file {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -243,7 +262,7 @@ pub fn probe() -> Result<Payload, Error> {
     // Шрифты (фаза 61) — тем же шагом. Без них не рисуется текст: ни у cairo,
     // ни у `System.Drawing`.
     for (source, target) in FONTS.into_iter().chain(SYSTEM_FONTS) {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] font {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -254,7 +273,7 @@ pub fn probe() -> Result<Payload, Error> {
 
     // Темы значков (22.11). Без них стол рисует вшитую тему по умолчанию.
     for (source, target) in ICONS {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] icon theme {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -265,7 +284,7 @@ pub fn probe() -> Result<Payload, Error> {
 
     // Галерея обоев (22.11). Без неё в «Фоне» — только вшитые обои FossAi.
     for (source, target) in WALLS {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] wallpaper {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -277,7 +296,7 @@ pub fn probe() -> Result<Payload, Error> {
     // Сайт по умолчанию. Его отсутствие установку не срывает: сервер без
     // страницы отвечает `404`, и это честнее несостоявшейся установки.
     for (source, target) in SITE {
-        match stat(&mut root, source, What::Defaults) {
+        match stat(&mut src, source, What::Defaults) {
             Ok(size) => {
                 logln!("[payload] site file {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Defaults, size });
@@ -287,7 +306,7 @@ pub fn probe() -> Result<Payload, Error> {
     }
 
     for (source, target) in PACKAGES {
-        match stat(&mut root, source, What::Package) {
+        match stat(&mut src, source, What::Package) {
             Ok(size) => {
                 logln!("[payload] package {source}: {size} bytes");
                 items.push(Item { source, target, what: What::Package, size });
@@ -296,7 +315,7 @@ pub fn probe() -> Result<Payload, Error> {
         }
     }
 
-    Ok(Payload { root, _fs: fs, items })
+    Ok(Payload { src, items })
 }
 
 /// Пользовательские программы на носителе и их имена в `/bin`.
@@ -747,7 +766,27 @@ const PACKAGES: [(&CStr16, &str); 27] = [
 ];
 
 /// Размер файла по данным файловой системы.
-fn stat(root: &mut Directory, path: &CStr16, what: What) -> Result<u64, Error> {
+fn stat(src: &mut Source, path: &CStr16, what: What) -> Result<u64, Error> {
+    let root = match src {
+        Source::Iso(reader) => {
+            return match reader.lookup(&path.to_string()) {
+                Ok(entry) if !entry.dir => Ok(entry.size),
+                Ok(_) => {
+                    logln!("[payload] {path} is not a regular file");
+                    Err(Error::Unreadable(what))
+                }
+                Err(disk::Error::NotFound) => {
+                    logln!("[payload] {path} is missing from the install media");
+                    Err(Error::Missing(what))
+                }
+                Err(err) => {
+                    logln!("[payload] cannot look up {path}: {err}");
+                    Err(Error::Unreadable(what))
+                }
+            };
+        }
+        Source::Fs { root, .. } => root,
+    };
     let handle = match root.open(path, FileMode::Read, FileAttribute::empty()) {
         Ok(handle) => handle,
         Err(err) if err.status() == Status::NOT_FOUND => {
@@ -774,17 +813,97 @@ fn stat(root: &mut Directory, path: &CStr16, what: What) -> Result<u64, Error> {
         })
 }
 
+/// Find the ISO 9660 volume of our installer medium among the firmware's block
+/// devices (ISO plan, stage 2): a CD has 2048-byte blocks (the descriptor is
+/// block 16), a hybrid ISO written to a stick or attached as a disk has 512
+/// (block 64); the volume is ours when the application id says so. The medium
+/// the installer started from wins; with two installer sticks the one whose
+/// build number equals `\FREEOS\BUILD` of the boot volume is taken.
+fn find_iso() -> Option<iso9660::Reader<UefiDisk>> {
+    let boot_build = boot_volume_build();
+    let mut best: Option<(u8, iso9660::Reader<UefiDisk>)> = None;
+    for disk in disks::enumerate() {
+        if !disk::sector_size_supported(disk.block_size) {
+            continue;
+        }
+        let Some(device) = disks::open_shared(&disk) else { continue };
+        let Ok(reader) = iso9660::Reader::open(device) else { continue };
+        let application = reader.application().to_string();
+        logln!(
+            "[payload] ISO 9660 volume '{application}' on {} ({} B blocks){}",
+            disk.bus,
+            disk.block_size,
+            if disk.is_install_media { ", boot medium" } else { "" }
+        );
+        if !application.starts_with("FOSSAI INSTALLER") {
+            continue;
+        }
+        let same_build = boot_build.is_some_and(|build| application.ends_with(&build.to_string()));
+        let rank = u8::from(disk.is_install_media) * 2 + u8::from(same_build);
+        if best.as_ref().is_none_or(|(old, _)| rank > *old) {
+            best = Some((rank, reader));
+        }
+    }
+    best.map(|(_, reader)| reader)
+}
+
+/// The build number in `\FREEOS\BUILD` of the volume the installer loaded from.
+fn boot_volume_build() -> Option<u32> {
+    let mut fs = boot::get_image_file_system(boot::image_handle()).ok()?;
+    let mut root = fs.open_volume().ok()?;
+    let handle = root.open(cstr16!("\\FREEOS\\BUILD"), FileMode::Read, FileAttribute::empty()).ok()?;
+    let FileType::Regular(mut file) = handle.into_type().ok()? else { return None };
+    let mut buffer = [0u8; 16];
+    let read = file.read(&mut buffer).ok()?;
+    core::str::from_utf8(&buffer[..read]).ok()?.trim().parse().ok()
+}
+
 impl Payload {
+    /// Fill `buf` from the ISO tree: the file at `path` from `offset`, in
+    /// pieces of 4 MiB so the heartbeat can redraw the window between them.
+    fn read_iso(&mut self, path: &CStr16, what: What, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
+        let Source::Iso(reader) = &mut self.src else { return Err(Error::NoVolume) };
+        let entry = reader.lookup(&path.to_string()).map_err(|err| {
+            logln!("[payload] cannot look up {path}: {err}");
+            Error::Unreadable(what)
+        })?;
+        let mut done = 0usize;
+        while done < buf.len() {
+            let end = (done + (4 << 20)).min(buf.len());
+            let got = reader.read_at(&entry, offset + done as u64, &mut buf[done..end]).map_err(|err| {
+                logln!("[payload] cannot read {path} at {}: {err}", offset + done as u64);
+                Error::Unreadable(what)
+            })?;
+            if got == 0 {
+                logln!("[payload] short read of {path}: {} of {} bytes", offset + done as u64, entry.size);
+                return Err(Error::Unreadable(what));
+            }
+            done += got;
+            crate::activity::tick();
+        }
+        Ok(())
+    }
+
     /// Лежит ли на носителе файл (метки вроде `\FREEOS\STATEEXT.CFG`).
     pub fn has(&mut self, path: &CStr16) -> bool {
-        self.root.open(path, FileMode::Read, FileAttribute::empty()).is_ok()
+        match &mut self.src {
+            Source::Iso(reader) => reader.lookup(&path.to_string()).is_ok(),
+            Source::Fs { root, .. } => root.open(path, FileMode::Read, FileAttribute::empty()).is_ok(),
+        }
     }
 
     /// The build number of the medium (`\FREEOS\BUILD`, written by `xtask`),
     /// zero when there is none (03.12): it goes into `/os-release`, so
     /// «О системе» of the installed system says `0.9.1160`, not `0.9`.
     pub fn build_number(&mut self) -> u32 {
-        let Ok(handle) = self.root.open(cstr16!("\\FREEOS\\BUILD"), FileMode::Read, FileAttribute::empty()) else {
+        if let Source::Iso(reader) = &mut self.src {
+            let Ok(entry) = reader.lookup("FREEOS/BUILD") else { return 0 };
+            let mut buffer = [0u8; 16];
+            let Ok(read) = reader.read_at(&entry, 0, &mut buffer) else { return 0 };
+            return core::str::from_utf8(&buffer[..read]).ok().and_then(|text| text.trim().parse().ok()).unwrap_or(0);
+        }
+        let Source::Fs { root, .. } = &mut self.src else { return 0 };
+        let Ok(handle) = root.open(cstr16!("\\FREEOS\\BUILD"), FileMode::Read, FileAttribute::empty()) else {
             return 0;
         };
         let Ok(FileType::Regular(mut file)) = handle.into_type() else {
@@ -828,8 +947,19 @@ impl Payload {
         let item = self.items.get(index).ok_or(Error::NoVolume)?;
         let (path, what, size) = (item.source, item.what, item.size);
 
-        let handle = self
-            .root
+        if let Source::Iso(_) = &self.src {
+            let len = usize::try_from(size).map_err(|_| Error::NoMemory(what))?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(len).map_err(|_| {
+                logln!("[payload] out of memory reading {} ({len} bytes)", what.tag());
+                Error::NoMemory(what)
+            })?;
+            data.resize(len, 0);
+            self.read_iso(path, what, 0, &mut data)?;
+            return Ok(data);
+        }
+        let Source::Fs { root, .. } = &mut self.src else { return Err(Error::NoVolume) };
+        let handle = root
             .open(path, FileMode::Read, FileAttribute::empty())
             .map_err(|err| {
                 logln!("[payload] cannot reopen {path}: {err:?}");
@@ -885,8 +1015,21 @@ impl Payload {
     ) -> Result<(), Error> {
         let item = self.items.get(index).ok_or(Error::NoVolume)?;
         let (path, what, size) = (item.source, item.what, item.size);
-        let handle = self
-            .root
+        if let Source::Iso(_) = &self.src {
+            let mut buffer = Vec::new();
+            buffer.try_reserve_exact(chunk).map_err(|_| Error::NoMemory(what))?;
+            buffer.resize(chunk, 0);
+            let mut offset = 0u64;
+            while offset < size {
+                let want = usize::try_from((size - offset).min(chunk as u64)).unwrap_or(chunk);
+                self.read_iso(path, what, offset, &mut buffer[..want])?;
+                sink(offset, &buffer[..want])?;
+                offset += want as u64;
+            }
+            return Ok(());
+        }
+        let Source::Fs { root, .. } = &mut self.src else { return Err(Error::NoVolume) };
+        let handle = root
             .open(path, FileMode::Read, FileAttribute::empty())
             .map_err(|err| {
                 logln!("[payload] cannot reopen {path}: {err:?}");

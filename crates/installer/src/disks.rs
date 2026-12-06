@@ -369,6 +369,30 @@ pub fn read_layout(disk: &Disk) -> Layout {
     }
 }
 
+/// Open a disk for reading only, without taking it from the firmware (ISO
+/// plan, stage 2): the medium the installer started from keeps its own
+/// drivers connected, and its ISO 9660 volume is read through BlockIo.
+#[must_use]
+pub fn open_shared(disk: &Disk) -> Option<UefiDisk> {
+    let io = peek::<BlockIO>(disk.handle)?;
+    let bounce = if disk.io_align > 1 {
+        let mut buffer = Vec::new();
+        buffer.try_reserve_exact(MAX_TRANSFER / 8).ok()?;
+        buffer.resize(MAX_TRANSFER / 8, 0u64);
+        Some(buffer.into_boxed_slice())
+    } else {
+        None
+    };
+    Some(UefiDisk {
+        io,
+        media_id: disk.media_id,
+        block_size: disk.block_size,
+        sectors: disk.sectors,
+        read_only: true,
+        bounce,
+    })
+}
+
 impl UefiDisk {
     /// Кусок передачи через буфер: целое число секторов, не больше буфера.
     fn chunk(&self) -> usize {
