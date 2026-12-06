@@ -82,6 +82,20 @@ impl Display {
         }
     }
 
+    /// Output only `area` of the composed surface (the heartbeat redraws a
+    /// strip, not the whole frame).
+    pub fn present_rect(&self, area: Rect) {
+        let bounds = Rect::new(0, 0, self.surface.width(), self.surface.height());
+        let area = area.intersect(&bounds);
+        if area.is_empty() {
+            return;
+        }
+        self.screen.blit(&self.surface, (area.x, area.y), area);
+        if let Some(at) = self.cursor {
+            self.draw_arrow(at);
+        }
+    }
+
     /// Screen size in points.
     #[must_use]
     pub fn size(&self) -> (u32, u32) {

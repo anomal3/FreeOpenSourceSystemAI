@@ -29,6 +29,12 @@ pub enum Key {
     Right,
     /// F2 — переход в прежний текстовый режим (29.11).
     F2,
+    /// F5-F8: move the setup window by a step (left, right, up, down) - the
+    /// keyboard twin of dragging the title bar (06.12), and the way the test
+    /// bench moves the window (OVMF has no mouse driver in QEMU).
+    Move(i32, i32),
+    /// F9: put the window back in the centre.
+    Center,
     /// Всё остальное — чтобы вызывающий мог не разбирать его и не заметить.
     Other,
 }
@@ -82,6 +88,11 @@ fn translate(key: UefiKey) -> Key {
             ScanCode::ESCAPE => Key::Escape,
             ScanCode::DELETE => Key::Backspace,
             ScanCode::FUNCTION_2 => Key::F2,
+            ScanCode::FUNCTION_5 => Key::Move(-1, 0),
+            ScanCode::FUNCTION_6 => Key::Move(1, 0),
+            ScanCode::FUNCTION_7 => Key::Move(0, -1),
+            ScanCode::FUNCTION_8 => Key::Move(0, 1),
+            ScanCode::FUNCTION_9 => Key::Center,
             _ => Key::Other,
         },
     }

@@ -850,10 +850,22 @@ impl Payload {
         })?;
         data.resize(len, 0);
 
-        let read = file.read(&mut data).map_err(|err| {
-            logln!("[payload] cannot read {path}: {err:?}");
-            Error::Unreadable(what)
-        })?;
+        // In pieces of 4 MiB (06.12): one firmware call for the 40 MiB initrd
+        // kept the window still for seconds; between the pieces the heartbeat
+        // (`activity::tick`) can redraw it.
+        let mut read = 0usize;
+        while read < len {
+            let end = (read + (4 << 20)).min(len);
+            let got = file.read(&mut data[read..end]).map_err(|err| {
+                logln!("[payload] cannot read {path}: {err:?}");
+                Error::Unreadable(what)
+            })?;
+            if got == 0 {
+                break;
+            }
+            read += got;
+            crate::activity::tick();
+        }
         if read != len {
             logln!("[payload] short read of {path}: {read} of {len} bytes");
             return Err(Error::Unreadable(what));

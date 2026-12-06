@@ -43,7 +43,12 @@ pub enum Ctl {
     Op(u8),
     Comp(u8),
     Preset(u8),
-    Field(u8),
+    /// The title bar of the window: drag to move.
+    Title,
+    /// The slideshow of the installation: previous, next, a dot.
+    SlidePrev,
+    SlideNext,
+    Dot(u8),
     Yes,
     No,
     Reboot,
@@ -70,7 +75,10 @@ impl Ctl {
             Ctl::Op(i) => format!("op-{}", ["refresh", "delete", "format", "new", "extend"].get(i as usize).copied().unwrap_or("?")),
             Ctl::Comp(i) => format!("comp-{i}"),
             Ctl::Preset(i) => format!("preset-{}", ["recommended", "minimal", "all"].get(i as usize).copied().unwrap_or("?")),
-            Ctl::Field(i) => format!("field-{i}"),
+            Ctl::Title => "title".into(),
+            Ctl::SlidePrev => "slide-prev".into(),
+            Ctl::SlideNext => "slide-next".into(),
+            Ctl::Dot(i) => format!("dot-{i}"),
             Ctl::Yes => "yes".into(),
             Ctl::No => "no".into(),
             Ctl::Reboot => "reboot".into(),
@@ -274,6 +282,12 @@ impl<'a> Ui<'a> {
     /// The setup window: shadow, title bar with the logo, title and the close
     /// button. Returns the client area (below the title).
     pub fn window(&mut self, rect: Rect, title: &str, close: bool) -> Rect {
+        self.window_ex(rect, title, close, false)
+    }
+
+    /// [`Ui::window`]; with `movable` the title bar is a [`Ctl::Title`] hit:
+    /// dragging it moves the window (06.12).
+    pub fn window_ex(&mut self, rect: Rect, title: &str, close: bool, movable: bool) -> Rect {
         let radius = self.uu(10);
         let title_h = self.uu(40);
         draw::shadow(self.s, rect.translate(0, self.u(10)), radius, self.uu(28), P.shadow.color, P.shadow.alpha);
@@ -294,6 +308,10 @@ impl<'a> Ui<'a> {
         let ty = rect.y + (title_h as i32 - i32::from(face.line)) / 2;
         self.text(Role::Title, lx + logo as i32 + self.u(10), ty, title, P.ink);
 
+        if movable {
+            // Before the close button: the later hit wins where they overlap.
+            self.hit(Rect::new(rect.x, rect.y, rect.w, title_h), Ctl::Title, true);
+        }
         if close {
             let bw = self.uu(46);
             let r = Rect::new(rect.right() - bw as i32, rect.y, bw, title_h);
@@ -484,6 +502,33 @@ impl<'a> Ui<'a> {
         let filled = (u64::from(rect.w) * u64::from(permille.min(1000)) / 1000) as u32;
         if filled > 0 {
             draw::horizontal_gradient(self.s, Rect::new(rect.x, rect.y, filled.max(rect.h), rect.h), radius, P.acc2, P.acc, 255);
+        }
+    }
+
+    /// The progress bar of the installation with a moving highlight (06.12):
+    /// a light band sweeps over the filled part every ~2 s, and while the bar
+    /// is nearly empty a marquee sweeps over the whole track, so the bar is
+    /// alive even when the percent does not change. `frame` counts the
+    /// heartbeat ticks (50 ms).
+    pub fn progress_live(&mut self, rect: Rect, permille: u32, frame: u32) {
+        self.progress(rect, permille);
+        let radius = rect.h as i32 / 2;
+        let filled = (u64::from(rect.w) * u64::from(permille.min(1000)) / 1000) as i32;
+        let band = rect.h as i32 * 6;
+        let travel = rect.w as i32 + band;
+        let step = (travel / 40).max(2);
+        let pos = rect.x - band + (frame as i32 * step) % travel;
+        let sweep = |ui: &mut Self, from: i32, to: i32, color: Color, alpha: u8| {
+            let x0 = pos.max(from);
+            let x1 = (pos + band).min(to);
+            if x1 > x0 {
+                draw::blend_rect(ui.s, Rect::new(x0, rect.y, (x1 - x0) as u32, rect.h), color, alpha);
+            }
+        };
+        if filled > radius * 4 {
+            sweep(self, rect.x + radius, rect.x + filled - radius, Color::rgb(0xFF, 0xFF, 0xFF), 70);
+        } else {
+            sweep(self, rect.x + radius, rect.right() - radius, P.acc, 220);
         }
     }
 

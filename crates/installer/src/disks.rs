@@ -252,7 +252,9 @@ fn bus_name(path: Option<&[u8]>) -> &'static str {
 /// (539 КиБ) в прежний буфер «на наибольшую передачу» не помещался — на
 /// диске с `IoAlign` (NVMe прошивки) установка падала (полный прогон 17.10,
 /// `install4k`).
-const MAX_TRANSFER: usize = 32 * 1024;
+/// 256 KiB since 06.12 (was 32 KiB): eight times fewer firmware calls on a
+/// disk that needs aligned buffers; the buffer exists only for such disks.
+const MAX_TRANSFER: usize = 256 * 1024;
 
 /// Носитель прошивки, представленный как [`BlockDevice`] для крейта `disk`.
 pub struct UefiDisk {
@@ -438,6 +440,9 @@ impl BlockDevice for UefiDisk {
     }
 
     fn write(&mut self, lba: u64, buf: &[u8]) -> disk::Result<()> {
+        // The window's heartbeat (06.12): a chance to redraw the spinner and
+        // look at the mouse between two transfers.
+        crate::activity::tick();
         let Some(mut bounce) = self.bounce.take() else {
             return self
                 .io

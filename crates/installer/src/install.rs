@@ -33,7 +33,8 @@ use disk::gpt::{self, PartitionSpec};
 use disk::guid::Guid;
 use disk::{BlockDevice, fat32};
 
-use crate::account::{self, Draft};
+use crate::account;
+use crate::activity::{self, Phase};
 use crate::disks::{Disk, UefiDisk};
 use crate::lang::Language;
 use crate::logln;
@@ -220,8 +221,6 @@ fn kept(settings: &Settings, index: usize) -> bool {
     settings.keep.get(index).copied().unwrap_or(true)
 }
 
-/// Путь на корневом разделе, куда ложится файл учётных записей.
-const PASSWD_PATH: &str = "etc/passwd";
 /// Путь на корневом разделе, куда ложится файл настроек.
 const CONFIG_PATH: &str = "etc/system.cfg";
 
@@ -233,7 +232,6 @@ pub fn run(
     target: &Disk,
     plan: &Plan,
     payload: &mut Payload,
-    account: &Draft,
     settings: &Settings,
     mut progress: impl FnMut(u32, Step, u64),
 ) -> Result<(), Error> {
@@ -252,6 +250,7 @@ pub fn run(
         plan.layout.root.map(|root| (root.first_lba, root.last_lba)),
     );
 
+    activity::set(Phase::Disk, "");
     progress(0, Step::Wipe, copied);
     gpt::wipe(&mut dev)?;
 
@@ -339,6 +338,7 @@ pub fn run(
             payload::What::Initrd => INITRD_A,
             _ => target_path,
         };
+        activity::set(if what == payload::What::Bootloader { Phase::Bootloader } else { Phase::Copy }, target_path);
         progress(3, Step::Copy(what), copied);
         logln!("[install] copying {} -> \\{target_path} ({size} bytes)", what.tag());
         let data = payload.read(index).map_err(Error::Payload)?;
@@ -373,6 +373,7 @@ pub fn run(
         return Ok(());
     };
 
+    activity::set(Phase::Disk, "");
     progress(4, Step::FormatRoot, copied);
     let ext2_options = ext2::FormatOptions {
         label: ROOT_LABEL,
@@ -392,6 +393,7 @@ pub fn run(
         fs.geometry().groups,
     );
 
+    activity::set(Phase::Config, "");
     progress(5, Step::Config, copied);
 
     // Точки монтирования. Пустые каталоги на корне, за которыми при работе
@@ -422,6 +424,7 @@ pub fn run(
         if payload.items[index].what != payload::What::Keys {
             continue;
         }
+        activity::set(Phase::Copy, "os-keys");
         progress(5, Step::Copy(payload::What::Keys), copied);
         let data = payload.read(index).map_err(Error::Payload)?;
         logln!("[install] copying update keys -> /os-keys ({} bytes)", data.len());
@@ -450,6 +453,7 @@ pub fn run(
             continue;
         }
         let target = payload.items[index].target;
+        activity::set(Phase::Copy, target);
         progress(5, Step::Copy(payload::What::Defaults), copied);
         let data = payload.read(index).map_err(Error::Payload)?;
         logln!("[install] copying default settings -> /{target} ({} bytes)", data.len());
@@ -471,6 +475,7 @@ pub fn run(
         if what != payload::What::Program {
             continue;
         }
+        activity::set(Phase::Copy, name);
         progress(5, Step::Copy(what), copied);
         logln!("[install] copying program -> /bin/{name} ({size} bytes)");
         let data = payload.read(index).map_err(Error::Payload)?;
@@ -498,6 +503,7 @@ pub fn run(
             logln!("[install] package /media/{name} not chosen, skipped");
             continue;
         }
+        activity::set(Phase::Copy, name);
         progress(5, Step::Copy(what), copied);
         logln!("[install] copying package -> /media/{name} ({size} bytes)");
         // Кусками по 8 МиБ (12.11): пакет целиком в память установщика не
@@ -532,7 +538,8 @@ pub fn run(
     // и именно поэтому учётная запись, настройки и домашний каталог пишутся
     // сюда, а не в корень.
     if let Some(state) = plan.layout.state {
-        write_state(&mut dev, state, account, settings, &mut progress)?;
+        activity::set(Phase::Config, "");
+        write_state(&mut dev, state, settings, &mut progress)?;
     } else {
         logln!("[install] no state partition: /etc and /home stay on the root volume");
     }
@@ -546,8 +553,10 @@ pub fn run(
         logln!("[install] slot B: reserved and left empty until the first update");
     }
 
+    activity::set(Phase::Finish, "");
     progress(6, Step::Flush, copied);
     dev.flush()?;
+    activity::set(Phase::Bootloader, "");
 
     // Запись о загрузке заводится **после** того, как всё записано и сброшено:
     // прошивка, перечитавшая её раньше времени, указывала бы на раздел, которого
@@ -580,7 +589,6 @@ const INITRD_A: &str = "initrd-a.img";
 fn write_state(
     dev: &mut UefiDisk,
     range: gpt::Range,
-    account: &Draft,
     settings: &Settings,
     progress: &mut impl FnMut(u32, Step, u64),
 ) -> Result<(), Error> {
@@ -608,22 +616,15 @@ fn write_state(
     };
     let fs = &mut fs;
 
-    // Права проставляются сразу и настоящие, хотя проверять их пока некому:
-    // выставить их позже значит на какое-то время оставить файл учётных
-    // записей открытым на чтение всем.
+    // Учётной записи здесь нет (06.12): имя и пароль спрашивает первая
+    // настройка установленной системы (`ui/oobe.rs`) и сама пишет
+    // `/etc/passwd` и `/home/<имя>`. Признак «система установлена, записи ещё
+    // нет» — `/etc/install.cfg` без `/etc/passwd`.
     fs.create_dir_path(dev, "etc", 0o755, 0, 0)?;
     fs.write_file_path(
         dev,
-        PASSWD_PATH,
-        account.to_passwd(settings.entropy).as_bytes(),
-        account::PASSWD_MODE,
-        0,
-        0,
-    )?;
-    fs.write_file_path(
-        dev,
         CONFIG_PATH,
-        config_text(settings, account).as_bytes(),
+        config_text(settings).as_bytes(),
         0o644,
         0,
         0,
@@ -635,31 +636,11 @@ fn write_state(
     // поставили, и новая служба не запускалась ни у кого. Человек по-прежнему
     // может положить свой `/etc/services` — он читается первым.
 
-    // Домашний каталог принадлежит пользователю, а не root: иначе первое, что
-    // человек обнаружит в своей системе, — что ему некуда писать. А вот сам
     // `/home` остаётся за root: иначе первый заведённый пользователь смог бы
-    // удалить домашний каталог второго.
+    // удалить домашний каталог второго. Домашний каталог человека (и его
+    // `notes.txt`) создаёт первая настройка: каталог принадлежит ему, а не
+    // root, иначе первое, что он обнаружит, — что ему некуда писать.
     fs.create_dir_path(dev, "home", 0o755, 0, 0)?;
-    let home = alloc::format!("home/{}", account.name);
-    fs.create_dir_path(
-        dev,
-        &home,
-        account::HOME_MODE,
-        account::FIRST_UID,
-        account::FIRST_UID,
-    )?;
-    // Файл в домашнем каталоге принадлежит человеку и закрыт от всех
-    // остальных. Он здесь не ради содержимого: это первый файл в системе,
-    // который читается по классу владельца, — и единственный способ увидеть,
-    // что этот класс вообще работает.
-    fs.write_file_path(
-        dev,
-        &format!("{home}/notes.txt"),
-        notes_text(&account.name).as_bytes(),
-        0o600,
-        account::FIRST_UID,
-        account::FIRST_UID,
-    )?;
 
     // Домашний каталог суперпользователя, закрытый от всех: `0700`, владелец
     // root. Файл внутри намеренно оставлен читаемым всем — `0644`. Пара
@@ -712,7 +693,7 @@ fn write_state(
         logln!("[install] state: /{path} written ({} bytes)", text.len());
     }
 
-    logln!("[install] state: /etc/passwd, /etc/system.cfg, /{home}, /opt");
+    logln!("[install] state: /etc/system.cfg, /home (no account: the first start asks for it), /opt");
 
     fs.finish(dev)
 }
@@ -829,29 +810,15 @@ fn os_release_text(build: u32) -> String {
 }
 
 /// Содержимое файла настроек.
-fn config_text(settings: &Settings, account: &Draft) -> String {
+fn config_text(settings: &Settings) -> String {
     let mut out = String::new();
     out.push_str("# FossAi system configuration, written by the installer\n");
     out.push_str(&format!("language={}\n", settings.language.tag()));
     out.push_str(&format!("keyboard={}\n", settings.keyboard));
     out.push_str(&format!("timezone={}\n", settings.timezone));
-    // Имя и домашний каталог лежат и в `/etc/passwd`, но тот закрыт от всех,
-    // кроме root: в нём отпечаток пароля. Программе, которой нужно знать, где
-    // её домашний каталог, читать файл с паролями незачем — потому эти две
-    // строки и продублированы в открытом файле настроек. Так же разведены
-    // `/etc/passwd` и общедоступные настройки в любом Unix.
-    out.push_str(&format!("user={}\n", account.name));
-    out.push_str(&format!("home=/home/{}\n", account.name));
+    // `user=` and `home=` are added by the first-run setup together with the
+    // account (`signin::create_account`).
     out
-}
-
-/// Содержимое файла в домашнем каталоге.
-fn notes_text(name: &str) -> String {
-    format!(
-        "Hello, {name}.\n\
-         This file belongs to you and to nobody else: mode 0600.\n\
-         A program running as you can read it; one running as anyone else cannot.\n"
-    )
 }
 
 /// Текущее время прошивки в виде метки FAT.

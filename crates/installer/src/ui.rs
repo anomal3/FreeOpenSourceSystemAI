@@ -22,7 +22,7 @@ use crate::screen::Display;
 const APP: &str = "FossAi";
 
 /// Всего шагов с вопросами — то, что видно в правом верхнем углу.
-const TOTAL_STAGES: u32 = 7;
+const TOTAL_STAGES: u32 = 6;
 
 /// Нарисовать текущее состояние и вывести его на экран.
 pub fn draw(display: &mut Display, app: &App) {
@@ -52,7 +52,6 @@ pub fn draw(display: &mut Display, app: &App) {
         Stage::Welcome => welcome(&mut canvas, app, strings),
         Stage::DiskPick => disk_pick(&mut canvas, app, strings),
         Stage::Confirm => confirm(&mut canvas, app, strings),
-        Stage::Account => account(&mut canvas, app, strings),
         Stage::Keyboard => choice(&mut canvas, strings.keyboard_body, KEYBOARDS, app.keyboard),
         Stage::Timezone => timezone(&mut canvas, app, strings),
         Stage::Installing => {
@@ -118,7 +117,6 @@ fn heading_of(app: &App, strings: &Strings) -> &'static str {
         Stage::Welcome => strings.welcome_heading,
         Stage::DiskPick => strings.disk_heading,
         Stage::Confirm => strings.confirm_heading,
-        Stage::Account => strings.account_heading,
         Stage::Keyboard => strings.keyboard_heading,
         Stage::Timezone => strings.timezone_heading,
         Stage::Installing => strings.install_heading,
@@ -133,7 +131,6 @@ fn footer_of(app: &App, strings: &Strings) -> &'static str {
             strings.hint_select
         }
         Stage::Welcome => strings.hint_next,
-        Stage::Account => strings.hint_fields,
         Stage::Installing => strings.hint_wait,
         Stage::Done | Stage::Failed => strings.hint_finish,
     }
@@ -223,32 +220,6 @@ fn confirm(canvas: &mut Canvas, app: &App, strings: &Strings) {
 
     let items = [strings.confirm_no, strings.confirm_yes];
     canvas.list(&items, app.confirm_index);
-}
-
-fn account(canvas: &mut Canvas, app: &App, strings: &Strings) {
-    canvas.paragraph(strings.account_body, canvas.theme().dim);
-    canvas.gap(1);
-    canvas.field(strings.account_name, &app.account.name, false, app.field == 0);
-    canvas.field(
-        strings.account_password,
-        &app.account.password,
-        true,
-        app.field == 1,
-    );
-    canvas.field(
-        strings.account_repeat,
-        &app.account.repeat,
-        true,
-        app.field == 2,
-    );
-    if let Some(problem) = app.account_error {
-        let text = match problem {
-            crate::account::Invalid::Name => strings.account_err_name,
-            crate::account::Invalid::Password => strings.account_err_password,
-            crate::account::Invalid::Mismatch => strings.account_err_mismatch,
-        };
-        canvas.line(text, canvas.theme().warning);
-    }
 }
 
 fn choice(canvas: &mut Canvas, body: &str, items: &[(&str, &str)], selected: usize) {

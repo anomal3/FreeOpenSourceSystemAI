@@ -4,8 +4,10 @@
 //! product key ("I don't have a product key"), the edition (Standard; Pro is
 //! shown and greyed out), the license terms (GPL-3.0, "I accept"), the type of
 //! installation, the drive table with Refresh / Delete / Format / New /
-//! Extend, then FossAi's own "Components" step, the account, a summary, the
-//! copying with its stages and the restart.
+//! Extend, then FossAi's own "Components" step, a summary, the copying (a
+//! slideshow, a status line and a progress bar) and the restart. There is no
+//! account page: the first start of the installed system asks for the name
+//! and the password (06.12).
 //!
 //! Mouse and keyboard both work everywhere. The mouse comes from the firmware
 //! (`pointer`); the keyboard: Tab moves the focus over the controls, Enter
@@ -28,23 +30,26 @@ use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
+use core::cell::RefCell;
 use core::time::Duration;
 
-use mini_ui::typeface::Role;
-use mini_ui::{Color, Rect};
+use mini_ui::iconset::{self, Fi};
+use mini_ui::typeface::{self, Role, Tier};
+use mini_ui::{Color, Rect, draw};
 use uefi::boot;
 
-use crate::account::{self, Draft, Invalid};
+use crate::activity::{self, Phase};
 use crate::components::{self, CATALOG};
 use crate::disks::{self, Disk};
-use crate::gui::{Btn, Ctl, Hit, P, Ui, size_text};
-use crate::install::{self, Plan, Step};
+use crate::gui::{Btn, Ctl, Hit, P, Ui, size_text, wrap_lines};
+use crate::install::{self, Plan};
 use crate::keys::{self, Key};
 use crate::lang::{Language, Wiz};
 use crate::parts::{self, Kind, Row, Table, View, What};
-use crate::payload::{self, Payload};
-use crate::pointer::Pointers;
+use crate::payload::Payload;
+use crate::pointer::{Pointers, Update};
 use crate::screen::Display;
+use crate::slides::{self, Slide};
 use crate::{Failure, logln};
 
 /// The pages, in order.
@@ -58,7 +63,6 @@ enum Page {
     Kind,
     Disk,
     Components,
-    Account,
     Ready,
     Progress,
     Done,
@@ -76,7 +80,6 @@ impl Page {
             Page::Kind => "kind",
             Page::Disk => "disk",
             Page::Components => "components",
-            Page::Account => "account",
             Page::Ready => "ready",
             Page::Progress => "progress",
             Page::Done => "done",
@@ -94,8 +97,7 @@ impl Page {
             Page::Kind => Page::License,
             Page::Disk => Page::Kind,
             Page::Components => Page::Disk,
-            Page::Account => Page::Components,
-            Page::Ready => Page::Account,
+            Page::Ready => Page::Components,
             Page::Failed => Page::Disk,
             _ => return None,
         })
@@ -122,6 +124,10 @@ const LANGUAGES: [Language; 2] = [Language::English, Language::Russian];
 const KEY_MAX: usize = 29;
 /// Seconds on the "Done" page before the restart.
 const RESTART_SECONDS: u32 = 15;
+/// Heartbeat ticks (50 ms) of the fade-in of a new slide.
+const FADE_FRAMES: u32 = 8;
+/// How far an arrow key of the window-move shortcut moves the window.
+const MOVE_STEP: i32 = 40;
 
 /// The whole state of the wizard (the payload and the screen live apart: the
 /// installation borrows them while this is drawn).
@@ -155,14 +161,31 @@ struct St {
     total: u64,
     debian: u64,
 
-    account: Draft,
-    field: u8,
-    account_error: Option<Invalid>,
-
-    progress_stage: usize,
     progress_permille: u32,
     seconds_left: u32,
     failure: Option<Failure>,
+
+    /// Where the window is: the offset from the centre (06.12, the title bar
+    /// drags it), the last drawn frame, the centred position and the screen.
+    win_off: (i32, i32),
+    frame: Rect,
+    base: (i32, i32),
+    screen: (u32, u32),
+    /// Grab point of a drag in progress, relative to the window's corner.
+    drag: Option<(i32, i32)>,
+    /// The slideshow of the installation and its state: the slide shown, the
+    /// firmware second it appeared at, the frames of its fade-in, the
+    /// heartbeat tick counter (animation), and the last status line logged.
+    slides: Vec<Slide>,
+    slide: usize,
+    slide_since: u32,
+    fade: u32,
+    ticks: u32,
+    status_logged: String,
+    /// The bottom strip of the progress page (status line and bar), for the
+    /// partial redraws of the heartbeat.
+    strip: Rect,
+    progress_logged: bool,
 
     dialog: Option<Dialog>,
     hover: Option<Ctl>,
@@ -282,13 +305,22 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
         available,
         total: 0,
         debian: components::hidden_size(&payload, "debian"),
-        account: Draft::default(),
-        field: 0,
-        account_error: None,
-        progress_stage: 0,
         progress_permille: 0,
         seconds_left: RESTART_SECONDS,
         failure: None,
+        win_off: (0, 0),
+        frame: Rect::new(0, 0, 0, 0),
+        base: (0, 0),
+        screen: (width, height),
+        drag: None,
+        slides: slides::all(),
+        slide: 0,
+        slide_since: 0,
+        fade: FADE_FRAMES,
+        ticks: 0,
+        status_logged: String::new(),
+        strip: Rect::new(0, 0, 0, 0),
+        progress_logged: false,
         dialog: None,
         hover: None,
         focus: None,
@@ -323,7 +355,15 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
                 display.set_cursor(None);
                 return payload.map(|p| (p, st.disks));
             }
-            if let Some(opened) = payload.as_ref() {
+            if let Key::Move(dx, dy) = key {
+                // The keyboard way to move the window (F5-F8, F9 centres it).
+                let (x, y) = (st.frame.x + dx * MOVE_STEP, st.frame.y + dy * MOVE_STEP);
+                drag_to(&mut st, x, y);
+                logln!("[setup] window moved to {},{}", st.base.0 + st.win_off.0, st.base.1 + st.win_off.1);
+            } else if key == Key::Center {
+                st.win_off = (0, 0);
+                logln!("[setup] window centred");
+            } else if let Some(opened) = payload.as_ref() {
                 on_key(&mut st, key, opened);
             } else {
                 on_key_late(&mut st, key);
@@ -334,38 +374,21 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
         let update = pointers.poll();
         if update.moved {
             idle = false;
-            let hover = hit_at(&st, pointers.x, pointers.y).map(|hit| hit.ctl);
-            if hover != st.hover {
-                st.hover = hover;
-                dirty = true;
-            }
             if !dirty {
                 display.set_cursor(Some((pointers.x, pointers.y)));
             }
         }
-        if update.pressed {
+        if update.moved || update.pressed || update.released {
             idle = false;
-            st.pressed = hit_at(&st, pointers.x, pointers.y).filter(|hit| hit.enabled).map(|hit| hit.ctl);
-            if st.pressed.is_none() {
-                // A click on nothing closes an open list.
-                st.open_drop = None;
-            }
-            dirty = true;
-        }
-        if update.released {
-            idle = false;
-            let under = hit_at(&st, pointers.x, pointers.y).filter(|hit| hit.enabled).map(|hit| hit.ctl);
-            if let (Some(down), Some(up)) = (st.pressed, under) {
-                if down == up {
-                    st.focus = None;
-                    match payload.as_ref() {
-                        Some(opened) => activate(&mut st, up, opened),
-                        None => activate_late(&mut st, up),
-                    }
+            let (changed, clicked) = handle_pointer(&mut st, update, pointers.x, pointers.y);
+            dirty |= changed;
+            if let Some(ctl) = clicked {
+                st.focus = None;
+                match payload.as_ref() {
+                    Some(opened) => activate(&mut st, ctl, opened),
+                    None => activate_late(&mut st, ctl),
                 }
             }
-            st.pressed = None;
-            dirty = true;
         }
         if update.wheel != 0 {
             idle = false;
@@ -434,6 +457,61 @@ fn hit_at(st: &St, x: i32, y: i32) -> Option<Hit> {
             x >= r.x && y >= r.y && x < r.x + r.w as i32 && y < r.y + r.h as i32
         })
         .copied()
+}
+
+/// Move the window so that its corner is at (`x`, `y`), keeping the title bar
+/// on the screen.
+fn drag_to(st: &mut St, x: i32, y: i32) {
+    let (sw, sh) = (st.screen.0 as i32, st.screen.1 as i32);
+    let w = st.frame.w as i32;
+    let x = x.clamp(-(w - 160), sw - 160);
+    let y = y.clamp(0, (sh - 48).max(0));
+    st.win_off = (x - st.base.0, y - st.base.1);
+}
+
+/// The mouse for the window itself: hovering, pressing, dragging the title
+/// bar, releasing. Returns whether the screen must be redrawn and the control
+/// that was clicked (press and release on the same enabled control).
+fn handle_pointer(st: &mut St, update: Update, x: i32, y: i32) -> (bool, Option<Ctl>) {
+    let mut dirty = false;
+    let mut clicked = None;
+    if update.moved {
+        if let Some((gx, gy)) = st.drag {
+            drag_to(st, x - gx, y - gy);
+            dirty = true;
+        } else {
+            let hover = hit_at(st, x, y).map(|hit| hit.ctl);
+            if hover != st.hover {
+                st.hover = hover;
+                dirty = true;
+            }
+        }
+    }
+    if update.pressed {
+        st.pressed = hit_at(st, x, y).filter(|hit| hit.enabled).map(|hit| hit.ctl);
+        match st.pressed {
+            Some(Ctl::Title) => st.drag = Some((x - st.frame.x, y - st.frame.y)),
+            // A click on nothing closes an open list.
+            None => st.open_drop = None,
+            _ => {}
+        }
+        dirty = true;
+    }
+    if update.released {
+        if st.drag.take().is_some() {
+            logln!("[setup] window moved to {},{}", st.frame.x, st.frame.y);
+        } else {
+            let under = hit_at(st, x, y).filter(|hit| hit.enabled).map(|hit| hit.ctl);
+            if let (Some(down), Some(up)) = (st.pressed, under) {
+                if down == up {
+                    clicked = Some(up);
+                }
+            }
+        }
+        st.pressed = None;
+        dirty = true;
+    }
+    (dirty, clicked)
 }
 
 // ── input ────────────────────────────────────────────────────────────────────
@@ -606,7 +684,6 @@ fn on_key(st: &mut St, key: Key, payload: &Payload) {
             Key::Enter => enter(st, Ctl::Next, payload),
             _ => {}
         },
-        Page::Account => account_key(st, key, payload),
         Page::Ready => {
             if key == Key::Enter {
                 enter(st, Ctl::Install, payload);
@@ -636,54 +713,12 @@ fn enter(st: &mut St, default: Ctl, payload: &Payload) {
     activate(st, ctl, payload);
 }
 
-fn account_key(st: &mut St, key: Key, payload: &Payload) {
-    match key {
-        Key::Down => st.field = (st.field + 1) % 3,
-        Key::Up => st.field = (st.field + 2) % 3,
-        Key::Backspace => {
-            field_mut(st).pop();
-            st.account_error = None;
-        }
-        Key::Char(ch) => {
-            let (limit, allowed) = if st.field == 0 {
-                (account::MAX_NAME, account::is_name_char(ch))
-            } else {
-                (account::MAX_PASSWORD, !ch.is_control())
-            };
-            let field = field_mut(st);
-            if allowed && field.chars().count() < limit {
-                field.push(ch);
-                st.account_error = None;
-            }
-        }
-        Key::Enter => enter(st, Ctl::Next, payload),
-        _ => {}
-    }
-}
-
-fn field_mut(st: &mut St) -> &mut String {
-    match st.field {
-        0 => &mut st.account.name,
-        1 => &mut st.account.password,
-        _ => &mut st.account.repeat,
-    }
-}
-
-/// Tab: the next enabled control of the page (the account page moves between
-/// its fields, as before).
+/// Tab: the next enabled control of the page.
 fn move_focus(st: &mut St) {
-    if st.page == Page::Account && !matches!(st.focus, Some(Ctl::Next | Ctl::Back)) {
-        if st.field < 2 {
-            st.field += 1;
-            st.focus = None;
-            return;
-        }
-        st.field = 0;
-    }
     let order: Vec<Ctl> = st
         .hits
         .iter()
-        .filter(|hit| hit.enabled && !matches!(hit.ctl, Ctl::Close | Ctl::DropItem(..) | Ctl::Row(_)))
+        .filter(|hit| hit.enabled && !matches!(hit.ctl, Ctl::Close | Ctl::Title | Ctl::DropItem(..) | Ctl::Row(_)))
         .map(|hit| hit.ctl)
         .collect();
     if order.is_empty() {
@@ -697,9 +732,6 @@ fn move_focus(st: &mut St) {
     };
     if let Some(Ctl::Comp(i)) = st.focus {
         st.comp_focus = i as usize;
-    }
-    if let Some(Ctl::Field(i)) = st.focus {
-        st.field = i;
     }
 }
 
@@ -905,7 +937,6 @@ fn activate(st: &mut St, ctl: Ctl, payload: &Payload) {
             st.set_choice(choice, payload);
             logln!("[setup] components: {}", chosen_ids(st));
         }
-        Ctl::Field(i) => st.field = i,
         Ctl::Reboot => crate::reboot(),
         Ctl::Next => next(st),
         _ => {}
@@ -955,23 +986,9 @@ fn next(st: &mut St) {
         Page::Components => {
             if st.disk_index().is_some_and(|disk| st.plans.get(disk).is_some_and(Result::is_ok)) {
                 logln!("[setup] components: {}", chosen_ids(st));
-                go(st, Page::Account);
-            }
-        }
-        Page::Account => match st.account.validate() {
-            Ok(()) => {
-                st.account_error = None;
                 go(st, Page::Ready);
             }
-            Err(problem) => {
-                st.field = match problem {
-                    Invalid::Name => 0,
-                    Invalid::Password => 1,
-                    Invalid::Mismatch => 2,
-                };
-                st.account_error = Some(problem);
-            }
-        },
+        }
         Page::Ready => go(st, Page::Progress),
         _ => {}
     }
@@ -1081,7 +1098,6 @@ fn perform(display: &mut Display, st: &mut St, payload: &mut Payload, pointers: 
     // The total the bar counts: every payload item that will be written.
     let total: u64 = payload.items.iter().zip(&keep).filter(|(_, k)| **k).map(|(item, _)| item.size).sum::<u64>().max(1);
 
-    let account = core::mem::take(&mut st.account);
     let zone = crate::ui::timezone_text(crate::ui::TIMEZONE_MIN + st.zone as i32);
     let settings = install::Settings {
         language: st.language(),
@@ -1093,43 +1109,38 @@ fn perform(display: &mut Display, st: &mut St, payload: &mut Payload, pointers: 
         keep: &keep,
         extra_state: &extra,
     };
-    st.progress_stage = 0;
     st.progress_permille = 0;
     st.dialog = None;
+    st.slide = 0;
+    st.fade = FADE_FRAMES;
+    st.slide_since = now_seconds();
+    st.progress_logged = false;
+    activity::set(Phase::Disk, "");
     render(display, st);
     let mut bytes = 0u64;
-    let result = install::run(&target, &plan, payload, &account, &settings, |done, step, copied| {
-        if copied != u64::MAX {
-            bytes = copied;
-        }
-        let stage = match (done, step) {
-            (0..=3, _) => 0,
-            (5, Step::Copy(payload::What::Package)) => 2,
-            (5, Step::Config) if copied == u64::MAX => 3,
-            (4 | 5, _) => 1,
-            _ => 4,
-        }
-        .max(st.progress_stage);
-        let permille = (bytes.min(total) * 1000 / total) as u32;
-        let update = pointers.poll();
-        if update.moved {
-            display.set_cursor(Some((pointers.x, pointers.y)));
-        }
-        // Whole percents only: a full frame per 8 MiB chunk would cost more
-        // than the copying of small files.
-        if stage != st.progress_stage || permille / 10 != st.progress_permille / 10 {
-            st.progress_stage = stage;
-            st.progress_permille = permille;
-            render(display, st);
-            if st.has_mouse {
-                display.set_cursor(Some((pointers.x, pointers.y)));
+    let result = {
+        // The progress callback, the heartbeat hook of the disk layer and
+        // this function share the screen, the state and the mouse.
+        let live = RefCell::new(Live { display: &mut *display, st: &mut *st, pointers: &mut *pointers });
+        let hook = || {
+            if let Ok(mut live) = live.try_borrow_mut() {
+                pump(&mut live, true);
             }
-        }
-    });
-    st.account = account;
+        };
+        activity::run_with(&hook, || {
+            install::run(&target, &plan, payload, &settings, |_done, _step, copied| {
+                if copied != u64::MAX {
+                    bytes = copied;
+                }
+                if let Ok(mut live) = live.try_borrow_mut() {
+                    live.st.progress_permille = (bytes.min(total) * 1000 / total) as u32;
+                    pump(&mut live, false);
+                }
+            })
+        })
+    };
     match result {
         Ok(()) => {
-            st.progress_stage = 5;
             st.progress_permille = 1000;
             logln!("[setup] installation done");
             true
@@ -1139,6 +1150,120 @@ fn perform(display: &mut Display, st: &mut St, payload: &mut Payload, pointers: 
             st.failure = Some(Failure::Install(err));
             false
         }
+    }
+}
+
+/// What the installation function shares with its callbacks.
+struct Live<'a> {
+    display: &'a mut Display,
+    st: &'a mut St,
+    pointers: &'a mut Pointers,
+}
+
+/// Seconds of the day by the firmware clock (the slides count real time).
+fn now_seconds() -> u32 {
+    uefi::runtime::get_time().map_or(0, |time| u32::from(time.hour()) * 3600 + u32::from(time.minute()) * 60 + u32::from(time.second()))
+}
+
+/// Seconds since `since` (a value of [`now_seconds`]), across midnight.
+fn seconds_since(since: u32) -> u32 {
+    (now_seconds() + 86_400 - since) % 86_400
+}
+
+/// Show slide `index` (a new fade-in, the 18 seconds start over).
+fn slide_set(st: &mut St, index: usize, manual: bool) {
+    let count = st.slides.len();
+    if count == 0 {
+        return;
+    }
+    st.slide = index % count;
+    st.fade = 0;
+    st.slide_since = now_seconds();
+    let (title, _) = st.slides[st.slide].texts(st.russian());
+    logln!("[setup] slide {}/{} {}{}", st.slide + 1, count, title, if manual { " (by hand)" } else { "" });
+}
+
+fn slide_step(st: &mut St, by: i32, manual: bool) {
+    let count = st.slides.len() as i32;
+    if count > 1 {
+        slide_set(st, ((st.slide as i32 + by).rem_euclid(count)) as usize, manual);
+    }
+}
+
+/// The status line: what is being done now, in the setup's language.
+fn status_label(phase: Phase, russian: bool) -> &'static str {
+    match (phase, russian) {
+        (Phase::Disk, true) => "Подготовка диска…",
+        (Phase::Disk, false) => "Preparing the disk…",
+        (Phase::Copy, true) => "Копирование файлов…",
+        (Phase::Copy, false) => "Copying files…",
+        (Phase::Bootloader, true) => "Запись загрузчика…",
+        (Phase::Bootloader, false) => "Writing the boot loader…",
+        (Phase::Config, true) => "Настройка системы…",
+        (Phase::Config, false) => "Setting up the system…",
+        (Phase::Finish, true) => "Завершение записи на диск…",
+        (Phase::Finish, false) => "Finishing the write to the disk…",
+    }
+}
+
+/// One turn of the installation window: the mouse and the keys (dragging the
+/// window, the slide arrows), the heartbeat (`tick`: the animation, the
+/// slide timer) and the redraw. Called by the disk layer's hook on every
+/// timer tick and by the progress callback when a step or a percent changed.
+fn pump(live: &mut Live, tick: bool) {
+    let Live { display, st, pointers } = live;
+    let update = pointers.poll();
+    let (mut full, clicked) = handle_pointer(st, update, pointers.x, pointers.y);
+    match clicked {
+        Some(Ctl::SlideNext) => slide_step(st, 1, true),
+        Some(Ctl::SlidePrev) => slide_step(st, -1, true),
+        Some(Ctl::Dot(index)) => slide_set(st, usize::from(index), true),
+        _ => {}
+    }
+    if clicked.is_some() {
+        full = true;
+    }
+    while let Some(key) = keys::poll() {
+        match key {
+            Key::Right | Key::Down => slide_step(st, 1, true),
+            Key::Left | Key::Up => slide_step(st, -1, true),
+            Key::Move(dx, dy) => {
+                let (x, y) = (st.frame.x + dx * MOVE_STEP, st.frame.y + dy * MOVE_STEP);
+                drag_to(st, x, y);
+                logln!("[setup] window moved to {},{}", st.base.0 + st.win_off.0, st.base.1 + st.win_off.1);
+            }
+            Key::Center => {
+                st.win_off = (0, 0);
+                logln!("[setup] window centred");
+            }
+            _ => continue,
+        }
+        full = true;
+    }
+    if tick {
+        st.ticks = st.ticks.wrapping_add(1);
+        if st.fade < FADE_FRAMES {
+            st.fade += 1;
+            full = true;
+        }
+        if st.slides.len() > 1 && seconds_since(st.slide_since) >= slides::SECONDS {
+            slide_step(st, 1, false);
+            full = true;
+        }
+    }
+    let (phase, detail) = activity::current();
+    let line = format!("{} {detail}", status_label(phase, st.russian()));
+    if line != st.status_logged {
+        logln!("[setup] status {line}");
+        st.status_logged = line;
+    }
+    if full {
+        render(display, st);
+    } else {
+        render_strip(display, st);
+    }
+    if st.has_mouse {
+        display.set_cursor(Some((pointers.x, pointers.y)));
     }
 }
 
@@ -1155,9 +1280,17 @@ fn render(display: &mut Display, st: &mut St) {
 
     let ww = ui.uu(1000).min(sw.saturating_sub(32));
     let wh = ui.uu(680).min(sh.saturating_sub(24));
-    let frame = Rect::new((sw as i32 - ww as i32) / 2, (sh as i32 - wh as i32) / 2, ww, wh);
+    // Centred plus the offset of the drag, with the title bar kept on screen.
+    st.base = ((sw as i32 - ww as i32) / 2, (sh as i32 - wh as i32) / 2);
+    let fx = (st.base.0 + st.win_off.0).clamp(-(ww as i32 - 160), sw as i32 - 160);
+    let fy = (st.base.1 + st.win_off.1).clamp(0, (sh as i32 - 48).max(0));
+    st.win_off = (fx - st.base.0, fy - st.base.1);
+    let frame = Rect::new(fx, fy, ww, wh);
+    st.frame = frame;
+    // No close button while the system is being written (nothing to abort
+    // half-way) or the restart counts down.
     let closable = !matches!(st.page, Page::Progress | Page::Done);
-    let client = ui.window(frame, w.title, closable);
+    let client = ui.window_ex(frame, w.title, closable, true);
 
     match st.page {
         Page::Language => page_language(&mut ui, st, w, client),
@@ -1168,9 +1301,21 @@ fn render(display: &mut Display, st: &mut St) {
         Page::Kind => page_kind(&mut ui, st, w, client),
         Page::Disk => page_disk(&mut ui, st, w, client),
         Page::Components => page_components(&mut ui, st, w, client),
-        Page::Account => page_account(&mut ui, st, w, client),
         Page::Ready => page_ready(&mut ui, st, w, client),
-        Page::Progress => page_progress(&mut ui, st, w, client),
+        Page::Progress => {
+            page_progress(&mut ui, st, w, client);
+            if !st.progress_logged {
+                st.progress_logged = true;
+                let has = |want: Ctl| ui.hits.iter().any(|hit| hit.ctl == want);
+                logln!(
+                    "[setup] progress window: title bar draggable={}, close button={}, slides={}, arrows={}",
+                    has(Ctl::Title),
+                    if has(Ctl::Close) { "present" } else { "absent" },
+                    st.slides.len(),
+                    has(Ctl::SlideNext)
+                );
+            }
+        }
         Page::Done => page_done(&mut ui, st, w, client),
         Page::Failed => page_failed(&mut ui, st, w, client),
     }
@@ -1733,40 +1878,6 @@ fn page_components(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
     footer(ui, client, w, true, w.next, Ctl::Next, ok);
 }
 
-fn page_account(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
-    let mut y = heading(ui, client, w.account_heading);
-    let x = client.x + pad(ui);
-    let s = st.language().strings();
-    let width = client.w - 2 * pad(ui) as u32;
-    y += ui.wrap(Role::Body, x, y, width, s.account_body, P.ink3) + ui.u(16);
-    let labels = [s.account_name, s.account_password, s.account_repeat];
-    let values = [&st.account.name, &st.account.password, &st.account.repeat];
-    let fw = ui.uu(380).min(width);
-    // The text cursor lives in the field being typed into (unless Tab took
-    // the focus on to the buttons).
-    let saved = ui.focus;
-    if !matches!(saved, Some(Ctl::Next | Ctl::Back)) {
-        ui.focus = Some(Ctl::Field(st.field));
-    }
-    for i in 0..3u8 {
-        ui.text(Role::Label, x, y, labels[i as usize], P.ink2);
-        y += i32::from(ui.face(Role::Label).line) + ui.u(4);
-        let r = Rect::new(x, y, fw, ui.uu(34));
-        ui.field(r, values[i as usize], i > 0, Ctl::Field(i), "");
-        y += r.h as i32 + ui.u(14);
-    }
-    ui.focus = saved;
-    if let Some(problem) = st.account_error {
-        let text = match problem {
-            Invalid::Name => s.account_err_name,
-            Invalid::Password => s.account_err_password,
-            Invalid::Mismatch => s.account_err_mismatch,
-        };
-        ui.note(Rect::new(x, y, width, ui.uu(34)), text, true);
-    }
-    footer(ui, client, w, true, w.next, Ctl::Next, true);
-}
-
 fn page_ready(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
     let mut y = heading(ui, client, w.ready_heading);
     let x = client.x + pad(ui);
@@ -1789,7 +1900,6 @@ fn page_ready(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
         (w.ready_edition, String::from(w.edition_names[0])),
         (w.ready_disk, disk.map_or_else(String::new, |d| format!("{} {}, {}", d.bus, d.size_text(), size_text(st.total, ru)))),
         (w.ready_components, names.join(", ")),
-        (w.ready_account, st.account.name.clone()),
         (w.ready_region, region),
     ];
     let label_w = ui.uu(200);
@@ -1803,33 +1913,171 @@ fn page_ready(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
     footer(ui, client, w, true, w.start_install, Ctl::Install, true);
 }
 
-fn page_progress(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
-    let mut y = heading(ui, client, w.progress_heading) + ui.u(6);
+/// The base colours of the slide cards (06.12): each slide has its own tint,
+/// the list repeats when there are more slides than tints.
+const TINTS: [(u8, u8, u8); 7] =
+    [(0x24, 0x4F, 0x9E), (0x5B, 0x2F, 0x8F), (0x0F, 0x6B, 0x70), (0x8E, 0x3A, 0x34), (0x2F, 0x6A, 0x3C), (0x7C, 0x2F, 0x69), (0x1E, 0x5A, 0x86)];
+
+/// The installation page: the slideshow card in the middle, the status line
+/// and the progress bar at the very bottom.
+fn page_progress(ui: &mut Ui, st: &mut St, w: &Wiz, client: Rect) {
     let x = client.x + pad(ui);
     let width = client.w - 2 * pad(ui) as u32;
-    ui.text(Role::Label, x, y, w.progress_status, P.ink3);
-    y += i32::from(ui.face(Role::Label).line) + ui.u(12);
-    let percent = st.progress_permille / 10;
-    for (i, stage) in w.stages.iter().enumerate() {
-        let line = i32::from(ui.face(Role::Body).line);
-        let mark = Rect::new(x, y + (line - ui.u(18)) / 2, ui.uu(18), ui.uu(18));
-        if i < st.progress_stage {
-            ui.round(mark, mark.w / 2, P.ok, 255);
-            ui.tick(mark, Color::rgb(0xFF, 0xFF, 0xFF));
-            ui.text(Role::Body, x + ui.u(30), y, stage, P.ink2);
-        } else if i == st.progress_stage {
-            ui.round(mark, mark.w / 2, P.acc, 255);
-            ui.text(Role::Strong, x + ui.u(30), y, &format!("{stage} ({percent}%)"), P.ink);
-        } else {
-            mini_ui::draw::circle_outline(ui.s, mark.x + mark.w as i32 / 2, mark.y + mark.h as i32 / 2, mark.w / 2, 14, P.ink5, 255);
-            ui.text(Role::Body, x + ui.u(30), y, stage, P.ink4);
-        }
-        y += line + ui.u(14);
+    let strip_h = ui.u(92);
+    let strip = Rect::new(x, client.bottom() - strip_h - ui.u(16), width, strip_h as u32);
+    let top = client.y + ui.u(18);
+    let card = Rect::new(x, top, width, (strip.y - ui.u(16) - top).max(ui.u(120)) as u32);
+    st.strip = strip;
+    slide_card(ui, st, card);
+    ui.fill(strip, P.win.color);
+    progress_strip(ui, st, w, strip);
+}
+
+/// The slideshow card: a title, a few plain sentences and a picture drawn
+/// from the icon kit, with the arrows and the dots (Ubuntu's idea, our look).
+fn slide_card(ui: &mut Ui, st: &St, card: Rect) {
+    let radius = ui.uu(14);
+    let Some(slide) = st.slides.get(st.slide) else {
+        ui.round(card, radius, P.card.color, 255);
+        return;
+    };
+    let (tr, tg, tb) = TINTS[st.slide % TINTS.len()];
+    let top = Color::rgb(tr, tg, tb);
+    let bottom = Color::rgb(tr / 3, tg / 3, tb / 3);
+    draw::rounded_gradient(ui.s, card, radius, top, bottom, 255);
+    ui.stroke(card, radius, Color::rgb(0xFF, 0xFF, 0xFF), 40);
+
+    let white = Color::rgb(0xFF, 0xFF, 0xFF);
+    let fade = st.fade.min(FADE_FRAMES);
+    let alpha = (255 * fade / FADE_FRAMES).max(1) as u8;
+    // The content slides in from the right while it fades in.
+    let shift = (FADE_FRAMES - fade) as i32 * ui.u(7);
+    let (title, text) = slide.texts(st.russian());
+
+    // Left: the title and the sentences.
+    // Clear of the arrow at the left edge.
+    let pad_x = ui.u(84);
+    let text_w = (card.w as i32 * 50 / 100 - pad_x).max(80) as u32;
+    let left = card.x + pad_x + shift;
+    // The large faces whatever the screen: this is the one place of the
+    // setup that is read from a distance while the copy runs. The block is
+    // centred vertically against the picture.
+    let big = typeface::face(Role::Heading, Tier::Large);
+    let body = typeface::face(Role::Body, Tier::Large);
+    let title_lines = wrap_lines(big, text_w, title);
+    let body_lines = wrap_lines(body, text_w, text);
+    let block = title_lines.len() as i32 * (i32::from(big.line) + ui.u(2))
+        + ui.u(16)
+        + body_lines.len() as i32 * (i32::from(body.line) + ui.u(6));
+    let mut y = (card.y + (card.h as i32 - block) / 2 - ui.u(14)).max(card.y + ui.u(24));
+    for line in title_lines {
+        typeface::draw(ui.s, big, left, y, &line, white, alpha);
+        y += i32::from(big.line) + ui.u(2);
     }
     y += ui.u(16);
-    ui.progress(Rect::new(x, y, width, ui.uu(8)), st.progress_permille);
-    y += ui.u(24);
-    ui.wrap(Role::Body, x, y, width, w.progress_note, P.ink3);
+    for line in body_lines {
+        typeface::draw(ui.s, body, left, y, &line, Color::rgb(0xE6, 0xEC, 0xF6), alpha);
+        y += i32::from(body.line) + ui.u(6);
+    }
+
+    // Right: the picture - soft circles, a badge with the icon of the slide.
+    let cx = card.x + card.w as i32 * 73 / 100 + shift / 2;
+    let cy = card.y + card.h as i32 / 2 - ui.u(14);
+    let r = ui.u(150).min(card.h as i32 / 2 - ui.u(40)).max(ui.u(60));
+    let a = |value: u32| (value * u32::from(alpha) / 255) as u8;
+    draw::circle(ui.s, cx, cy, r as u32, white, a(22));
+    draw::circle_outline(ui.s, cx, cy, (r - ui.u(22)) as u32, 16, white, a(60));
+    draw::circle(ui.s, cx - r * 8 / 10, cy - r * 3 / 10, ui.uu(9), white, a(70));
+    draw::circle(ui.s, cx + r * 7 / 10, cy + r * 5 / 10, ui.uu(14), white, a(55));
+    draw::circle(ui.s, cx + r * 3 / 10, cy - r * 8 / 10, ui.uu(6), white, a(90));
+    let badge = (r * 9 / 10).max(ui.u(60)) as u32;
+    let rect = Rect::new(cx - badge as i32 / 2, cy - badge as i32 / 2, badge, badge);
+    draw::horizontal_gradient(ui.s, rect, badge / 4, P.acc2, P.acc, alpha);
+    draw::rounded_stroke(ui.s, rect, badge / 4, white, a(70));
+    let glyph = badge * 55 / 100;
+    iconset::draw(ui.s, slide.icon, cx - glyph as i32 / 2, cy - glyph as i32 / 2, glyph, white, alpha);
+
+    // The arrows at the edges and the dots under the picture.
+    let count = st.slides.len();
+    if count > 1 {
+        let d = ui.u(44);
+        let mid = card.y + card.h as i32 / 2;
+        for (ctl, ax, icon) in [(Ctl::SlideNext, card.right() - d - ui.u(14), Fi::ChevronRight), (Ctl::SlidePrev, card.x + ui.u(14), Fi::ChevronLeft)] {
+            let rect = Rect::new(ax, mid - d / 2, d as u32, d as u32);
+            ui.hit(rect, ctl, true);
+            let lit = ui.hover == Some(ctl);
+            let (fill, fa) = if ctl == Ctl::SlideNext { (white, if lit { 255 } else { 225 }) } else { (white, if lit { 200 } else { 70 }) };
+            draw::circle(ui.s, ax + d / 2, mid, (d / 2) as u32, fill, fa);
+            let g = (d * 5 / 11) as u32;
+            let ink = if ctl == Ctl::SlideNext || lit { Color::rgb(0x1B, 0x22, 0x33) } else { white };
+            iconset::draw(ui.s, icon, ax + (d - g as i32) / 2, mid - g as i32 / 2, g, ink, 255);
+        }
+        let gap = ui.u(22);
+        let total = gap * (count as i32 - 1);
+        let mut dx = card.x + card.w as i32 / 2 - total / 2;
+        let dy = card.bottom() - ui.u(26);
+        for index in 0..count {
+            let active = index == st.slide;
+            let hit = Rect::new(dx - gap / 2, dy - ui.u(10), gap as u32, ui.uu(20));
+            ui.hit(hit, Ctl::Dot(index as u8), true);
+            if active {
+                let pill = Rect::new(dx - ui.u(9), dy - ui.u(4), ui.uu(18), ui.uu(8));
+                ui.round(pill, pill.h / 2, white, 255);
+            } else {
+                draw::circle(ui.s, dx, dy, ui.uu(4), white, 110);
+            }
+            dx += gap;
+        }
+    }
+}
+
+/// The bottom of the installation page: what is going on (a spinner, the
+/// step and the file or package name), the percent, the bar with the moving
+/// highlight, and the reminder not to switch the machine off.
+fn progress_strip(ui: &mut Ui, st: &St, w: &Wiz, strip: Rect) {
+    let (phase, detail) = activity::current();
+    let label = status_label(phase, st.russian());
+    let line_h = i32::from(ui.face(Role::Strong).line);
+    let percent = format!("{}%", st.progress_permille / 10);
+
+    // The spinner: eight dots, the bright one runs round by the heartbeat.
+    let d = ui.u(11);
+    let (sx, sy) = (strip.x + d + ui.u(2), strip.y + line_h / 2 + ui.u(1));
+    const ROUND: [(i32, i32); 8] = [(0, -1000), (707, -707), (1000, 0), (707, 707), (0, 1000), (-707, 707), (-1000, 0), (-707, -707)];
+    for (index, (rx, ry)) in ROUND.iter().enumerate() {
+        let age = (st.ticks as usize / 2 + 8 - index) % 8;
+        let alpha = 255u32.saturating_sub(age as u32 * 32).max(50) as u8;
+        draw::circle(ui.s, sx + rx * d / 1000, sy + ry * d / 1000, ui.uu(2).max(2), P.acc_ink, alpha);
+    }
+
+    let tx = strip.x + ui.u(36);
+    let right = strip.right();
+    let pw = ui.face(Role::Strong).width(&percent) as i32;
+    ui.text_right(Role::Strong, right, strip.y, &percent, P.ink);
+    let lw = ui.text(Role::Strong, tx, strip.y, label, P.ink) as i32;
+    if !detail.is_empty() {
+        let room = (right - pw - ui.u(16) - (tx + lw + ui.u(10))).max(0) as u32;
+        ui.text_clipped(Role::Body, tx + lw + ui.u(10), strip.y + (line_h - i32::from(ui.face(Role::Body).line)) / 2, detail, room, P.ink3);
+    }
+    let bar = Rect::new(strip.x, strip.y + line_h + ui.u(14), strip.w, ui.uu(10));
+    ui.progress_live(bar, st.progress_permille, st.ticks);
+    ui.text(Role::Caption, strip.x, bar.bottom() + ui.u(12), w.progress_note, P.ink4);
+}
+
+/// Redraw only the bottom strip (the heartbeat's frame): the card is not
+/// touched, so the 50 ms animation costs a few small fills, not a whole frame.
+fn render_strip(display: &mut Display, st: &mut St) {
+    if st.page != Page::Progress || st.strip.w == 0 {
+        return;
+    }
+    let strip = st.strip;
+    let w = st.w();
+    {
+        let mut ui = Ui::new(display.surface(), st.hover, st.focus, st.pressed);
+        ui.fill(strip, P.win.color);
+        progress_strip(&mut ui, st, w, strip);
+    }
+    display.present_rect(strip);
 }
 
 fn page_done(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {

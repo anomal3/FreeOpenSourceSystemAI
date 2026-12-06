@@ -1,0 +1,63 @@
+# Slides shown while FossAi is being installed (one block per slide).
+#
+# To add a slide: copy a block to the end of this file and change it.
+# Nothing else has to change - the window shows any number of slides (1..N),
+# 18 seconds each, in a loop, with arrows and dots.
+#
+#   icon     - the icon of the picture: one of the names in `icon_by_name`
+#              of crates/installer/src/slides.rs (Logo, Monitor, Apps,
+#              Refresh, Wifi, Laptop, Globe, Package, Shield, Lock, Cpu ...);
+#              an unknown name shows the logo.
+#   ru.*     - the Russian title and text; en.* - the same in English
+#              (a slide without en.* is shown in Russian).
+#
+# Keep the text short (under ~160 characters) and in plain words.
+
+[slide]
+icon = Logo
+ru.title = Добро пожаловать в FossAi
+ru.text = Это операционная система, которую написали с нуля на языке Rust. Пока она устанавливается, расскажем о ней несколько интересных фактов.
+en.title = Welcome to FossAi
+en.text = This is an operating system written from scratch in Rust. While it installs, here are a few things worth knowing about it.
+
+[slide]
+icon = Monitor
+ru.title = Знакомый вид и привычная работа
+ru.text = Рабочий стол, меню «Пуск», панель задач и окна устроены так же, как в Windows 11. Переучиваться не придётся: всё лежит там, где вы ищете.
+en.title = Looks and works as you expect
+en.text = The desktop, the Start menu, the taskbar and the windows work the way they do in Windows 11. Nothing to relearn: things are where you look for them.
+
+[slide]
+icon = Apps
+ru.title = Программы для Linux и игры для Windows
+ru.text = Через Wine и Proton здесь запускаются обычные программы и игры для Windows. Программы для Linux работают без пересборки.
+en.title = Linux programs and Windows games
+en.text = Wine and Proton run ordinary Windows programs and games here. Linux programs work as they are, with no rebuilding.
+
+[slide]
+icon = Refresh
+ru.title = Обновления, как в Windows Update
+ru.text = Новые версии приходят по сети и ставятся при перезагрузке. Если что-то пойдёт не так, система сама вернётся на прежнюю рабочую версию.
+en.title = Updates like Windows Update
+en.text = New versions arrive over the network and install on restart. If something goes wrong, the system goes back to the previous working version by itself.
+
+[slide]
+icon = Wifi
+ru.title = Работает с разным оборудованием
+ru.text = Проводные сетевые карты и Wi-Fi многих производителей уже поддерживаются. Подключиться к интернету можно сразу после установки.
+en.title = Works with many devices
+en.text = Wired network cards and Wi-Fi from many makers are already supported. You can get online right after the installation.
+
+[slide]
+icon = Laptop
+ru.title = Удалённый рабочий стол из Windows
+ru.text = К этому компьютеру можно подключиться с другого по сети через стандартную программу Windows «Подключение к удалённому рабочему столу» (mstsc).
+en.title = Remote desktop from Windows
+en.text = You can connect to this computer over the network from another one with the standard Windows Remote Desktop Connection (mstsc).
+
+[slide]
+icon = Globe
+ru.title = Свободная и открытая
+ru.text = FossAi бесплатна, а её исходный код открыт под лицензией GPL-3.0. Любой может посмотреть, как она устроена, и помочь сделать её лучше.
+en.title = Free and open source
+en.text = FossAi is free, and its source code is open under the GPL-3.0 licence. Anyone can see how it works and help to make it better.

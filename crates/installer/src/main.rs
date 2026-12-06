@@ -23,8 +23,9 @@
 //!
 //! # Порядок экранов
 //!
-//! Язык, приветствие, выбор диска, учётная запись, раскладка, часовой пояс и
-//! только потом подтверждение. Подтверждение стоит последним не для симметрии:
+//! Язык, приветствие, выбор диска, раскладка, часовой пояс и только потом
+//! подтверждение. Учётной записи здесь нет (06.12): имя и пароль спрашивает
+//! первая настройка установленной системы. Подтверждение стоит последним не для симметрии:
 //! это единственная точка невозврата, и всё, о чём можно передумать, должно
 //! спрашиваться до неё, а не после.
 
@@ -34,6 +35,7 @@
 extern crate alloc;
 
 mod account;
+mod activity;
 mod bootentry;
 mod components;
 mod disks;
@@ -46,6 +48,7 @@ mod parts;
 mod payload;
 mod pointer;
 mod screen;
+mod slides;
 mod ui;
 mod wizard;
 
@@ -56,7 +59,6 @@ use alloc::vec::Vec;
 use uefi::runtime::ResetType;
 use uefi::{Status, entry, println};
 
-use crate::account::{Draft, Invalid};
 use crate::disks::Disk;
 use crate::install::{Plan, Step};
 use crate::keys::Key;
@@ -70,7 +72,6 @@ pub enum Stage {
     Language,
     Welcome,
     DiskPick,
-    Account,
     Keyboard,
     Timezone,
     Confirm,
@@ -86,10 +87,9 @@ impl Stage {
             Stage::Language => Some(1),
             Stage::Welcome => Some(2),
             Stage::DiskPick => Some(3),
-            Stage::Account => Some(4),
-            Stage::Keyboard => Some(5),
-            Stage::Timezone => Some(6),
-            Stage::Confirm => Some(7),
+            Stage::Keyboard => Some(4),
+            Stage::Timezone => Some(5),
+            Stage::Confirm => Some(6),
             Stage::Installing | Stage::Done | Stage::Failed => None,
         }
     }
@@ -134,10 +134,6 @@ pub struct App {
     pub plans: Vec<Result<Plan, install::Error>>,
     pub disk_index: usize,
     pub confirm_index: usize,
-    pub account: Draft,
-    /// Поле учётной записи под курсором: имя, пароль, повтор.
-    pub field: usize,
-    pub account_error: Option<Invalid>,
     pub keyboard: usize,
     pub timezone: usize,
     /// Строки описи переносимого — для экрана приветствия.
@@ -256,9 +252,6 @@ fn fresh_app(disks: Vec<Disk>, plans: Vec<Result<Plan, install::Error>>, payload
         // Курсор подтверждения стоит на «нет». Согласие обязано быть
         // осознанным действием, а не следствием того, что Enter нажали дважды.
         confirm_index: 0,
-        account: Draft::default(),
-        field: 0,
-        account_error: None,
         keyboard: 0,
         // Смещение UTC+00:00 — середина списка.
         timezone: (-ui::TIMEZONE_MIN) as usize,
@@ -307,10 +300,9 @@ fn run(display: &mut Display, app: &mut App, payload: &mut Option<Payload>) -> S
                 _ => {}
             },
             Stage::DiskPick => disk_keys(app, key),
-            Stage::Account => account_keys(app, key),
             Stage::Keyboard => {
                 if let Some(stage) = choose(&mut app.keyboard, ui::KEYBOARDS.len(), key) {
-                    app.stage = if stage { Stage::Timezone } else { Stage::Account };
+                    app.stage = if stage { Stage::Timezone } else { Stage::DiskPick };
                 }
             }
             Stage::Timezone => {
@@ -370,68 +362,11 @@ fn disk_keys(app: &mut App, key: Key) {
             // подписана в самой строке списка, и второе сообщение об этом было
             // бы шумом.
             if app.disk_ok(app.disk_index) {
-                app.stage = Stage::Account;
+                app.stage = Stage::Keyboard;
             }
         }
         Key::Escape => app.stage = Stage::Welcome,
         _ => {}
-    }
-}
-
-fn account_keys(app: &mut App, key: Key) {
-    const FIELDS: usize = 3;
-    match key {
-        Key::Tab | Key::Down => app.field = (app.field + 1) % FIELDS,
-        Key::Up => app.field = (app.field + FIELDS - 1) % FIELDS,
-        Key::Backspace => {
-            field_mut(app).pop();
-            app.account_error = None;
-        }
-        Key::Char(ch) => {
-            let limit = if app.field == 0 {
-                account::MAX_NAME
-            } else {
-                account::MAX_PASSWORD
-            };
-            // Имя ограничено по набору знаков, пароль — нет: единственное
-            // требование к паролю здесь в том, чтобы он поместился в строку.
-            let allowed = if app.field == 0 {
-                account::is_name_char(ch)
-            } else {
-                !ch.is_control()
-            };
-            let field = field_mut(app);
-            if allowed && field.chars().count() < limit {
-                field.push(ch);
-                app.account_error = None;
-            }
-        }
-        Key::Enter => match app.account.validate() {
-            Ok(()) => {
-                app.account_error = None;
-                app.stage = Stage::Keyboard;
-            }
-            Err(problem) => {
-                // Курсор переставляется на поле, из-за которого отказ: иначе
-                // сообщение указывает на одно, а правки уходят в другое.
-                app.field = match problem {
-                    Invalid::Name => 0,
-                    Invalid::Password => 1,
-                    Invalid::Mismatch => 2,
-                };
-                app.account_error = Some(problem);
-            }
-        },
-        Key::Escape => app.stage = Stage::DiskPick,
-        _ => {}
-    }
-}
-
-fn field_mut(app: &mut App) -> &mut String {
-    match app.field {
-        0 => &mut app.account.name,
-        1 => &mut app.account.password,
-        _ => &mut app.account.repeat,
     }
 }
 
@@ -494,7 +429,6 @@ fn perform(display: &mut Display, app: &mut App, payload: &mut Payload) {
             return;
         }
     };
-    let account = core::mem::take(&mut app.account);
     let language = app.language;
     let timezone = ui::timezone_text(ui::TIMEZONE_MIN + app.timezone as i32);
     // Everything the medium has, and the same `/etc/install.cfg` as the
@@ -517,12 +451,10 @@ fn perform(display: &mut Display, app: &mut App, payload: &mut Payload) {
         &target,
         &plan,
         payload,
-        &account,
         &settings,
         |done, step, _| ui::draw_progress(display, language, done, step),
     );
 
-    app.account = account;
     match result {
         Ok(()) => app.stage = Stage::Done,
         Err(err) => {
