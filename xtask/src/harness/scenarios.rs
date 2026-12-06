@@ -54,6 +54,11 @@ pub enum Target {
     /// Загрузочный ISO, подключённый приводом — ровно так, как его подключит
     /// человек в VirtualBox.
     Iso,
+    /// Тот же живой ISO, записанный на флешку «как есть» (DD): подключён USB-диском
+    /// (`-device usb-storage`), прошивка читает гибридную GPT с разделом ESP.
+    IsoUsb,
+    /// ISO установщика приводом (CD) и чистый диск, на который он ставит.
+    IsoInstaller,
     /// Система грузится с каталога хоста, а рядом подключён диск, на который
     /// ставил установщик.
     ///
@@ -85,7 +90,7 @@ pub enum Target {
 
 impl Target {
     pub const fn needs_installer(self) -> bool {
-        matches!(self, Target::Installer)
+        matches!(self, Target::Installer | Target::IsoInstaller)
     }
 
     /// Работает ли сценарий с тем самым диском, на который ставил установщик.
@@ -101,7 +106,7 @@ impl Target {
     pub const fn shares_target_disk(self) -> bool {
         matches!(
             self,
-            Target::Installer | Target::Installed | Target::LiveAndDisk
+            Target::Installer | Target::IsoInstaller | Target::Installed | Target::LiveAndDisk
         )
     }
 
@@ -112,6 +117,8 @@ impl Target {
             Target::Installer => "установочный носитель и чистый диск",
             Target::Installed => "диск после установки",
             Target::Iso => "загрузочный ISO в приводе",
+            Target::IsoUsb => "гибридный ISO на USB-диске",
+            Target::IsoInstaller => "ISO установщика в приводе и чистый диск",
             Target::LiveAndDisk => "каталог хоста плюс диск после установки",
             Target::LiveAndBtrfs => "каталог хоста плюс диск с томом btrfs",
             Target::DeviceTree => "ядро без прошивки, машина описана деревом устройств",
@@ -2444,6 +2451,188 @@ const AI_BUN_STEPS: &[Step] = &[
     Step::Wait(60_000),
     Step::Shot("bun-04-gemini"),
     Step::Await(PROMPT, 200_000),
+    Step::Absent("KERNEL PANIC"),
+];
+
+/// Steps of the `install` scenario; `iso-install` runs the same steps from the ISO.
+const INSTALL_STEPS: &[Step] = &[
+    Step::Await("FossAi installer", BOOT),
+    Step::Await("[disk]", 30_000),
+    // Место на корне сверяется с комплектом при перечислении дисков,
+    // до стирания (27.11): переполнение - честный отказ «нужно X,
+    // есть Y», а не зависание посреди копирования пакетов.
+    Step::Await("[install] root room on", 30_000),
+    // The windowed setup (29.11) from the keyboard, as everything
+    // installed before it: English, UTC+03:00, US keys, every
+    // component the medium has ("Select all", `a`) - the scenarios of
+    // the installed system expect Proton, TMNF, Node and the rest in
+    // /media. `setup-standard` / `setup-minimal` try the other ways.
+    Step::Await("[setup] shown language", 60_000),
+    // Список дисков отсортирован так, что установочный носитель уходит
+    // вниз: под курсором по умолчанию — цель установки.
+    Step::Wait(1_500),
+    Step::Shot("01-language"),
+    Step::Key("ret"),
+    Step::Await("[setup] shown start", 15_000),
+    Step::Key("ret"),
+    // Enter on the empty key field is "I don't have a product key".
+    Step::Await("[setup] shown key", 15_000),
+    Step::Key("ret"),
+    Step::Await("[setup] shown edition", 15_000),
+    Step::Key("ret"),
+    Step::Await("[setup] shown license", 15_000),
+    Step::Key("spc"),
+    Step::Wait(500),
+    Step::Key("ret"),
+    Step::Await("[setup] license accepted", 15_000),
+    Step::Await("[setup] shown kind", 15_000),
+    Step::Key("ret"),
+    Step::Await("[setup] shown disk", 15_000),
+    Step::Wait(700),
+    Step::Shot("03-disk"),
+    Step::Key("ret"),
+    Step::Await("[setup] shown components", 15_000),
+    Step::Key("a"),
+    Step::Await("[setup] components: obsos,", 15_000),
+    Step::Absent("not enough room on the root slot"),
+    Step::Wait(700),
+    Step::Shot("04-components"),
+    // No account page (06.12): the installer does not ask for a name
+    // or a password, the first start of the system does.
+    Step::Key("ret"),
+    Step::Await("[setup] shown ready", 15_000),
+    Step::Absent("[setup] shown account"),
+    Step::Wait(700),
+    Step::Shot("08-confirm"),
+    Step::Key("ret"),
+    Step::Await("[setup] installing edition=standard", 15_000),
+    // The installation window while the system is written (06.12):
+    // no close button, the title bar moves the window, a status line,
+    // a progress bar and a slideshow.
+    Step::Await("[setup] progress window: title bar draggable=true, close button=absent", 30_000),
+    Step::Await("[setup] status ", 30_000),
+    Step::Wait(1_500),
+    Step::Shot("10-progress"),
+    // F6/F8 move the window (the keyboard twin of the title bar drag;
+    // OVMF has no mouse driver in QEMU).
+    Step::Key("f6"),
+    Step::Key("f6"),
+    Step::Key("f8"),
+    Step::Await("[setup] window moved to", 15_000),
+    Step::Wait(500),
+    Step::Shot("11-progress-moved"),
+    Step::Key("f9"),
+    Step::Await("[setup] window centred", 15_000),
+    // The arrow of the slideshow, then the 18 s timer.
+    Step::Key("right"),
+    Step::Await("[setup] slide 2/7", 15_000),
+    Step::Wait(1_000),
+    Step::Shot("12-progress-slide2"),
+    Step::Await("[setup] slide 3/7", 40_000),
+    Step::Wait(1_000),
+    Step::Shot("13-progress-slide3"),
+    // The rest of the cards by the arrow (screenshots 2, 3, 5, 6; icons 1, 4, 7).
+    Step::Key("right"),
+    Step::Await("[setup] slide 4/7", 15_000),
+    Step::Wait(1_000),
+    Step::Shot("14-progress-slide4"),
+    Step::Key("right"),
+    Step::Await("[setup] slide 5/7", 15_000),
+    Step::Wait(1_000),
+    Step::Shot("15-progress-slide5"),
+    Step::Key("right"),
+    Step::Await("[setup] slide 6/7", 15_000),
+    Step::Wait(1_000),
+    Step::Shot("16-progress-slide6"),
+    Step::Key("right"),
+    Step::Await("[setup] slide 7/7", 15_000),
+    Step::Wait(1_000),
+    Step::Shot("17-progress-slide7"),
+    // Загрузочная запись заводится в самом конце, до строки «finished»:
+    // порядок шагов повторяет порядок строк, а не порядок событий.
+    // С Proton и Trackmania на носителе - 2,5 ГБ пакетов: копирование
+    // иногда дольше четырёх минут (13.11); 24.11 под нагрузкой ПК
+    // (несколько агентов собирают) - больше пятнадцати.
+    Step::Await("[install] boot entry Boot", 1_800_000),
+    Step::Await("[install] BootOrder: FossAi first", 15_000),
+    Step::Await("[install] finished", 30_000),
+    Step::Expect("[install] state: /etc/system.cfg"),
+    Step::Absent("[install] state: /etc/passwd"),
+    Step::Expect("[install] state: /etc/install.cfg written"),
+    Step::Await("[setup] shown done", 30_000),
+    Step::Wait(1_000),
+    Step::Shot("09-done"),
+
+    // И главное утверждение про запись: машина, перезагруженная с
+    // **подключённым** установочным носителем, поднимается в
+    // установленную систему, а не в установщик снова. Без записи
+    // прошивка нашла бы носитель первым — ровно это и случилось в
+    // релизе v0.1.57 на VirtualBox.
+    Step::Key("ret"),
+    Step::Await(crate::version::KERNEL_BANNER, BOOT),
+    // Строка, которой у живой системы не бывает: корень на ext2 есть
+    // только у установленной.
+    Step::Await("root        : ext2 at LBA", 90_000),
+    // The system is installed, but there is no account yet: the
+    // first start (no console marker after a real installation)
+    // shows the first-run setup over the desktop - it creates the
+    // account. Keyboard only: Enter is «Далее».
+    Step::Await("oobe        : first-run setup, steps computer account password", 90_000),
+    Step::Expect("session     : root, no account file to read"),
+    Step::Await("oobe        : step 1 of 6: computer", 15_000),
+    // DESKTOP-XXXXXXX, filled in already.
+    Step::Expect("oobe        : default computer name DESKTOP-"),
+    Step::Wait(1_500),
+    Step::Shot("14-oobe-computer"),
+    Step::Key("ret"),
+    Step::Await("oobe        : step 2 of 6: account", 15_000),
+    Step::Wait(500),
+    Step::Type("roman"),
+    Step::Wait(400),
+    Step::Shot("15-oobe-account"),
+    Step::Key("ret"),
+    Step::Await("oobe        : step 3 of 6: password", 15_000),
+    Step::Wait(500),
+    Step::Type("freeos"),
+    Step::Key("tab"),
+    Step::Type("freeos"),
+    Step::Wait(400),
+    Step::Shot("16-oobe-password"),
+    Step::Key("ret"),
+    Step::Await("oobe        : step 4 of 6: pin", 15_000),
+    Step::Wait(500),
+    // No PIN: Enter on the empty fields.
+    Step::Key("ret"),
+    Step::Await("oobe        : step 5 of 6: privacy", 15_000),
+    Step::Wait(500),
+    Step::Key("down"),
+    Step::Key("ret"),
+    Step::Await("signin      : account 'roman' created (uid 1000, home /home/roman)", 30_000),
+    Step::Await("oobe        : applied, ", 30_000),
+    Step::Absent("oobe        : FAILED"),
+    Step::Await("oobe        : step 6 of 6: done", 15_000),
+    Step::Wait(800),
+    Step::Shot("17-oobe-done"),
+    // The chain after `install` expects the programs of the medium
+    // in /media, not installed: the boot after the setup would start
+    // `pkg install` for all of them.
+    Step::Line("ui oobe nopackages"),
+    Step::Await("oobe        : the installer's programs marked installed", 15_000),
+    // «Начать» restarts the machine once: the services read
+    // /etc/passwd when they start.
+    Step::Key("ret"),
+    Step::Await("oobe        : restarting to start the session of 'roman'", 15_000),
+    Step::Await(crate::version::KERNEL_BANNER, BOOT),
+    Step::Await("root        : ext2 at LBA", 90_000),
+    Step::Await("account     : /etc/passwd", 60_000),
+    Step::Await(PROMPT, 90_000),
+    Step::Line("whoami"),
+    Step::Await("roman (uid 1000 gid 1000)", 15_000),
+    // Leave the disk as the scenarios after `install` expect it: the
+    // setup not done yet (`oobe` goes through it), no name, no choice.
+    Step::Line("ui oobe reset"),
+    Step::Await("oobe        : reset (setup pending again)", 15_000),
+    Step::Wait(1_000),
     Step::Absent("KERNEL PANIC"),
 ];
 
@@ -9973,6 +10162,44 @@ pub const ALL: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "iso-usb",
+        about: "Гибридный ISO, записанный на флешку как есть (DD): прошивка читает GPT из системной области ISO и грузит ESP, ядро видит флешку (USB, сектор 512), ставит пакеты Live и пишет настройки в раздел журнала за концом тома ISO.",
+        target: Target::IsoUsb,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Usb,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[],
+        steps: &[
+            Step::Await("FossAi bootloader", BOOT),
+            Step::Await(crate::version::KERNEL_BANNER, 60_000),
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("stick-log   : live settings file \\FREEOS\\SETTINGS.DAT (256 KiB)", 60_000),
+            Step::AwaitAny("live pkg    : installing /usb", 120_000),
+            Step::AwaitAny("pkg: installed craftupd 0.1, ", 300_000),
+            Step::Wait(3_000),
+            Step::Shot("iso-usb-desktop"),
+            Step::Line("ls /opt"),
+            Step::Await("gridcraft", 15_000),
+            Step::Absent("could not write \\FREEOS\\SETTINGS.DAT"),
+            Step::Absent("panicked at"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
         name: "aslr",
         about: "Стек, память по запросу и сам код у каждого запуска программы лежат по своим адресам.",
         target: Target::Live,
@@ -10353,186 +10580,31 @@ pub const ALL: &[Scenario] = &[
         ssh_key: false,
         memory: "",
         extra: &[],
-        steps: &[
-            Step::Await("FossAi installer", BOOT),
-            Step::Await("[disk]", 30_000),
-            // Место на корне сверяется с комплектом при перечислении дисков,
-            // до стирания (27.11): переполнение - честный отказ «нужно X,
-            // есть Y», а не зависание посреди копирования пакетов.
-            Step::Await("[install] root room on", 30_000),
-            // The windowed setup (29.11) from the keyboard, as everything
-            // installed before it: English, UTC+03:00, US keys, every
-            // component the medium has ("Select all", `a`) - the scenarios of
-            // the installed system expect Proton, TMNF, Node and the rest in
-            // /media. `setup-standard` / `setup-minimal` try the other ways.
-            Step::Await("[setup] shown language", 60_000),
-            // Список дисков отсортирован так, что установочный носитель уходит
-            // вниз: под курсором по умолчанию — цель установки.
-            Step::Wait(1_500),
-            Step::Shot("01-language"),
-            Step::Key("ret"),
-            Step::Await("[setup] shown start", 15_000),
-            Step::Key("ret"),
-            // Enter on the empty key field is "I don't have a product key".
-            Step::Await("[setup] shown key", 15_000),
-            Step::Key("ret"),
-            Step::Await("[setup] shown edition", 15_000),
-            Step::Key("ret"),
-            Step::Await("[setup] shown license", 15_000),
-            Step::Key("spc"),
-            Step::Wait(500),
-            Step::Key("ret"),
-            Step::Await("[setup] license accepted", 15_000),
-            Step::Await("[setup] shown kind", 15_000),
-            Step::Key("ret"),
-            Step::Await("[setup] shown disk", 15_000),
-            Step::Wait(700),
-            Step::Shot("03-disk"),
-            Step::Key("ret"),
-            Step::Await("[setup] shown components", 15_000),
-            Step::Key("a"),
-            Step::Await("[setup] components: obsos,", 15_000),
-            Step::Absent("not enough room on the root slot"),
-            Step::Wait(700),
-            Step::Shot("04-components"),
-            // No account page (06.12): the installer does not ask for a name
-            // or a password, the first start of the system does.
-            Step::Key("ret"),
-            Step::Await("[setup] shown ready", 15_000),
-            Step::Absent("[setup] shown account"),
-            Step::Wait(700),
-            Step::Shot("08-confirm"),
-            Step::Key("ret"),
-            Step::Await("[setup] installing edition=standard", 15_000),
-            // The installation window while the system is written (06.12):
-            // no close button, the title bar moves the window, a status line,
-            // a progress bar and a slideshow.
-            Step::Await("[setup] progress window: title bar draggable=true, close button=absent", 30_000),
-            Step::Await("[setup] status ", 30_000),
-            Step::Wait(1_500),
-            Step::Shot("10-progress"),
-            // F6/F8 move the window (the keyboard twin of the title bar drag;
-            // OVMF has no mouse driver in QEMU).
-            Step::Key("f6"),
-            Step::Key("f6"),
-            Step::Key("f8"),
-            Step::Await("[setup] window moved to", 15_000),
-            Step::Wait(500),
-            Step::Shot("11-progress-moved"),
-            Step::Key("f9"),
-            Step::Await("[setup] window centred", 15_000),
-            // The arrow of the slideshow, then the 18 s timer.
-            Step::Key("right"),
-            Step::Await("[setup] slide 2/7", 15_000),
-            Step::Wait(1_000),
-            Step::Shot("12-progress-slide2"),
-            Step::Await("[setup] slide 3/7", 40_000),
-            Step::Wait(1_000),
-            Step::Shot("13-progress-slide3"),
-            // The rest of the cards by the arrow (screenshots 2, 3, 5, 6; icons 1, 4, 7).
-            Step::Key("right"),
-            Step::Await("[setup] slide 4/7", 15_000),
-            Step::Wait(1_000),
-            Step::Shot("14-progress-slide4"),
-            Step::Key("right"),
-            Step::Await("[setup] slide 5/7", 15_000),
-            Step::Wait(1_000),
-            Step::Shot("15-progress-slide5"),
-            Step::Key("right"),
-            Step::Await("[setup] slide 6/7", 15_000),
-            Step::Wait(1_000),
-            Step::Shot("16-progress-slide6"),
-            Step::Key("right"),
-            Step::Await("[setup] slide 7/7", 15_000),
-            Step::Wait(1_000),
-            Step::Shot("17-progress-slide7"),
-            // Загрузочная запись заводится в самом конце, до строки «finished»:
-            // порядок шагов повторяет порядок строк, а не порядок событий.
-            // С Proton и Trackmania на носителе - 2,5 ГБ пакетов: копирование
-            // иногда дольше четырёх минут (13.11); 24.11 под нагрузкой ПК
-            // (несколько агентов собирают) - больше пятнадцати.
-            Step::Await("[install] boot entry Boot", 1_800_000),
-            Step::Await("[install] BootOrder: FossAi first", 15_000),
-            Step::Await("[install] finished", 30_000),
-            Step::Expect("[install] state: /etc/system.cfg"),
-            Step::Absent("[install] state: /etc/passwd"),
-            Step::Expect("[install] state: /etc/install.cfg written"),
-            Step::Await("[setup] shown done", 30_000),
-            Step::Wait(1_000),
-            Step::Shot("09-done"),
-
-            // И главное утверждение про запись: машина, перезагруженная с
-            // **подключённым** установочным носителем, поднимается в
-            // установленную систему, а не в установщик снова. Без записи
-            // прошивка нашла бы носитель первым — ровно это и случилось в
-            // релизе v0.1.57 на VirtualBox.
-            Step::Key("ret"),
-            Step::Await(crate::version::KERNEL_BANNER, BOOT),
-            // Строка, которой у живой системы не бывает: корень на ext2 есть
-            // только у установленной.
-            Step::Await("root        : ext2 at LBA", 90_000),
-            // The system is installed, but there is no account yet: the
-            // first start (no console marker after a real installation)
-            // shows the first-run setup over the desktop - it creates the
-            // account. Keyboard only: Enter is «Далее».
-            Step::Await("oobe        : first-run setup, steps computer account password", 90_000),
-            Step::Expect("session     : root, no account file to read"),
-            Step::Await("oobe        : step 1 of 6: computer", 15_000),
-            // DESKTOP-XXXXXXX, filled in already.
-            Step::Expect("oobe        : default computer name DESKTOP-"),
-            Step::Wait(1_500),
-            Step::Shot("14-oobe-computer"),
-            Step::Key("ret"),
-            Step::Await("oobe        : step 2 of 6: account", 15_000),
-            Step::Wait(500),
-            Step::Type("roman"),
-            Step::Wait(400),
-            Step::Shot("15-oobe-account"),
-            Step::Key("ret"),
-            Step::Await("oobe        : step 3 of 6: password", 15_000),
-            Step::Wait(500),
-            Step::Type("freeos"),
-            Step::Key("tab"),
-            Step::Type("freeos"),
-            Step::Wait(400),
-            Step::Shot("16-oobe-password"),
-            Step::Key("ret"),
-            Step::Await("oobe        : step 4 of 6: pin", 15_000),
-            Step::Wait(500),
-            // No PIN: Enter on the empty fields.
-            Step::Key("ret"),
-            Step::Await("oobe        : step 5 of 6: privacy", 15_000),
-            Step::Wait(500),
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Await("signin      : account 'roman' created (uid 1000, home /home/roman)", 30_000),
-            Step::Await("oobe        : applied, ", 30_000),
-            Step::Absent("oobe        : FAILED"),
-            Step::Await("oobe        : step 6 of 6: done", 15_000),
-            Step::Wait(800),
-            Step::Shot("17-oobe-done"),
-            // The chain after `install` expects the programs of the medium
-            // in /media, not installed: the boot after the setup would start
-            // `pkg install` for all of them.
-            Step::Line("ui oobe nopackages"),
-            Step::Await("oobe        : the installer's programs marked installed", 15_000),
-            // «Начать» restarts the machine once: the services read
-            // /etc/passwd when they start.
-            Step::Key("ret"),
-            Step::Await("oobe        : restarting to start the session of 'roman'", 15_000),
-            Step::Await(crate::version::KERNEL_BANNER, BOOT),
-            Step::Await("root        : ext2 at LBA", 90_000),
-            Step::Await("account     : /etc/passwd", 60_000),
-            Step::Await(PROMPT, 90_000),
-            Step::Line("whoami"),
-            Step::Await("roman (uid 1000 gid 1000)", 15_000),
-            // Leave the disk as the scenarios after `install` expect it: the
-            // setup not done yet (`oobe` goes through it), no name, no choice.
-            Step::Line("ui oobe reset"),
-            Step::Await("oobe        : reset (setup pending again)", 15_000),
-            Step::Wait(1_000),
-            Step::Absent("KERNEL PANIC"),
-        ],
+        steps: INSTALL_STEPS,
+    },
+    Scenario {
+        name: "iso-install",
+        about: "ISO установщика в приводе (CD): те же шаги, что в `install` (экраны, копирование, загрузочная запись, первая настройка), затем установленная система грузится с диска; цепочка iso-install,installed.",
+        target: Target::IsoInstaller,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[],
+        reboots: true,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: INSTALL_STEPS,
     },
     Scenario {
         name: "installed",

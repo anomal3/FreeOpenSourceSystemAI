@@ -3769,6 +3769,13 @@ fn prepare_drives(
             Drive::Image(image::prepare_target(arch, built.release, target_disk_mib(), true)?),
         ],
         Target::Iso => vec![Drive::Cdrom(image::build_iso(built, image::Kind::System)?)],
+        // The same file as a disk: `usb-storage` (see `qemu::command`), the way
+        // a stick written with dd looks to the firmware.
+        Target::IsoUsb => vec![Drive::Image(image::build_iso(built, image::Kind::System)?)],
+        Target::IsoInstaller => vec![
+            Drive::Cdrom(image::build_iso(built, image::Kind::Installer)?),
+            Drive::Image(image::prepare_target(arch, built.release, target_disk_mib(), true)?),
+        ],
         Target::Installed => {
             let disk = prepare_installed_disk(arch, built.release)?;
             // The console window at boot, as on the live ESP (25.11, see
