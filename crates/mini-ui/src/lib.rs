@@ -462,6 +462,13 @@ impl Surface {
         Rect { x: 0, y: 0, w: self.width, h: self.height }
     }
 
+    /// All pixels, row after row (width * height words), for handing the whole
+    /// surface to the firmware's Blt.
+    #[must_use]
+    pub fn pixels(&self) -> &[u32] {
+        self.as_slice()
+    }
+
     /// Одна строка пикселей — для вывода на экран без промежуточных копий.
     #[must_use]
     pub fn row(&self, y: u32) -> &[u32] {
