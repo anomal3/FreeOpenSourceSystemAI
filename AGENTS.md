@@ -20,6 +20,7 @@
 - Первая настройка (OOBE), экран блокировки, вход по паролю и ПИН-коду — `crates/kernel/src/ui/{oobe,lock}.rs`, `user/signin.rs`.
 
 ### Обновление и пакеты
+- ISO 9660: тяжёлые файлы лежат в дереве ISO, не в ESP; потоковый читатель `crates/disk/src/iso9660.rs`, установщик читает с носителя через BlockIo (`installer/src/payload.rs`), ядро Live с USB - `kernel/src/fs/isofs.rs`; план - `docs/ISO_PLAN.md`.
 - Подписанные обновления по сети, установка при перезагрузке с процентами — `crates/osupdate`, `crates/user-progs/src/bin/sysupdate.rs`, `xtask/src/repo.rs`, `tools/update-server`.
 - Пакеты `.fpk` с подписью и разрешениями — `crates/fpk`, `bin/pkg.rs`.
 - Необязательные пакеты драйверов и служба `drvd` (горячее подключение) — `bin/drvd.rs`, `bin/devmgr.rs`.
