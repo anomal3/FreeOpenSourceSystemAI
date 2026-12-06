@@ -731,6 +731,8 @@ fn real_main() -> Result<()> {
         Command::Image(args) => {
             let kind = if args.installer {
                 image::Kind::Installer
+            } else if args.iso {
+                image::Kind::Release
             } else {
                 image::Kind::System
             };
@@ -739,7 +741,7 @@ fn real_main() -> Result<()> {
                 release: args.release,
                 kernel: true,
                 initrd: true,
-                installer: args.installer,
+                installer: args.installer || args.iso,
             })?;
             print_built(&built);
             if args.iso {
@@ -819,17 +821,19 @@ fn real_main() -> Result<()> {
         }
 
         Command::Iso(args) => {
+            // One ISO with the start window (07.12); `--installer` keeps the old
+            // installer-only ISO for the tests that want it.
             let kind = if args.installer {
                 image::Kind::Installer
             } else {
-                image::Kind::System
+                image::Kind::Release
             };
             let built = build::build_all(&build::BuildOptions {
                 arch: args.arch,
                 release: args.release,
                 kernel: true,
                 initrd: true,
-                installer: args.installer,
+                installer: true,
             })?;
             print_built(&built);
             let path = image::build_iso(&built, kind)?;

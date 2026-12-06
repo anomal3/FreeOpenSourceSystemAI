@@ -1,10 +1,10 @@
-//! `cargo xtask release-iso`: both release ISOs (Live and Installer) in one go
-//! (ISO plan, stage 4).
+//! `cargo xtask release-iso`: the ONE release ISO `FossAi_<ver>_<arch>_release.iso`
+//! (ISO plan, stage 4; one file instead of Live + Installer since 07.12).
 //!
 //! Releases are ISO only; the raw `.img` stays an internal format of the test
 //! harness. The command sets the release flags (Proton, OBS, VLC, Chromium,
 //! Node.js, no Craft/OBSOS in the Live image), keeps Trackmania out, builds
-//! both ISOs, copies them to `build/release/`, prints sizes and SHA-256 and
+//! the ISO, copies them to `build/release/`, prints sizes and SHA-256 and
 //! FAILS when a file is too big for a GitHub release asset (2 GiB limit,
 //! minus a margin). It publishes nothing.
 
@@ -67,27 +67,14 @@ pub fn release_iso(arch: Arch) -> Result<()> {
     let out_dir = paths::build_dir().join("release");
     fs::create_dir_all(&out_dir)?;
     let mut done: Vec<PathBuf> = Vec::new();
-    // FOSSAI_RELEASE_ONLY=installer builds just the Installer ISO (a fix touching only the installer
-    // does not need the Live ISO rebuilt).
-    let only_installer = std::env::var("FOSSAI_RELEASE_ONLY").is_ok_and(|value| value == "installer");
-    for kind in [image::Kind::System, image::Kind::Installer] {
-        if only_installer && kind == image::Kind::System {
-            continue;
-        }
-        let built = build::build_all(&build::BuildOptions {
-            arch,
-            release: true,
-            kernel: true,
-            initrd: true,
-            installer: kind == image::Kind::Installer,
-        })?;
-        let iso = image::build_iso(&built, kind)?;
-        let target = out_dir.join(iso.file_name().context("ISO without a name")?);
-        // A leftover of an earlier build of the same name must not survive.
-        let _ = fs::remove_file(&target);
-        fs::copy(&iso, &target).with_context(|| format!("cannot copy {} to {}", iso.display(), target.display()))?;
-        done.push(target);
-    }
+    // One ISO (07.12): the start window, the live system and the installer on one medium.
+    let built = build::build_all(&build::BuildOptions { arch, release: true, kernel: true, initrd: true, installer: true })?;
+    let iso = image::build_iso(&built, image::Kind::Release)?;
+    let target = out_dir.join(iso.file_name().context("ISO without a name")?);
+    // A leftover of an earlier build of the same name must not survive.
+    let _ = fs::remove_file(&target);
+    fs::copy(&iso, &target).with_context(|| format!("cannot copy {} to {}", iso.display(), target.display()))?;
+    done.push(target);
 
     say!();
     say!("=== release ISOs in {} ===", out_dir.display());

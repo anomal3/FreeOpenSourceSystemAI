@@ -3803,13 +3803,13 @@ fn prepare_drives(
             Drive::Image(image::build(built, image::Kind::Installer)?),
             Drive::Image(image::prepare_target(arch, built.release, target_disk_mib(), true)?),
         ],
-        Target::Iso => vec![Drive::Cdrom(image::build_iso(built, image::Kind::System)?)],
+        Target::Iso => vec![Drive::Cdrom(image::build_iso(built, image::Kind::Release)?)],
         // The same file as a disk: `usb-storage` (see `qemu::command`), the way
         // a stick written with dd looks to the firmware.
-        Target::IsoUsb => vec![Drive::Image(image::build_iso(built, image::Kind::System)?)],
+        Target::IsoUsb => vec![Drive::Image(image::build_iso(built, image::Kind::Release)?)],
         // Index 0 of several drives is virtio-blk whatever the bus (`attach_disk`).
         Target::IsoInstaller => vec![
-            Drive::Image(image::build_iso(built, image::Kind::Installer)?),
+            Drive::Image(image::build_iso(built, image::Kind::Release)?),
             Drive::Image(image::prepare_target(arch, built.release, target_disk_mib(), true)?),
         ],
         // The installer ISO as a CD (ISO plan, stage 2): installs onto a blank
@@ -3818,7 +3818,7 @@ fn prepare_drives(
             let big = if scenario.name == "iso-installer-big" { 200 } else { 0 };
             image::ISO_BIGTEST_MIB.store(big, std::sync::atomic::Ordering::Relaxed);
             vec![
-                Drive::Cdrom(image::build_iso(built, image::Kind::Installer)?),
+                Drive::Cdrom(image::build_iso(built, image::Kind::Release)?),
                 Drive::Image(image::prepare_target(arch, built.release, target_disk_mib(), true)?),
             ]
         }

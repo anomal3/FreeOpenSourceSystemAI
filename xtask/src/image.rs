@@ -43,6 +43,11 @@ pub enum Kind {
     /// Установочный носитель: прошивка запускает установщик, а система лежит
     /// рядом полезной нагрузкой.
     Installer,
+    /// The single release ISO (07.12): the installer app starts first and asks
+    /// whether to run the system from the medium or to install it; the live
+    /// loader waits on the ESP as `EFI/FOSSAI/LIVE.EFI`, the kernel, the initrd
+    /// and every package live once in the ISO 9660 tree. ISO only.
+    Release,
 }
 
 impl Kind {
@@ -51,6 +56,18 @@ impl Kind {
         match self {
             Kind::System => "FossAi",
             Kind::Installer => "FossAi-Installer",
+            Kind::Release => "FossAi",
+        }
+    }
+
+    /// Part of the name of the ISO: `FossAi_<ver>_<arch>_release.iso` is the
+    /// single release ISO, the old two-ISO builds (`cargo xtask iso --installer`)
+    /// keep names of their own so that they never replace it.
+    const fn iso_slug(self) -> &'static str {
+        match self {
+            Kind::System => "FossAi-Live",
+            Kind::Installer => "FossAi-Installer",
+            Kind::Release => "FossAi",
         }
     }
 
@@ -59,6 +76,7 @@ impl Kind {
         match self {
             Kind::System => "FREEOS ESP",
             Kind::Installer => "FREEOS INST",
+            Kind::Release => "FREEOS REL",
         }
     }
 }
@@ -389,8 +407,39 @@ fn log_file() -> Payload {
     }
 }
 
+/// The payload of the single release ISO (07.12): everything the installer medium
+/// carries, plus what only the live system had. The kernel and the initrd are the
+/// same builds in both sets and live once (`FREEOS/KERNEL.ELF`, `INITRD.IMG`); the
+/// live loader goes to the ESP as `EFI/FOSSAI/LIVE.EFI` (the installer app owns
+/// `EFI/BOOT`); firmware, packages and the like that both sets have are taken
+/// from the installer's set when the bytes are the same, and reported when not.
+fn collect_release(built: &Built) -> Result<Vec<Payload>> {
+    let arch = built.arch;
+    let mut payload = collect(built, Kind::Installer)?;
+    let live = collect(built, Kind::System)?;
+    let loader = esp_path_string(Component::BootUefi.esp_path(arch));
+    for file in live {
+        if file.path == arch::KERNEL_ESP_FILE || file.path == arch::INITRD_ESP_FILE {
+            continue;
+        }
+        if file.path == loader {
+            payload.push(Payload { path: String::from("EFI/FOSSAI/LIVE.EFI"), data: file.data, source: file.source });
+            continue;
+        }
+        match payload.iter().find(|have| have.path == file.path) {
+            Some(have) if have.data == file.data => {}
+            Some(_) => say!("release: {} differs between the live and the installer sets, the installer's copy is used", file.path),
+            None => payload.push(file),
+        }
+    }
+    Ok(payload)
+}
+
 /// Читает всё, что должно попасть на ESP.
 fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
+    if kind == Kind::Release {
+        return collect_release(built);
+    }
     let arch = built.arch;
     let mut payload = Vec::new();
 
@@ -399,6 +448,7 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
     // установочного этот путь занимает установщик, а система уезжает в каталог
     // полезной нагрузки — откуда установщик её и читает.
     match kind {
+        Kind::Release => unreachable!("collect_release handles the single ISO"),
         Kind::System => {
             for component in Component::SYSTEM {
                 let Some(source) = built.get(component) else {
@@ -1110,7 +1160,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     let arch = built.arch;
     let mut payload = collect(built, kind)?;
     let big = ISO_BIGTEST_MIB.load(std::sync::atomic::Ordering::Relaxed) as usize;
-    if kind == Kind::Installer && big > 0 {
+    if matches!(kind, Kind::Installer | Kind::Release) && big > 0 {
         payload.push(Payload {
             path: format!("{}/BIGTEST.FPK", arch::PAYLOAD_PKG_DIR),
             data: bigtest_data(big),
@@ -1124,7 +1174,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     }
     let pack = iso_pack(built.release);
 
-    let stamp_path = paths::iso_stamp(kind.slug(), arch, built.release);
+    let stamp_path = paths::iso_stamp(kind.iso_slug(), arch, built.release);
     // Ревизия формата входит в слепок, и это не перестраховка: правка самого
     // генератора ISO содержимого не меняет, поэтому образ считался бы
     // актуальным и не пересобирался. Ровно так и вышло при переходе каталога
@@ -1139,17 +1189,17 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         format!("{}{}", stamp_text(&payload, kind), std::env::var("FOSSAI_GOP_TEST").map(|words| format!("\ngop-test={words}")).unwrap_or_default())
     );
     let build = version::resolve_build(&stamp_path, &stamp)?;
-    let path = paths::iso_image(kind.slug(), build.number, arch, built.release);
+    let path = paths::iso_image(kind.iso_slug(), build.number, arch, built.release);
 
     if reuse(&build, &path, &stamp_path, &stamp, "iso", |number| {
-        paths::iso_image(kind.slug(), number, arch, built.release)
+        paths::iso_image(kind.iso_slug(), number, arch, built.release)
     })? {
         return Ok(path);
     }
 
     // Том FAT32 собирается без разметки вокруг: внутри ISO он лежит как есть,
     // и на него же указывают запись El Torito и раздел ESP гибридной GPT.
-    if kind == Kind::Installer {
+    if kind != Kind::System {
         // Report of the installer's GOP choice, preallocated so it is rewritten in place
         // on the stick (read-only on a CD: the installer ignores the failure).
         payload.push(gop_report_file());
@@ -1162,7 +1212,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         }
     }
     payload.push(build_file(build.number));
-    if kind == Kind::System {
+    if kind != Kind::Installer {
         payload.push(live_file());
         payload.push(display_file());
         payload.push(boot_cfg_file());
@@ -1218,7 +1268,11 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     let label = volume_label();
     let application = format!(
         "FOSSAI {} {}",
-        if kind == Kind::System { "LIVE" } else { "INSTALLER" },
+        match kind {
+            Kind::System => "LIVE",
+            Kind::Installer => "INSTALLER",
+            Kind::Release => "RELEASE",
+        },
         build.number
     );
     let mut files: Vec<(&str, &[u8])> = vec![("README.TXT", readme.as_bytes())];
@@ -1231,7 +1285,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     });
     let boot_len = boot.len();
     drop(boot);
-    let bytes = hybridize(iso, boot_len, kind == Kind::System, seed)?;
+    let bytes = hybridize(iso, boot_len, kind != Kind::Installer, seed)?;
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)
@@ -1251,7 +1305,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         esp_bytes / (1024 * 1024),
     );
     retire(build.previous, build.number, |number| {
-        paths::iso_image(kind.slug(), number, arch, built.release)
+        paths::iso_image(kind.iso_slug(), number, arch, built.release)
     });
     Ok(path)
 }
@@ -1264,6 +1318,16 @@ fn on_esp(path: &str, kind: Kind) -> bool {
     match kind {
         Kind::System => !path.starts_with("FREEOS/PKG/"),
         Kind::Installer => path.starts_with("EFI/") || matches!(path, "FREEOS/BUILD" | "FREEOS/GOP.TXT" | "FREEOS/GOPTEST.TXT"),
+        // The installer app, the live loader and the small files that the loader and the
+        // kernel read (marker, build number, screen mode, boot mode: the kernel rewrites the
+        // last two in place on the stick). Kernel, initrd, firmware, packages: ISO tree only.
+        Kind::Release => {
+            path.starts_with("EFI/")
+                || matches!(
+                    path,
+                    "FREEOS/BUILD" | "FREEOS/GOP.TXT" | "FREEOS/GOPTEST.TXT" | "FREEOS/LIVE" | "FREEOS/DISPLAY.CFG" | "FREEOS/BOOT.CFG"
+                )
+        }
     }
 }
 
@@ -1436,6 +1500,7 @@ fn iso_readme(arch: Arch, kind: Kind) -> String {
     let what = match kind {
         Kind::System => "the live system: it boots and runs from this medium, writing nothing",
         Kind::Installer => "the installer: it partitions a disk and installs the system onto it",
+        Kind::Release => "the live system and the installer in one: a start window asks whether to run the system from this medium (nothing is written to the computer) or to install it",
     };
     format!(
         "FreeOS {version} bootable image ({arch})
@@ -1471,6 +1536,7 @@ pub fn describe(arch: Arch, path: &Path, kind: Kind) {
     match kind {
         Kind::System => say!("    cargo xtask run --arch {arch} --image"),
         Kind::Installer => say!("    cargo xtask install --arch {arch}"),
+        Kind::Release => say!("    cargo xtask iso --arch {arch} (attach the ISO as a drive of a VM with EFI)"),
     }
     say!();
     say!("Записать на USB-носитель (всё, что на нём было, будет уничтожено):");
@@ -1494,5 +1560,6 @@ pub fn describe(arch: Arch, path: &Path, kind: Kind) {
              система (в каталоге \\FREEOS). Прошивка запускает установщик, он размечает\n\
              выбранный диск и переносит систему туда."
         ),
+        Kind::Release => say!("Один образ: окно выбора <Запустить без установки> / <Установить>."),
     }
 }
