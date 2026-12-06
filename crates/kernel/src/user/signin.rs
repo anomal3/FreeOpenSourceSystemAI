@@ -708,6 +708,21 @@ fn make_home(name: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Test bench (`ui oobe reset`): forget the first-run choices - the "done"
+/// mark, the computer name and the privacy choice - so that the setup is
+/// pending again. The account stays. A session of an ordinary user cannot
+/// remove files in `/etc` from the shell, the kernel can.
+pub fn reset_first_run() {
+    for name in [OOBE, HOSTNAME, PRIVACY] {
+        let _ = config::reset(name);
+    }
+    *HOST.lock() = None;
+    // /etc lives on the state partition: its changes are on the disk only
+    // after the flush (the bench ends the machine without a shutdown).
+    let _ = fs::sync_all();
+    kprintln!("  signin      : first-run choices reset (oobe.cfg, hostname, privacy.cfg)");
+}
+
 pub fn mark_oobe_done() -> Result<(), String> {
     let when = crate::time::now_local().map(|now| format!("{now}")).unwrap_or_default();
     config::write(OOBE, &format!("# First-run setup (ui/oobe.rs)\ndone=1\nwhen={when}\n")).map_err(|err| format!("/etc/oobe.cfg не записан: {err:?}"))

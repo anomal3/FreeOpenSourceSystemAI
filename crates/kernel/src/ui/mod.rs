@@ -8318,6 +8318,24 @@ pub fn oobe_command(words: &str) -> Result<(), String> {
     if words.contains(&"install") {
         return oobe::start_packages().map(|count| kprintln!("  oobe        : {count} package(s) queued"));
     }
+    // `ui oobe reset` (06.12, the harness): the first-run choices are
+    // forgotten, the setup is pending again (an ordinary session cannot `rm`
+    // in /etc).
+    // `ui oobe nopackages`: the installer's programs are marked installed, so
+    // that the boot after the setup does not start `/bin/pkg` in the
+    // background (the bench keeps the disk as the chain after `install`
+    // expects it).
+    if words.contains(&"nopackages") {
+        let text = crate::config::text("install.cfg", 8192);
+        crate::config::write("install.cfg", &crate::config::replace_key(&text, "installed", "1")).map_err(|err| alloc::format!("{err:?}"))?;
+        kprintln!("  oobe        : the installer's programs marked installed (bench)");
+        return Ok(());
+    }
+    if words.contains(&"reset") {
+        crate::user::signin::reset_first_run();
+        kprintln!("  oobe        : reset (setup pending again)");
+        return Ok(());
+    }
     // The harness after a real installation (no `\FREEOS\CONSOLE`): mark the
     // setup done and uncover the desktop, packages untouched.
     if words.contains(&"skip") {
