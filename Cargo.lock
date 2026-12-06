@@ -612,6 +612,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "fzc"
+version = "0.9.0"
+dependencies = [
+ "miniz_oxide",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

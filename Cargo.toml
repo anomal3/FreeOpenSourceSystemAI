@@ -21,6 +21,7 @@ members = [
     "crates/filelocks",
     "crates/fdt",
     "crates/fpk",
+    "crates/fzc",
     "crates/fuzz",
     "crates/freeos-cc",
     "crates/hda-quirks",

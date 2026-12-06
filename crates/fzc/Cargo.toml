@@ -1,0 +1,22 @@
+[package]
+name = "fzc"
+description = "The fzc container: a file split into independently compressed chunks with an index, for the heavy payload of the FossAi ISO (packages)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# Raw deflate. no_std, the same crate user-progs already uses; `with-alloc` is
+# needed by the encoder only, the decoder works on caller-owned buffers.
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
+
+[features]
+default = []
+# The encoder (host tooling: `xtask`). The readers (installer, kernel) do not
+# need it.
+encode = []
+
+[lints]
+workspace = true
