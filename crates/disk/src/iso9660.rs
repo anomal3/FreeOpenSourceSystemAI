@@ -566,6 +566,181 @@ pub fn read_file<'a>(volume: &'a [u8], path: &str) -> Option<&'a [u8]> {
     None
 }
 
+// ---------------------------------------------------------------------------
+// Потоковый читатель тома на блочном устройстве (этап 2)
+// ---------------------------------------------------------------------------
+
+/// Байтовое смещение основного дескриптора: не зависит от размера сектора
+/// устройства (на CD это блок 16 по 2048, на флешке с DD — сектор 64 по 512).
+pub const PVD_OFFSET: u64 = (PVD_SECTOR * SECTOR_SIZE) as u64;
+
+/// Запись каталога или файла, найденная читателем.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Entry {
+    /// Байтовое смещение начала данных от начала тома.
+    pub offset: u64,
+    /// Размер в байтах.
+    pub size: u64,
+    /// Каталог ли это.
+    pub dir: bool,
+}
+
+/// Читатель ISO 9660 поверх [`crate::BlockDevice`]: обход каталогов и чтение
+/// кусками по смещению, файлы целиком в память не берутся. Том начинается с
+/// байта 0 устройства (гибридный ISO на флешке и CD выглядят одинаково).
+#[derive(Clone)]
+pub struct Reader<D> {
+    dev: D,
+    sector: usize,
+    root: Entry,
+    application: String,
+    volume_bytes: u64,
+}
+
+fn read_error() -> crate::Error {
+    crate::Error::Io
+}
+
+impl<D: crate::BlockDevice> Reader<D> {
+    /// Открыть том: найти основной дескриптор и корневой каталог.
+    pub fn open(dev: D) -> crate::Result<Self> {
+        let sector = dev.sector_size() as usize;
+        if sector == 0 || !sector.is_power_of_two() {
+            return Err(crate::Error::UnsupportedSectorSize(dev.sector_size()));
+        }
+        let mut reader = Self {
+            dev,
+            sector,
+            root: Entry { offset: 0, size: 0, dir: true },
+            application: String::new(),
+            volume_bytes: 0,
+        };
+        let mut pvd = vec![0u8; SECTOR_SIZE];
+        reader.read_bytes(PVD_OFFSET, &mut pvd)?;
+        if pvd[0] != 1 || &pvd[1..6] != b"CD001" {
+            return Err(crate::Error::Corrupt);
+        }
+        let logical = u16::from_le_bytes([pvd[128], pvd[129]]) as u64;
+        if logical != SECTOR_SIZE as u64 {
+            return Err(crate::Error::Corrupt);
+        }
+        let blocks = u32::from_le_bytes([pvd[80], pvd[81], pvd[82], pvd[83]]) as u64;
+        reader.volume_bytes = blocks * logical;
+        let lba = u32::from_le_bytes([pvd[158], pvd[159], pvd[160], pvd[161]]) as u64;
+        let size = u32::from_le_bytes([pvd[166], pvd[167], pvd[168], pvd[169]]) as u64;
+        reader.root = Entry { offset: lba * logical, size, dir: true };
+        reader.application = String::from_utf8_lossy(&pvd[574..574 + 128]).trim().into();
+        Ok(reader)
+    }
+
+    /// Идентификатор приложения из дескриптора (`FOSSAI INSTALLER 1234`).
+    #[must_use]
+    pub fn application(&self) -> &str {
+        &self.application
+    }
+
+    /// Размер тома по дескриптору, в байтах.
+    #[must_use]
+    pub fn volume_bytes(&self) -> u64 {
+        self.volume_bytes
+    }
+
+    /// Корневой каталог.
+    #[must_use]
+    pub fn root(&self) -> Entry {
+        self.root
+    }
+
+    /// Прочитать байты по смещению от начала устройства. Середина, лежащая на
+    /// границах секторов, читается прямо в буфер вызывающего одной командой.
+    pub fn read_bytes(&mut self, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        let sector = self.sector as u64;
+        let mut done = 0usize;
+        let mut scratch: Vec<u8> = Vec::new();
+        while done < buf.len() {
+            let at = offset + done as u64;
+            let in_sector = (at % sector) as usize;
+            let left = buf.len() - done;
+            if in_sector == 0 && left >= self.sector {
+                let whole = left / self.sector * self.sector;
+                self.dev.read(at / sector, &mut buf[done..done + whole]).map_err(|_| read_error())?;
+                done += whole;
+            } else {
+                if scratch.is_empty() {
+                    scratch = vec![0u8; self.sector];
+                }
+                self.dev.read(at / sector, &mut scratch).map_err(|_| read_error())?;
+                let take = left.min(self.sector - in_sector);
+                buf[done..done + take].copy_from_slice(&scratch[in_sector..in_sector + take]);
+                done += take;
+            }
+        }
+        Ok(())
+    }
+
+    /// Содержимое каталога: имя без версии `;1` и хвостовой точки, и запись.
+    pub fn list(&mut self, dir: &Entry) -> crate::Result<Vec<(String, Entry)>> {
+        if !dir.dir || dir.size > 64 * 1024 * 1024 {
+            return Err(crate::Error::NotADirectory);
+        }
+        let mut data = vec![0u8; dir.size as usize];
+        self.read_bytes(dir.offset, &mut data)?;
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        while at < data.len() {
+            let len = data[at] as usize;
+            if len == 0 {
+                at = (at / SECTOR_SIZE + 1) * SECTOR_SIZE;
+                continue;
+            }
+            if len < 34 || at + len > data.len() {
+                return Err(crate::Error::Corrupt);
+            }
+            let name_len = data[at + 32] as usize;
+            if 33 + name_len > len {
+                return Err(crate::Error::Corrupt);
+            }
+            let raw = &data[at + 33..at + 33 + name_len];
+            let is_dir = data[at + 25] & 0x02 != 0;
+            // «.» и «..» (один байт 0 или 1) пропускаются.
+            if !(name_len == 1 && raw[0] <= 1) {
+                let mut name = String::from_utf8_lossy(raw).into_owned();
+                if let Some(cut) = name.find(';') {
+                    name.truncate(cut);
+                }
+                if name.ends_with('.') {
+                    name.pop();
+                }
+                let sector = u32::from_le_bytes([data[at + 2], data[at + 3], data[at + 4], data[at + 5]]) as u64;
+                let size = u32::from_le_bytes([data[at + 10], data[at + 11], data[at + 12], data[at + 13]]) as u64;
+                out.push((name, Entry { offset: sector * SECTOR_SIZE as u64, size, dir: is_dir }));
+            }
+            at += len;
+        }
+        Ok(out)
+    }
+
+    /// Найти по пути (`FREEOS/BIN/VDSO`, регистр не важен, `/` или `\\`).
+    pub fn lookup(&mut self, path: &str) -> crate::Result<Entry> {
+        let mut at = self.root;
+        for part in path.split(|c| c == '/' || c == '\\').filter(|p| !p.is_empty()) {
+            let found = self.list(&at)?.into_iter().find(|(name, _)| name.eq_ignore_ascii_case(part));
+            at = found.ok_or(crate::Error::NotFound)?.1;
+        }
+        Ok(at)
+    }
+
+    /// Прочитать до `buf.len()` байт файла со смещения; у конца файла меньше.
+    pub fn read_at(&mut self, file: &Entry, offset: u64, buf: &mut [u8]) -> crate::Result<usize> {
+        if offset >= file.size {
+            return Ok(0);
+        }
+        let want = buf.len().min((file.size - offset) as usize);
+        self.read_bytes(file.offset + offset, &mut buf[..want])?;
+        Ok(want)
+    }
+}
+
 fn le32(data: &[u8], at: usize) -> Option<usize> {
     let bytes = data.get(at..at + 4)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
@@ -729,6 +904,51 @@ mod tests {
         let at = PVD_SECTOR * SECTOR_SIZE;
         let sectors = u32::from_le_bytes([image[at + 80], image[at + 81], image[at + 82], image[at + 83]]);
         assert_eq!(sectors as usize * SECTOR_SIZE, image.len());
+    }
+
+    /// A block device over memory with a chosen sector size (2048 = CD, 512 = DD).
+    struct Mem {
+        data: Vec<u8>,
+        sector: u32,
+    }
+    impl crate::BlockDevice for Mem {
+        fn sector_size(&self) -> u32 {
+            self.sector
+        }
+        fn sector_count(&self) -> u64 {
+            (self.data.len() / self.sector as usize) as u64
+        }
+        fn read(&mut self, lba: u64, buf: &mut [u8]) -> crate::Result<()> {
+            let at = lba as usize * self.sector as usize;
+            let src = self.data.get(at..at + buf.len()).ok_or(crate::Error::OutOfRange)?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+        fn write(&mut self, _: u64, _: &[u8]) -> crate::Result<()> {
+            Err(crate::Error::ReadOnly)
+        }
+        fn flush(&mut self) -> crate::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_streaming_reader_works_on_2048_and_512_sectors() {
+        let image = build_sample().bytes;
+        for sector in [2048u32, 512, 4096] {
+            let mut reader = Reader::open(Mem { data: image.clone(), sector }).unwrap();
+            assert_eq!(reader.application(), "FOSSAI TEST 1");
+            let kernel = reader.lookup("freeos/kernel.elf").unwrap();
+            assert_eq!(kernel.size, 6);
+            let mut buf = [0u8; 16];
+            let got = reader.read_at(&kernel, 2, &mut buf).unwrap();
+            assert_eq!(&buf[..got], b"rnel");
+            assert_eq!(reader.read_at(&kernel, 6, &mut buf).unwrap(), 0);
+            let dir = reader.lookup("FREEOS").unwrap();
+            let names: Vec<String> = reader.list(&dir).unwrap().into_iter().map(|e| e.0).collect();
+            assert_eq!(names, ["INITRD.IMG", "KERNEL.ELF", "LIVE"]);
+            assert!(reader.lookup("FREEOS/NOPE").is_err());
+        }
     }
 
     #[test]
