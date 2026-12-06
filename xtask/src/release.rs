@@ -67,7 +67,13 @@ pub fn release_iso(arch: Arch) -> Result<()> {
     let out_dir = paths::build_dir().join("release");
     fs::create_dir_all(&out_dir)?;
     let mut done: Vec<PathBuf> = Vec::new();
+    // FOSSAI_RELEASE_ONLY=installer builds just the Installer ISO (a fix touching only the installer
+    // does not need the Live ISO rebuilt).
+    let only_installer = std::env::var("FOSSAI_RELEASE_ONLY").is_ok_and(|value| value == "installer");
     for kind in [image::Kind::System, image::Kind::Installer] {
+        if only_installer && kind == image::Kind::System {
+            continue;
+        }
         let built = build::build_all(&build::BuildOptions {
             arch,
             release: true,

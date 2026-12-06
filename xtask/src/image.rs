@@ -255,6 +255,18 @@ pub fn build_with_key(built: &Built, kind: Kind, live_key: Option<&Path>) -> Res
         return Ok(image_path);
     }
 
+    if kind == Kind::Installer {
+        // Report of the installer's GOP choice, preallocated so it is rewritten in place
+        // on the stick (read-only on a CD: the installer ignores the failure).
+        payload.push(gop_report_file());
+        if let Ok(words) = std::env::var("FOSSAI_GOP_TEST") {
+            payload.push(Payload {
+                path: String::from("FREEOS/GOPTEST.TXT"),
+                data: format!("{words}\n").into_bytes(),
+                source: PathBuf::from("(FOSSAI_GOP_TEST: installer GOP test switches)"),
+            });
+        }
+    }
     payload.push(build_file(build.number));
     if kind == Kind::System {
         payload.push(live_file());
@@ -318,6 +330,16 @@ fn display_file() -> Payload {
         path: String::from("FREEOS/DISPLAY.CFG"),
         data,
         source: PathBuf::from("(режим экрана для загрузчика)"),
+    }
+}
+
+/// \FREEOS\GOP.TXT of the Installer ISO: 4 KiB of spaces the installer overwrites
+/// in place with what it found in the GOP (crates/installer/src/screen.rs).
+fn gop_report_file() -> Payload {
+    Payload {
+        path: String::from("FREEOS/GOP.TXT"),
+        data: vec![b' '; 4096],
+        source: PathBuf::from("(placeholder for the installer's GOP report)"),
     }
 }
 
@@ -1114,7 +1136,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         "iso-format={ISO_FORMAT_REVISION} pack={}
 {}",
         pack.map_or_else(|| String::from("stored"), |level| format!("fzc-deflate{level}")),
-        stamp_text(&payload, kind)
+        format!("{}{}", stamp_text(&payload, kind), std::env::var("FOSSAI_GOP_TEST").map(|words| format!("\ngop-test={words}")).unwrap_or_default())
     );
     let build = version::resolve_build(&stamp_path, &stamp)?;
     let path = paths::iso_image(kind.slug(), build.number, arch, built.release);
@@ -1127,6 +1149,18 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
 
     // Том FAT32 собирается без разметки вокруг: внутри ISO он лежит как есть,
     // и на него же указывают запись El Torito и раздел ESP гибридной GPT.
+    if kind == Kind::Installer {
+        // Report of the installer's GOP choice, preallocated so it is rewritten in place
+        // on the stick (read-only on a CD: the installer ignores the failure).
+        payload.push(gop_report_file());
+        if let Ok(words) = std::env::var("FOSSAI_GOP_TEST") {
+            payload.push(Payload {
+                path: String::from("FREEOS/GOPTEST.TXT"),
+                data: format!("{words}\n").into_bytes(),
+                source: PathBuf::from("(FOSSAI_GOP_TEST: installer GOP test switches)"),
+            });
+        }
+    }
     payload.push(build_file(build.number));
     if kind == Kind::System {
         payload.push(live_file());
@@ -1229,7 +1263,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
 fn on_esp(path: &str, kind: Kind) -> bool {
     match kind {
         Kind::System => !path.starts_with("FREEOS/PKG/"),
-        Kind::Installer => path.starts_with("EFI/") || path == "FREEOS/BUILD",
+        Kind::Installer => path.starts_with("EFI/") || matches!(path, "FREEOS/BUILD" | "FREEOS/GOP.TXT" | "FREEOS/GOPTEST.TXT"),
     }
 }
 
