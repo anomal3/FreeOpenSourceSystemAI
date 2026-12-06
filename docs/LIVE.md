@@ -116,6 +116,7 @@ UEFI выключить **Secure Boot**.
 Boots from the image and **writes nothing to the machine's disks**.
 `x86_64`, **UEFI only**.
 
+- **One ISO, two things to do**: the release is a single file. After the boot a start window asks: `Запустить FossAi без установки` (run from the medium, the disk is not touched; highlighted) or `Установить FossAi` (the installer). Arrows/Tab and Enter, or the mouse; the language link is bottom left. Nothing starts by itself while you use the machine; a minute without any input starts the live system.
 - **VirtualBox**: *Other/Unknown (64-bit)*, no disk, **Enable EFI**, graphics
   **VBoxVGA**, network adapter **Intel PRO/1000 MT Desktop**, **USB 3.0 (xHCI)**,
   attach the `.iso` as a CD, start (a live CD has no packages yet).
