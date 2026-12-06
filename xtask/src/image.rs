@@ -994,6 +994,20 @@ pub fn prepare_btrfs_disk(arch: Arch, release: bool) -> Result<PathBuf> {
 pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     let arch = built.arch;
     let mut payload = collect(built, kind)?;
+    let big = ISO_BIGTEST_MIB.load(std::sync::atomic::Ordering::Relaxed) as usize;
+    if kind == Kind::Installer && big > 0 {
+        // Every 8-byte word holds its own offset: a misplaced or short read
+        // cannot pass for the right data.
+        let mut data = vec![0u8; big * 1024 * 1024];
+        for (index, word) in data.chunks_exact_mut(8).enumerate() {
+            word.copy_from_slice(&(index as u64 * 8).to_le_bytes());
+        }
+        payload.push(Payload {
+            path: format!("{}/BIGTEST.FPK", arch::PAYLOAD_PKG_DIR),
+            data,
+            source: PathBuf::from("(FOSSAI_ISO_BIGTEST: synthetic big file)"),
+        });
+    }
 
     let stamp_path = paths::iso_stamp(kind.slug(), arch, built.release);
     // Ревизия формата входит в слепок, и это не перестраховка: правка самого
@@ -1021,20 +1035,6 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         payload.push(live_file());
         payload.push(display_file());
         payload.push(boot_cfg_file());
-    }
-    let big = ISO_BIGTEST_MIB.load(std::sync::atomic::Ordering::Relaxed) as usize;
-    if kind == Kind::Installer && big > 0 {
-        // Every 8-byte word holds its own offset: a misplaced or short read
-        // cannot pass for the right data.
-        let mut data = vec![0u8; big * 1024 * 1024];
-        for (index, word) in data.chunks_exact_mut(8).enumerate() {
-            word.copy_from_slice(&(index as u64 * 8).to_le_bytes());
-        }
-        payload.push(Payload {
-            path: format!("{}/BIGTEST.FPK", arch::PAYLOAD_PKG_DIR),
-            data,
-            source: PathBuf::from("(FOSSAI_ISO_BIGTEST: synthetic big file)"),
-        });
     }
     let count = payload.len();
     let seed = content_hash(&payload);
