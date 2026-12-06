@@ -997,7 +997,7 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     // El Torito на секционную раскладку — исправленный код собрал тот же файл,
     // и загрузка «по-прежнему» не работала.
     // Ревизия 3 — файл `\FREEOS\BUILD` с номером сборки (0.8).
-    const ISO_FORMAT_REVISION: u32 = 4;
+    const ISO_FORMAT_REVISION: u32 = 5;
     let stamp = format!("iso-format={ISO_FORMAT_REVISION}
 {}", stamp_text(&payload, kind));
     let build = version::resolve_build(&stamp_path, &stamp)?;
@@ -1019,12 +1019,17 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     }
     let count = payload.len();
     let seed = content_hash(&payload);
-    let boot = assemble_fat(&payload)?;
+    // Stage 2: the ESP inside El Torito stays small (firmware shows it as a
+    // window of at most ~128 MiB on a CD); the heavy files live only in the
+    // ISO 9660 tree, where our installer and kernel read them from the medium.
+    let (esp_files, tree_only): (Vec<Payload>, Vec<Payload>) =
+        payload.into_iter().partition(|file| on_esp(&file.path, kind));
+    let boot = assemble_fat(&esp_files)?;
+    let esp_bytes = boot.len();
 
-    // Зеркало малого в дереве ISO9660 (режим ISO в Rufus, Ventoy): загрузчик и
-    // файлы прямо в `\FREEOS`. Пакеты и подкаталоги не дублируются - они
-    // остаются только на ESP, иначе ISO вырастет вдвое.
-    let mirror: Vec<(String, Vec<u8>)> = payload
+    // The mirror of small files (Rufus ISO mode, Ventoy) plus everything that
+    // is not on the ESP.
+    let mut mirror: Vec<(String, Vec<u8>)> = esp_files
         .iter()
         .filter(|file| {
             file.path.starts_with("EFI/")
@@ -1032,7 +1037,8 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         })
         .map(|file| (file.path.clone(), file.data.clone()))
         .collect();
-    drop(payload);
+    mirror.extend(tree_only.into_iter().map(|file| (file.path, file.data)));
+    drop(esp_files);
 
     let readme = iso_readme(arch, kind);
     let label = volume_label();
@@ -1064,15 +1070,27 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         .with_context(|| format!("не удалось записать слепок {}", stamp_path.display()))?;
 
     say!(
-        "iso: {} файл(ов) -> {} ({} МиБ, гибрид: ISO 9660 + El Torito/EFI + GPT)",
+        "iso: {} файл(ов) -> {} ({} МиБ, ESP {} МиБ, гибрид: ISO 9660 + El Torito/EFI + GPT)",
         count,
         path.display(),
         bytes.len() / (1024 * 1024),
+        esp_bytes / (1024 * 1024),
     );
     retire(build.previous, build.number, |number| {
         paths::iso_image(kind.slug(), number, arch, built.release)
     });
     Ok(path)
+}
+
+/// Does the file go onto the small ESP of the ISO (the rest only into the
+/// ISO 9660 tree)? Live keeps everything but the packages (the kernel needs
+/// the firmware and markers on the FAT volume); the installer keeps only its
+/// own loader and the build marker - it reads the rest from the tree.
+fn on_esp(path: &str, kind: Kind) -> bool {
+    match kind {
+        Kind::System => !path.starts_with("FREEOS/PKG/"),
+        Kind::Installer => path.starts_with("EFI/") || path == "FREEOS/BUILD",
+    }
 }
 
 /// Превращает ISO в гибрид: защитный MBR и GPT в системной области, раздел ESP
