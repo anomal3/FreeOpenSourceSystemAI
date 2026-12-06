@@ -47,6 +47,9 @@ const READY_PAUSE_MS: u64 = 100;
 
 /// Точки монтирования по порядку.
 const MOUNT_POINTS: [&str; 4] = ["/usb", "/usb1", "/usb2", "/usb3"];
+/// The ISO 9660 tree of a hybrid FossAi ISO on the same device (ISO plan,
+/// stage 2): the heavy packages of the Live system live there, not on the ESP.
+const ISO_POINTS: [&str; 4] = ["/iso-usb", "/iso-usb1", "/iso-usb2", "/iso-usb3"];
 
 /// Подключённые, но ещё не опрошенные накопители.
 static ARRIVED: SpinLock<Vec<StorageHandle>> = SpinLock::new(Vec::new());
@@ -90,6 +93,9 @@ pub fn settle() {
         }
         for point in points {
             crate::fs::unmount(point);
+            if let Some(index) = MOUNT_POINTS.iter().position(|known| *known == point) {
+                crate::fs::unmount(ISO_POINTS[index]);
+            }
             kprintln!("  usb-storage : {point} unmounted, the device is gone");
             let label = MOUNT_POINTS
                 .iter()
@@ -147,8 +153,12 @@ fn bring_up(handle: StorageHandle) {
             );
             event(super::events::Change::Mounted, kind, path, label);
             live_packages(path);
+            mount_iso(&device, point, handle);
             return;
         }
+    }
+    if mount_iso(&device, point, handle) {
+        return;
     }
     kprintln!("  usb-storage : no FAT32, exFAT or ext2 volume on the device");
     event(
@@ -157,6 +167,24 @@ fn bring_up(handle: StorageHandle) {
         "",
         String::from("На накопителе нет тома FAT32, exFAT или ext2 (NTFS система пока не читает)"),
     );
+}
+
+/// ISO plan, stage 2: a hybrid FossAi ISO written to the stick carries an
+/// ISO 9660 volume from byte 0 next to the ESP. Mount it read-only and take
+/// the Live packages from it. Returns whether the volume was ours.
+fn mount_iso(device: &Shared, point: usize, handle: StorageHandle) -> bool {
+    let Ok(iso) = crate::fs::IsoFs::mount(device.clone()) else {
+        return false;
+    };
+    if !iso.application().starts_with("FOSSAI") {
+        return false;
+    }
+    let path = ISO_POINTS[point];
+    kprintln!("  usb-storage : ISO 9660 volume '{}' mounted read-only at {path}", iso.application());
+    crate::fs::mount_volume_at(path, Arc::new(iso));
+    MOUNTED.lock()[point] = Some(handle);
+    live_packages(path);
+    true
 }
 
 /// Пакеты живой флешки (16.11, Роман: «браузер обсос в образ … на живом
@@ -178,6 +206,11 @@ fn live_packages(mount: &str) {
             continue;
         };
         if matches!(crate::fs::list(&alloc::format!("/opt/{stem}")), Some(Ok(_))) {
+            continue;
+        }
+        // The same package on the ESP and in the ISO tree: once.
+        let suffix = alloc::format!("/{}", entry.name);
+        if LIVE_QUEUE.lock().iter().any(|queued| queued.ends_with(&suffix)) {
             continue;
         }
         // Зависимые — после того, от чего зависят: `proton` стоит на

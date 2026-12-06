@@ -31,6 +31,7 @@ pub mod btrfsfs;
 pub mod exfatfs;
 pub mod ext2fs;
 pub mod fat;
+pub mod isofs;
 // Блокировки файлов (08.11.2026): fcntl F_*LK и flock для всех программ.
 pub mod locks;
 pub mod netfs;
@@ -43,6 +44,7 @@ pub use btrfsfs::BtrfsFs;
 pub use exfatfs::ExfatFs;
 pub use ext2fs::Ext2Fs;
 pub use fat::Fat32;
+pub use isofs::IsoFs;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;
