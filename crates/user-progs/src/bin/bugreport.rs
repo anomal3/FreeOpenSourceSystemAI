@@ -40,6 +40,17 @@
 //! prefix, paths of programs under `/home` as "user program". The install id
 //! is random, made once, and says only "these reports came from one machine".
 //!
+//! # Machine id, dedup, rate limit (06.12)
+//!
+//! Every report carries `machine` (a GUID made once, MD5 over the computer
+//! name, the first account name, the SMBIOS UUID and serials, the CPU model,
+//! the PCI ids, the disks and the MAC: no password, no hash of one; the
+//! lines themselves are never sent) and `hash` (MD5 of the report without
+//! volatile parts: no times, no numbers of the crash lines, no dump). The
+//! tracker keeps one record per (machine, hash). The button of Settings
+//! (`report`) sends at most once an hour per machine and never the same
+//! content twice; the answer for the person is `/var/lib/bugreport/ui`.
+//!
 //! # What was sent
 //!
 //! `/var/log/bugreport.log`: when, what kind, the id the tracker gave and the
@@ -66,6 +77,13 @@ const ID_FILE: &str = "/var/lib/bugreport/id";
 const HW_SENT: &str = "/var/lib/bugreport/hw-sent";
 const WATCH_STAMP: &str = "/var/lib/bugreport/watch";
 const SPOOL: &str = "/var/spool/bugreport";
+const MACHINE_FILE: &str = "/var/lib/bugreport/machine";
+/// `<unix time> <content hash>` of the last report the tracker has.
+const LAST_FILE: &str = "/var/lib/bugreport/last";
+/// What Settings shows (read by the kernel, `panicdump::bug_ui`).
+const UI_FILE: &str = "/var/lib/bugreport/ui";
+/// One report from the button per machine per hour.
+const RATE_SECS: u64 = 3600;
 const LOG: &str = "/var/log/bugreport.log";
 const PANIC: &str = "/var/crash/panic.txt";
 const PANIC_SENT: &str = "/var/crash/panic.sent";
@@ -127,6 +145,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
             }
         }
         "report" => report_now(),
+        "machineid" => {
+            println(&machine_id());
+            0
+        }
+        "selftest" => selftest(),
+        // Test hook for the Settings scenario: write the state a result would.
+        "uistate" => ui_test(args.get(2).unwrap_or("ok"), args.get(3).and_then(|n| n.parse().ok()).unwrap_or(42)),
         "ping" => ping(),
         "show" => show(args.get(2).unwrap_or("hw")),
         "flush" => {
@@ -149,6 +174,10 @@ fn ping() -> i64 {
             println(&format!("bugreport: the tracker answered ({answer}); a test report, not stored"));
             0
         }
+        Outcome::Dup => {
+            println("bugreport: the tracker already has it");
+            0
+        }
         Outcome::Refused(code) => {
             println(&format!("bugreport: the tracker refused the test report ({code})"));
             1
@@ -161,8 +190,16 @@ fn ping() -> i64 {
 }
 
 /// "Settings → Privacy → Send a report now": the unsent panic dump, if any,
-/// and a report with the hardware and the recent crashes of programs.
+/// and a report with the hardware and the recent crashes of programs. At most
+/// once an hour, never the same content twice; the answer for the person is
+/// written to [`UI_FILE`] (Settings shows it and greys the button).
 fn report_now() -> i64 {
+    let started = user_progs::time_now();
+    ui_write(true, started, 0, "", "");
+    report_gated()
+}
+
+fn report_gated() -> i64 {
     if read_text(PANIC, 16).is_some() {
         let _ = send_panic();
     }
@@ -180,11 +217,199 @@ fn report_now() -> i64 {
             text.push_str(&scrub(line));
         }
     }
-    send_now(&report(Kind::Manual, Some(&text)))
+    let rep = report(Kind::Manual, Some(&text));
+    let now = user_progs::time_now();
+    let (last_time, last_hash) = read_last();
+    let done = |kind: &str, next: u64, said: &str| {
+        println(&format!("bugreport: {said}"));
+        ui_write(false, now, next, kind, said);
+    };
+    match gate(now, last_time, &last_hash, &rep.hash) {
+        Gate::Wait(minutes) => {
+            done("wait", last_time + RATE_SECS, &format!("Следующий отчёт можно отправить через {minutes} мин"));
+            0
+        }
+        Gate::Dup => {
+            save_last(now, &rep.hash);
+            done("dup", now + RATE_SECS, MSG_DUP);
+            0
+        }
+        Gate::Go => match post(&rep.json) {
+            Outcome::Sent(answer) => {
+                println(&format!("bugreport: sent {} '{}' ({answer})", rep.kind.name(), rep.title));
+                log_sent(&rep, &answer);
+                save_last(now, &rep.hash);
+                let _ = flush();
+                done("ok", now + RATE_SECS, "Отправлено");
+                0
+            }
+            Outcome::Dup => {
+                save_last(now, &rep.hash);
+                done("dup", now + RATE_SECS, MSG_DUP);
+                0
+            }
+            Outcome::Refused(code) => {
+                done("error", 0, &format!("Ошибка: сервер не принял отчёт ({code})"));
+                1
+            }
+            Outcome::Offline | Outcome::Later => {
+                let path = enqueue(&rep);
+                println(&format!("bugreport: queued as {path}"));
+                done("error", 0, "Нет связи с сервером: отчёт ждёт в очереди и уйдёт позже");
+                1
+            }
+        },
+    }
+}
+
+const MSG_DUP: &str = "Такой отчёт уже есть — повторно не отправляем";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Gate {
+    Go,
+    /// Minutes to wait.
+    Wait(u64),
+    Dup,
+}
+
+/// May a report go now? The hour first, then the content.
+fn gate(now: u64, last_time: u64, last_hash: &str, hash: &str) -> Gate {
+    if now > 0 && last_time > 0 && now >= last_time && now - last_time < RATE_SECS {
+        return Gate::Wait((RATE_SECS - (now - last_time)).div_ceil(60));
+    }
+    if !hash.is_empty() && last_hash == hash {
+        return Gate::Dup;
+    }
+    Gate::Go
+}
+
+fn read_last() -> (u64, String) {
+    let text = read_text(LAST_FILE, 128).unwrap_or_default();
+    let mut words = text.split_whitespace();
+    let time = words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+    (time, words.next().unwrap_or("").to_string())
+}
+
+fn save_last(now: u64, hash: &str) {
+    make_dirs();
+    let _ = save(LAST_FILE, format!("{now} {hash}").as_bytes());
+}
+
+/// The file Settings reads: `state=sending|idle`, `at`, `next` (when the
+/// button works again, 0 = now), `kind=ok|dup|wait|error`, `text`.
+fn ui_write(sending: bool, at: u64, next: u64, kind: &str, text: &str) {
+    make_dirs();
+    let body = format!("state={}\nat={at}\nnext={next}\nkind={kind}\ntext={text}\n", if sending { "sending" } else { "idle" });
+    let _ = save(UI_FILE, body.as_bytes());
+}
+
+fn ui_test(kind: &str, minutes: u64) -> i64 {
+    let now = user_progs::time_now();
+    match kind {
+        "sending" => ui_write(true, now, 0, "", ""),
+        "ok" => ui_write(false, now, now + RATE_SECS, "ok", "Отправлено"),
+        "dup" => ui_write(false, now, now + RATE_SECS, "dup", MSG_DUP),
+        "wait" => ui_write(false, now, now + minutes * 60, "wait", &format!("Следующий отчёт можно отправить через {minutes} мин")),
+        "error" => ui_write(false, now, 0, "error", "Ошибка: нет связи с сервером"),
+        _ => return usage(),
+    }
+    println(&format!("bugreport: ui state '{kind}' written"));
+    0
+}
+
+// ── Identity ─────────────────────────────────────────────────────────────────
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn md5_hex(data: &[u8]) -> String {
+    hex(&rdp::crypto::md5(&[data]))
+}
+
+/// MD5 as a GUID (version 3 layout): `xxxxxxxx-xxxx-3xxx-[89ab]xxx-xxxxxxxxxxxx`.
+fn guid_of(data: &[u8]) -> String {
+    let mut d = rdp::crypto::md5(&[data]);
+    d[6] = (d[6] & 0x0f) | 0x30;
+    d[8] = (d[8] & 0x3f) | 0x80;
+    let h = hex(&d);
+    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+}
+
+/// The machine id: made once from what names the machine, kept in
+/// [`MACHINE_FILE`]. Nothing secret goes in: no password, no hash of one.
+fn machine_id() -> String {
+    if let Some(id) = read_text(MACHINE_FILE, 64).map(|t| t.trim().to_string()).filter(|id| id.len() == 36 && id.as_bytes()[8] == b'-') {
+        return id;
+    }
+    let mut seed = String::new();
+    let first_line = |name: &str| config_path(name).and_then(|p| read_text(p.as_str(), 256)).and_then(|t| t.lines().next().map(|l| l.trim().to_string())).unwrap_or_default();
+    seed.push_str(&format!("host={}\n", first_line("hostname")));
+    // The first account: its name only, never the fields behind it.
+    let passwd = config_path("passwd").and_then(|p| read_text(p.as_str(), 8 * 1024)).unwrap_or_default();
+    let user = passwd.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')).and_then(|l| l.split(':').next()).unwrap_or("");
+    seed.push_str(&format!("user={user}\n"));
+    for line in kernel_lines("hwident") {
+        seed.push_str(&line);
+        seed.push('\n');
+    }
+    let census = call_text(user_progs::devices, 32 * 1024);
+    for line in census.lines() {
+        let f: Vec<&str> = line.split('\t').collect();
+        match f.first().copied() {
+            Some("pci") => seed.push_str(&format!("pci={}\n", f.get(2).copied().unwrap_or(""))),
+            Some("disk") => seed.push_str(&format!("disk={}\n", f.get(1..5).map(|s| s.join("/")).unwrap_or_default())),
+            _ => {}
+        }
+    }
+    let mut net = user_progs::NetInfo::default();
+    if user_progs::netinfo(&mut net) >= 0 && net.present != 0 {
+        seed.push_str(&format!("mac={}\n", hex(&net.mac)));
+    }
+    let id = guid_of(seed.as_bytes());
+    make_dirs();
+    let _ = save(MACHINE_FILE, id.as_bytes());
+    id
+}
+
+/// Checks that need no network: MD5 vectors, the GUID layout, the gate.
+fn selftest() -> i64 {
+    let mut bad = 0;
+    let mut check = |name: &str, ok: bool| {
+        if !ok {
+            println(&format!("bugreport: selftest FAILED: {name}"));
+            bad += 1;
+        }
+    };
+    check("md5 abc", md5_hex(b"abc") == "900150983cd24fb0d6963f7d28e17f72");
+    check("md5 empty", md5_hex(b"") == "d41d8cd98f00b204e9800998ecf8427e");
+    let g = guid_of(b"x");
+    check("guid layout", g.len() == 36 && g.as_bytes()[14] == b'3' && matches!(g.as_bytes()[19], b'8' | b'9' | b'a' | b'b') && g == guid_of(b"x") && g != guid_of(b"y"));
+    check("machine id stable", machine_id() == machine_id());
+    make_dirs();
+    let probe = format!("{LIB_DIR}/probe");
+    let wrote = save(&probe, b"x");
+    if let Err(code) = wrote {
+        println(&format!("bugreport: cannot write {probe}: error {code}; mkdir /var/lib/bugreport says {}", user_progs::mkdir(LIB_DIR, 0o755)));
+    }
+    check("state dir writable", wrote.is_ok() && read_text(&probe, 8).as_deref() == Some("x"));
+    let _ = user_progs::remove(&probe);
+    check("gate first", gate(1000, 0, "", "h") == Gate::Go);
+    check("gate wait", gate(1000 + 600, 1000, "h", "h2") == Gate::Wait(50));
+    check("gate wait first", gate(1000 + 10, 1000, "h", "h") == Gate::Wait(60));
+    check("gate dup", gate(1000 + RATE_SECS, 1000, "h", "h") == Gate::Dup);
+    check("gate new content", gate(1000 + RATE_SECS, 1000, "h", "h2") == Gate::Go);
+    check("gate no clock", gate(0, 1000, "h", "h2") == Gate::Go);
+    if bad == 0 {
+        println("bugreport: selftest ok");
+        0
+    } else {
+        1
+    }
 }
 
 fn usage() -> i64 {
-    println("usage: bugreport [boot] | hw | panic | crash <line> | manual <text> | report | ping | show [hw|panic|crash|manual] | flush");
+    println("usage: bugreport [boot] | hw | panic | crash <line> | manual <text> | report | ping | machineid | selftest | uistate <sending|ok|dup|wait|error> | show [hw|panic|crash|manual] | flush");
     println("  reports go to the server= of /etc/bugreport.cfg (or the image defaults)");
     2
 }
@@ -217,6 +442,8 @@ struct Report {
     json: String,
     /// Bytes of dump in the JSON (shown in the log instead of the dump).
     dump_len: usize,
+    /// MD5 of the content without the volatile parts (empty for a queued one).
+    hash: String,
 }
 
 /// Build a report. `detail` is the crash line or the person's text.
@@ -271,19 +498,28 @@ fn report(kind: Kind, detail: Option<&str>) -> Report {
     j.str("title", &title);
     j.str("text", &text);
     j.key("hardware");
+    let hw_from = j.out.len();
     hardware(&mut j);
+    let hw_text = j.out[hw_from..].to_string();
     j.key("components");
     j.array_open();
     for component in &os.components {
         j.item_str(component);
     }
     j.array_close();
+    // The content hash: what the report says, not when or how often. No
+    // digits in the free text (times of a log, numbers of tasks), no dump.
+    let plain: String = text.chars().filter(|c| !c.is_ascii_digit()).collect();
+    let basis = format!("{}|{}|{}|{}|{}|{}|{}|{}", kind.name(), os.version, os.edition, ARCH, title, plain, hw_text, os.components.join(","));
+    let hash = md5_hex(basis.as_bytes());
+    j.str("machine", &machine_id());
+    j.str("hash", &hash);
     let dump_len = dump.as_ref().map_or(0, String::len);
     if let Some(dump) = &dump {
         j.str("dump", dump);
     }
     j.close();
-    Report { kind, title, json: j.out, dump_len }
+    Report { kind, title, json: j.out, dump_len, hash }
 }
 
 struct Os {
@@ -519,6 +755,8 @@ fn looks_like_ipv4(text: &str) -> bool {
 enum Outcome {
     /// The tracker took it: its answer (`id`, `url`).
     Sent(String),
+    /// The tracker already has this content from this machine.
+    Dup,
     /// Nobody answered: keep it for later.
     Offline,
     /// The tracker said no (too big, malformed): keep it out of the queue.
@@ -534,6 +772,10 @@ fn send_now(report: &Report) -> i64 {
             println(&format!("bugreport: sent {} '{}' ({answer})", report.kind.name(), report.title));
             log_sent(report, &answer);
             let _ = flush();
+            0
+        }
+        Outcome::Dup => {
+            println(&format!("bugreport: the tracker already has this {} report", report.kind.name()));
             0
         }
         Outcome::Refused(code) => {
@@ -584,6 +826,9 @@ fn post(json: &str) -> Outcome {
         match result {
             Ok(response) if matches!(response.status, 200 | 201 | 202) => {
                 let text = String::from_utf8_lossy(&answer[..response.length as usize]).to_string();
+                if text.contains("\"duplicate\":true") || text.contains("\"duplicate\": true") {
+                    return Outcome::Dup;
+                }
                 return Outcome::Sent(answer_summary(&text));
             }
             Ok(response) if response.status == 429 || response.status >= 500 => {
@@ -692,13 +937,16 @@ fn flush() -> (usize, usize) {
             .unwrap_or("")
             .to_string();
         let dump_len = json.split_once("\"dump\":\"").map_or(0, |(_, rest)| rest.len());
-        let report = Report { kind, title, json, dump_len };
+        let report = Report { kind, title, json, dump_len, hash: String::new() };
         match post(&report.json) {
             Outcome::Sent(answer) => {
                 println(&format!("bugreport: queued {} '{}' sent ({answer})", kind.name(), report.title));
                 log_sent(&report, &answer);
                 let _ = user_progs::remove(&path);
                 sent += 1;
+            }
+            Outcome::Dup => {
+                let _ = user_progs::remove(&path);
             }
             Outcome::Refused(code) => {
                 println(&format!("bugreport: queued {name} refused ({code}), dropped"));
@@ -747,7 +995,7 @@ fn date_text() -> String {
 }
 
 fn make_dirs() {
-    for dir in ["/var/lib", LIB_DIR, "/var/spool", SPOOL, "/var/log", "/var/crash"] {
+    for dir in ["/var", "/var/lib", LIB_DIR, "/var/spool", SPOOL, "/var/log", "/var/crash"] {
         let _ = user_progs::mkdir(dir, 0o755);
     }
 }

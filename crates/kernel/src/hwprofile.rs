@@ -83,6 +83,43 @@ pub fn text() -> String {
     out
 }
 
+/// What names THIS machine (06.12, the `hwident` command, root only): the
+/// SMBIOS system UUID and serials, the CPU model, the video adapters' PCI ids
+/// and the disks. `/bin/bugreport` hashes it with MD5 into the machine id and
+/// never sends the lines themselves: only the hash leaves the machine.
+#[must_use]
+pub fn identity_text() -> String {
+    let mut out = String::new();
+    if let Some(model) = cpu_model() {
+        let _ = writeln!(out, "cpu.model={model}");
+    }
+    if let Some((formatted, strings)) = structure(1) {
+        let text = |index: u8| -> String {
+            if index == 0 {
+                return String::new();
+            }
+            strings.get(usize::from(index) - 1).map(|raw| clean(&String::from_utf8_lossy(raw))).unwrap_or_default()
+        };
+        if formatted.len() >= 0x18 {
+            let _ = writeln!(out, "system.serial={}", text(formatted[0x07]));
+            let _ = write!(out, "system.uuid=");
+            for byte in &formatted[0x08..0x18] {
+                let _ = write!(out, "{byte:02x}");
+            }
+            let _ = writeln!(out);
+        }
+    }
+    if let Some((formatted, strings)) = structure(2) {
+        if let Some(&index) = formatted.get(0x07) {
+            if index != 0 {
+                let serial = strings.get(usize::from(index) - 1).map(|raw| clean(&String::from_utf8_lossy(raw))).unwrap_or_default();
+                let _ = writeln!(out, "board.serial={serial}");
+            }
+        }
+    }
+    out
+}
+
 /// Printable ASCII only, trimmed, at most 64 characters: SMBIOS strings are
 /// whatever the vendor typed, including control bytes and trailing blanks.
 fn clean(text: &str) -> String {

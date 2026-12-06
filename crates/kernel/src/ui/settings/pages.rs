@@ -1556,17 +1556,25 @@ pub(super) fn bug_reports(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
     let ctx = pass.ctx;
     let mut y = pass.group(x, y, w, "Отчёты об ошибках");
     y = row(pass, x, y, w, Some(Fi::FileText), "Что уже отправлено", "Каждый отчёт целиком, как он ушёл: /var/log/bugreport.log", Ctl::Button("Открыть", Weight::Normal), Some(Deed::ShowSent));
-    y = row(
-        pass,
-        x,
-        y,
-        w,
-        Some(Fi::Globe),
-        "Отправить отчёт сейчас",
-        "Оборудование, версия и недавние сбои программ — даже при выключенной отправке",
-        Ctl::Button("Отправить", Weight::Primary),
-        Some(Deed::SendReport),
-    );
+    // The button greys out while sending and for the hour after (06.12); the
+    // line under the title is the answer of the last try.
+    let ui = crate::panicdump::bug_ui();
+    let blurb = "Оборудование, версия и недавние сбои программ — даже при выключенной отправке";
+    let desc = if ui.sending {
+        "Отправляется…"
+    } else if ui.text.is_empty() {
+        blurb
+    } else {
+        ui.text.as_str()
+    };
+    let ctl = if ui.sending {
+        Ctl::Disabled("Отправляется…")
+    } else if ui.wait_minutes > 0 {
+        Ctl::Disabled(if matches!(ui.kind.as_str(), "ok" | "dup") { "Отправлено" } else { "Отправить" })
+    } else {
+        Ctl::Button("Отправить", Weight::Primary)
+    };
+    y = row(pass, x, y, w, Some(Fi::Globe), "Отправить отчёт сейчас", desc, ctl, Some(Deed::SendReport));
     if crate::panicdump::file_exists(crate::panicdump::TEXT_PATH) {
         let code = crate::panicdump::last_code().unwrap_or_default();
         let desc = format!("Система перезапускалась после ошибки ядра · {code}");

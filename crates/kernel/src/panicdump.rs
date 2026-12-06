@@ -215,6 +215,74 @@ fn save_text(text: &str) -> Result<(), crate::vfs::VfsError> {
 /// What `/bin/bugreport` sent, with the JSON of each report.
 pub const SENT_LOG: &str = "/var/log/bugreport.log";
 
+/// What `bugreport report` leaves for Settings (06.12).
+const BUG_UI: &str = "/var/lib/bugreport/ui";
+
+/// The answer of the last «Отправить отчёт»: the text of the file, read when
+/// the page opens and once a second while it is open (not on every redraw).
+static BUG_UI_TEXT: SpinLock<String> = SpinLock::new(String::new());
+
+/// The state of the report button.
+pub struct BugUi {
+    /// `bugreport report` is running.
+    pub sending: bool,
+    /// Minutes until the button works again (0 = now).
+    pub wait_minutes: u64,
+    /// `ok`, `dup`, `wait`, `error` or empty.
+    pub kind: String,
+    /// The result line in Russian.
+    pub text: String,
+}
+
+/// Read the file again; `true` if what the page shows may have changed.
+pub fn bug_ui_reload() -> bool {
+    use crate::vfs::perm::{Access, Credentials};
+    let text = (|| {
+        let node = crate::fs::resolve_as(Credentials::ROOT, BUG_UI, Access::READ)?.ok()?;
+        let mut buffer = [0u8; 1024];
+        let got = node.read_at(0, &mut buffer).ok()?;
+        Some(String::from_utf8_lossy(&buffer[..got.min(buffer.len())]).into_owned())
+    })()
+    .unwrap_or_default();
+    let mut cache = BUG_UI_TEXT.lock();
+    let changed = *cache != text;
+    *cache = text;
+    changed
+}
+
+/// The button was pressed: show "sending" at once, before the program has
+/// written its own file.
+pub fn bug_ui_mark_sending() {
+    let at = crate::time::now_unix().unwrap_or(0);
+    *BUG_UI_TEXT.lock() = alloc::format!("state=sending\nat={at}\nnext=0\nkind=\ntext=\n");
+}
+
+/// Parse the cached file against the clock (`now` unix seconds, 0 = unknown).
+#[must_use]
+pub fn bug_ui_parse(text: &str, now: u64) -> BugUi {
+    let get = |key: &str| text.lines().find_map(|line| line.strip_prefix(key).and_then(|rest| rest.strip_prefix('='))).unwrap_or("");
+    let number = |key: &str| get(key).trim().parse::<u64>().unwrap_or(0);
+    let (at, next) = (number("at"), number("next"));
+    // A sender that died leaves "sending" behind: believe it for three minutes.
+    let sending = get("state") == "sending" && (now == 0 || at == 0 || now.saturating_sub(at) < 180);
+    let wait_minutes = if now > 0 && next > now { (next - now).div_ceil(60) } else { 0 };
+    let kind = String::from(get("kind"));
+    // The «wait» line counts down with the clock, not with the minutes it was written with.
+    let text = if kind == "wait" && wait_minutes > 0 {
+        alloc::format!("Следующий отчёт можно отправить через {wait_minutes} мин")
+    } else {
+        String::from(get("text"))
+    };
+    BugUi { sending, wait_minutes, kind, text }
+}
+
+/// The state of the report button now.
+#[must_use]
+pub fn bug_ui() -> BugUi {
+    let now = crate::time::now_unix().unwrap_or(0);
+    bug_ui_parse(&BUG_UI_TEXT.lock(), now)
+}
+
 /// Whether a file is there (Settings → Privacy).
 #[must_use]
 pub fn file_exists(path: &str) -> bool {

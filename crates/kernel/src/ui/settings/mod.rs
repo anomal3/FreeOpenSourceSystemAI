@@ -879,6 +879,9 @@ impl SettingsView {
                 self.cache.update_servers = pages::update_servers();
             }
             Section::Display => self.displays.reload(),
+            Section::Privacy => {
+                crate::panicdump::bug_ui_reload();
+            }
             _ => {}
         }
     }
@@ -1002,6 +1005,11 @@ impl SettingsView {
         // «Обновление системы» follows the update (03.12): redrawn when its
         // phase or percent moved, not every second.
         if self.page == Section::Update && pages::update_moved() {
+            return true;
+        }
+        // «Отправить отчёт сейчас» (06.12): the answer of bugreport appears
+        // in a file; look at it once a second while the page is open.
+        if self.page == Section::Privacy && crate::panicdump::bug_ui_reload() {
             return true;
         }
         match self.displays.tick(crate::time::uptime_ms()) {
@@ -1542,10 +1550,21 @@ impl SettingsView {
                 super::sounds::play(cue);
             }
             Deed::SendReport => {
-                self.report = Some(match crate::panicdump::spawn_bugreport("report") {
-                    Ok(_) => Report::ok(String::from("Отчёт отправляется: что ушло, видно в «Что уже отправлено»")),
-                    Err(err) => Report::bad(format!("bugreport не запустился: {err}")),
-                });
+                // The page shows the answer itself (greyed button + result
+                // line, `panicdump::bug_ui`); a second press while it waits
+                // does nothing.
+                let ui = crate::panicdump::bug_ui();
+                if ui.sending || ui.wait_minutes > 0 {
+                    self.report = None;
+                } else {
+                    self.report = match crate::panicdump::spawn_bugreport("report") {
+                        Ok(_) => {
+                            crate::panicdump::bug_ui_mark_sending();
+                            None
+                        }
+                        Err(err) => Some(Report::bad(format!("bugreport не запустился: {err}"))),
+                    };
+                }
             }
             Deed::ShowSent => {
                 self.report = Some(if crate::panicdump::file_exists(crate::panicdump::SENT_LOG) {

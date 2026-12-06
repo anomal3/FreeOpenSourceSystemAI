@@ -173,6 +173,8 @@ pub(super) enum Ctl<'a> {
     Check(bool),
     /// Кнопка.
     Button(&'a str, Weight),
+    /// A greyed-out button that cannot be pressed (06.12, «Отправить отчёт»).
+    Disabled(&'a str),
     /// Отметка.
     Chip(&'a str, Tone),
 }
@@ -202,14 +204,15 @@ pub(super) fn row(
     // Место под управление справа.
     let pad = ctx.px(18) as i32;
     let control: Option<Rect> = match &ctl {
-        Ctl::Button(label, _) => {
+        Ctl::Button(label, _) | Ctl::Disabled(label) => {
             let bw = button_width(ctx, label);
             let bh = ctx.px(32);
             Some(Rect::new(rect.right() - pad - bw as i32, rect.y + (h as i32 - bh as i32) / 2, bw, bh))
         }
         _ => None,
     };
-    let whole = !matches!(ctl, Ctl::Button(..));
+    let whole = !matches!(ctl, Ctl::Button(..) | Ctl::Disabled(..));
+    let deed = if matches!(ctl, Ctl::Disabled(..)) { None } else { deed };
     let focused = match deed {
         Some(deed) => pass.deed_in(if whole { rect } else { control.unwrap_or(rect) }, rect, deed),
         None => false,
@@ -330,6 +333,21 @@ pub(super) fn row(
         Ctl::Button(label, weight) => {
             if let Some(button) = control {
                 pass.on(|s| paint::button(inner, s, button, weight, label, focused));
+                right = button.x - ctx.px(14) as i32;
+            }
+        }
+        Ctl::Disabled(label) => {
+            if let Some(button) = control {
+                pass.on(|s| {
+                    if classic {
+                        mini_ui::classic::button(s, button, mini_ui::classic::unit(ctx.scale), false);
+                    } else {
+                        let r = ctx.px(theme::R_ROW);
+                        draw::rounded(s, button, r, ctx.flat(p.btn), 120);
+                        draw::rounded_stroke(s, button, r, p.btnline.color, p.btnline.alpha / 2);
+                    }
+                    paint::text_centered(inner, s, Role::Body, button, label, p.ink4);
+                });
                 right = button.x - ctx.px(14) as i32;
             }
         }

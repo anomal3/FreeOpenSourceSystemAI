@@ -1112,6 +1112,13 @@ fn run_builtin(line: &str) -> bool {
                 sprintln!("{line}");
             }
         }
+        // Machine identity for the report id (06.12): root only (the syscall
+        // whitelist does not list it), the caller hashes it and sends no line.
+        "hwident" => {
+            for line in crate::hwprofile::identity_text().lines() {
+                sprintln!("{line}");
+            }
+        }
         "date" => date(),
         // `free` — привычное имя из Unix, и под ним команда стоит на быстрой
         // кнопке экранной клавиатуры телефона.
