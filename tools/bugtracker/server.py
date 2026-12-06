@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Виталий Ардашов, Роман Кощеев
 # Этот файл является частью FreeOpenSourceSystemAI.
 # Программа распространяется на условиях GNU General Public License v3.
-"""FreeOS bug tracker: an open list of the reports FreeOS machines send.
+"""FossAi bug tracker: an open list of the reports FossAi machines send.
 
 The OS (/bin/bugreport) posts JSON to ``/bugs/api/report`` when the owner
 allowed diagnostics (/etc/privacy.cfg ``diagnostics=on``): a hardware profile
@@ -39,6 +39,7 @@ import argparse
 import calendar
 import collections
 import hashlib
+import hmac
 import html
 import json
 import os
@@ -50,6 +51,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 MAX_BODY = 512 * 1024
@@ -67,6 +69,18 @@ RATE = [(60, 6), (3600, 40)]
 # All addresses together, per day: a flood must not fill the disk.
 DAILY_CAP = 5000
 PAGE = 48
+# Report files (.fbr, 07.12): see parse_fbr.
+MAX_UPLOAD = 256 * 1024
+MAX_INFLATE = 2 * 1024 * 1024
+FBR_HEAD = 16
+# Per address: uploads per window; all addresses together per day.
+UPLOAD_RATE = [(3600, 20), (86400, 100)]
+UPLOAD_DAILY_CAP = 500
+KEYS_FILE = os.environ.get("FREEOS_BUGS_KEYS", "/etc/freeos-bugs.keys")
+E_BAD_FILE = "Файл повреждён или не является отчётом FossAi"
+E_DUP_FILE = "Такой отчёт уже есть"
+E_RATE_FILE = "Слишком много загрузок, повторите позже"
+E_BIG_FILE = "Файл слишком большой для отчёта FossAi"
 PUBLIC_URL = os.environ.get("PUBLIC_URL", "https://game.blueboxproduction.ru/bugs/")
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -95,13 +109,19 @@ CREATE TABLE IF NOT EXISTS reports (
 );
 CREATE INDEX IF NOT EXISTS reports_sig ON reports(sig, id);
 CREATE INDEX IF NOT EXISTS reports_received ON reports(received);
+CREATE TABLE IF NOT EXISTS uploads (
+    nonce TEXT PRIMARY KEY,
+    at INTEGER NOT NULL
+);
 """
 # Columns added after the first release (30.11): ALTER TABLE when missing.
 MIGRATIONS = {
     # 06.12: machine id (GUID of the client), content hash, how many times the
     # same (machine, hash) came again and when last.
     "reports": [("log", "TEXT"), ("machine", "TEXT"), ("hash", "TEXT"),
-                ("seen_count", "INTEGER NOT NULL DEFAULT 1"), ("seen_at", "INTEGER")],
+                ("seen_count", "INTEGER NOT NULL DEFAULT 1"), ("seen_at", "INTEGER"),
+                # 07.12: 'file' = uploaded as a .fbr file, NULL = sent by the client.
+                ("source", "TEXT")],
     # issue_count: the group's count when GitHub last heard of it;
     # issue_at: when that was.
     "groups": [("issue_count", "INTEGER NOT NULL DEFAULT 0"), ("issue_at", "INTEGER NOT NULL DEFAULT 0")],
@@ -218,7 +238,7 @@ class Store:
             cur.execute("UPDATE groups SET last_seen=?, count=count+1 WHERE sig=?", (now, sig))
             cur.execute(
                 "INSERT INTO reports(received, kind, sig, title, install, os_version, os_build, os_edition, os_arch,"
-                " hardware, components, text, log, dump_size, machine, hash, seen_count, seen_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?)",
+                " hardware, components, text, log, dump_size, machine, hash, seen_count, seen_at, source) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1,?,?)",
                 (
                     now, kind, sig, title,
                     report.get("install"),
@@ -228,7 +248,7 @@ class Store:
                     report.get("text"),
                     report.get("log"),
                     len(dump.encode()) if dump else 0,
-                    machine, chash, now,
+                    machine, chash, now, report.get("source"),
                 ),
             )
             rid = cur.lastrowid
@@ -237,6 +257,19 @@ class Store:
             with open(os.path.join(self.dumps, f"{rid}.txt"), "w", encoding="utf-8") as f:
                 f.write(dump)
         return rid, sig, new_group, False
+
+    def nonce_seen(self, nonce):
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM uploads WHERE nonce=?", (nonce,)).fetchone() is not None
+
+    def nonce_add(self, nonce):
+        with self.lock:
+            self.db.execute("INSERT OR IGNORE INTO uploads(nonce, at) VALUES(?,?)", (nonce, int(time.time())))
+            self.db.commit()
+
+    def last_received(self):
+        with self.lock:
+            return self.db.execute("SELECT COALESCE(MAX(received),0) FROM reports").fetchone()[0]
 
     def count_since(self, since):
         with self.lock:
@@ -342,6 +375,11 @@ def validate(body):
         data = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as err:
         return None, f"not JSON: {err}"
+    return validate_obj(data)
+
+
+def validate_obj(data):
+    """The report as stored (from a parsed JSON object), or an error text."""
     if not isinstance(data, dict):
         return None, "the body must be a JSON object"
     kind = data.get("kind")
@@ -391,6 +429,126 @@ def validate(body):
         # `bugreport ping` (the QEMU scenario): checked like any report, answered, not kept.
         "test": data.get("test") is True,
     }, None
+
+
+# ── Report files (.fbr) ──────────────────────────────────────────────────────
+#
+# `FBR1` | version u8 (1) | flags u8 (bit 0: zlib, required) | key id u16 LE |
+# inflated length u32 LE | packed length u32 LE | zlib stream | HMAC-SHA256 (32)
+# over everything before it. The inflated JSON is the client's report plus
+# `nonce` (32 hex) and `created` (unix time). The key of each id is in
+# KEYS_FILE (`<id>:<64 hex>` per line), made by `cargo xtask` into
+# build/keys/report-hmac.hex; every image of that build carries it, so the tag
+# keeps out edited and hand-made files, not someone who takes the key from an
+# image. Keys are only added, so old versions keep working.
+
+
+def load_keys(path=None):
+    keys = {}
+    try:
+        with open(path or KEYS_FILE, encoding="ascii") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or ":" not in line:
+                    continue
+                kid, hexkey = line.split(":", 1)
+                try:
+                    keys[int(kid)] = bytes.fromhex(hexkey.strip())
+                except ValueError:
+                    continue
+    except OSError:
+        pass
+    return {k: v for k, v in keys.items() if len(v) >= 16}
+
+
+def parse_fbr(body, keys):
+    """The JSON object inside a report file, or None for any defect (the
+    caller says one thing: the file is damaged)."""
+    if len(body) < FBR_HEAD + 32 or len(body) > MAX_UPLOAD or body[:4] != b"FBR1":
+        return None
+    version, flags = body[4], body[5]
+    if version != 1 or not flags & 1 or flags & ~1:
+        return None
+    key_id = int.from_bytes(body[6:8], "little")
+    raw = int.from_bytes(body[8:12], "little")
+    packed = int.from_bytes(body[12:16], "little")
+    if len(body) != FBR_HEAD + packed + 32 or raw == 0 or raw > MAX_INFLATE:
+        return None
+    key = keys.get(key_id)
+    if key is None:
+        return None
+    want = hmac.new(key, body[:-32], hashlib.sha256).digest()
+    if not hmac.compare_digest(want, body[-32:]):
+        return None
+    # The tag is good, so the file is ours; the cap still protects against a bomb.
+    z = zlib.decompressobj()
+    try:
+        data = z.decompress(body[FBR_HEAD:-32], MAX_INFLATE + 1)
+    except zlib.error:
+        return None
+    if len(data) != raw or z.unconsumed_tail or not z.eof:
+        return None
+    try:
+        obj = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def schema_filter(obj):
+    """Only the known fields with the expected types; the rest is dropped.
+    None when a required field is missing or has a wrong type."""
+    nonce, created = obj.get("nonce"), obj.get("created")
+    if not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)):
+        return None
+    if not (isinstance(created, int) and not isinstance(created, bool) and 1_700_000_000 <= created <= time.time() + 86400):
+        return None
+    out = {}
+    for key, limit in (("kind", 16), ("title", MAX_TITLE * 2), ("install", 64), ("machine", 64), ("hash", 64)):
+        v = obj.get(key)
+        if v is not None:
+            if not isinstance(v, str) or len(v) > limit:
+                return None
+            out[key] = v
+    for key in ("text", "log", "dump"):
+        v = obj.get(key)
+        if v is not None:
+            if not isinstance(v, str) or len(v) > MAX_INFLATE:
+                return None
+            out[key] = v
+    os_info = obj.get("os")
+    if os_info is not None:
+        if not isinstance(os_info, dict):
+            return None
+        out["os"] = {k: os_info[k] for k in ("version", "build", "edition", "arch") if isinstance(os_info.get(k), str) and len(os_info[k]) <= 64}
+    if obj.get("hardware") is not None:
+        if not isinstance(obj["hardware"], dict) or len(json.dumps(obj["hardware"])) > 512 * 1024:
+            return None
+        out["hardware"] = obj["hardware"]
+    if obj.get("components") is not None:
+        c = obj["components"]
+        if not isinstance(c, list) or len(c) > 256 or not all(isinstance(i, str) and len(i) <= 128 for i in c):
+            return None
+        out["components"] = c
+    return nonce, out
+
+
+def validate_file(body, keys):
+    """(nonce, report) for a good .fbr file, else (None, None)."""
+    obj = parse_fbr(body, keys)
+    if obj is None:
+        return None, None
+    got = schema_filter(obj)
+    if got is None:
+        return None, None
+    nonce, filtered = got
+    report, err = validate_obj(filtered)
+    # A client report always carries both; without them dedup would not work.
+    if err or not report["machine"] or not report["hash"]:
+        return None, None
+    report["test"] = False
+    report["source"] = "file"
+    return nonce, report
 
 
 # ── Demo reports ─────────────────────────────────────────────────────────────
@@ -458,16 +616,18 @@ class Demo:
 
 
 class Limiter:
-    def __init__(self):
+    def __init__(self, rate=None):
         self.lock = threading.Lock()
         self.seen = {}
+        self.rate = rate
 
     def allow(self, addr):
         now = time.time()
-        longest = max(w for w, _ in RATE)
+        rate = self.rate if self.rate is not None else RATE
+        longest = max(w for w, _ in rate)
         with self.lock:
             times = [t for t in self.seen.get(addr, []) if now - t < longest]
-            for window, limit in RATE:
+            for window, limit in rate:
                 if sum(1 for t in times if now - t < window) >= limit:
                     self.seen[addr] = times
                     return False
@@ -845,24 +1005,61 @@ class GitHub:
 # ── HTML ─────────────────────────────────────────────────────────────────────
 
 CSS = """
-:root{color-scheme:dark;--bg:#0f1115;--panel:#161a21;--card:#171b23;--line:#262b34;--muted:#8a93a3;--soft:#9aa3b2;--text:#e6e8ec;--link:#7cb3ff}
+:root{color-scheme:dark;--bg:#0f172a;--panel:#131c2f;--card:#162036;--line:#263247;--line2:#1e2a3f;--muted:#94a3b8;--soft:#a8b5c8;--text:#f1f5f9;
+--link:#7db4ff;--acc:#3b82f6;--acc2:#2563eb;--ok:#4ade80;--err:#ef4444;--warn:#e0b24a;--r:10px;--r2:12px;--s1:8px;--s2:16px;--s3:24px;--s4:32px;
+--font:Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 *{box-sizing:border-box}
-body{margin:0;font:15px/1.45 system-ui,Segoe UI,Roboto,sans-serif;background:var(--bg);color:var(--text)}
-header{padding:22px 32px;background:var(--panel);border-bottom:1px solid var(--line)}
-header h1{margin:0;font-size:22px;font-weight:600}
-header p{margin:6px 0 0;color:var(--soft);max-width:900px}
-main{padding:20px 32px 40px;max-width:1360px;margin:0 auto}
+html{-webkit-text-size-adjust:100%}
+body{margin:0;font:15px/1.5 var(--font);background:var(--bg);color:var(--text)}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
-.stat{display:flex;flex-wrap:wrap;gap:10px 22px;align-items:center;margin:0 0 14px;color:var(--soft)}
-.stat b{color:var(--text);font-size:18px}
-nav.tabs{display:flex;flex-wrap:wrap;gap:6px;margin:0 0 18px;border-bottom:1px solid var(--line);padding-bottom:10px}
-nav.tabs a{padding:6px 12px;border-radius:8px;color:var(--soft);background:#1a1f28}
-nav.tabs a.on{background:#2a3446;color:var(--text)}
-nav.tabs a span{color:var(--muted);margin-left:4px}
-.note{background:#1d2333;border:1px solid #2d3a55;border-radius:10px;padding:10px 14px;margin:0 0 16px;color:#c9d4ea}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:14px}
-.card{background:var(--card);border:1px solid var(--line);border-left:4px solid #3a4355;border-radius:10px;padding:14px 16px;display:flex;flex-direction:column;gap:8px;min-width:0}
-.card.panic{border-left-color:#d0485e}.card.crash{border-left-color:#e08a3c}.card.hardware{border-left-color:#3c8ee0}.card.manual{border-left-color:#5cb85c}
+:focus-visible{outline:2px solid #93c5fd;outline-offset:2px;border-radius:6px}
+.skip{position:absolute;left:var(--s2);top:-64px;background:var(--acc2);color:#fff;padding:var(--s1) var(--s2);border-radius:var(--r);z-index:10}
+.skip:focus{top:var(--s1);text-decoration:none}
+.site{background:var(--panel);border-bottom:1px solid var(--line)}
+.bar{max-width:1360px;margin:0 auto;padding:0 var(--s4);min-height:56px;display:flex;align-items:center;justify-content:space-between;gap:var(--s2)}
+.brand{display:flex;align-items:center;gap:12px;color:var(--text);min-height:44px;white-space:nowrap}
+.brand:hover{text-decoration:none}
+.brand svg{flex:none;display:block}
+.brand b{font-size:17px;font-weight:600;letter-spacing:.2px}
+.brand span{color:var(--muted);padding-left:12px;border-left:1px solid var(--line)}
+.links{display:flex;gap:4px;overflow-x:auto;scrollbar-width:none}
+.links::-webkit-scrollbar{display:none}
+.links a{display:inline-flex;align-items:center;min-height:44px;padding:0 12px;border-radius:var(--r);color:var(--soft);white-space:nowrap;transition:background .15s,color .15s}
+.links a:hover{background:#1b2740;color:var(--text);text-decoration:none}
+main{padding:var(--s3) var(--s4) 40px;max-width:1360px;margin:0 auto}
+.hero{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:var(--s2) var(--s4);background:var(--panel);border:1px solid var(--line);border-radius:var(--r2);padding:var(--s3);margin:0 0 var(--s2);transition:border-color .15s,background .15s}
+.hero.drag{border-color:var(--acc);background:#14213b}
+.hero .txt{flex:1 1 480px;min-width:0}
+.hero h1{margin:0 0 var(--s1);font-size:26px;line-height:1.25;font-weight:600;letter-spacing:-.2px}
+.hero p{margin:0;color:var(--soft);max-width:760px}
+.hero details{margin-top:var(--s1);color:var(--soft);max-width:760px}
+.hero details summary{display:inline-block;cursor:pointer;color:var(--link);min-height:28px}
+.hero details p{margin:var(--s1) 0 0}
+.cta{display:flex;flex-direction:column;align-items:flex-start;gap:var(--s1);flex:0 0 auto}
+.btn{display:inline-flex;align-items:center;justify-content:center;gap:var(--s1);min-height:44px;padding:0 20px;border-radius:var(--r);border:1px solid var(--acc);background:var(--acc2);color:#fff;font:inherit;font-weight:600;cursor:pointer;transition:background .15s,transform .15s}
+.btn:hover{background:var(--acc)}.btn:active{transform:translateY(1px)}
+.btn[disabled]{opacity:.6;cursor:default}
+.btn svg{flex:none}
+.hint{color:var(--muted);font-size:13px}
+#up{display:none;margin:0 0 var(--s2);padding:12px var(--s2);border-radius:var(--r);border:1px solid var(--line);background:var(--card)}
+#up.on{display:block}
+#up.ok{border-color:#1f6b3b;color:var(--ok)}#up.err{border-color:#7f1d1d;color:#fca5a5}#up.info{border-color:#3a4a66;color:var(--text)}
+#up .bar2{height:4px;background:var(--line);border-radius:2px;margin-top:var(--s1);overflow:hidden}
+#up .bar2 i{display:block;height:100%;width:0;background:var(--acc);transition:width .2s}
+.tiles{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:var(--s2);margin:0 0 var(--s3)}
+.tile{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:var(--s2);min-width:0}
+.tile b{display:block;font-size:28px;line-height:1.2;font-weight:600;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.tile span{display:block;color:var(--muted);font-size:13px;margin-top:4px}
+.stat{display:none}
+nav.tabs{display:flex;flex-wrap:wrap;gap:var(--s1);margin:0 0 var(--s2);border-bottom:1px solid var(--line);padding-bottom:12px}
+nav.tabs a{display:inline-flex;align-items:center;min-height:36px;padding:0 12px;border-radius:var(--r);color:var(--soft);background:var(--panel);border:1px solid var(--line);transition:background .15s}
+nav.tabs a:hover{background:#1b2740;text-decoration:none}
+nav.tabs a.on{background:#1e2f52;border-color:#2f4a7d;color:var(--text)}
+nav.tabs a span{color:var(--muted);margin-left:6px;font-variant-numeric:tabular-nums}
+.note{background:#162036;border:1px solid #2d3a55;border-radius:var(--r);padding:12px var(--s2);margin:0 0 var(--s2);color:#c9d4ea}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(340px,1fr));gap:var(--s2)}
+.card{background:var(--card);border:1px solid var(--line);border-left:4px solid #3a4355;border-radius:var(--r);padding:14px var(--s2);display:flex;flex-direction:column;gap:var(--s1);min-width:0}
+.card.panic{border-left-color:#d0485e}.card.crash{border-left-color:#e08a3c}.card.hardware{border-left-color:var(--acc)}.card.manual{border-left-color:#5cb85c}
 .card .top{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px;color:var(--muted)}
 .card .top time{margin-left:auto}
 .card h3{margin:0;font-size:16px;font-weight:600;line-height:1.3;overflow-wrap:anywhere}
@@ -870,39 +1067,40 @@ nav.tabs a span{color:var(--muted);margin-left:4px}
 .card .cause{margin:0;font:13px/1.4 ui-monospace,Consolas,monospace;color:#d9c7a3;overflow-wrap:anywhere}
 .card dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:2px 10px;font-size:13px}
 .card dt{color:var(--muted)}.card dd{margin:0;overflow-wrap:anywhere}
-.card footer{margin-top:auto;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:13px;color:var(--muted);padding-top:6px;border-top:1px solid #222733}
+.card footer{margin-top:auto;display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;font-size:13px;color:var(--muted);padding-top:6px;border-top:1px solid var(--line2)}
 .card footer .more{margin-left:auto}
 .b{display:inline-block;padding:1px 9px;border-radius:10px;font-size:12px;background:#283041;color:var(--text);white-space:nowrap}
 .b.panic{background:#5a1f2a}.b.crash{background:#5a3d1f}.b.hardware{background:#1f3d5a}.b.manual{background:#2f4a2a}
-.b.demo{background:#5b4a12;color:#ffe39a}
+.b.demo{background:#5b4a12;color:#ffe39a}.b.file{background:#27324a;color:#c7d6f2}
 .empty{color:var(--muted);padding:30px 0}
 .back{margin:0 0 10px}
 h2.t{margin:4px 0 6px;font-size:22px;overflow-wrap:anywhere}
 .meta{color:var(--soft);display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin-bottom:18px}
-section{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:14px 18px;margin:0 0 14px}
+section{background:var(--card);border:1px solid var(--line);border-radius:var(--r);padding:14px 18px;margin:0 0 14px}
 section h3{margin:0 0 10px;font-size:16px}
 section h4{margin:14px 0 6px;font-size:14px;color:var(--soft);font-weight:500}
 section dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 18px}
 section dt{color:var(--soft)}section dd{margin:0;overflow-wrap:anywhere}
-.chips span{display:inline-block;background:#232a36;border-radius:6px;padding:0 8px;margin:0 4px 4px 0;font-size:13px}
+.chips span{display:inline-block;background:#202b44;border-radius:6px;padding:0 8px;margin:0 4px 4px 0;font-size:13px}
 .tw{overflow-x:auto}
-table{border-collapse:collapse;width:100%;font-size:13px}
-th,td{text-align:left;padding:6px 10px;border-bottom:1px solid #232833;vertical-align:top;white-space:nowrap}
+table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line2);vertical-align:top;white-space:nowrap}
 td.w{white-space:normal}
 th{color:var(--soft);font-weight:500}
 code,pre{font:13px/1.45 ui-monospace,Consolas,monospace}
-pre{background:#0c0e12;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:6px 0;overflow:auto;white-space:pre-wrap;word-break:break-word}
+pre{background:#0b1222;border:1px solid var(--line);border-radius:8px;padding:10px 12px;margin:6px 0;overflow:auto;white-space:pre-wrap;word-break:break-word}
 details summary{cursor:pointer;color:var(--link);margin:4px 0}
-.quote{white-space:pre-wrap;background:#0c0e12;border-left:3px solid #5cb85c;padding:10px 14px;border-radius:6px}
-.ok{color:#7fd17f}.warn{color:#e0b24a}.muted{color:var(--muted)}
+.quote{white-space:pre-wrap;background:#0b1222;border-left:3px solid #5cb85c;padding:10px 14px;border-radius:6px}
+.ok{color:var(--ok)}.warn{color:var(--warn)}.muted{color:var(--muted)}
 .pager{margin:18px 0}
-.tools{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin:0 0 16px}
-.tools input{flex:1 1 280px;max-width:520px;padding:8px 12px;border-radius:8px;border:1px solid var(--line);background:#0c0e12;color:var(--text);font:inherit}
+.tools{display:flex;flex-wrap:wrap;gap:10px 16px;align-items:center;margin:0 0 var(--s2)}
+.tools input{flex:1 1 280px;max-width:520px;min-height:40px;padding:8px 12px;border-radius:var(--r);border:1px solid var(--line);background:#0b1222;color:var(--text);font:inherit}
 .tools input:focus{outline:2px solid #3a5a8c;border-color:#3a5a8c}
 .views{display:flex;gap:4px}
-.views button{padding:6px 12px;border-radius:8px;border:1px solid var(--line);background:#1a1f28;color:var(--soft);font:inherit;cursor:pointer}
-.views button.on{background:#2a3446;color:var(--text);border-color:#3a4a66}
-.found{color:var(--soft);font-size:13px}.found b{color:var(--text)}
+.views button{min-height:40px;padding:0 14px;border-radius:var(--r);border:1px solid var(--line);background:var(--panel);color:var(--soft);font:inherit;cursor:pointer;transition:background .15s}
+.views button:hover{background:#1b2740}
+.views button.on{background:#1e2f52;color:var(--text);border-color:#2f4a7d}
+.found{color:var(--soft);font-size:13px;font-variant-numeric:tabular-nums}.found b{color:var(--text)}
 .sum{display:none;color:var(--soft);font-size:13px;overflow-wrap:anywhere}
 #view[data-view=table] .grid{display:none}
 #view:not([data-view=table]) .tbl{display:none}
@@ -912,9 +1110,16 @@ details summary{cursor:pointer;color:var(--link);margin:4px 0}
 #view[data-view=list] .card .top{order:0}#view[data-view=list] .card h3{order:1;font-size:15px}
 #view[data-view=list] .card .sum{display:block;order:2;flex:1 1 300px}
 .hide{display:none!important}
-tr.row:hover td{background:#1b2029}
-@media (max-width:640px){header{padding:16px}main{padding:14px}.grid{grid-template-columns:1fr}.card .top time{margin-left:0;width:100%}
+tr.row:hover td{background:#1a2640}
+@media (max-width:900px){.bar,main{padding-left:var(--s2);padding-right:var(--s2)}}
+@media (max-width:640px){.bar{flex-wrap:wrap;padding-top:4px;padding-bottom:4px}.brand span{display:none}.links{width:100%}
+main{padding-top:var(--s2)}.hero{padding:var(--s2)}.hero h1{font-size:22px}.cta,.cta .btn{width:100%}
+.tiles{grid-template-columns:repeat(2,minmax(0,1fr));gap:var(--s1)}.tile:last-child{grid-column:1/-1}.tile b{font-size:24px}
+.grid{grid-template-columns:1fr}.card .top time{margin-left:0;width:100%}
+nav.tabs a,.views button,.tools input{min-height:44px}
 section{padding:12px}section dl{grid-template-columns:1fr}section dt{margin-top:6px}}
+@media (pointer:coarse){nav.tabs a,.views button,.tools input{min-height:44px}}
+@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important;scroll-behavior:auto!important}}
 """
 
 
@@ -925,7 +1130,35 @@ function fmt(ts){var d=new Date(ts*1000),o=-d.getTimezoneOffset(),sg=o<0?'-':'+'
 var h=Math.floor(o/60),m=o%60;
 return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate())+' '+p(d.getHours())+':'+p(d.getMinutes())+' GMT'+sg+h+(m?':'+p(m):'');}
 var ts=document.querySelectorAll('time[data-ts]');
-for(var i=0;i<ts.length;i++){ts[i].textContent=fmt(+ts[i].getAttribute('data-ts'));}
+for(var i=0;i<ts.length;i++){var v=fmt(+ts[i].getAttribute('data-ts'));
+if(ts[i].hasAttribute('data-d'))v=v.split(' ')[0];else if(ts[i].hasAttribute('data-t'))v=v.split(' ').slice(1).join(' ');
+ts[i].textContent=v;}
+(function(){
+var box=document.getElementById('up'),file=document.getElementById('file'),btn=document.getElementById('attach'),hero=document.getElementById('hero');
+if(!box||!file||!btn)return;
+var MAX=256*1024;
+function show(cls,text,pct){box.className='on '+cls;box.textContent='';var t=document.createElement('div');t.textContent=text;box.appendChild(t);
+if(pct!==undefined){var b=document.createElement('div');b.className='bar2';var i=document.createElement('i');i.style.width=pct+'%';b.appendChild(i);box.appendChild(b);}}
+function send(f){
+if(!f)return;
+if(!/\.fbr$/i.test(f.name)||f.size<48||f.size>MAX){show('err','Файл повреждён или не является отчётом FossAi');return;}
+btn.disabled=true;show('info','Загрузка «'+f.name+'»…',0);
+var x=new XMLHttpRequest();x.open('POST','/bugs/api/upload');x.setRequestHeader('Content-Type','application/octet-stream');
+x.upload.onprogress=function(e){if(e.lengthComputable)show('info','Загрузка «'+f.name+'»…',Math.round(100*e.loaded/e.total));};
+x.onerror=function(){btn.disabled=false;show('err','Нет связи с сервером, попробуйте позже');};
+x.onload=function(){btn.disabled=false;var j={};try{j=JSON.parse(x.responseText)}catch(e){}
+if(x.status===201){show('ok','Отчёт принят, спасибо');setTimeout(function(){if(location.pathname==='/bugs/')location.reload();else location.href='/bugs/';},1500);}
+else if(x.status===409||j.duplicate){show('info',j.error||'Такой отчёт уже есть');}
+else{show('err',j.error||('Ошибка сервера '+x.status));}};
+x.send(f);}
+btn.onclick=function(){file.value='';file.click();};
+file.onchange=function(){send(file.files&&file.files[0]);};
+if(hero){var n=0;
+hero.addEventListener('dragenter',function(e){e.preventDefault();n++;hero.classList.add('drag');});
+hero.addEventListener('dragover',function(e){e.preventDefault();});
+hero.addEventListener('dragleave',function(){n=Math.max(0,n-1);if(!n)hero.classList.remove('drag');});
+hero.addEventListener('drop',function(e){e.preventDefault();n=0;hero.classList.remove('drag');var f=e.dataTransfer&&e.dataTransfer.files&&e.dataTransfer.files[0];send(f);});}
+})();
 var view=document.getElementById('view');if(!view)return;
 var store={get:function(k){try{return localStorage.getItem(k)}catch(e){return null}},set:function(k,v){try{localStorage.setItem(k,v)}catch(e){}}};
 var btns=document.querySelectorAll('.views button');
@@ -971,19 +1204,31 @@ def plural(n, one, few, many):
     return many
 
 
-def page(title, body):
+REPO = "https://github.com/anomal3/FreeOpenSourceSystemAI"
+LOGO = ("<svg width=28 height=28 viewBox='0 0 28 28' aria-hidden=true focusable=false><rect width=28 height=28 rx=7 fill='#3b82f6'/>"
+        "<path d='M9.5 8h9M9.5 8v12M9.5 14h6.5' fill=none stroke='#fff' stroke-width=2.4 stroke-linecap=round stroke-linejoin=round /></svg>")
+UPLOAD_ICON = ("<svg width=18 height=18 viewBox='0 0 24 24' aria-hidden=true focusable=false fill=none stroke=currentColor stroke-width=2 "
+               "stroke-linecap=round stroke-linejoin=round><path d='M12 16V4M7 9l5-5 5 5M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3'/></svg>")
+
+
+def page(title, body, hero=""):
     return (
         "<!doctype html><html lang=ru><head><meta charset=utf-8>"
         "<meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<meta name=color-scheme content=dark><meta name=theme-color content='#0f172a'>"
         f"<title>{esc(title)}</title><style>{CSS}</style></head><body>"
-        "<header><h1><a href='/bugs/' style='color:inherit'>FreeOS — отчёты об ошибках</a></h1>"
-        "<p>Открытый список того, что присылают машины с FreeOS, если владелец включил "
-        "«Параметры → Конфиденциальность → Диагностика». В отчётах нет имён, файлов, "
-        "адресов IP и MAC, серийных номеров. Если ваша система только что перезапустилась "
-        "после ошибки — отчёт появится здесь сам, а описать, что вы делали, можно в "
-        "«Параметры → Конфиденциальность → Отправить отчёт вручную».</p></header>"
-        f"<main>{body}</main><script src='/bugs/app.js'></script></body></html>"
+        "<a class=skip href='#main'>К содержимому</a>"
+        "<header class=site><div class=bar>"
+        f"<a class=brand href='/bugs/' aria-label='FossAi, отчёты об ошибках: на главную'>{LOGO}<b>FossAi</b><span>Отчёты об ошибках</span></a>"
+        "<nav class=links aria-label='Ссылки проекта'>"
+        f"<a href='{REPO}' rel='noopener noreferrer'>GitHub</a>"
+        f"<a href='{REPO}/blob/HEAD/ROADMAP.md' rel='noopener noreferrer'>Roadmap</a>"
+        f"<a href='{REPO}/releases' rel='noopener noreferrer'>Скачать</a></nav></div></header>"
+        f"<main id=main>{hero}{body}</main><script src='/bugs/app.js'></script></body></html>"
     )
+
+
+FILE_BADGE = "<span class='b file'>загружен файлом</span>"
 
 
 def kind_badge(kind):
@@ -1036,7 +1281,7 @@ def render_card(r, base):
     foot.append(f"<a class=more href='{link}'>Подробнее →</a>")
     return (
         f"<article class='card {esc(r['kind'])}' data-s='{esc(search_text(r, hw, brief))}' data-m='{esc(machine_key(r))}'>"
-        f"<div class=top>{kind_badge(r['kind'])}{demo}{tm(r['received'])}</div>"
+        f"<div class=top>{kind_badge(r['kind'])}{demo}{FILE_BADGE if r.get('source') == 'file' else ''}{tm(r['received'])}</div>"
         f"<h3><a href='{link}'>{esc(card_title(r, hw))}</a></h3>"
         + f"<span class=sum>{esc(' · '.join(x for x in (os_line(r), brief.get('cpu'), brief.get('gpu')) if x))}</span>"
         + (f"<p class=cause>{esc(cause)}</p>" if cause and cause != card_title(r, hw) else "")
@@ -1055,9 +1300,26 @@ def render_index(store, demo, kind, offset):
         for k in KINDS
     ]
     machines = store.machines()
-    stat = (
-        f"<div class=stat><span>Поделились статистикой: <b>{machines}</b> {plural(machines, 'машина', 'машины', 'машин')}</span>"
-        f"<span>Отчётов: <b>{total}</b></span></div>"
+    last = store.last_received()
+    last_tile = (f"<b><time data-ts='{last}' data-d>{time.strftime('%Y-%m-%d', time.gmtime(last))}</time></b>"
+                 f"<span>последний отчёт · <time data-ts='{last}' data-t>{time.strftime('%H:%M', time.gmtime(last))} GMT+0</time></span>"
+                 if last else "<b>—</b><span>последний отчёт</span>")
+    hero = (
+        "<div class=hero id=hero><div class=txt><h1>Отчёты об ошибках FossAi</h1>"
+        "<p>Открытый список сбоев и профилей оборудования, которые присылают машины с FossAi. "
+        "Отправка включается в «Параметры → Конфиденциальность → Диагностика»; имён, IP, MAC и серийных номеров в отчётах нет.</p>"
+        "<details><summary>Подробнее</summary><p>Если система перезапустилась после ошибки, отчёт появляется здесь сам. "
+        "Описать, что вы делали, можно в «Параметры → Конфиденциальность → Отправить отчёт сейчас». "
+        "Без сети сохраните отчёт в файл (кнопка «Сохранить отчёт в файл» там же), скопируйте его на флешку "
+        "и прикрепите отсюда с любого компьютера.</p></details></div>"
+        f"<div class=cta><button class=btn id=attach type=button>{UPLOAD_ICON}Прикрепить отчёт</button>"
+        "<span class=hint>файл .fbr до 256 КБ, или перетащите его сюда</span>"
+        "<input id=file type=file accept='.fbr' hidden></div></div>"
+        "<div id=up role=status aria-live=polite></div>"
+        "<div class=tiles>"
+        f"<div class=tile><b>{machines}</b><span>{plural(machines, 'машина поделилась статистикой', 'машины поделились статистикой', 'машин поделились статистикой')}</span></div>"
+        f"<div class=tile><b>{total}</b><span>{plural(total, 'отчёт', 'отчёта', 'отчётов')}</span></div>"
+        f"<div class=tile>{last_tile}</div></div>"
     )
     note = ""
     more = ""
@@ -1079,13 +1341,13 @@ def render_index(store, demo, kind, offset):
         "<div class=views><button data-v=cards>Карточки</button><button data-v=list>Список</button><button data-v=table>Таблица</button></div>"
         "<span class=found>Показано: <b id=found>0</b> · машин: <b id=fm>0</b></span></div>"
     )
-    body = stat + f"<nav class=tabs>{''.join(tabs)}</nav>" + note + (
+    body = f"<nav class=tabs aria-label='Тип отчёта'>{''.join(tabs)}</nav>" + note + (
         tools + f"<div id=view data-view=cards><div class=grid>{cards}</div>"
         f"<div class='tw tbl'><table><tr>{head}</tr>{trows}</table></div></div>"
         "<p id=none class='empty hide'>Ничего не найдено среди загруженных отчётов.</p>"
         if cards else "<p class=empty>Отчётов этого типа пока нет.</p>"
     ) + more
-    return page("FreeOS — отчёты об ошибках", body)
+    return page("FossAi — отчёты об ошибках", body, hero)
 
 
 def render_group(store, sig):
@@ -1144,6 +1406,8 @@ def render_report(r, dump, base):
     meta = [kind_badge(r["kind"])]
     if demo:
         meta.append("<span class='b demo'>Демо-пример</span>")
+    if r.get("source") == "file":
+        meta.append(FILE_BADGE)
     meta.append(f"<span>{tm(r['received'])}</span>")
     if not demo:
         n = r.get("group_count", 1)
@@ -1181,7 +1445,7 @@ def render_report(r, dump, base):
         what.append(f"<div class=quote>{esc(r.get('text') or '(пусто)')}</div>")
     else:
         what.append(f"<p>Профиль оборудования: машина присылает его один раз для каждой версии системы "
-                    f"(здесь — {esc(r.get('os_version') or '?')}), чтобы было видно, на чём FreeOS запускают.</p>")
+                    f"(здесь — {esc(r.get('os_version') or '?')}), чтобы было видно, на чём FossAi запускают.</p>")
     if dump:
         what.append(f"<p><a href='{esc(rid)}/dump'>Скачать дамп целиком ({len(dump.encode())} байт)</a></p>")
     out.append("<section><h3>Что случилось</h3>" + "".join(what) + "</section>")
@@ -1263,7 +1527,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
-        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; img-src 'self'; frame-ancestors 'none'")
+        self.send_header("Content-Security-Policy", "default-src 'none'; style-src 'unsafe-inline'; script-src 'self'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'")
         self.send_header("Referrer-Policy", "no-referrer")
         for k, v in (extra or {}).items():
             self.send_header(k, v)
@@ -1279,6 +1543,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urllib.parse.urlsplit(self.path).path
+        if path in ("/api/upload", "/api/upload/"):
+            return self.upload()
         if path not in ("/api/report", "/api/report/"):
             return self.json(404, {"error": "not found"})
         try:
@@ -1308,6 +1574,42 @@ class Handler(BaseHTTPRequestHandler):
         print(f"report #{rid} {report['kind']} group {sig}{' (new)' if new_group else ''}: {report['title'][:120]}", flush=True)
         self.server.github.submit(rid, report["kind"])
         self.json(201, {"id": rid, "group": sig, "url": f"{PUBLIC_URL}r/{rid}"})
+
+    def upload(self):
+        """A .fbr report file (the raw body, or the first file of a multipart
+        form); goes the same way as a report the client sent."""
+        srv = self.server
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+        except ValueError:
+            length = -1
+        if length < 0:
+            return self.json(411, {"error": "Content-Length required"})
+        if length > MAX_UPLOAD + 1024:
+            return self.json(413, {"error": E_BIG_FILE})
+        if not srv.upload_limiter.allow(self.client()) or not srv.upload_global.allow("*"):
+            return self.json(429, {"error": E_RATE_FILE})
+        body = self.rfile.read(length)
+        ctype = self.headers.get("Content-Type", "")
+        if ctype.lower().startswith("multipart/form-data"):
+            body = multipart_file(body, ctype)
+        if body is None or len(body) > MAX_UPLOAD:
+            return self.json(400, {"error": E_BAD_FILE})
+        nonce, report = validate_file(body, load_keys(srv.keys_file))
+        if report is None:
+            return self.json(400, {"error": E_BAD_FILE})
+        if srv.store.nonce_seen(nonce):
+            return self.json(409, {"error": E_DUP_FILE, "duplicate": True})
+        if srv.store.count_since(int(time.time()) - 86400) >= DAILY_CAP:
+            return self.json(429, {"error": E_RATE_FILE})
+        rid, sig, new_group, duplicate = srv.store.add(report)
+        srv.store.nonce_add(nonce)
+        if duplicate:
+            print(f"uploaded file: report #{rid} seen again from the same machine", flush=True)
+            return self.json(409, {"error": E_DUP_FILE, "duplicate": True, "id": rid, "url": f"{PUBLIC_URL}r/{rid}"})
+        print(f"report #{rid} (file) {report['kind']} group {sig}{' (new)' if new_group else ''}: {report['title'][:120]}", flush=True)
+        srv.github.submit(rid, report["kind"])
+        self.json(201, {"id": rid, "group": sig, "url": f"{PUBLIC_URL}r/{rid}", "source": "file"})
 
     def do_HEAD(self):
         self.do_GET()
@@ -1373,12 +1675,28 @@ class Handler(BaseHTTPRequestHandler):
         return self.not_found("Такой страницы нет")
 
 
+def multipart_file(body, ctype):
+    """The bytes of the first file part of a multipart/form-data body, or None."""
+    m = re.search(r'boundary="?([^";]+)"?', ctype)
+    if not m or len(m.group(1)) > 200:
+        return None
+    parts = body.split(b"--" + m.group(1).encode("latin-1"))
+    for part in parts[1:]:
+        head, sep, data = part.partition(b"\r\n\r\n")
+        if sep and b"filename=" in head.lower():
+            return data[:-2] if data.endswith(b"\r\n") else data
+    return None
+
+
 def make_server(host, port, data, demo_dir=None, github=None):
     os.makedirs(data, exist_ok=True)
     server = ThreadingHTTPServer((host, port), Handler)
     server.daemon_threads = True
     server.store = Store(data)
     server.limiter = Limiter()
+    server.upload_limiter = Limiter(UPLOAD_RATE)
+    server.upload_global = Limiter([(86400, UPLOAD_DAILY_CAP)])
+    server.keys_file = None
     server.demo = Demo(demo_dir or os.path.join(HERE, "demo"))
     server.github = github or GitHub(server.store)
     return server

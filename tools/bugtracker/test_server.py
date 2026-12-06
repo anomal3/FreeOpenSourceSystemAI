@@ -10,8 +10,11 @@ against a mock GitHub API on localhost (no network, no token).
 Exits non-zero on the first failed check.
 """
 
+import hashlib
+import hmac
 import json
 import os
+import zlib
 import shutil
 import sys
 import tempfile
@@ -69,6 +72,30 @@ def get(base, path):
         return err.code, err.read().decode()
 
 
+KEY = bytes(range(1, 33))
+
+
+def make_fbr(report, key=KEY, key_id=1, nonce=None, created=None, raw_pad=0, flags=1, version=1):
+    """A .fbr file as the client writes it (test-only re-implementation)."""
+    body = dict(report)
+    body["nonce"] = nonce or os.urandom(16).hex()
+    body["created"] = created or int(time.time())
+    data = json.dumps(body, ensure_ascii=False).encode()
+    packed = zlib.compress(data, 9)
+    head = b"FBR1" + bytes([version, flags]) + key_id.to_bytes(2, "little") + len(data).to_bytes(4, "little") + len(packed).to_bytes(4, "little")
+    out = head + packed
+    return out + hmac.new(key, out, hashlib.sha256).digest()
+
+
+def upload(base, data, ctype="application/octet-stream"):
+    req = urllib.request.Request(base + "/api/upload", data=data, headers={"Content-Type": ctype}, method="POST")
+    try:
+        with urllib.request.urlopen(req) as r:
+            return r.status, json.loads(r.read())
+    except urllib.error.HTTPError as err:
+        return err.code, json.loads(err.read())
+
+
 def check(cond, what):
     print(("ok   " if cond else "FAIL ") + what, flush=True)
     if not cond:
@@ -118,7 +145,7 @@ def main():
         time.sleep(0.5)
         check(not CALLS, "no token: nothing sent to GitHub")
         st, page = get(base, "/")
-        check("Демо-пример" not in page and "1</b> машина" in page, "a real report hides the demos; 1 machine")
+        check("Демо-пример" not in page and "<b>1</b><span>машина" in page, "a real report hides the demos; 1 machine")
         quiet.shutdown()
 
         # 2. With a token against the mock.
@@ -160,7 +187,7 @@ def main():
         time.sleep(0.8)
         check(sum(1 for c in CALLS if c[0].endswith("/issues")) == 3, "issue limit holds the 4th issue back")
         st, page = get(base, "/")
-        check(st == 200 and "2</b> машины" in page and page.count("class='card") == 7, "list: 7 cards, 2 machines")
+        check(st == 200 and "<b>2</b><span>машины" in page and page.count("class='card") == 7, "list: 7 cards, 2 machines")
         st, page = get(base, "/?kind=panic")
         check(page.count("class='card") == 3 and "3 раза в группе" in page, "panic tab and group counter")
         st, page = get(base, "/g/" + a1["group"])
@@ -206,6 +233,105 @@ def main():
         st, page = get(base, f"/r/{first['id']}")
         check(gid_a in page and "Повторов" in page and "data-ts='" in page, "report page: machine id, repeats, localised time")
         dd.shutdown()
+
+        # 4. Report files (.fbr, 07.12).
+        keyfile = os.path.join(data, "keys")
+        with open(keyfile, "w") as f:
+            f.write("# test\n1:" + KEY.hex() + "\n2:" + bytes(32).hex() + "\n")
+        up = server.make_server("127.0.0.1", 0, os.path.join(data, "d"), demo_dir)
+        up.keys_file = keyfile
+        up.upload_limiter = server.Limiter([(3600, 1000)])
+        up.github = server.GitHub(up.store, token="test-token", repo="anomal3/FreeOpenSourceSystemAI", api=gh_url)
+        base = start(up)
+        del CALLS[:]
+        mach = "1f3c9a52-7b1e-3c44-9d10-5a6b7c8d9e01"
+        rep = dict(demos["manual"], machine=mach, hash="c" * 32, extra="dropped", schema=1)
+        good = make_fbr(rep)
+        check(good[:4] == b"FBR1" and len(good) < server.MAX_UPLOAD, "test file: magic, small")
+        st, ans = upload(base, good)
+        check(st == 201 and ans["source"] == "file" and ans["id"] == 1, "valid file: report created")
+        wait_calls(1)
+        check(len(CALLS) == 1 and CALLS[0][1]["labels"][1] == "manual", "an uploaded manual report opens a GitHub issue like a sent one")
+        row = up.store.report(ans["id"])
+        check(row["source"] == "file" and row["machine"] == mach and "extra" not in json.dumps(dict(row)), "stored with source=file, unknown field dropped")
+        st, page = get(base, "/")
+        check("загружен файлом" in page and "id=attach" in page and "id=hero" in page and "<h1>Отчёты об ошибках FossAi</h1>" in page, "page: file badge, attach button, FossAi header")
+        st, ans2 = upload(base, good)
+        check(st == 409 and ans2["error"] == "Такой отчёт уже есть", "exact replay (same nonce) refused as a duplicate")
+        st, ans2 = upload(base, make_fbr(rep))
+        check(st == 409 and ans2["error"] == "Такой отчёт уже есть" and ans2["id"] == 1, "same machine+content, new nonce: duplicate, same record")
+        bad = server.E_BAD_FILE
+        flipped = bytearray(good)
+        flipped[40] ^= 1
+        for name, blob in (
+            ("tampered byte", bytes(flipped)),
+            ("tampered tag", good[:-1] + bytes([good[-1] ^ 1])),
+            ("truncated", good[:-20]),
+            ("extra bytes", good + b"x"),
+            ("wrong magic", b"FBR2" + good[4:]),
+            ("empty", b""),
+            ("text", b"{\"kind\":\"manual\"}"),
+            ("wrong key", make_fbr(rep, key=bytes(32))),
+            ("unknown key id", make_fbr(rep, key_id=9)),
+            ("version 2", make_fbr(rep, version=2)),
+            ("no zlib flag", make_fbr(rep, flags=0)),
+            ("bad nonce", make_fbr(dict(rep, nonce="zz"), nonce="zz")),
+            ("future time", make_fbr(rep, created=int(time.time()) + 10 * 86400)),
+            ("no machine", make_fbr({k: v for k, v in rep.items() if k != "machine"})),
+            ("kind wrong type", make_fbr(dict(rep, kind=5))),
+            ("title wrong type", make_fbr(dict(rep, title=["x"]))),
+        ):
+            st, ans2 = upload(base, blob)
+            check(st == 400 and ans2["error"] == bad, f"refused: {name}")
+        # Zip bomb: a valid tag over a stream that inflates far past the cap.
+        bomb = zlib.compress(b"0" * (server.MAX_INFLATE * 8), 9)
+        head = b"FBR1" + bytes([1, 1]) + (1).to_bytes(2, "little") + (1000).to_bytes(4, "little") + len(bomb).to_bytes(4, "little") + bomb
+        blob = head + hmac.new(KEY, head, hashlib.sha256).digest()
+        check(len(blob) < server.MAX_UPLOAD, "bomb file is small")
+        st, ans2 = upload(base, blob)
+        check(st == 400 and ans2["error"] == bad, "refused: zip bomb (inflate cap, lying length)")
+        data2 = zlib.compress(b"x" * (server.MAX_INFLATE + 10))
+        head = b"FBR1" + bytes([1, 1]) + (1).to_bytes(2, "little") + (server.MAX_INFLATE + 10).to_bytes(4, "little") + len(data2).to_bytes(4, "little") + data2
+        st, ans2 = upload(base, head + hmac.new(KEY, head, hashlib.sha256).digest())
+        check(st == 400, "refused: declared inflated size over 2 MiB")
+        st, ans2 = upload(base, b"A" * (server.MAX_UPLOAD + 2048))
+        check(st == 413, "oversize body: 413")
+        st, ans2 = upload(base, b"A" * (server.MAX_UPLOAD + 1))
+        check(st == 400 and ans2["error"] == bad, "just over 256 KiB: refused")
+        # Multipart as the browser form would send it.
+        boundary = "XyZ123"
+        multi = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"f\"; filename=\"r.fbr\"\r\n"
+                 f"Content-Type: application/octet-stream\r\n\r\n").encode() + make_fbr(dict(rep, hash="d" * 32)) + f"\r\n--{boundary}--\r\n".encode()
+        st, ans2 = upload(base, multi, f"multipart/form-data; boundary={boundary}")
+        check(st == 201, "multipart upload accepted")
+        # Hardware profile: never an issue.
+        del CALLS[:]
+        st, ans2 = upload(base, make_fbr(dict(demos["hardware"], machine=mach, hash="e" * 32)))
+        time.sleep(0.5)
+        check(st == 201 and not CALLS, "hardware profile file: stored, no issue")
+        check(up.store.db.execute("SELECT COUNT(*) FROM reports WHERE source='file'").fetchone()[0] == 3, "3 file records")
+        # Old endpoint unchanged.
+        st, ans2 = post(base, dict(demos["crash"], machine=mach, hash="f" * 32))
+        check(st == 201 and up.store.report(ans2["id"])["source"] is None, "/api/report unchanged, no source")
+        # Rate limit: per address, then a global cap.
+        up.upload_limiter = server.Limiter([(3600, 3)])
+        up.upload_global = server.Limiter([(86400, 1000)])
+        codes = [upload(base, b"junk")[0] for _ in range(6)]
+        check(codes.count(429) >= 3, "per-address upload limit answers 429")
+        st, ans2 = upload(base, b"junk")
+        check(st == 429 and ans2["error"] == "Слишком много загрузок, повторите позже", "limit text in Russian")
+        up.upload_limiter = server.Limiter([(3600, 1000)])
+        up.upload_global = server.Limiter([(86400, 2)])
+        codes = [upload(base, b"junk")[0] for _ in range(4)]
+        check(codes[:2] == [400, 400] and codes[2:] == [429, 429], "global daily cap answers 429")
+        # Without a key list no file is accepted.
+        up.keys_file = os.path.join(data, "nokeys")
+        up.upload_global = server.Limiter([(86400, 1000)])
+        st, ans2 = upload(base, make_fbr(dict(rep, hash="9" * 32)))
+        check(st == 400, "no key list: nothing accepted")
+        st, js = get(base, "/app.js")
+        check("/bugs/api/upload" in js and "dragenter" in js and "Такой отчёт уже есть" in js, "app.js: upload with drag and drop")
+        up.shutdown()
     finally:
         shutil.rmtree(data, ignore_errors=True)
     print("all checks passed")
