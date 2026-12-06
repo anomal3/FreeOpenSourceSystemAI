@@ -8,7 +8,11 @@
 #              of crates/installer/src/slides.rs (Logo, Monitor, Apps,
 #              Refresh, Wifi, Laptop, Globe, Package, Shield, Lock, Cpu ...);
 #              an unknown name shows the logo.
-#   ru.*     - the Russian title and text; en.* - the same in English
+#   image    - optional: a real screenshot instead of the icon, a name from
+#              `IMAGES` of slides.rs (a 640x360 QOI file in assets/slides/).
+#              Use it where a screenshot says more than an icon; abstract
+#              slides keep the icon. A missing or broken picture shows the icon.
+#   ru.*     -the Russian title and text; en.* - the same in English
 #              (a slide without en.* is shown in Russian).
 #
 # Keep the text short (under ~160 characters) and in plain words.
@@ -22,6 +26,7 @@ en.text = This is an operating system written from scratch in Rust. While it ins
 
 [slide]
 icon = Monitor
+image = start
 ru.title = Знакомый вид и привычная работа
 ru.text = Рабочий стол, меню «Пуск», панель задач и окна устроены так же, как в Windows 11. Переучиваться не придётся: всё лежит там, где вы ищете.
 en.title = Looks and works as you expect
@@ -29,6 +34,7 @@ en.text = The desktop, the Start menu, the taskbar and the windows work the way 
 
 [slide]
 icon = Apps
+image = apps
 ru.title = Программы для Linux и игры для Windows
 ru.text = Через Wine и Proton здесь запускаются обычные программы и игры для Windows. Программы для Linux работают без пересборки.
 en.title = Linux programs and Windows games
@@ -43,6 +49,7 @@ en.text = New versions arrive over the network and install on restart. If someth
 
 [slide]
 icon = Wifi
+image = wifi
 ru.title = Работает с разным оборудованием
 ru.text = Проводные сетевые карты и Wi-Fi многих производителей уже поддерживаются. Подключиться к интернету можно сразу после установки.
 en.title = Works with many devices
@@ -50,6 +57,7 @@ en.text = Wired network cards and Wi-Fi from many makers are already supported. 
 
 [slide]
 icon = Laptop
+image = remote
 ru.title = Удалённый рабочий стол из Windows
 ru.text = К этому компьютеру можно подключиться с другого по сети через стандартную программу Windows «Подключение к удалённому рабочему столу» (mstsc).
 en.title = Remote desktop from Windows

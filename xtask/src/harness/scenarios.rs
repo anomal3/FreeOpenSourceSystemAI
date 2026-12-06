@@ -10429,6 +10429,23 @@ pub const ALL: &[Scenario] = &[
             Step::Await("[setup] slide 3/7", 40_000),
             Step::Wait(1_000),
             Step::Shot("13-progress-slide3"),
+            // The rest of the cards by the arrow (screenshots 2, 3, 5, 6; icons 1, 4, 7).
+            Step::Key("right"),
+            Step::Await("[setup] slide 4/7", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("14-progress-slide4"),
+            Step::Key("right"),
+            Step::Await("[setup] slide 5/7", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("15-progress-slide5"),
+            Step::Key("right"),
+            Step::Await("[setup] slide 6/7", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("16-progress-slide6"),
+            Step::Key("right"),
+            Step::Await("[setup] slide 7/7", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("17-progress-slide7"),
             // Загрузочная запись заводится в самом конце, до строки «finished»:
             // порядок шагов повторяет порядок строк, а не порядок событий.
             // С Proton и Trackmania на носителе - 2,5 ГБ пакетов: копирование

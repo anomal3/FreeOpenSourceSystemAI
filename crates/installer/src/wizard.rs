@@ -49,6 +49,7 @@ use crate::parts::{self, Kind, Row, Table, View, What};
 use crate::payload::Payload;
 use crate::pointer::{Pointers, Update};
 use crate::screen::Display;
+use crate::slidepic::SlidePic;
 use crate::slides::{self, Slide};
 use crate::{Failure, logln};
 
@@ -179,6 +180,9 @@ struct St {
     slides: Vec<Slide>,
     slide: usize,
     slide_since: u32,
+    /// The screenshot of the slide shown, scaled for the current size of the
+    /// card (rebuilt when the slide or the size changes; `None` = the icon).
+    pic: Option<SlidePic>,
     fade: u32,
     ticks: u32,
     status_logged: String,
@@ -316,6 +320,7 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
         slides: slides::all(),
         slide: 0,
         slide_since: 0,
+        pic: None,
         fade: FADE_FRAMES,
         ticks: 0,
         status_logged: String::new(),
@@ -1935,9 +1940,9 @@ fn page_progress(ui: &mut Ui, st: &mut St, w: &Wiz, client: Rect) {
 
 /// The slideshow card: a title, a few plain sentences and a picture drawn
 /// from the icon kit, with the arrows and the dots (Ubuntu's idea, our look).
-fn slide_card(ui: &mut Ui, st: &St, card: Rect) {
+fn slide_card(ui: &mut Ui, st: &mut St, card: Rect) {
     let radius = ui.uu(14);
-    let Some(slide) = st.slides.get(st.slide) else {
+    let Some(slide) = st.slides.get(st.slide).copied() else {
         ui.round(card, radius, P.card.color, 255);
         return;
     };
@@ -1980,22 +1985,15 @@ fn slide_card(ui: &mut Ui, st: &St, card: Rect) {
         y += i32::from(body.line) + ui.u(6);
     }
 
-    // Right: the picture - soft circles, a badge with the icon of the slide.
+    // Right: the picture. A slide with a screenshot shows it in a rounded
+    // frame; the others (and a screenshot that does not decode) show soft
+    // circles and a badge with the icon of the slide, in the same area.
     let cx = card.x + card.w as i32 * 73 / 100 + shift / 2;
     let cy = card.y + card.h as i32 / 2 - ui.u(14);
-    let r = ui.u(150).min(card.h as i32 / 2 - ui.u(40)).max(ui.u(60));
-    let a = |value: u32| (value * u32::from(alpha) / 255) as u8;
-    draw::circle(ui.s, cx, cy, r as u32, white, a(22));
-    draw::circle_outline(ui.s, cx, cy, (r - ui.u(22)) as u32, 16, white, a(60));
-    draw::circle(ui.s, cx - r * 8 / 10, cy - r * 3 / 10, ui.uu(9), white, a(70));
-    draw::circle(ui.s, cx + r * 7 / 10, cy + r * 5 / 10, ui.uu(14), white, a(55));
-    draw::circle(ui.s, cx + r * 3 / 10, cy - r * 8 / 10, ui.uu(6), white, a(90));
-    let badge = (r * 9 / 10).max(ui.u(60)) as u32;
-    let rect = Rect::new(cx - badge as i32 / 2, cy - badge as i32 / 2, badge, badge);
-    draw::horizontal_gradient(ui.s, rect, badge / 4, P.acc2, P.acc, alpha);
-    draw::rounded_stroke(ui.s, rect, badge / 4, white, a(70));
-    let glyph = badge * 55 / 100;
-    iconset::draw(ui.s, slide.icon, cx - glyph as i32 / 2, cy - glyph as i32 / 2, glyph, white, alpha);
+    if !slide_screenshot(ui, st, &slide, card, (cy, shift), alpha) {
+        let r = ui.u(150).min(card.h as i32 / 2 - ui.u(40)).max(ui.u(60));
+        slide_icon(ui, slide.icon, (cx, cy, r), alpha);
+    }
 
     // The arrows at the edges and the dots under the picture.
     let count = st.slides.len();
@@ -2029,6 +2027,52 @@ fn slide_card(ui: &mut Ui, st: &St, card: Rect) {
             dx += gap;
         }
     }
+}
+
+/// The screenshot of a slide in a rounded frame with a soft shadow, between
+/// the text and the arrow, 16:9. `false` when the slide has no picture or it
+/// does not decode (the caller then draws the icon).
+fn slide_screenshot(ui: &mut Ui, st: &mut St, slide: &Slide, card: Rect, (cy, shift): (i32, i32), alpha: u8) -> bool {
+    if slide.image.is_empty() {
+        st.pic = None;
+        return false;
+    }
+    let left = card.x + card.w as i32 / 2 + ui.u(4);
+    let right = card.right() - ui.u(68);
+    let room_h = (card.h as i32 - ui.u(84)).max(ui.u(60));
+    let pw = (right - left).max(ui.u(80)).min(room_h * 16 / 9);
+    let ph = pw * 9 / 16;
+    let stale = st.pic.as_ref().is_none_or(|pic| pic.slide != st.slide || pic.w != pw as u32 || pic.h != ph as u32);
+    if stale {
+        st.pic = SlidePic::new(st.slide, slide.image, pw as u32, ph as u32);
+        if st.pic.is_none() {
+            logln!("[setup] slide {} picture does not decode, the icon is shown", st.slide + 1);
+        }
+    }
+    let Some(pic) = &st.pic else { return false };
+    let px = (left + right) / 2 - pw / 2 + shift / 2;
+    let py = cy - ph / 2;
+    let shadow = (u32::from(alpha) * 90 / 255) as u8;
+    draw::shadow(ui.s, Rect::new(px, py + ui.u(4), pw as u32, ph as u32), ui.uu(10), ui.uu(18), Color::rgb(0, 0, 0), shadow);
+    pic.draw(ui.s, px, py, ui.uu(10), alpha);
+    true
+}
+
+/// The icon art of a slide: soft circles and a badge with the glyph.
+fn slide_icon(ui: &mut Ui, icon: Fi, (cx, cy, r): (i32, i32, i32), alpha: u8) {
+    let white = Color::rgb(0xFF, 0xFF, 0xFF);
+    let a = |value: u32| (value * u32::from(alpha) / 255) as u8;
+    draw::circle(ui.s, cx, cy, r as u32, white, a(22));
+    draw::circle_outline(ui.s, cx, cy, (r - ui.u(22)) as u32, 16, white, a(60));
+    draw::circle(ui.s, cx - r * 8 / 10, cy - r * 3 / 10, ui.uu(9), white, a(70));
+    draw::circle(ui.s, cx + r * 7 / 10, cy + r * 5 / 10, ui.uu(14), white, a(55));
+    draw::circle(ui.s, cx + r * 3 / 10, cy - r * 8 / 10, ui.uu(6), white, a(90));
+    let badge = (r * 9 / 10).max(ui.u(60)) as u32;
+    let rect = Rect::new(cx - badge as i32 / 2, cy - badge as i32 / 2, badge, badge);
+    draw::horizontal_gradient(ui.s, rect, badge / 4, P.acc2, P.acc, alpha);
+    draw::rounded_stroke(ui.s, rect, badge / 4, white, a(70));
+    let glyph = badge * 55 / 100;
+    iconset::draw(ui.s, icon, cx - glyph as i32 / 2, cy - glyph as i32 / 2, glyph, white, alpha);
 }
 
 /// The bottom of the installation page: what is going on (a spinner, the

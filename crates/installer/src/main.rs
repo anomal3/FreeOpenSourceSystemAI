@@ -48,6 +48,7 @@ mod parts;
 mod payload;
 mod pointer;
 mod screen;
+mod slidepic;
 mod slides;
 mod ui;
 mod wizard;
