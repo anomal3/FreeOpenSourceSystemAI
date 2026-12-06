@@ -258,7 +258,12 @@ const MAX_TRANSFER: usize = 256 * 1024;
 
 /// Носитель прошивки, представленный как [`BlockDevice`] для крейта `disk`.
 pub struct UefiDisk {
-    io: ScopedProtocol<BlockIO>,
+    io: core::mem::ManuallyDrop<ScopedProtocol<BlockIO>>,
+    /// Opened with `GetProtocol` and kept for the whole run (the ISO reader):
+    /// the firmware may reinstall the handle after the installation, and closing
+    /// it then fails (`NOT_FOUND`), which the protocol's `Drop` turns into a
+    /// panic - so such a disk is simply never closed.
+    leak: bool,
     media_id: u32,
     block_size: u32,
     sectors: u64,
@@ -301,7 +306,8 @@ impl UefiDisk {
         };
 
         Ok(Self {
-            io,
+            io: core::mem::ManuallyDrop::new(io),
+            leak: false,
             media_id: disk.media_id,
             block_size: disk.block_size,
             sectors: disk.sectors,
@@ -340,7 +346,8 @@ pub fn read_layout(disk: &Disk) -> Layout {
         None
     };
     let mut dev = UefiDisk {
-        io,
+        io: core::mem::ManuallyDrop::new(io),
+        leak: false,
         media_id: disk.media_id,
         block_size: disk.block_size,
         sectors: disk.sectors,
@@ -384,13 +391,23 @@ pub fn open_shared(disk: &Disk) -> Option<UefiDisk> {
         None
     };
     Some(UefiDisk {
-        io,
+        io: core::mem::ManuallyDrop::new(io),
+        leak: true,
         media_id: disk.media_id,
         block_size: disk.block_size,
         sectors: disk.sectors,
         read_only: true,
         bounce,
     })
+}
+
+impl Drop for UefiDisk {
+    fn drop(&mut self) {
+        if !self.leak {
+            // SAFETY: `io` is dropped exactly once, here, and never used again.
+            unsafe { core::mem::ManuallyDrop::drop(&mut self.io) };
+        }
+    }
 }
 
 impl UefiDisk {

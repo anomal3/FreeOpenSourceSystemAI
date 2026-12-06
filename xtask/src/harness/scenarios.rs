@@ -10648,10 +10648,10 @@ pub const ALL: &[Scenario] = &[
         memory: "",
         extra: &[],
         steps: install_steps!(
+            ;
             Step::AwaitAny("[payload] ISO 9660 volume 'FOSSAI INSTALLER", BOOT),
             Step::AwaitAny("read-only, install media", BOOT),
             Step::AwaitAny("[payload] program \\FREEOS\\BIN\\VDSO", BOOT),
-            ;
             Step::AwaitAny("[install] copying package -> /media/hello-1.0.fpk", BOOT),
         ),
     },
@@ -10678,10 +10678,10 @@ pub const ALL: &[Scenario] = &[
         memory: "",
         extra: &[],
         steps: install_steps!(
+            ;
             Step::AwaitAny("[payload] ISO 9660 volume 'FOSSAI INSTALLER", BOOT),
             Step::AwaitAny("read-only, install media", BOOT),
             Step::AwaitAny("[payload] program \\FREEOS\\BIN\\VDSO", BOOT),
-            ;
             Step::AwaitAny("[install] copying package -> /media/bigtest-1.0.fpk (209715200 bytes)", 1_800_000),
             Step::Absent("cannot read"),
         ),
