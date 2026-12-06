@@ -21,6 +21,9 @@ calendar = { path = "../calendar" }
 # Разметка носителя. Тот же крейт, которым `xtask image` собирает образ на
 # хосте, — и это главное: то, что проверено `cargo test`, здесь исполняется.
 disk = { path = "../disk" }
+# Compressed packages of the ISO tree (`.FZC`, ISO plan stage 3), inflated while
+# they are copied to the target disk.
+fzc = { path = "../fzc" }
 # Корневая файловая система. Тот же крейт потом читает ядро — одна реализация
 # формата на запись и на чтение.
 ext2 = { path = "../ext2" }

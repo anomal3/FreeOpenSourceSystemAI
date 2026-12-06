@@ -94,6 +94,9 @@ impl What {
 pub struct Payload {
     src: Source,
     pub items: Vec<Item>,
+    /// The `.FZC` container being read (stage 3): its index and the inflater
+    /// are kept between the 4 MiB steps of one package.
+    packed: Option<(alloc::string::String, fzc::Reader)>,
 }
 
 /// Where the files come from (ISO plan, stage 2).
@@ -315,7 +318,7 @@ pub fn probe() -> Result<Payload, Error> {
         }
     }
 
-    Ok(Payload { src, items })
+    Ok(Payload { src, items, packed: None })
 }
 
 /// Пользовательские программы на носителе и их имена в `/bin`.
@@ -707,7 +710,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 28] = [
+const PACKAGES: [(&CStr16, &str); 29] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Программа WinForms пакетом (фаза N8).
@@ -767,14 +770,33 @@ const PACKAGES: [(&CStr16, &str); 28] = [
     // `iso-installer-big`): proves reads far beyond the firmware's 128 MiB
     // window of the El Torito ESP. Not on a real medium.
     (cstr16!("\\FREEOS\\PKG\\BIGTEST.FPK"), "bigtest-1.0.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\BIGRAND.FPK"), "bigrand-1.0.fpk"),
 ];
 
 /// Размер файла по данным файловой системы.
 fn stat(src: &mut Source, path: &CStr16, what: What) -> Result<u64, Error> {
     let root = match src {
         Source::Iso(reader) => {
-            return match reader.lookup(&path.to_string()) {
-                Ok(entry) if !entry.dir => Ok(entry.size),
+            return match iso_find(reader, &path.to_string()) {
+                Ok(Found::Plain(entry)) if !entry.dir => Ok(entry.size),
+                Ok(Found::Packed(entry)) => {
+                    let mut file = IsoFile { reader, entry: &entry };
+                    match fzc::Reader::open(&mut file, 1) {
+                        Ok(packed) => {
+                            logln!(
+                                "[payload] {path}: fzc container, {} bytes in {} bytes ({} chunks)",
+                                packed.size(),
+                                packed.container_len(),
+                                packed.chunks()
+                            );
+                            Ok(packed.size())
+                        }
+                        Err(err) => {
+                            logln!("[payload] {path}: {err}");
+                            Err(Error::Unreadable(what))
+                        }
+                    }
+                }
                 Ok(_) => {
                     logln!("[payload] {path} is not a regular file");
                     Err(Error::Unreadable(what))
@@ -862,28 +884,94 @@ fn boot_volume_build() -> Option<u32> {
     core::str::from_utf8(&buffer[..read]).ok()?.trim().parse().ok()
 }
 
+/// A file of the ISO tree: a plain file or (stage 3) an `.FZC` container that
+/// stands in for a `.FPK` package.
+enum Found {
+    Plain(iso9660::Entry),
+    Packed(iso9660::Entry),
+}
+
+/// Look `path` up; for `X.FPK` that is missing, `X.FZC` is the same package
+/// compressed by the image builder.
+fn iso_find(reader: &mut iso9660::Reader<UefiDisk>, path: &str) -> disk::Result<Found> {
+    match reader.lookup(path) {
+        Ok(entry) => Ok(Found::Plain(entry)),
+        Err(disk::Error::NotFound) if path.len() > 4 && path.is_char_boundary(path.len() - 4) && path[path.len() - 4..].eq_ignore_ascii_case(".FPK") => {
+            let packed = alloc::format!("{}.FZC", &path[..path.len() - 4]);
+            reader.lookup(&packed).map(Found::Packed)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// The bytes of one ISO file as an `fzc` source.
+struct IsoFile<'a> {
+    reader: &'a mut iso9660::Reader<UefiDisk>,
+    entry: &'a iso9660::Entry,
+}
+
+impl fzc::Source for IsoFile<'_> {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> fzc::Result<()> {
+        match self.reader.read_at(self.entry, offset, buf) {
+            Ok(got) if got == buf.len() => Ok(()),
+            _ => Err(fzc::Error::Io),
+        }
+    }
+}
+
 impl Payload {
     /// Fill `buf` from the ISO tree: the file at `path` from `offset`, in
     /// pieces of 4 MiB so the heartbeat can redraw the window between them.
     fn read_iso(&mut self, path: &CStr16, what: What, offset: u64, buf: &mut [u8]) -> Result<(), Error> {
         let Source::Iso(reader) = &mut self.src else { return Err(Error::NoVolume) };
-        let entry = reader.lookup(&path.to_string()).map_err(|err| {
+        let key = path.to_string();
+        let found = iso_find(reader, &key).map_err(|err| {
             logln!("[payload] cannot look up {path}: {err}");
             Error::Unreadable(what)
         })?;
         let mut done = 0usize;
-        while done < buf.len() {
-            let end = (done + (4 << 20)).min(buf.len());
-            let got = reader.read_at(&entry, offset + done as u64, &mut buf[done..end]).map_err(|err| {
-                logln!("[payload] cannot read {path} at {}: {err}", offset + done as u64);
-                Error::Unreadable(what)
-            })?;
-            if got == 0 {
-                logln!("[payload] short read of {path}: {} of {} bytes", offset + done as u64, entry.size);
-                return Err(Error::Unreadable(what));
+        match found {
+            Found::Plain(entry) => {
+                while done < buf.len() {
+                    let end = (done + (4 << 20)).min(buf.len());
+                    let got = reader.read_at(&entry, offset + done as u64, &mut buf[done..end]).map_err(|err| {
+                        logln!("[payload] cannot read {path} at {}: {err}", offset + done as u64);
+                        Error::Unreadable(what)
+                    })?;
+                    if got == 0 {
+                        logln!("[payload] short read of {path}: {} of {} bytes", offset + done as u64, entry.size);
+                        return Err(Error::Unreadable(what));
+                    }
+                    done += got;
+                    crate::activity::tick();
+                }
             }
-            done += got;
-            crate::activity::tick();
+            Found::Packed(entry) => {
+                let mut file = IsoFile { reader, entry: &entry };
+                if self.packed.as_ref().is_none_or(|(name, _)| *name != key) {
+                    let opened = fzc::Reader::open(&mut file, 1).map_err(|err| {
+                        logln!("[payload] {path}: {err}");
+                        Error::Unreadable(what)
+                    })?;
+                    self.packed = Some((key, opened));
+                }
+                let Some((_, packed)) = self.packed.as_mut() else { return Err(Error::Unreadable(what)) };
+                while done < buf.len() {
+                    // Pieces of a few chunks: the heartbeat redraws between
+                    // them, inflating is the slow part now.
+                    let end = (done + (4 << 20)).min(buf.len());
+                    let got = packed.read_at(&mut file, offset + done as u64, &mut buf[done..end]).map_err(|err| {
+                        logln!("[payload] cannot read {path} at {}: {err}", offset + done as u64);
+                        Error::Unreadable(what)
+                    })?;
+                    if got == 0 {
+                        logln!("[payload] short read of {path}: {} of {} bytes", offset + done as u64, packed.size());
+                        return Err(Error::Unreadable(what));
+                    }
+                    done += got;
+                    crate::activity::tick();
+                }
+            }
         }
         Ok(())
     }
@@ -891,7 +979,7 @@ impl Payload {
     /// Лежит ли на носителе файл (метки вроде `\FREEOS\STATEEXT.CFG`).
     pub fn has(&mut self, path: &CStr16) -> bool {
         match &mut self.src {
-            Source::Iso(reader) => reader.lookup(&path.to_string()).is_ok(),
+            Source::Iso(reader) => iso_find(reader, &path.to_string()).is_ok(),
             Source::Fs { root, .. } => root.open(path, FileMode::Read, FileAttribute::empty()).is_ok(),
         }
     }

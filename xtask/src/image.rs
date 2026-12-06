@@ -121,6 +121,102 @@ struct Payload {
 /// that reads far beyond the firmware's 128 MiB El Torito window work.
 pub static ISO_BIGTEST_MIB: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
+/// Size in MiB of the incompressible twin `FREEOS/PKG/BIGRAND.FPK` (stage 3).
+pub const ISO_BIGRAND_MIB: usize = 64;
+
+/// The synthetic compressible file: every 8-byte word holds its own offset (a
+/// misplaced, short or wrongly decoded read cannot pass for the right data),
+/// and the zero high bytes make it compress to roughly a half.
+#[must_use]
+pub fn bigtest_data(mib: usize) -> Vec<u8> {
+    let mut data = vec![0u8; mib * 1024 * 1024];
+    for (index, word) in data.chunks_exact_mut(8).enumerate() {
+        word.copy_from_slice(&(index as u64 * 8).to_le_bytes());
+    }
+    data
+}
+
+/// The synthetic incompressible file: xorshift noise (deflate gains nothing,
+/// the chunks must come out stored).
+#[must_use]
+pub fn bigrand_data(mib: usize) -> Vec<u8> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut data = vec![0u8; mib * 1024 * 1024];
+    for word in data.chunks_exact_mut(8) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        word.copy_from_slice(&state.to_le_bytes());
+    }
+    data
+}
+
+/// Hash printed by the builder and checked by the harness on the target disk.
+#[must_use]
+pub fn payload_hash(data: &[u8]) -> u64 {
+    fnv1a64(data)
+}
+
+/// How the heavy payload of an ISO is packed (stage 3). `None` = stored as
+/// plain files, `Some(level)` = `.FZC` containers made with deflate `level`.
+///
+/// Measured (docs/roadmap/2026-12-06.md, stage 3): see the notes there. Dev
+/// builds store, `-r` compresses. `FOSSAI_ISO_STORE=1` forces stored, `=0`
+/// forces compressed (any profile); `FOSSAI_ISO_LEVEL` picks the deflate level
+/// (1-10, default 9).
+fn iso_pack(release: bool) -> Option<u8> {
+    let compress = match std::env::var("FOSSAI_ISO_STORE").ok().as_deref() {
+        Some("1") => false,
+        Some("0") => true,
+        _ => release,
+    };
+    if !compress {
+        return None;
+    }
+    Some(std::env::var("FOSSAI_ISO_LEVEL").ok().and_then(|v| v.parse().ok()).unwrap_or(9u8).clamp(1, 10))
+}
+
+/// Does this tree file go into an `.FZC` container? Packages of 64 KiB and
+/// more; tiny ones stay plain.
+fn packable(file: &Payload) -> bool {
+    file.path.starts_with("FREEOS/PKG/") && file.path.ends_with(".FPK") && file.data.len() >= 64 * 1024
+}
+
+/// Cut `data` into chunks and deflate them on all cores.
+fn compress_parallel(data: &[u8], level: u8) -> Vec<u8> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let chunk = fzc::DEFAULT_CHUNK as usize;
+    let count = data.len().div_ceil(chunk);
+    let next = AtomicUsize::new(0);
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(count.max(1));
+    let mut parts: Vec<Vec<(usize, fzc::EncodedChunk)>> = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= count {
+                            break;
+                        }
+                        let from = index * chunk;
+                        done.push((index, fzc::encode_chunk(&data[from..(from + chunk).min(data.len())], level)));
+                    }
+                    done
+                })
+            })
+            .collect();
+        for handle in handles {
+            parts.push(handle.join().expect("compression thread"));
+        }
+    });
+    let mut all: Vec<(usize, fzc::EncodedChunk)> = parts.into_iter().flatten().collect();
+    all.sort_by_key(|(index, _)| *index);
+    let chunks: Vec<fzc::EncodedChunk> = all.into_iter().map(|(_, c)| c).collect();
+    fzc::assemble(data.len() as u64, fzc::DEFAULT_CHUNK, &chunks)
+}
+
 /// Собирает образ, если он устарел, и возвращает путь к нему.
 pub fn build(built: &Built, kind: Kind) -> Result<PathBuf> {
     build_with_key(built, kind, None)
@@ -996,18 +1092,18 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     let mut payload = collect(built, kind)?;
     let big = ISO_BIGTEST_MIB.load(std::sync::atomic::Ordering::Relaxed) as usize;
     if kind == Kind::Installer && big > 0 {
-        // Every 8-byte word holds its own offset: a misplaced or short read
-        // cannot pass for the right data.
-        let mut data = vec![0u8; big * 1024 * 1024];
-        for (index, word) in data.chunks_exact_mut(8).enumerate() {
-            word.copy_from_slice(&(index as u64 * 8).to_le_bytes());
-        }
         payload.push(Payload {
             path: format!("{}/BIGTEST.FPK", arch::PAYLOAD_PKG_DIR),
-            data,
-            source: PathBuf::from("(FOSSAI_ISO_BIGTEST: synthetic big file)"),
+            data: bigtest_data(big),
+            source: PathBuf::from("(FOSSAI_ISO_BIGTEST: synthetic compressible file)"),
+        });
+        payload.push(Payload {
+            path: format!("{}/BIGRAND.FPK", arch::PAYLOAD_PKG_DIR),
+            data: bigrand_data(ISO_BIGRAND_MIB),
+            source: PathBuf::from("(FOSSAI_ISO_BIGTEST: synthetic incompressible file)"),
         });
     }
+    let pack = iso_pack(built.release);
 
     let stamp_path = paths::iso_stamp(kind.slug(), arch, built.release);
     // Ревизия формата входит в слепок, и это не перестраховка: правка самого
@@ -1016,9 +1112,13 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
     // El Torito на секционную раскладку — исправленный код собрал тот же файл,
     // и загрузка «по-прежнему» не работала.
     // Ревизия 3 — файл `\FREEOS\BUILD` с номером сборки (0.8).
-    const ISO_FORMAT_REVISION: u32 = 5;
-    let stamp = format!("iso-format={ISO_FORMAT_REVISION}
-{}", stamp_text(&payload, kind));
+    const ISO_FORMAT_REVISION: u32 = 6;
+    let stamp = format!(
+        "iso-format={ISO_FORMAT_REVISION} pack={}
+{}",
+        pack.map_or_else(|| String::from("stored"), |level| format!("fzc-deflate{level}")),
+        stamp_text(&payload, kind)
+    );
     let build = version::resolve_build(&stamp_path, &stamp)?;
     let path = paths::iso_image(kind.slug(), build.number, arch, built.release);
 
@@ -1056,7 +1156,31 @@ pub fn build_iso(built: &Built, kind: Kind) -> Result<PathBuf> {
         })
         .map(|file| (file.path.clone(), file.data.clone()))
         .collect();
-    mirror.extend(tree_only.into_iter().map(|file| (file.path, file.data)));
+    for file in tree_only {
+        match pack.filter(|_| packable(&file)) {
+            Some(level) => {
+                let started = std::time::Instant::now();
+                let packed = compress_parallel(&file.data, level);
+                say!(
+                    "  fzc: {} {} -> {} МиБ ({:.3}), {:.1} с, хеш {:016x}",
+                    file.path,
+                    file.data.len() / (1024 * 1024),
+                    packed.len() / (1024 * 1024),
+                    packed.len() as f64 / file.data.len().max(1) as f64,
+                    started.elapsed().as_secs_f64(),
+                    payload_hash(&file.data),
+                );
+                let name = format!("{}.FZC", file.path.trim_end_matches(".FPK"));
+                mirror.push((name, packed));
+            }
+            None => {
+                if file.path.starts_with("FREEOS/PKG/") && file.data.len() >= 1024 * 1024 {
+                    say!("  stored: {} {} МиБ, хеш {:016x}", file.path, file.data.len() / (1024 * 1024), payload_hash(&file.data));
+                }
+                mirror.push((file.path, file.data));
+            }
+        }
+    }
     drop(esp_files);
 
     let readme = iso_readme(arch, kind);

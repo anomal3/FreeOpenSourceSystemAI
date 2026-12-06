@@ -72,6 +72,20 @@ pub fn read_file(disk_path: &Path, path: &str) -> Result<Option<Vec<u8>>> {
     Ok(Some(data))
 }
 
+/// Read a file of the root partition (ext2) of an installed disk with the
+/// same crate the system uses; `None` - there is no such file. Used by the ISO
+/// scenarios to check what the installer really put on the target disk.
+pub fn read_root_file(disk_path: &Path, path: &str) -> Result<Option<Vec<u8>>> {
+    let mut dev = DiskFile::open(disk_path, 512)?;
+    let table = disk::gpt::read(&mut dev).map_err(|err| anyhow!("на образе {} нет GPT: {err}", disk_path.display()))?;
+    let root = table.find(disk::gpt::FREEOS_ROOT_TYPE).ok_or_else(|| anyhow!("на образе нет корневого раздела"))?;
+    let path = format!("/{}", path.trim_start_matches('/'));
+    let fs = ext2::Ext2::mount(&mut dev, root.first_lba).map_err(|err| anyhow!("корень не монтируется: {err}"))?;
+    let Ok(inode) = fs.resolve(&mut dev, &path) else { return Ok(None) };
+    let data = fs.read_file(&mut dev, &inode).map_err(|err| anyhow!("{path} не читается: {err}"))?;
+    Ok(Some(data))
+}
+
 /// Узел дерева, прочитанного [`read_tree`]: путь от корня дерева (через `/`),
 /// права и содержимое (`None` — каталог).
 pub struct TreeNode {

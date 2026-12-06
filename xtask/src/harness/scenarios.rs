@@ -10208,7 +10208,11 @@ pub const ALL: &[Scenario] = &[
             // mounts the ISO 9660 tree of the same stick and installs from it.
             Step::AwaitAny("usb-storage : ISO 9660 volume 'FOSSAI LIVE", 120_000),
             Step::AwaitAny("live pkg    : installing /iso-usb/FREEOS/PKG/", 120_000),
+            // Stage 3: the packages are `.FZC` containers shown as `.FPK`
+            // (release builds compress by default); reading them inflates chunks.
+            Step::AwaitAny("isofs       : fzc container at", 120_000),
             Step::AwaitAny("pkg: installed craftupd 0.1, ", 300_000),
+            Step::Absent("checksum mismatch"),
             Step::Wait(3_000),
             Step::Shot("iso-usb-desktop"),
             Step::Line("ls /opt"),
@@ -10657,7 +10661,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "iso-installer-big",
-        about: "ISO установщика в приводе (CD): установщик берёт нагрузку из дерева ISO 9660 носителя (BlockIo; окно ESP ~128 МиБ не мешает), не предлагает носитель целью и устанавливает на пустой диск; плюс синтетический файл 200 МиБ в дереве ISO (дальше окна ESP) копируется в /media.",
+        about: "ISO установщика в приводе (CD): установщик берёт нагрузку из дерева ISO 9660 носителя (BlockIo; окно ESP ~128 МиБ не мешает), не предлагает носитель целью и устанавливает на пустой диск; плюс два синтетических файла в дереве ISO (дальше окна ESP): 200 МиБ сжимаемый (.FZC, deflate) и 64 МиБ несжимаемый (хранимые куски); после прогона хост сверяет хеши файлов на целевом диске с исходными.",
         target: Target::IsoInstallerCd,
         usb_only: false,
         tablet: false,
@@ -10682,8 +10686,11 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("[payload] ISO 9660 volume 'FOSSAI INSTALLER", BOOT),
             Step::AwaitAny("read-only, install media", BOOT),
             Step::AwaitAny("[payload] program \\FREEOS\\BIN\\VDSO", BOOT),
+            Step::AwaitAny("BIGTEST.FPK: fzc container, 209715200 bytes in", BOOT),
             Step::AwaitAny("[install] copying package -> /media/bigtest-1.0.fpk (209715200 bytes)", 1_800_000),
+            Step::AwaitAny("[install] copying package -> /media/bigrand-1.0.fpk (67108864 bytes)", 600_000),
             Step::Absent("cannot read"),
+            Step::Absent("checksum mismatch"),
         ),
     },
     Scenario {

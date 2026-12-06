@@ -651,6 +651,7 @@ fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -
     };
 
     let error = match execute(run.scenario, built, windowed, workers, &prefix, &log, &mut shots) {
+        Ok(()) if run.scenario.name == "iso-installer-big" => verify_iso_payload(built).err().map(|err| format!("{err:#}")),
         Ok(()) => None,
         Err(err) => Some(format!("{err:#}")),
     };
@@ -665,6 +666,31 @@ fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -
         shots,
         elapsed: Duration::ZERO,
     }
+}
+
+/// After `iso-installer-big` (ISO plan, stage 3): the two synthetic packages
+/// (compressible and incompressible, 200 and 64 MiB) must lie on the target disk
+/// byte for byte as the builder made them - the hash is the one the builder
+/// prints (`image::payload_hash`). Reads the installed root with the system's own
+/// ext2 crate, after the guest is gone.
+fn verify_iso_payload(built: &build::Built) -> Result<()> {
+    let disk = paths::target_disk(built.arch, built.release);
+    let want = [
+        ("bigtest-1.0.fpk", image::bigtest_data(200)),
+        ("bigrand-1.0.fpk", image::bigrand_data(image::ISO_BIGRAND_MIB)),
+    ];
+    for (name, data) in want {
+        let expected = image::payload_hash(&data);
+        let Some(got) = crate::statefs::read_root_file(&disk, &format!("media/{name}"))? else {
+            bail!("на целевом диске нет /media/{name}");
+        };
+        let have = image::payload_hash(&got);
+        say!("проверка диска: /media/{name}: {} байт, хеш {have:016x}, ожидался {expected:016x}", got.len());
+        if got.len() != data.len() || have != expected || got != data {
+            bail!("/media/{name} на целевом диске не совпадает с исходным (хеш {have:016x} вместо {expected:016x}, {} байт вместо {})", got.len(), data.len());
+        }
+    }
+    Ok(())
 }
 
 fn execute(

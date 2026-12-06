@@ -181,3 +181,12 @@ opt-level = 2
 lto = true
 opt-level = "s"
 codegen-units = 1
+
+# The inflater and the crc32 of the `fzc` container (ISO plan, stage 3) sit on
+# the install path (every byte of the packages goes through them) and on the
+# Live package install: speed over size, the code is small.
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.fzc]
+opt-level = 3
