@@ -28,9 +28,16 @@
 //! * **BIOS-загрузки (`isohybrid`, `isolinux`).** Проект грузится только через
 //!   UEFI, и вторая загрузочная запись означала бы вторую цепочку загрузки,
 //!   которую нечем проверить.
-//! * **Каталогов.** Корень плоский. Дерево в ISO потребовало бы полноценной
-//!   таблицы путей с несколькими записями, а класть туда нечего.
+//!
+//! # Гибрид
+//!
+//! Первые 32 КиБ тома (системная область) свободны: сборщик образа кладёт туда
+//! защитный MBR и GPT с разделом ESP, указывающим на тот же образ FAT32, что
+//! лежит в El Torito. Так один файл грузится и как CD/виртуальный привод, и при
+//! записи на флешку «как есть». Дерево каталогов нужно для зеркала малых
+//! файлов (`/EFI/BOOT`, `/FREEOS`): им пользуются режим ISO в Rufus и Ventoy.
 
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -38,9 +45,12 @@ use alloc::vec::Vec;
 /// всегда 2048 байт, и все поля дескрипторов считают именно в них.
 pub const SECTOR_SIZE: usize = 2048;
 
-/// Первые шестнадцать секторов — «системная область»: место под загрузочный код
-/// тех платформ, что грузятся не через El Torito. У нас она нулевая.
-const SYSTEM_AREA_SECTORS: usize = 16;
+/// Первые шестнадцать секторов (32 КиБ) — «системная область»: место под код
+/// и таблицы разделов тех, кто грузится не через El Torito. Сборщик образа
+/// кладёт сюда защитный MBR и GPT (512-байтные сектора 0..33), чтобы тот же
+/// файл, записанный на флешку «как есть», грузился прошивкой UEFI по таблице
+/// разделов (гибридный ISO, как у Ubuntu). Здесь она остаётся нулевой.
+pub const SYSTEM_AREA_SECTORS: usize = 16;
 
 /// Сектор с основным дескриптором тома.
 const PVD_SECTOR: usize = SYSTEM_AREA_SECTORS;
@@ -50,13 +60,8 @@ const BOOT_RECORD_SECTOR: usize = PVD_SECTOR + 1;
 const TERMINATOR_SECTOR: usize = BOOT_RECORD_SECTOR + 1;
 /// Сектор с каталогом загрузочных записей El Torito.
 const BOOT_CATALOG_SECTOR: usize = TERMINATOR_SECTOR + 1;
-/// Сектор с таблицей путей (обе, L и M, помещаются в один каждая).
-const PATH_TABLE_L_SECTOR: usize = BOOT_CATALOG_SECTOR + 1;
-const PATH_TABLE_M_SECTOR: usize = PATH_TABLE_L_SECTOR + 1;
-/// Сектор с записями корневого каталога.
-const ROOT_DIRECTORY_SECTOR: usize = PATH_TABLE_M_SECTOR + 1;
-/// Первый сектор, доступный под содержимое.
-const FIRST_DATA_SECTOR: usize = ROOT_DIRECTORY_SECTOR + 1;
+/// Сектор, с которого идут таблицы путей, каталоги и содержимое.
+const FIRST_TABLE_SECTOR: usize = BOOT_CATALOG_SECTOR + 1;
 
 /// Платформа `0xEF` в El Torito — это UEFI. Значение назначено спецификацией
 /// UEFI (приложение о загрузке с оптического носителя), а не самим El Torito,
@@ -72,10 +77,23 @@ const PLATFORM_X86: u8 = 0x00;
 pub struct Options<'a> {
     /// Метка тома: до 32 знаков, заглавные латинские буквы, цифры и `_`.
     pub label: &'a str,
+    /// Идентификатор приложения (до 128 знаков) — по нему носитель опознаётся
+    /// загрузчиком и установщиком, например `FOSSAI LIVE 1234`.
+    pub application: &'a str,
     /// Готовый том FAT32 — тот, что прошивка смонтирует как ESP.
     pub boot_image: &'a [u8],
-    /// Файлы, видимые в самом ISO. Имя — в формате ISO 9660 (8.3, заглавные).
+    /// Файлы, видимые в самом ISO. Путь с `/`, имена приводятся к ISO 9660
+    /// (заглавные, без расширений Joliet/Rock Ridge); каталоги создаются сами.
     pub files: &'a [(&'a str, &'a [u8])],
+}
+
+/// Готовый образ и то, что нужно сборщику гибридной разметки.
+pub struct Image {
+    /// Байты тома, кратны [`SECTOR_SIZE`].
+    pub bytes: Vec<u8>,
+    /// Сектор (по 2048 байт) начала загрузочного образа FAT32 — раздел ESP
+    /// гибридной GPT указывает ровно туда.
+    pub boot_sector: usize,
 }
 
 /// Собрать образ целиком.
@@ -84,35 +102,151 @@ pub struct Options<'a> {
 /// вызывающего.
 #[must_use]
 pub fn build(options: &Options<'_>) -> Vec<u8> {
+    build_image(options).bytes
+}
+
+/// Узел дерева каталогов при сборке.
+struct Dir {
+    /// Имя в ISO (у корня пусто).
+    name: String,
+    parent: usize,
+    /// Индексы подкаталогов, по имени.
+    dirs: Vec<usize>,
+    /// Индексы файлов, по имени.
+    files: Vec<usize>,
+    sector: usize,
+    size: usize,
+}
+
+struct FileEntry<'a> {
+    name: String,
+    data: &'a [u8],
+    sector: usize,
+}
+
+/// Собрать образ и сообщить, где лежит загрузочный том.
+#[must_use]
+pub fn build_image(options: &Options<'_>) -> Image {
     // Раскладка считается заранее, до единой записи: сектор загрузочного образа
     // и его размер попадают в каталог El Torito, а тот лежит **раньше** самого
     // образа. Писать «вперёд по потоку» здесь нельзя.
-    let boot_sectors = sectors_for(options.boot_image.len());
-    let boot_start = FIRST_DATA_SECTOR;
-
-    let mut file_layout = Vec::new();
-    let mut next = boot_start + boot_sectors;
-    for (name, data) in options.files {
-        file_layout.push((*name, *data, next));
-        next += sectors_for(data.len());
+    let mut dirs = vec![Dir {
+        name: String::new(),
+        parent: 0,
+        dirs: Vec::new(),
+        files: Vec::new(),
+        sector: 0,
+        size: 0,
+    }];
+    let mut files: Vec<FileEntry<'_>> = Vec::new();
+    for (path, data) in options.files {
+        let mut parts: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
+        let Some(file_name) = parts.pop() else { continue };
+        let mut at = 0;
+        for part in parts {
+            let name = iso_dir_name(part);
+            let found = dirs[at].dirs.iter().copied().find(|&child| dirs[child].name == name);
+            at = match found {
+                Some(child) => child,
+                None => {
+                    dirs.push(Dir {
+                        name,
+                        parent: at,
+                        dirs: Vec::new(),
+                        files: Vec::new(),
+                        sector: 0,
+                        size: 0,
+                    });
+                    let child = dirs.len() - 1;
+                    dirs[at].dirs.push(child);
+                    child
+                }
+            };
+        }
+        files.push(FileEntry { name: iso_file_name(file_name), data, sector: 0 });
+        let index = files.len() - 1;
+        dirs[at].files.push(index);
     }
-    let total_sectors = next.max(FIRST_DATA_SECTOR + 1);
+    // Записи каталога идут по возрастанию имени, как требует спецификация.
+    for index in 0..dirs.len() {
+        let mut children = core::mem::take(&mut dirs[index].dirs);
+        children.sort_by(|a, b| dirs[*a].name.cmp(&dirs[*b].name));
+        dirs[index].dirs = children;
+        let mut members = core::mem::take(&mut dirs[index].files);
+        members.sort_by(|a, b| files[*a].name.cmp(&files[*b].name));
+        dirs[index].files = members;
+    }
+    // Порядок таблицы путей: по уровням, внутри уровня — по родителю и имени.
+    // Обход в ширину по уже отсортированным детям даёт ровно его.
+    let mut order = vec![0usize];
+    let mut cursor = 0;
+    while cursor < order.len() {
+        let current = order[cursor];
+        cursor += 1;
+        let children = dirs[current].dirs.clone();
+        order.extend(children);
+    }
+    let mut number_of = vec![0usize; dirs.len()];
+    for (position, dir) in order.iter().enumerate() {
+        number_of[*dir] = position + 1;
+    }
+
+    let table_bytes: usize = order
+        .iter()
+        .map(|&dir| {
+            let len = if dir == 0 { 1 } else { dirs[dir].name.len() };
+            8 + len + (len & 1)
+        })
+        .sum();
+    let table_sectors = sectors_for(table_bytes);
+    let table_l = FIRST_TABLE_SECTOR;
+    let table_m = table_l + table_sectors;
+    let mut next = table_m + table_sectors;
+
+    for &dir in &order {
+        let mut bytes = 68; // «.» и «..»
+        let mut used = 68;
+        let entries = dirs[dir].dirs.iter().map(|&c| record_len(dirs[c].name.len())).chain(
+            dirs[dir].files.iter().map(|&f| record_len(files[f].name.len())),
+        );
+        for len in entries {
+            if (used % SECTOR_SIZE) + len > SECTOR_SIZE {
+                used = used.div_ceil(SECTOR_SIZE) * SECTOR_SIZE;
+            }
+            used += len;
+            bytes = used;
+        }
+        let sectors = sectors_for(bytes.max(1));
+        dirs[dir].sector = next;
+        dirs[dir].size = sectors * SECTOR_SIZE;
+        next += sectors;
+    }
+
+    let boot_start = next;
+    next += sectors_for(options.boot_image.len());
+    for file in &mut files {
+        file.sector = next;
+        next += sectors_for(file.data.len());
+    }
+    let total_sectors = next;
 
     let mut image = vec![0u8; total_sectors * SECTOR_SIZE];
 
-    write_primary_descriptor(&mut image, options, total_sectors, &file_layout);
+    write_primary_descriptor(&mut image, options, total_sectors, table_bytes, table_l, table_m, &dirs[0]);
     write_boot_record(&mut image);
     write_terminator(&mut image);
     write_boot_catalog(&mut image, boot_start, options.boot_image.len());
-    write_path_tables(&mut image);
-    write_root_directory(&mut image, &file_layout);
-
-    put_bytes(&mut image, boot_start * SECTOR_SIZE, options.boot_image);
-    for (_, data, sector) in &file_layout {
-        put_bytes(&mut image, sector * SECTOR_SIZE, data);
+    write_path_tables(&mut image, &dirs, &order, &number_of, table_l, table_m);
+    for &dir in &order {
+        write_directory(&mut image, &dirs, &files, dir);
     }
 
-    image
+    put_bytes(&mut image, boot_start * SECTOR_SIZE, options.boot_image);
+    for file in &files {
+        put_bytes(&mut image, file.sector * SECTOR_SIZE, file.data);
+    }
+
+    Image { bytes: image, boot_sector: boot_start }
 }
 
 /// Сколько секторов занимает столько байт.
@@ -125,7 +259,10 @@ fn write_primary_descriptor(
     image: &mut [u8],
     options: &Options<'_>,
     total_sectors: usize,
-    files: &[(&str, &[u8], usize)],
+    table_bytes: usize,
+    table_l: usize,
+    table_m: usize,
+    root: &Dir,
 ) {
     let at = PVD_SECTOR * SECTOR_SIZE;
     image[at] = 1; // тип: основной дескриптор
@@ -142,20 +279,19 @@ fn write_primary_descriptor(
     put_both_u16(image, at + 124, 1); // номер этого тома
     put_both_u16(image, at + 128, SECTOR_SIZE as u16);
 
-    let path_table_size = path_table_bytes() as u32;
-    put_both_u32(image, at + 132, path_table_size);
-    put_u32_le(image, at + 140, PATH_TABLE_L_SECTOR as u32);
-    put_u32_be(image, at + 148, PATH_TABLE_M_SECTOR as u32);
+    put_both_u32(image, at + 132, table_bytes as u32);
+    put_u32_le(image, at + 140, table_l as u32);
+    put_u32_be(image, at + 148, table_m as u32);
 
     // Запись корневого каталога лежит внутри дескриптора — 34 байта на месте.
-    let root = directory_record(0, ROOT_DIRECTORY_SECTOR as u32, root_directory_bytes(files) as u32, true);
-    put_bytes(image, at + 156, &root);
+    let record = directory_record(0, root.sector as u32, root.size as u32);
+    put_bytes(image, at + 156, &record);
 
-    // Прочие идентификаторы: пробелы. Заполнять их выдуманными названиями
-    // издателя и подготовителя незачем — поля необязательные.
-    for (offset, len) in [(190, 128), (318, 128), (446, 128), (574, 37), (702, 37), (739, 37)] {
+    // Прочие идентификаторы: пробелы. Приложение — наш опознавательный знак.
+    for (offset, len) in [(190, 128), (318, 128), (446, 128), (702, 37), (739, 37), (776, 37)] {
         put_padded(image, at + offset, len, "");
     }
+    put_padded(image, at + 574, 128, options.application);
 
     // Даты тома: спецификация допускает «не задано» — все цифры нулевые.
     for offset in [813, 830, 847, 864] {
@@ -257,74 +393,76 @@ fn catalog_checksum(entry: &[u8]) -> u16 {
     sum.wrapping_neg()
 }
 
-/// Сколько байт занимает таблица путей с одним корнем.
-fn path_table_bytes() -> usize {
-    // Запись: длина имени (1), длина расширенной записи (1), сектор (4),
-    // родитель (2), имя (1 байт — нулевой знак корня). Итого десять.
-    10
-}
-
 /// Таблицы путей: одна с порядком байт от младшего, вторая от старшего.
 ///
-/// Обе обязательны по спецификации, и обе описывают одно и то же дерево — здесь
-/// состоящее из одного корня.
-fn write_path_tables(image: &mut [u8]) {
-    let l = PATH_TABLE_L_SECTOR * SECTOR_SIZE;
-    image[l] = 1; // длина имени: один байт
-    image[l + 1] = 0; // расширенной записи нет
-    put_u32_le(image, l + 2, ROOT_DIRECTORY_SECTOR as u32);
-    put_u16_le(image, l + 6, 1); // номер родителя: сам корень
-    image[l + 8] = 0; // имя корня — один нулевой байт
-
-    let m = PATH_TABLE_M_SECTOR * SECTOR_SIZE;
-    image[m] = 1;
-    image[m + 1] = 0;
-    put_u32_be(image, m + 2, ROOT_DIRECTORY_SECTOR as u32);
-    put_u16_be(image, m + 6, 1);
-    image[m + 8] = 0;
-}
-
-/// Сколько байт занимают записи корневого каталога.
-fn root_directory_bytes(files: &[(&str, &[u8], usize)]) -> usize {
-    let mut bytes = 34 * 2; // «.» и «..»
-    for (name, _, _) in files {
-        bytes += record_len(name);
+/// Обе обязательны по спецификации и описывают одно и то же дерево каталогов.
+fn write_path_tables(
+    image: &mut [u8],
+    dirs: &[Dir],
+    order: &[usize],
+    number_of: &[usize],
+    table_l: usize,
+    table_m: usize,
+) {
+    let mut l = table_l * SECTOR_SIZE;
+    let mut m = table_m * SECTOR_SIZE;
+    for &index in order {
+        let dir = &dirs[index];
+        let name: &[u8] = if index == 0 { &[0] } else { dir.name.as_bytes() };
+        let parent = number_of[dir.parent] as u16;
+        image[l] = name.len() as u8;
+        put_u32_le(image, l + 2, dir.sector as u32);
+        put_u16_le(image, l + 6, parent);
+        put_bytes(image, l + 8, name);
+        image[m] = name.len() as u8;
+        put_u32_be(image, m + 2, dir.sector as u32);
+        put_u16_be(image, m + 6, parent);
+        put_bytes(image, m + 8, name);
+        let step = 8 + name.len() + (name.len() & 1);
+        l += step;
+        m += step;
     }
-    bytes.max(SECTOR_SIZE)
 }
 
-/// Длина записи каталога с таким именем: чётная, как требует спецификация.
-fn record_len(name: &str) -> usize {
-    let name_len = iso_name(name).len();
+/// Длина записи каталога с именем такой длины: чётная, как требует спецификация.
+fn record_len(name_len: usize) -> usize {
     let len = 33 + name_len;
     len + (len & 1)
 }
 
-/// Записи корневого каталога: «.», «..» и файлы.
-fn write_root_directory(image: &mut [u8], files: &[(&str, &[u8], usize)]) {
-    let at = ROOT_DIRECTORY_SECTOR * SECTOR_SIZE;
-    let size = root_directory_bytes(files) as u32;
+/// Записи одного каталога: «.», «..», подкаталоги и файлы.
+fn write_directory(image: &mut [u8], dirs: &[Dir], files: &[FileEntry<'_>], index: usize) {
+    let dir = &dirs[index];
+    let base = dir.sector * SECTOR_SIZE;
+    let parent = &dirs[dir.parent];
 
-    let dot = directory_record(0, ROOT_DIRECTORY_SECTOR as u32, size, true);
-    put_bytes(image, at, &dot);
-    let dotdot = directory_record(1, ROOT_DIRECTORY_SECTOR as u32, size, true);
-    put_bytes(image, at + 34, &dotdot);
+    let dot = directory_record(0, dir.sector as u32, dir.size as u32);
+    put_bytes(image, base, &dot);
+    let dotdot = directory_record(1, parent.sector as u32, parent.size as u32);
+    put_bytes(image, base + 34, &dotdot);
 
-    let mut offset = at + 68;
-    for (name, data, sector) in files {
-        let record = file_record(name, *sector as u32, data.len() as u32);
+    let mut offset = base + 68;
+    let mut put = |image: &mut [u8], record: Vec<u8>| {
         // Запись не имеет права пересекать границу сектора: читатель берёт
         // каталог посекторно, и разорванная запись для него — конец каталога.
-        if (offset % SECTOR_SIZE) + record.len() > SECTOR_SIZE {
-            offset = (offset / SECTOR_SIZE + 1) * SECTOR_SIZE;
+        if ((offset - base) % SECTOR_SIZE) + record.len() > SECTOR_SIZE {
+            offset = base + ((offset - base) / SECTOR_SIZE + 1) * SECTOR_SIZE;
         }
         put_bytes(image, offset, &record);
         offset += record.len();
+    };
+    for &child in &dir.dirs {
+        let child = &dirs[child];
+        put(image, named_record(&child.name, child.sector as u32, child.size as u32, true));
+    }
+    for &file in &dir.files {
+        let file = &files[file];
+        put(image, named_record(&file.name, file.sector as u32, file.data.len() as u32, false));
     }
 }
 
 /// Запись каталога для «.» или «..».
-fn directory_record(name: u8, sector: u32, size: u32, directory: bool) -> [u8; 34] {
+fn directory_record(name: u8, sector: u32, size: u32) -> [u8; 34] {
     let mut record = [0u8; 34];
     record[0] = 34;
     put_u32_le(&mut record, 2, sector);
@@ -332,7 +470,7 @@ fn directory_record(name: u8, sector: u32, size: u32, directory: bool) -> [u8; 3
     put_u32_le(&mut record, 10, size);
     put_u32_be(&mut record, 14, size);
     record[18..25].copy_from_slice(&[0, 0, 0, 0, 0, 0, 0]); // дата не задана
-    record[25] = if directory { 0x02 } else { 0 };
+    record[25] = 0x02;
     put_u16_le(&mut record, 28, 1); // номер тома
     put_u16_be(&mut record, 30, 1);
     record[32] = 1; // длина имени
@@ -340,16 +478,15 @@ fn directory_record(name: u8, sector: u32, size: u32, directory: bool) -> [u8; 3
     record
 }
 
-/// Запись каталога для файла.
-fn file_record(name: &str, sector: u32, size: u32) -> Vec<u8> {
-    let name = iso_name(name);
-    let mut record = vec![0u8; record_len(&name)];
+/// Запись каталога для файла или подкаталога.
+fn named_record(name: &str, sector: u32, size: u32, directory: bool) -> Vec<u8> {
+    let mut record = vec![0u8; record_len(name.len())];
     record[0] = record.len() as u8;
     put_u32_le(&mut record, 2, sector);
     put_u32_be(&mut record, 6, sector);
     put_u32_le(&mut record, 10, size);
     put_u32_be(&mut record, 14, size);
-    record[25] = 0; // обычный файл
+    record[25] = if directory { 0x02 } else { 0 };
     put_u16_le(&mut record, 28, 1);
     put_u16_be(&mut record, 30, 1);
     record[32] = name.len() as u8;
@@ -357,13 +494,24 @@ fn file_record(name: &str, sector: u32, size: u32) -> Vec<u8> {
     record
 }
 
-/// Имя в том виде, в каком его принимает ISO 9660 без расширений: заглавные
-/// буквы, цифры, подчёркивание, точка и обязательная версия `;1`.
+/// Имя каталога в ISO 9660 без расширений: заглавные буквы, цифры, `_`.
+fn iso_dir_name(name: &str) -> String {
+    name.chars()
+        .map(|ch| {
+            let ch = ch.to_ascii_uppercase();
+            if ch.is_ascii_alphanumeric() || ch == '_' { ch } else { '_' }
+        })
+        .collect()
+}
+
+/// Имя файла: заглавные буквы, цифры, `_`, точка и версия `;1`. Точка стоит
+/// всегда (`LIVE.;1`): так требует уровень 1, а читатели отбрасывают и точку,
+/// и версию.
 ///
 /// Приводится, а не проверяется: имя приходит из кода этого репозитория, и
 /// отказ здесь означал бы сломанную сборку вместо файла с непривычным именем.
-fn iso_name(name: &str) -> alloc::string::String {
-    let mut out = alloc::string::String::new();
+fn iso_file_name(name: &str) -> String {
+    let mut out = String::new();
     for ch in name.chars() {
         let ch = ch.to_ascii_uppercase();
         if ch.is_ascii_alphanumeric() || ch == '.' || ch == '_' {
@@ -372,10 +520,55 @@ fn iso_name(name: &str) -> alloc::string::String {
             out.push('_');
         }
     }
-    if !out.contains(';') {
-        out.push_str(";1");
+    if !out.contains('.') {
+        out.push('.');
     }
+    out.push_str(";1");
     out
+}
+
+/// Найти файл по пути (`EFI/BOOT/BOOTX64.EFI`) в готовом томе и вернуть его
+/// байты. Читатель минимальный — ровно то, что пишет [`build_image`], без
+/// Joliet и Rock Ridge; нужен тестам и будущему поиску носителя.
+#[must_use]
+pub fn read_file<'a>(volume: &'a [u8], path: &str) -> Option<&'a [u8]> {
+    let pvd = PVD_SECTOR * SECTOR_SIZE;
+    if volume.get(pvd + 1..pvd + 6)? != b"CD001" {
+        return None;
+    }
+    let (mut sector, mut size) = (le32(volume, pvd + 158)?, le32(volume, pvd + 166)?);
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    for (position, part) in parts.iter().enumerate() {
+        let last = position + 1 == parts.len();
+        let wanted = if last { iso_file_name(part) } else { iso_dir_name(part) };
+        let dir = volume.get(sector * SECTOR_SIZE..sector * SECTOR_SIZE + size)?;
+        let mut at = 0;
+        let mut found = None;
+        while at < dir.len() {
+            let len = dir[at] as usize;
+            if len == 0 {
+                at = (at / SECTOR_SIZE + 1) * SECTOR_SIZE;
+                continue;
+            }
+            let name_len = dir[at + 32] as usize;
+            let name = &dir[at + 33..at + 33 + name_len];
+            if name == wanted.as_bytes() {
+                found = Some((le32(dir, at + 2)?, le32(dir, at + 10)?));
+                break;
+            }
+            at += len;
+        }
+        (sector, size) = found?;
+        if last {
+            return volume.get(sector * SECTOR_SIZE..sector * SECTOR_SIZE + size);
+        }
+    }
+    None
+}
+
+fn le32(data: &[u8], at: usize) -> Option<usize> {
+    let bytes = data.get(at..at + 4)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize)
 }
 
 // ---------------------------------------------------------------------------
@@ -429,25 +622,16 @@ fn put_both_u32(image: &mut [u8], at: usize, value: u32) {
 
 /// # Чем проверяется этот модуль
 ///
-/// Не чужим читателем на хосте, в отличие от FAT32 и ext2, и исключение
-/// объяснимо: единственная живая реализация ISO 9660 на Rust (`cdfs`) тянет
-/// FUSE, который на Windows не собирается вовсе, а разработка идёт здесь.
-///
-/// Вместо него образ читает **настоящая прошивка UEFI**: сценарий стенда `iso`
-/// грузит систему с этого носителя через OVMF — ту же edk2, что стоит в
-/// VirtualBox и на реальных машинах. Проверка от этого не слабее, а сильнее:
-/// посторонний крейт подтвердил бы согласие со спецификацией, а прошивка
-/// подтверждает то, ради чего образ делается, — что с него грузятся.
-///
 /// Тесты ниже проверяют раскладку: поля, на которые прошивка смотрит, и сумму,
-/// по которой она отличает каталог от мусора. Они ловят опечатку в смещении,
-/// прогон в QEMU — ошибку в понимании формата.
+/// по которой она отличает каталог от мусора, плюс обход дерева собственным
+/// минимальным читателем. Настоящую проверку делает прошивка: сценарии стенда
+/// `iso`, `iso-usb` и `iso-install` грузят систему с этого носителя через OVMF
+/// (CD, USB-диск, установка) — ту же edk2, что стоит в VirtualBox и на
+/// реальных машинах.
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Загрузочный образ в тестах — просто узнаваемые байты: ISO не обязан
-    /// понимать, что внутри, и не должен их трогать.
     fn boot_image() -> Vec<u8> {
         let mut data = vec![0u8; SECTOR_SIZE * 3 + 17];
         data[0] = 0xAA;
@@ -457,56 +641,48 @@ mod tests {
         data
     }
 
-    fn build_sample() -> Vec<u8> {
+    fn build_sample() -> Image {
         let boot = boot_image();
-        build(&Options {
+        build_image(&Options {
             label: "FREEOS",
+            application: "FOSSAI TEST 1",
             boot_image: &boot,
-            files: &[("README.TXT", b"boot me" as &[u8])],
+            files: &[
+                ("README.TXT", b"boot me" as &[u8]),
+                ("EFI/BOOT/BOOTX64.EFI", b"efi" as &[u8]),
+                ("FREEOS/KERNEL.ELF", b"kernel" as &[u8]),
+                ("FREEOS/LIVE", b"" as &[u8]),
+                ("FREEOS/INITRD.IMG", b"initrd" as &[u8]),
+            ],
         })
     }
 
-    /// Носитель опознаётся как ISO 9660, а файл лежит там, куда указывает его
-    /// запись в корневом каталоге.
     #[test]
     fn the_volume_looks_like_iso9660() {
-        let image = build_sample();
+        let image = build_sample().bytes;
         let pvd = PVD_SECTOR * SECTOR_SIZE;
         assert_eq!(image[pvd], 1, "не основной дескриптор");
         assert_eq!(&image[pvd + 1..pvd + 6], b"CD001", "нет сигнатуры ISO 9660");
         assert_eq!(&image[pvd + 40..pvd + 46], b"FREEOS", "метка тома потерялась");
-
-        // Первая запись после «.» и «..» — наш файл.
-        let record = ROOT_DIRECTORY_SECTOR * SECTOR_SIZE + 68;
-        let name_len = image[record + 32] as usize;
-        assert_eq!(
-            &image[record + 33..record + 33 + name_len],
-            b"README.TXT;1",
-            "имя записано не по правилам ISO 9660"
-        );
-
-        let sector = u32::from_le_bytes([
-            image[record + 2],
-            image[record + 3],
-            image[record + 4],
-            image[record + 5],
-        ]) as usize;
-        let size = u32::from_le_bytes([
-            image[record + 10],
-            image[record + 11],
-            image[record + 12],
-            image[record + 13],
-        ]) as usize;
-        let at = sector * SECTOR_SIZE;
-        assert_eq!(&image[at..at + size], b"boot me", "файл лежит не там, где сказано");
+        assert_eq!(&image[pvd + 574..pvd + 587], b"FOSSAI TEST 1", "нет идентификатора приложения");
     }
 
-    /// Загрузочный образ обязан лежать в секторе, указанном каталогом El Torito,
-    /// и совпадать байт в байт: именно эти байты прошивка смонтирует как ESP.
+    #[test]
+    fn files_are_found_in_directories() {
+        let image = build_sample().bytes;
+        assert_eq!(read_file(&image, "README.TXT"), Some(&b"boot me"[..]));
+        assert_eq!(read_file(&image, "EFI/BOOT/BOOTX64.EFI"), Some(&b"efi"[..]));
+        assert_eq!(read_file(&image, "FREEOS/KERNEL.ELF"), Some(&b"kernel"[..]));
+        assert_eq!(read_file(&image, "FREEOS/INITRD.IMG"), Some(&b"initrd"[..]));
+        assert_eq!(read_file(&image, "FREEOS/LIVE"), Some(&b""[..]));
+        assert_eq!(read_file(&image, "FREEOS/NOPE"), None);
+    }
+
     #[test]
     fn the_boot_image_is_where_the_catalog_says() {
         let boot = boot_image();
-        let image = build(&Options { label: "FREEOS", boot_image: &boot, files: &[] });
+        let built = build_sample();
+        let image = &built.bytes;
 
         let catalog = BOOT_CATALOG_SECTOR * SECTOR_SIZE;
         assert_eq!(image[catalog], 0x01, "нет проверочной записи");
@@ -522,15 +698,14 @@ mod tests {
             image[catalog + 106],
             image[catalog + 107],
         ]) as usize;
+        assert_eq!(start, built.boot_sector);
         let at = start * SECTOR_SIZE;
         assert_eq!(&image[at..at + boot.len()], &boot[..], "образ лежит не там");
     }
 
-    /// Сумма всех слов проверочной записи обязана быть нулём — так прошивка
-    /// отличает каталог El Torito от случайных байтов.
     #[test]
     fn the_validation_entry_sums_to_zero() {
-        let image = build_sample();
+        let image = build_sample().bytes;
         let at = BOOT_CATALOG_SECTOR * SECTOR_SIZE;
         let sum = image[at..at + 32]
             .chunks_exact(2)
@@ -538,29 +713,27 @@ mod tests {
         assert_eq!(sum, 0, "контрольная сумма записи не сходится");
     }
 
-    /// Загрузочная запись тома указывает на каталог, а не куда-нибудь.
     #[test]
     fn the_boot_record_points_at_the_catalog() {
-        let image = build_sample();
+        let image = build_sample().bytes;
         let at = BOOT_RECORD_SECTOR * SECTOR_SIZE;
         assert_eq!(&image[at + 1..at + 6], b"CD001");
         assert_eq!(&image[at + 7..at + 30], b"EL TORITO SPECIFICATION");
-        let pointer = u32::from_le_bytes([
-            image[at + 71],
-            image[at + 72],
-            image[at + 73],
-            image[at + 74],
-        ]);
+        let pointer = u32::from_le_bytes([image[at + 71], image[at + 72], image[at + 73], image[at + 74]]);
         assert_eq!(pointer as usize, BOOT_CATALOG_SECTOR);
     }
 
-    /// Размер тома в дескрипторе обязан совпадать с длиной файла: иначе читатель
-    /// либо не найдёт хвост, либо уйдёт за конец.
     #[test]
     fn the_declared_size_matches_the_image() {
-        let image = build_sample();
+        let image = build_sample().bytes;
         let at = PVD_SECTOR * SECTOR_SIZE;
         let sectors = u32::from_le_bytes([image[at + 80], image[at + 81], image[at + 82], image[at + 83]]);
         assert_eq!(sectors as usize * SECTOR_SIZE, image.len());
+    }
+
+    #[test]
+    fn the_system_area_stays_free() {
+        let image = build_sample().bytes;
+        assert!(image[..SYSTEM_AREA_SECTORS * SECTOR_SIZE].iter().all(|&b| b == 0));
     }
 }
