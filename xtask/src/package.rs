@@ -222,7 +222,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         } else if path.is_file() {
             samples.push((crate::proton::PACKAGE_FILE, fs::read(&path)?));
             let game = crate::tmnf::package_path();
-            if game.is_file() {
+            if crate::tmnf::enabled() && game.is_file() {
                 samples.push((crate::tmnf::PACKAGE_FILE, fs::read(&game)?));
             }
         } else {

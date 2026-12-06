@@ -825,7 +825,11 @@ pub fn build_all(arches: &[Arch], refresh: bool, only: &[String]) -> Result<()> 
                 crate::proton::build(arch)?;
             }
             // Игра на нём (шаг 8): Trackmania Nations Forever.
-            crate::tmnf::build()?;
+            if crate::tmnf::enabled() {
+                crate::tmnf::build()?;
+            } else {
+                say!("tmnf пропущен (только для тестов): FOSSAI_WITH_TMNF=1");
+            }
             continue;
         }
         if project.how == How::Obs {

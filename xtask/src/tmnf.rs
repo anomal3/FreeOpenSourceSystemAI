@@ -22,6 +22,13 @@ pub const PACKAGE_FILE: &str = "tmnf-2.11.fpk";
 pub const URL: &str = "http://files.trackmaniaforever.com/tmnationsforever_setup.exe";
 pub const SHA256: &str = "2f659138ed4409da404970841e18f03d29921beaf6a424824c8312ddb20f6355";
 
+/// Trackmania is test-only (06.12.2026, Roman): it never enters release/ISO
+/// builds; scenarios that need it set `FOSSAI_WITH_TMNF=1` (the harness does,
+/// see `harness::scenarios`, and a manual `thirdparty`/`image` run can).
+pub fn enabled() -> bool {
+    std::env::var("FOSSAI_WITH_TMNF").is_ok_and(|value| value == "1")
+}
+
 /// Где лежит собранный пакет.
 pub fn package_path() -> PathBuf {
     cbuild::games_dir().join(PACKAGE_FILE)

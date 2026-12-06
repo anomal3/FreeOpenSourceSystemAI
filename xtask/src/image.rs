@@ -502,8 +502,8 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     (crate::proton::package_path(), "PROTON.FPK"),
                     (crate::tmnf::package_path(), "TMNF.FPK"),
                 ] {
-                    // FOSSAI_LIVE_NO_GAME=1: без Trackmania (0,5 ГиБ) - для проверки видеокарты она не нужна.
-                    if esp == "TMNF.FPK" && std::env::var("FOSSAI_LIVE_NO_GAME").is_ok_and(|v| v == "1") {
+                    // Trackmania is test-only: only with FOSSAI_WITH_TMNF=1 (FOSSAI_LIVE_NO_GAME=1 also drops it).
+                    if esp == "TMNF.FPK" && (!crate::tmnf::enabled() || std::env::var("FOSSAI_LIVE_NO_GAME").is_ok_and(|v| v == "1")) {
                         continue;
                     }
                     if path.is_file() {

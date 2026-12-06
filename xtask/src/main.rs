@@ -51,6 +51,7 @@ mod vlc;
 mod nodejs;
 mod rider;
 mod rupor;
+mod release;
 mod ruststd;
 mod screenmedia;
 mod sevenzip;
@@ -107,6 +108,10 @@ enum Command {
     /// Собрать загрузочный ISO — то, что можно отдать человеку или подключить
     /// к виртуальной машине.
     Iso(ImageArgs),
+    /// Both release ISOs (Live and Installer) with the release flags into
+    /// `build/release/`: sizes, SHA-256, fails at 2 GiB - 64 MiB (GitHub).
+    /// Publishes nothing.
+    ReleaseIso(ReleaseArgs),
     /// Перевести значки макета (`assets/icons/freeos-icons.svg`) в таблицу
     /// `crates/mini-ui/src/iconset_data.rs`.
     Icons,
@@ -355,6 +360,17 @@ struct ImageArgs {
     /// система впустит по нему `live` (фаза 68o). Образ становится личным.
     #[arg(long)]
     live_key: Option<std::path::PathBuf>,
+}
+
+#[derive(Args, Debug)]
+struct ReleaseArgs {
+    /// Target architecture.
+    #[arg(long, short = 'a', value_enum, default_value = "x86_64")]
+    arch: Arch,
+    /// Accepted for symmetry with the other commands: a release is always
+    /// built with the release profile.
+    #[arg(long, short = 'r')]
+    release: bool,
 }
 
 #[derive(Args, Debug)]
@@ -821,6 +837,8 @@ fn real_main() -> Result<()> {
             say!("Подключите этот файл приводом к виртуальной машине с включённым EFI:");
             say!("  {}", path.display());
         }
+
+        Command::ReleaseIso(args) => release::release_iso(args.arch)?,
 
         Command::Install(args) => {
             let built = build::build_all(&build::BuildOptions {

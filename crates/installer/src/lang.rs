@@ -384,7 +384,7 @@ pub struct Wiz {
     pub comp_room: &'static str,
     pub comp_no_room: &'static str,
     /// Name and description of every `components::CATALOG` entry.
-    pub components: [(&'static str, &'static str); 13],
+    pub components: [(&'static str, &'static str); 12],
 
     pub account_heading: &'static str,
 
@@ -533,7 +533,6 @@ pub static WIZ_RUSSIAN: Wiz = Wiz {
         ("MailCraft", "Почтовый клиент."),
         ("Chromium", "Браузер Chromium из Debian — для сайтов, которые OBSOS пока не открывает."),
         ("Proton (игры Windows)", "Proton и Wine: игры и программы Windows."),
-        ("Trackmania Nations Forever", "Пример игры Windows на Proton — бесплатная гонка."),
         ("OBS Studio", "Запись экрана и трансляции."),
         ("VLC", "Проигрыватель видео и музыки."),
         ("Node.js и ИИ-агенты", "Node.js 24, npm, git и ripgrep для Claude Code, Codex, OpenCode и Gemini CLI."),
@@ -692,7 +691,6 @@ pub static WIZ_ENGLISH: Wiz = Wiz {
         ("MailCraft", "E-mail client."),
         ("Chromium", "The Chromium browser from Debian - for sites OBSOS cannot open yet."),
         ("Proton (Windows games)", "Proton and Wine: Windows games and programs."),
-        ("Trackmania Nations Forever", "A Windows game on Proton as an example - a free racer."),
         ("OBS Studio", "Screen recording and streaming."),
         ("VLC", "Video and music player."),
         ("Node.js and AI agents", "Node.js 24, npm, git and ripgrep for Claude Code, Codex, OpenCode and Gemini CLI."),

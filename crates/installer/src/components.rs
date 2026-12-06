@@ -4,7 +4,9 @@
 //! A component is a set of packages from the medium (`payload::PACKAGES`,
 //! names as they land in `/media`) plus what they need first: Chromium,
 //! Proton, OBS, VLC and Node.js stand on the Debian root (`requires debian` in
-//! their manifests, `xtask/src/*.rs`), TMNF on Proton. The installer copies
+//! their manifests, `xtask/src/*.rs`). TMNF (test-only, `FOSSAI_WITH_TMNF=1`)
+//! is not a component: it is not offered, but a medium that carries it still
+//! has it copied (unnamed packages are). The installer copies
 //! only the packages of the chosen components and writes the choice to
 //! `/etc/install.cfg`; the first start of the system installs them from
 //! `/media` (`pkg install <name>`, the order of `packages=`).
@@ -33,7 +35,7 @@ pub struct Component {
 
 /// The catalog, in the order of the screen. The texts are in `lang.rs`
 /// (`Wiz::components`, same order).
-pub const CATALOG: [Component; 13] = [
+pub const CATALOG: [Component; 12] = [
     Component { id: "obsos", files: &["obsos-0.1.fpk"], needs: &[], required: true, recommended: true },
     Component { id: "sshd", files: &[], needs: &[], required: false, recommended: true },
     Component { id: "pdfcraft", files: &["pdfcraft.fpk"], needs: &["craftupd"], required: false, recommended: true },
@@ -42,7 +44,6 @@ pub const CATALOG: [Component; 13] = [
     Component { id: "mailcraft", files: &["mailcraft.fpk"], needs: &["craftupd"], required: false, recommended: true },
     Component { id: "chromium", files: &["linuxweb-150.fpk"], needs: &["debian"], required: false, recommended: false },
     Component { id: "proton", files: &["proton-11.fpk"], needs: &["debian"], required: false, recommended: false },
-    Component { id: "tmnf", files: &["tmnf-2.11.fpk"], needs: &["proton"], required: false, recommended: false },
     Component { id: "obs", files: &["obs-30.fpk"], needs: &["debian"], required: false, recommended: false },
     Component { id: "vlc", files: &["vlc-3.0.fpk"], needs: &["debian"], required: false, recommended: false },
     Component { id: "nodejs", files: &["nodejs-24.fpk"], needs: &["debian"], required: false, recommended: false },

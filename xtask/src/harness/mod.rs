@@ -228,6 +228,15 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         );
     }
 
+    // Trackmania is test-only (never in release/ISO builds): a run that
+    // includes its scenarios puts the package on the medium. Single-threaded
+    // here, before any worker or build starts.
+    if selected.iter().any(|s| s.name.starts_with("proton-tmnf")) && !crate::tmnf::enabled() {
+        say!("стенд: сценарии Trackmania - FOSSAI_WITH_TMNF=1 для этого прогона");
+        // SAFETY: no other threads exist yet.
+        unsafe { std::env::set_var("FOSSAI_WITH_TMNF", "1") };
+    }
+
     let plan = schedule(&selected, opts)?;
     let total: usize = plan.iter().map(|unit| unit.runs.len()).sum();
     if total == 0 {
