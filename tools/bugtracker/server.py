@@ -637,21 +637,73 @@ class GitHub:
     def __init__(self, store, token=None, repo=None, api=None):
         self.store = store
         self.token = (os.environ.get("GITHUB_TOKEN", "") if token is None else token).strip()
+        # A GitHub App (04.12): issues are signed by `<app>[bot]` instead of a
+        # person. App id, installation id and the private key file; the
+        # short-lived installation token is fetched and renewed here. A plain
+        # GITHUB_TOKEN is only the fallback while the app is not configured.
+        self.app = None
+        app_id = os.environ.get("GH_APP_ID", "").strip()
+        inst = os.environ.get("GH_APP_INSTALLATION_ID", "").strip()
+        key_file = os.environ.get("GH_APP_KEY_FILE", "").strip()
+        if token is None and app_id and inst and key_file:
+            self.app = {"id": app_id, "installation": inst, "key": key_file, "token": "", "until": 0.0}
         self.repo = repo or os.environ.get("GITHUB_REPO", "anomal3/FreeOpenSourceSystemAI")
         self.api = (api or GITHUB_API).rstrip("/")
         self.queue = queue.Queue(maxsize=1000)
         self.spent = {"issue": collections.deque(), "comment": collections.deque()}
         self.pause_until = 0.0
         self.warned = False
-        if self.token:
+        if self.enabled:
             threading.Thread(target=self.run, daemon=True, name="github").start()
+
+    @property
+    def enabled(self):
+        return bool(self.token or self.app)
+
+    def bearer(self):
+        """The token to send: the app's installation token (renewed a few
+        minutes before it ends) or the plain one."""
+        app = self.app
+        if app is None:
+            return self.token
+        now = time.time()
+        if app["token"] and now < app["until"] - 300:
+            return app["token"]
+        try:
+            import jwt  # PyJWT with cryptography: RS256
+            with open(app["key"], "rb") as handle:
+                key = handle.read()
+            assertion = jwt.encode({"iat": int(now) - 30, "exp": int(now) + 540, "iss": app["id"]}, key, algorithm="RS256")
+            if isinstance(assertion, bytes):
+                assertion = assertion.decode()
+            request = urllib.request.Request(
+                f"{self.api}/app/installations/{app['installation']}/access_tokens",
+                data=b"{}",
+                headers={
+                    "Authorization": f"Bearer {assertion}",
+                    "Accept": "application/vnd.github+json",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                    "User-Agent": "freeos-bugs",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(request, timeout=20) as response:
+                answer = json.loads(response.read() or b"{}")
+            app["token"] = answer.get("token", "")
+            # expires_at is an hour ahead; keep it simple and renew every 50 min.
+            app["until"] = now + 3000
+            if app["token"]:
+                return app["token"]
+        except Exception as err:  # noqa: BLE001 - fall back, never lose a report
+            print(f"github: app token: {err!r}", flush=True)
+        return self.token
 
     # Called by the HTTP handler for every stored report.
     def submit(self, rid, kind):
         if kind not in ISSUE_KINDS:
             return
-        if not self.token:
-            print(f"github: off (no GITHUB_TOKEN in /etc/freeos-bugs.env), report #{rid} stays only in the tracker", flush=True)
+        if not self.enabled:
+            print(f"github: off (no GITHUB_TOKEN / GitHub App in /etc/freeos-bugs.env), report #{rid} stays only in the tracker", flush=True)
             return
         try:
             self.queue.put_nowait(rid)
@@ -728,7 +780,7 @@ class GitHub:
             f"{self.api}/repos/{self.repo}{path}",
             data=json.dumps(payload, ensure_ascii=False).encode(),
             headers={
-                "Authorization": f"Bearer {self.token}",
+                "Authorization": f"Bearer {self.bearer()}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
                 "Content-Type": "application/json",
@@ -1317,7 +1369,7 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/stats":
             return self.json(200, {"machines": store.machines(), "reports": store.kind_counts()})
         if path == "/api/health":
-            return self.json(200, {"ok": True, "github": bool(self.server.github.token), "demo": len(demo.rows)})
+            return self.json(200, {"ok": True, "github": bool(self.server.github.enabled), "demo": len(demo.rows)})
         return self.not_found("Такой страницы нет")
 
 
@@ -1341,7 +1393,7 @@ def main():
     args = parser.parse_args()
     server = make_server(args.host, args.port, args.data, args.demo)
     print(f"freeos-bugs: listening on {args.host}:{args.port}, data in {args.data}, "
-          f"github {'on, ' + server.github.repo if server.github.token else 'off (no GITHUB_TOKEN)'}, "
+          f"github {'on, ' + server.github.repo + (' (app)' if server.github.app else '') if server.github.enabled else 'off (no GITHUB_TOKEN)'}, "
           f"demo reports: {len(server.demo.rows)}", flush=True)
     server.serve_forever()
 
