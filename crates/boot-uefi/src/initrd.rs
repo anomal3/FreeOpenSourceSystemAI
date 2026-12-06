@@ -28,11 +28,10 @@ use core::ptr::NonNull;
 
 use boot_info::Initrd;
 use uefi::boot::{self, AllocateType, MemoryType, PAGE_SIZE};
-use uefi::proto::media::file::RegularFile;
 use uefi::{CStr16, cstr16, println};
 
 use crate::Aborted;
-use crate::volume::{self, BootVolume};
+use crate::volume::{BootVolume, Bulk};
 
 /// Путь к образу относительно корня тома — по тем же правилам, что и
 /// `\kernel.elf`.
@@ -67,12 +66,10 @@ const MAX_INITRD_SIZE: u64 = 1024 * 1024 * 1024;
 ///
 /// Возвращает [`Initrd::NONE`], если файла на томе нет.
 pub fn load(volume: &mut BootVolume, path: &CStr16) -> Result<Initrd, Aborted> {
-    let Some(mut file) = volume.open_regular(path)? else {
+    let Some((mut file, size)) = volume.open_bulk(path)? else {
         println!("  [fs ] {path}: absent -- booting without a filesystem image");
         return Ok(Initrd::NONE);
     };
-
-    let size = volume::size_of(&mut file, path)?;
 
     if size == 0 {
         // Пустой файл — не «образа нет», а «образ собран неправильно»: ни одна
@@ -88,7 +85,7 @@ pub fn load(volume: &mut BootVolume, path: &CStr16) -> Result<Initrd, Aborted> {
 
     let (base, pages) = allocate(size, path)?;
 
-    read_into(&mut file, base, size, path).inspect_err(|_| {
+    read_into(volume, &mut file, base, size, path).inspect_err(|_| {
         // Десятки мегабайт, которые никому уже не нужны: загрузчик вернёт
         // управление прошивке, и та вполне может запустить его снова.
         //
@@ -148,7 +145,8 @@ fn allocate(size: u64, path: &CStr16) -> Result<(NonNull<u8>, usize), Aborted> {
 
 /// Вычитывает `size` байт файла в блок по адресу `base`.
 fn read_into(
-    file: &mut RegularFile,
+    volume: &mut BootVolume,
+    file: &mut Bulk,
     base: NonNull<u8>,
     size: u64,
     path: &CStr16,
@@ -165,7 +163,7 @@ fn read_into(
     // читаем в цикле, а не одним вызовом.
     let mut filled = 0usize;
     while filled < len {
-        match file.read(&mut buffer[filled..]) {
+        match volume.read_bulk(file, &mut buffer[filled..]) {
             Ok(0) => {
                 println!("  [fs ] short read: {filled} of {size} bytes before end of file");
                 return Err(Aborted);

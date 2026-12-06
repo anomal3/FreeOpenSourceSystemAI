@@ -25,6 +25,9 @@ pub struct BootVolume {
     root: Directory,
     /// Держится только ради `Drop`: пока протокол открыт, хендлы файлов живы.
     _fs: ScopedProtocol<SimpleFileSystem>,
+    /// The ISO 9660 tree of the release medium (07.12): `None` = not looked for
+    /// yet, `Some(None)` = there is none. See [`BootVolume::open_bulk`].
+    iso: Option<Option<crate::isovol::IsoVolume>>,
 }
 
 impl BootVolume {
@@ -49,7 +52,7 @@ impl BootVolume {
             }
         };
 
-        Ok(Self { root, _fs: fs })
+        Ok(Self { root, _fs: fs, iso: None })
     }
 
     /// Открывает обычный файл в корне тома на чтение.
@@ -112,6 +115,76 @@ impl BootVolume {
                 Err(Aborted)
             }
         }
+    }
+}
+
+/// A big file of the boot medium: on the ESP, or (single release ISO, 07.12) in
+/// the ISO 9660 tree of the same medium.
+pub enum Bulk {
+    Esp(RegularFile),
+    Iso { path: &'static str, pos: u64 },
+}
+
+/// Where the kernel and the initrd are in the ISO tree when the ESP has none.
+fn iso_alias(path: &CStr16) -> Option<&'static str> {
+    let name = alloc::format!("{path}");
+    match name.to_ascii_lowercase().as_str() {
+        "\\kernel.elf" => Some("FREEOS/KERNEL.ELF"),
+        "\\initrd.img" => Some("FREEOS/INITRD.IMG"),
+        _ => None,
+    }
+}
+
+impl BootVolume {
+    /// Opens a big file (kernel, initrd): the ESP first, then the ISO tree.
+    /// Returns the file and its size.
+    pub fn open_bulk(&mut self, path: &CStr16) -> Result<Option<(Bulk, u64)>, Aborted> {
+        if let Some(mut file) = self.open_regular(path)? {
+            let size = size_of(&mut file, path)?;
+            return Ok(Some((Bulk::Esp(file), size)));
+        }
+        let Some(alias) = iso_alias(path) else { return Ok(None) };
+        if self.iso.is_none() {
+            let build = self.build_number();
+            let found = crate::isovol::find(build);
+            if found.is_none() {
+                println!("  [iso] no FOSSAI ISO 9660 volume among the block devices");
+            }
+            self.iso = Some(found);
+        }
+        let Some(Some(iso)) = self.iso.as_mut() else { return Ok(None) };
+        let Some(size) = iso.size_of(alias) else { return Ok(None) };
+        println!("  [fs ] {path}: not on the ESP, taking {alias} from the ISO tree ({})", iso.application());
+        Ok(Some((Bulk::Iso { path: alias, pos: 0 }, size)))
+    }
+
+    /// Reads the next bytes of a big file; 0 = end of file.
+    pub fn read_bulk(&mut self, file: &mut Bulk, buf: &mut [u8]) -> Result<usize, Aborted> {
+        match file {
+            Bulk::Esp(file) => file.read(buf).map_err(|err| {
+                println!("  [fs ] read error ({err:?})");
+                Aborted
+            }),
+            Bulk::Iso { path, pos } => {
+                let Some(Some(iso)) = self.iso.as_mut() else { return Err(Aborted) };
+                // 4 MiB per call: the reader joins sector tails itself.
+                let take = buf.len().min(4 * 1024 * 1024);
+                let read = iso.read_at(path, *pos, &mut buf[..take]).map_err(|err| {
+                    println!("  [iso] read error at {} of {path} ({err:?})", *pos);
+                    Aborted
+                })?;
+                *pos += read as u64;
+                Ok(read)
+            }
+        }
+    }
+
+    /// The build number in `\FREEOS\BUILD` of the ESP.
+    fn build_number(&mut self) -> Option<u32> {
+        let mut file = self.open_regular(uefi::cstr16!("\\FREEOS\\BUILD")).ok()??;
+        let mut buffer = [0u8; 16];
+        let read = file.read(&mut buffer).ok()?;
+        core::str::from_utf8(&buffer[..read]).ok()?.trim().parse().ok()
     }
 }
 

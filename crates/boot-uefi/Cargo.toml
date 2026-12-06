@@ -18,6 +18,9 @@ bench = false
 
 [dependencies]
 boot-info = { path = "../boot-info" }
+# The ISO 9660 reader: the live loader of the single release ISO takes the kernel
+# and the initrd from the ISO tree when the ESP has none (07.12).
+disk = { path = "../disk" }
 # Прошивка отдаёт время разложенным на поля календаря, а ядру нужно одно число.
 calendar = { path = "../calendar" }
 # Запись о слотах: тот же разбор, что у ядра и установщика. Три копии одного

@@ -32,6 +32,7 @@ mod elf;
 mod graphics;
 mod handoff;
 mod initrd;
+mod isovol;
 mod kernel_image;
 mod live_keys;
 mod menu;

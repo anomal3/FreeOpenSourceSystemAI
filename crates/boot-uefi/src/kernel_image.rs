@@ -10,7 +10,7 @@ use slots::Slot;
 use uefi::{CStr16, cstr16, println};
 
 use crate::Aborted;
-use crate::volume::{self, BootVolume};
+use crate::volume::BootVolume;
 
 /// Путь к ядру относительно корня тома. Ведущий `\` делает путь абсолютным
 /// внутри тома — то же самое, что открыть `kernel.elf` в корневом каталоге,
@@ -46,13 +46,11 @@ const MAX_KERNEL_SIZE: u64 = 256 * 1024 * 1024;
 /// должен быть освобождён до снятия карты памяти, чтобы не занимать место в
 /// карте, которую увидит ядро.
 pub fn read(volume: &mut BootVolume, path: &CStr16) -> Result<Vec<u8>, Aborted> {
-    let Some(mut file) = volume.open_regular(path)? else {
+    let Some((mut file, size)) = volume.open_bulk(path)? else {
         println!("  [fs ] {path} not found on the boot volume");
         println!("  [fs ] put the kernel ELF in the ESP root under exactly that name");
         return Err(Aborted);
     };
-
-    let size = volume::size_of(&mut file, path)?;
 
     if size == 0 {
         println!("  [fs ] {path} is empty");
@@ -71,7 +69,7 @@ pub fn read(volume: &mut BootVolume, path: &CStr16) -> Result<Vec<u8>, Aborted> 
     // читаем в цикле, а не одним вызовом.
     let mut filled = 0usize;
     while filled < buffer.len() {
-        match file.read(&mut buffer[filled..]) {
+        match volume.read_bulk(&mut file, &mut buffer[filled..]) {
             Ok(0) => {
                 println!(
                     "  [fs ] short read: {filled} of {size} bytes before end of file",
