@@ -607,11 +607,105 @@ pub fn oobe_done() -> bool {
     config::text(OOBE, 256).lines().any(|line| line.trim() == "done=1")
 }
 
-/// Нужна ли первая настройка: система установлена (есть учётная запись), а
-/// настройку ещё не проходили.
+/// Нужна ли первая настройка: система установлена (есть учётная запись или её
+/// ещё предстоит создать), а настройку ещё не проходили.
 #[must_use]
 pub fn oobe_pending() -> bool {
-    account().is_some() && !oobe_done()
+    (account().is_some() || account_needed()) && !oobe_done()
+}
+
+/// Установлена ли система, в которой учётной записи ещё нет (06.12, Роман:
+/// «аккаунт спрашивать в одном месте»): установщик больше не спрашивает имя и
+/// пароль, он пишет только `/etc/install.cfg`, а запись заводит первая
+/// настройка. Живая система (нет ни `install.cfg`, ни `passwd`) и система,
+/// где запись уже есть, сюда не попадают.
+#[must_use]
+pub fn account_needed() -> bool {
+    session_name().is_empty() && passwd_text().is_none() && !config::text(INSTALL, 256).trim().is_empty()
+}
+
+/// Имя компьютера по умолчанию, как у Windows: `DESKTOP-` и семь случайных
+/// заглавных латинских букв или цифр (15 знаков — предел NetBIOS).
+#[must_use]
+pub fn generated_hostname() -> String {
+    const ALPHABET: &[u8; 36] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let bytes = random_bytes::<7>();
+    let mut name = String::from("DESKTOP-");
+    for byte in bytes {
+        name.push(char::from(ALPHABET[usize::from(byte) % ALPHABET.len()]));
+    }
+    name
+}
+
+/// Завести учётную запись первой настройки: строка в `/etc/passwd` в формате
+/// установщика (uid 1000, `fnv1a64-4096`), домашний каталог `/home/<имя>` с
+/// владельцем 1000:1000 и `notes.txt`, `user=`/`home=` в `/etc/system.cfg`,
+/// NT-хеш для RDP. Личность сеанса меняется на новую, но права процессов — нет:
+/// настройка кончается перезагрузкой, и службы (`sshd`, `rdpd`) читают
+/// `/etc/passwd` заново.
+pub fn create_account(name: &str, password: &str) -> Result<(), String> {
+    if !account_needed() {
+        return Err(String::from("учётная запись уже есть или система не установлена"));
+    }
+    if !valid_user(name) || name == "root" {
+        return Err(String::from("имя: строчные латинские буквы, цифры, «-» и «_», первая — буква, до 16 знаков"));
+    }
+    if password.is_empty() || password.chars().count() > PASSWORD_MAX {
+        return Err(format!("пароль: от 1 до {PASSWORD_MAX} знаков"));
+    }
+    let salt = u64::from_le_bytes(random_bytes::<8>());
+    let digest = super::session::derive(password, salt, PASSWORD_ROUNDS);
+    let text = format!(
+        "# FossAi accounts, written by the first-run setup (ui/oobe.rs)\n\
+         # name:uid:gid:mode:home:algorithm:salt:digest\n\
+         # The digest is NOT produced by a key derivation function; see\n\
+         # crates/installer/src/account.rs for what it is and what it is not.\n\
+         {name}:{FIRST_UID}:{FIRST_UID}:0750:/home/{name}:fnv1a64-{PASSWORD_ROUNDS}:{salt:016x}:{digest:016x}\n"
+    );
+    write_safely(PASSWD, &text, 0o640)?;
+    super::session::rename(name);
+    let home = format!("/home/{name}");
+    make_home(name)?;
+    let mut system = config::text(SYSTEM, 4096);
+    system = config::replace_key(&system, "user", name);
+    system = config::replace_key(&system, "home", &home);
+    config::write(SYSTEM, &system).map_err(|err| format!("/etc/system.cfg не записан: {err:?}"))?;
+    store_nt_hash(name, Some(smb::ntlm::nt_hash(password)));
+    kprintln!("  signin      : account '{name}' created (uid {FIRST_UID}, home {home})");
+    Ok(())
+}
+
+/// Первый uid обычного пользователя — как в установщике.
+const FIRST_UID: u32 = 1000;
+
+/// `/home/<имя>` (0750, 1000:1000) и `notes.txt` (0600) — то, что раньше
+/// делал установщик. Владелец ставится при создании: `/home` принадлежит root,
+/// поэтому узлы создаются прямо у родителя, мимо проверки прав.
+fn make_home(name: &str) -> Result<(), String> {
+    use crate::vfs::VfsError;
+    use crate::vfs::perm::Access;
+    let parent = match fs::resolve_as(Credentials::ROOT, "/home", Access::NONE) {
+        Some(Ok(node)) => node,
+        Some(Err(err)) => return Err(format!("/home недоступен: {err:?}")),
+        None => return Err(String::from("файловой системы нет")),
+    };
+    let home = match parent.mkdir(name, 0o750, FIRST_UID, FIRST_UID) {
+        Ok(node) => node,
+        Err(VfsError::Exists) => return Ok(()),
+        Err(err) => return Err(format!("/home/{name} не создан: {err:?}")),
+    };
+    let _ = home.chmod(0o750);
+    let notes = format!(
+        "Hello, {name}.\n\
+         This file belongs to you and to nobody else: mode 0600.\n\
+         A program running as you can read it; one running as anyone else cannot.\n"
+    );
+    if let Ok(file) = home.create("notes.txt", 0o600, FIRST_UID, FIRST_UID) {
+        let _ = file.chmod(0o600);
+        let _ = file.write_at(0, notes.as_bytes());
+    }
+    let _ = fs::sync_root();
+    Ok(())
 }
 
 pub fn mark_oobe_done() -> Result<(), String> {

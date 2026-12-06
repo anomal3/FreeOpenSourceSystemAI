@@ -189,6 +189,9 @@ pub struct Oobe {
     logged: Option<usize>,
     /// После «Начать» поставить программы из `packages=` (30.11).
     packages: bool,
+    /// Учётной записи ещё нет: эта настройка её создаёт и в конце
+    /// перезагружает машину (службы читают `/etc/passwd` при запуске).
+    creates: bool,
 }
 
 /// Нужна ли первая настройка на этой загрузке. Стенд (`\FREEOS\CONSOLE`,
@@ -218,12 +221,18 @@ impl Oobe {
         }
         steps.extend([Step::Computer, Step::Account, Step::Password, Step::Pin, Step::Privacy, Step::Done]);
         let host = signin::hostname();
+        // No account yet: the installer does not ask for one (06.12), this
+        // setup creates it - and restarts the machine at the end.
+        let creates = signin::account_needed();
         let oobe = Self {
             steps,
             at: 0,
             zone: crate::time::offset_minutes(),
             layout: keymap::layout(),
-            host: if host == "fossai" { String::from("FOSSAI-PC") } else { host },
+            // Like Windows: DESKTOP-XXXXXXX (7 random upper-case letters or
+            // digits, 15 characters - the NetBIOS limit), unless a name was
+            // already chosen.
+            host: if host == "fossai" { signin::generated_hostname() } else { host },
             user: account.as_ref().map(|account| account.name.clone()).unwrap_or_default(),
             full: signin::full_name(),
             password: String::new(),
@@ -240,9 +249,11 @@ impl Oobe {
             spots: Vec::new(),
             logged: None,
             packages,
+            creates,
         };
         let names: Vec<&str> = oobe.steps.iter().map(|step| step.tag()).collect();
         kprintln!("  oobe        : first-run setup, steps {}", names.join(" "));
+        kprintln!("  oobe        : default computer name {}", oobe.host);
         let mut oobe = oobe;
         oobe.enter();
         oobe
@@ -431,6 +442,15 @@ impl Oobe {
         }
         if self.step() == Step::Done {
             kprintln!("  oobe        : finished, desktop opens");
+            if self.creates {
+                // The account is new: services read /etc/passwd when they
+                // start and the session runs as root until then. The
+                // programs of the installer are started by the next boot
+                // (`resume_packages`).
+                kprintln!("  oobe        : restarting to start the session of '{}'", self.user);
+                crate::power::request(true, crate::power::Source::Desktop);
+                return Outcome::Finished;
+            }
             if self.packages {
                 if let Err(err) = start_packages() {
                     kprintln!("  oobe        : packages not started: {err}");
@@ -514,8 +534,19 @@ impl Oobe {
             let zone = self.zone;
             push(&mut results, crate::time::set_timezone(zone).map(|()| format!("Часовой пояс: {}", crate::time::zone_text(zone))).map_err(|err| format!("Часовой пояс не записан: {err:?}")));
         }
+        if self.creates {
+            let password = self.password.clone();
+            let made = signin::create_account(&self.user, &password);
+            if made.is_err() {
+                // Nothing to restart into: the person must see the failure.
+                self.creates = false;
+            }
+            push(&mut results, made.map(|()| format!("Учётная запись создана: {}", self.user)));
+        }
         push(&mut results, signin::set_hostname(&self.host).map(|()| format!("Имя компьютера: {}", self.host)));
-        push(&mut results, signin::rename_account(&self.user).map(|()| format!("Учётная запись: {}", self.user)));
+        if !self.creates {
+            push(&mut results, signin::rename_account(&self.user).map(|()| format!("Учётная запись: {}", self.user)));
+        }
         if !self.full.trim().is_empty() || !signin::full_name().is_empty() {
             push(&mut results, signin::set_full_name(self.full.trim()).map(|()| format!("Полное имя: {}", self.full.trim())));
         }
@@ -877,6 +908,10 @@ impl Oobe {
                 y += line_h(ctx, Role::Body) + ctx.px(2) as i32;
             }
             y += ctx.px(6) as i32;
+        }
+        let mut y = y;
+        if self.creates {
+            y = note(ctx, s, area.x, y + ctx.px(2) as i32, area.w, "После «Начать» компьютер перезагрузится один раз, чтобы запустить сеанс новой учётной записи.");
         }
         note(ctx, s, area.x, y + ctx.px(6) as i32, area.w, "Всё это меняется потом в Параметрах: Учётные записи → Параметры входа, Конфиденциальность.");
     }
