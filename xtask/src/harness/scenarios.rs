@@ -10494,6 +10494,11 @@ pub const ALL: &[Scenario] = &[
             Step::Await("oobe        : step 6 of 6: done", 15_000),
             Step::Wait(800),
             Step::Shot("17-oobe-done"),
+            // The chain after `install` expects the programs of the medium
+            // in /media, not installed: the boot after the setup would start
+            // `pkg install` for all of them.
+            Step::Line("ui oobe nopackages"),
+            Step::Await("oobe        : the installer's programs marked installed", 15_000),
             // «Начать» restarts the machine once: the services read
             // /etc/passwd when they start.
             Step::Key("ret"),
@@ -10506,9 +10511,8 @@ pub const ALL: &[Scenario] = &[
             Step::Await("roman (uid 1000 gid 1000)", 15_000),
             // Leave the disk as the scenarios after `install` expect it: the
             // setup not done yet (`oobe` goes through it), no name, no choice.
-            Step::Line("rm /etc/oobe.cfg"),
-            Step::Line("rm /etc/hostname"),
-            Step::Line("rm /etc/privacy.cfg"),
+            Step::Line("ui oobe reset"),
+            Step::Await("oobe        : reset (setup pending again)", 15_000),
             Step::Wait(1_000),
             Step::Absent("KERNEL PANIC"),
         ],
@@ -10750,8 +10754,8 @@ pub const ALL: &[Scenario] = &[
             Step::Await("desktop     : context menu at", 15_000),
             Step::Aim(Aim::ContextLabel("Удалить")),
             Step::Click,
-            Step::Wait(1_000),
-            Step::Key("y"),
+            // To the bin at once, without a question (since 29.11): a «y»
+            // here landed in the shell line and made `ls /` «yls /».
             Step::Await("desktop     : deleted '/home/roman/Desktop/note.txt' to the trash", 15_000),
             Step::Await("desktop     : icons 4, 0 from /home/roman/Desktop", 15_000),
             Step::Aim(Aim::Icon(3)),
