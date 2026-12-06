@@ -4,12 +4,17 @@
 что вы делаете, живёт в памяти и исчезает при выключении. Удобно, чтобы
 посмотреть систему, не трогая свой компьютер.
 
-Файлы релиза (`x86_64`, только **UEFI** — BIOS не поддерживается):
+Файлы релиза (`x86_64`, только **UEFI** — BIOS не поддерживается). С выпуска,
+следующего за v0.9.1168, образы выходят **только в виде ISO** (гибридный: его
+можно и подключить как диск ВМ, и записать на флешку «как есть»):
 
 | Файл | Для чего |
 |---|---|
-| `FossAi_<версия>_x86_64_release.iso` | VirtualBox, Hyper-V, QEMU — подключить как диск |
-| `FossAi_<версия>_x86_64_release.img` | записать на флешку и загрузить настоящий компьютер |
+| `FossAi_<версия>_x86_64_release.iso` | живая система: флешка, VirtualBox, Hyper-V, QEMU |
+| `FossAi-Installer_<версия>_x86_64_release.iso` | установка на диск: флешка или привод ВМ |
+
+Сырой `.img` (выпуски до v0.9.1168 включительно) пишется на флешку так же, как
+ISO в режиме DD — способы ниже подходят и ему.
 
 Сколько памяти занимает система в простое: около **44 МиБ** в живом режиме
 (окно «О системе» и «Параметры → Главная» показывают это сами).
@@ -41,19 +46,32 @@ QEMU: `qemu-system-x86_64 -machine q35 -m 2G -smp 4 -cpu max
 
 ## Флешка (настоящий компьютер)
 
-Нужна флешка от 1 ГБ (образ — около 600 МБ, из них 295 МБ — браузер OBSOS). **Всё, что на ней было, будет стёрто.**
+Нужна флешка от 4 ГБ (каждый ISO — меньше 2 ГБ).
+**Всё, что на ней было, будет стёрто** (кроме Ventoy — там файл просто копируется).
 
-Записывать надо **`.img`**, посекторно:
+Тяжёлые пакеты (Proton, OBS, VLC…) лежат в ISO в сжатом виде вне маленького
+загрузочного раздела. Поэтому важно, **как** записан образ:
 
-- **Windows — Rufus**: выбрать флешку и `.img`, нажать «Старт»; если Rufus
-  спросит про режим — **DD**.
-- **Windows / macOS / Linux — balenaEtcher** или **USBImager**: выбрать `.img`,
+- **Ventoy** (рекомендуется): один раз поставить Ventoy на флешку, потом просто
+  скопировать `.iso` в корень флешки, выбрать его в меню Ventoy.
+- **Rufus** ([rufus.ie](https://rufus.ie)): выбрать ISO, в диалоге записи выбрать
+  **«Запись в режиме DD-образа» (DD Image)**. **Не** выбирайте «Режим ISO-образа»:
+  он распаковывает ISO на FAT32, и тяжёлые пакеты (весь `\FREEOS\PKG`) не
+  попадут на флешку — Installer не найдёт, что ставить.
+- **balenaEtcher** или **USBImager** (Windows / macOS / Linux): выбрать `.iso`,
   выбрать флешку, «Flash».
 - **Linux** (вместо `/dev/sdX` — ваша флешка, проверьте `lsblk`!):
 
   ```bash
-  sudo dd if=FossAi_<версия>_x86_64_release.img of=/dev/sdX bs=4M status=progress conv=fsync
+  sudo dd if=FossAi_<версия>_x86_64_release.iso of=/dev/sdX bs=4M status=progress conv=fsync
   ```
+
+**Виртуальные машины:** подключить ISO как CD/DVD (VirtualBox, Hyper-V, QEMU
+`-cdrom`) с включённым EFI. Installer с CD ставит систему как с флешки.
+Живая система с компакт-диска пока запускается **без пакетов** (Proton, OBS…):
+ядро ещё не читает их с привода — только с флешки/диска, см. ROADMAP.
+
+Secure Boot — выключить, только UEFI.
 
 Загрузка: вставить флешку, при включении открыть меню загрузки
 (обычно **F12**, **F11**, **F8** или **Esc** — зависит от производителя) и
@@ -100,9 +118,10 @@ Boots from the image and **writes nothing to the machine's disks**.
 
 - **VirtualBox**: *Other/Unknown (64-bit)*, no disk, **Enable EFI**, graphics
   **VBoxVGA**, network adapter **Intel PRO/1000 MT Desktop**, **USB 3.0 (xHCI)**,
-  attach the `.iso`, start.
-- **USB stick**: write the **`.img`** with Rufus (DD mode), balenaEtcher,
-  USBImager or `dd`; boot the stick's **UEFI** entry from the boot menu
+  attach the `.iso` as a CD, start (a live CD has no packages yet).
+- **USB stick**: the release is an **ISO** (hybrid). Copy it to a Ventoy stick,
+  or write it with Rufus in **DD Image mode (NOT "ISO Image mode": that unpacks
+  to FAT32 and the heavy packages are lost)**, balenaEtcher, USBImager or `dd`; boot the stick's **UEFI** entry from the boot menu
   (F12/F11/F8/Esc); turn Secure Boot off if it is not listed.
 - Idle footprint: about **44 MiB** of RAM in live mode.
 - Known: VirtualBox on Windows with Hyper-V enabled (WSL2, Docker Desktop)
