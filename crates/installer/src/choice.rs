@@ -79,6 +79,8 @@ struct Text {
     keys: &'static str,
     switch: &'static str,
     failed: &'static str,
+    prep_title: &'static str,
+    prep_text: &'static str,
 }
 
 const RU: Text = Text {
@@ -94,6 +96,8 @@ const RU: Text = Text {
     keys: "Стрелки и Enter - выбор. Мышь - нажмите на карточку",
     switch: "English",
     failed: "Не удалось запустить систему с носителя. Выберите ещё раз или перезагрузите компьютер.",
+    prep_title: "Подготовка FossAi к запуску...",
+    prep_text: "Система загружается с носителя. Это может занять до минуты, не вынимайте флешку.",
 };
 
 const EN: Text = Text {
@@ -109,6 +113,8 @@ const EN: Text = Text {
     keys: "Arrows and Enter pick. Mouse: click a card",
     switch: "Русский",
     failed: "The system could not be started from this medium. Pick again or restart the computer.",
+    prep_title: "Preparing FossAi to start...",
+    prep_text: "The system is loading from the medium. This can take up to a minute; do not remove the stick.",
 };
 
 struct State {
@@ -327,9 +333,66 @@ pub fn run(display: &mut Display, failed: bool) -> Pick {
     }
 }
 
+/// The "Preparing FossAi to start" window (8.12): a heading, a sentence and an
+/// empty progress bar; returns the bar's rectangle. `full` draws the bar full
+/// (the loader copies parts of that picture over the empty one).
+fn render_preparing(display: &mut Display, full: bool) -> Rect {
+    let (sw, sh) = display.size();
+    let t = if START_LANG.load(Ordering::Relaxed) == 1 { &RU } else { &EN };
+    let mut ui = Ui::new(display.surface(), None, None, None);
+    ui.backdrop();
+    let ww = ui.uu(680).min(sw.saturating_sub(32));
+    let wh = ui.uu(200).min(sh.saturating_sub(24));
+    let frame = Rect::new((sw as i32 - ww as i32) / 2, (sh as i32 - wh as i32) / 2, ww, wh);
+    let client = ui.window_ex(frame, "FossAi", false, false);
+    let x = client.x + pad(&ui);
+    let width = client.w - 2 * pad(&ui) as u32;
+    let mut y = client.y + ui.u(28);
+    y += ui.wrap(Role::Heading, x, y, width, t.prep_title, P.ink) + ui.u(10);
+    ui.wrap(Role::Body, x, y, width, t.prep_text, P.ink3);
+    let bar = Rect::new(x, client.bottom() - ui.u(44), width, ui.uu(8));
+    ui.progress(bar, if full { 1000 } else { 0 });
+    drop(ui);
+    bar
+}
+
+/// Show the preparation window and build the picture the live loader keeps
+/// on the screen while it reads the system (see [`boot_info::LiveSplash`]).
+/// The vectors own the pixels the splash points to.
+fn preparing(display: &mut Display) -> Option<(boot_info::LiveSplash, Vec<u32>, Vec<u32>)> {
+    let bar = render_preparing(display, true);
+    let full = display.panel_pixels(bar);
+    let bar = render_preparing(display, false);
+    display.present();
+    let (width, height) = display.size();
+    let f = display.factor();
+    let picture = display.panel_pixels(Rect::new(0, 0, width, height))?;
+    let full = full?;
+    let splash = boot_info::LiveSplash {
+        magic: boot_info::LiveSplash::MAGIC,
+        pixels: picture.as_ptr() as u64,
+        width: width * f,
+        height: height * f,
+        x: 0,
+        y: 0,
+        bar_x: bar.x as u32 * f,
+        bar_y: bar.y as u32 * f,
+        bar_w: bar.w * f,
+        bar_h: bar.h * f,
+        bar_full: full.as_ptr() as u64,
+        backdrop: P.wall_bottom.pixel(),
+    };
+    Some((splash, picture, full))
+}
+
 /// Start the live loader from the ESP of this medium. Returns only when it did
 /// not take over (it could not be loaded, or it came back with an error).
-pub fn start_live() {
+pub fn start_live(display: &mut Display) {
+    display.set_cursor(None);
+    let prepared = preparing(display);
+    if prepared.is_none() {
+        logln!("[choice] no splash for the live loader (linear path or no memory)");
+    }
     let image = boot::image_handle();
     let Some(path) = live_path(image) else {
         logln!("[choice] cannot build the path of the live loader");
@@ -347,6 +410,21 @@ pub fn start_live() {
             return;
         }
     };
+    // The splash address goes in the load options: tag + little-endian u64.
+    let mut options = [0u8; 16];
+    if let Some((splash, _, _)) = &prepared {
+        options[..8].copy_from_slice(&boot_info::LIVE_SPLASH_TAG);
+        options[8..].copy_from_slice(&(core::ptr::from_ref(splash) as u64).to_le_bytes());
+        match boot::open_protocol_exclusive::<LoadedImage>(child) {
+            Ok(mut loaded) => {
+                // SAFETY: `options` and the splash it points to live on this
+                // stack frame until `start_image` below returns.
+                unsafe { loaded.set_load_options(options.as_ptr(), options.len() as u32) };
+                logln!("[choice] splash {}x{} handed to the live loader", splash.width, splash.height);
+            }
+            Err(err) => logln!("[choice] cannot set the loader's options: {err:?}"),
+        }
+    }
     logln!("[choice] starting the live loader (\\EFI\\FOSSAI\\LIVE.EFI)");
     match boot::start_image(child) {
         Ok(()) => logln!("[choice] the live loader returned"),

@@ -18,7 +18,7 @@ use boot_info::{BootInfo, LIVE_KEYS_MAX};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, SearchType};
 use uefi::proto::media::file::{File, FileAttribute, FileMode, FileType};
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::{Identify, println};
+use uefi::Identify;
 
 /// Найти ключи и положить их в `info`. Молчит, если файла нет нигде.
 pub fn find(info: &mut BootInfo) {

@@ -23,6 +23,25 @@
 //!   and as a test path (`\FREEOS\GOPTEST.TXT`, see [`Hook`]);
 //! * on 4K-class panels (>= 3000 x 1700) composes at half size and doubles
 //!   every pixel when presenting, so the window is not tiny.
+//!
+//! # Mode larger than the panel (8.12, the same P52)
+//!
+//! With `Blt` the P52 showed the window twice too large, cropped to its upper
+//! left quarter: the chosen GOP was in a 4K-class mode while the panel shows
+//! a Full HD part of it (hybrid graphics: the ConsoleOut splitter or the
+//! NVIDIA GOP reports a mode the internal panel does not scan out 1:1). So the
+//! installer now reads the panel's own resolution from EDID (`EDID Active`,
+//! then `EDID Discovered`, on every GOP handle) - see [`fit`]:
+//!
+//! * when the current mode is larger than the panel, it switches the GOP to
+//!   the panel's mode (or the largest mode that fits);
+//! * if no such mode can be set, it composes only in the part the panel
+//!   shows (the upper left `panel` rectangle);
+//! * without any EDID, a ConsoleOut mode larger than every physical GOP's
+//!   current mode is treated the same way (a physical GOP's boot mode is the
+//!   panel's native one on every laptop seen so far).
+//!
+//! Every step goes to `\FREEOS\GOP.TXT`.
 
 use alloc::format;
 use alloc::string::String;
@@ -37,6 +56,7 @@ use mini_ui::{Color, Rect, Screen, Surface};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol, SearchType};
 use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat as GopPixelFormat};
 use uefi::proto::media::file::{File, FileAttribute, FileMode};
+use uefi::proto::unsafe_protocol;
 use uefi::{Handle, Identify, cstr16};
 
 use crate::logln;
@@ -64,6 +84,9 @@ struct Hook {
     stride2: bool,
     factor2: bool,
     half: bool,
+    /// `panel=WxH` - pretend the EDID says this (tests the mode switch in
+    /// QEMU, whose GOP has no EDID).
+    panel: Option<(usize, usize)>,
 }
 
 /// One GraphicsOutput handle as the firmware describes it.
@@ -79,6 +102,8 @@ struct Cand {
     modes: u32,
     /// The GOP installed on the ConsoleOut handle (ConSplitter).
     console: bool,
+    /// The panel's native resolution from EDID on this handle.
+    panel: Option<(usize, usize)>,
 }
 
 impl Cand {
@@ -88,7 +113,7 @@ impl Cand {
 
     fn describe(&self) -> String {
         format!(
-            "#{} {}x{} stride {} {:?} fb {:#x} size {} modes {}{}{}",
+            "#{} {}x{} stride {} {:?} fb {:#x} size {} modes {}{}{}{}",
             self.index,
             self.width,
             self.height,
@@ -98,6 +123,10 @@ impl Cand {
             self.size,
             self.modes,
             if self.console { " ConsoleOut" } else { "" },
+            match self.panel {
+                Some((w, h)) => format!(" EDID {w}x{h}"),
+                None => String::new(),
+            },
             if self.linear() && (self.stride < self.width || (self.stride * self.height * 4) as u64 > self.size) {
                 " SUSPICIOUS-GEOMETRY"
             } else {
@@ -168,15 +197,35 @@ impl Display {
                 }
             }
         }
-        let Some((cand, gop)) = opened else {
+        let Some((cand, mut gop)) = opened else {
             write_diag(&diag);
             return None;
         };
 
-        let (report_w, report_stride) = if hook.half { (cand.width / 2, cand.stride / 2) } else { (cand.width, cand.stride) };
-        let factor = if hook.half { 1 } else if hook.factor2 || (cand.width >= 3000 && cand.height >= 1700) { 2 } else { 1 };
+        // The panel: the smallest EDID resolution of any output (the
+        // splitter's Blt reaches all of them, the window must fit the
+        // smallest), else the hybrid-graphics guess (see the module notes).
+        let panel = hook.panel.or_else(|| panel_target(&cands, cand));
+        let geo = fit(&mut gop, cand, panel, &mut diag);
+        // The part of the mode the panel shows.
+        let (vis_w, vis_h) = match panel {
+            Some((pw, ph)) => (geo.width.min(pw), geo.height.min(ph)),
+            None => (geo.width, geo.height),
+        };
+
+        let (report_w, report_stride) = if hook.half { (vis_w / 2, geo.stride / 2) } else { (vis_w, geo.stride) };
+        let factor = if hook.half { 1 } else if hook.factor2 || (vis_w >= 3000 && vis_h >= 1700) { 2 } else { 1 };
         let width = (report_w / factor) as u32;
-        let height = (cand.height / factor) as u32;
+        let height = (vis_h / factor) as u32;
+        let cand = &Cand {
+            width: geo.width,
+            height: geo.height,
+            stride: geo.stride,
+            format: geo.format,
+            base: geo.base,
+            size: geo.size,
+            ..*cand
+        };
 
         // Linear framebuffer: only when it is sane, and (unless a test asks)
         // only as a fallback, and only for BGR, whose pixels are what Blt takes.
@@ -190,7 +239,7 @@ impl Display {
                 // below would - rightly - refuse it.
                 size: if hook.stride2 { cand.size * 2 } else { cand.size },
                 width: report_w as u32,
-                height: cand.height as u32,
+                height: vis_h as u32,
                 stride: stride as u32,
                 format: if cand.format == GopPixelFormat::Rgb { PixelFormat::Rgb } else { PixelFormat::Bgr },
             };
@@ -288,6 +337,41 @@ impl Display {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// Panel pixels per surface point (1 or 2).
+    #[must_use]
+    pub fn factor(&self) -> u32 {
+        self.factor as u32
+    }
+
+    /// `area` of the composed surface in panel pixels (doubled when the
+    /// factor is 2), words in `Blt` order - for the live loader's splash
+    /// (8.12). `None` on the linear-framebuffer path (its words may be RGB)
+    /// or when there is no memory for the copy.
+    #[must_use]
+    pub fn panel_pixels(&self, area: Rect) -> Option<Vec<u32>> {
+        if !self.use_blt.get() {
+            return None;
+        }
+        let area = area.intersect(&Rect::new(0, 0, self.width, self.height));
+        let (f, w, h, sw) = (self.factor, area.w as usize, area.h as usize, self.width as usize);
+        let mut out = Vec::new();
+        out.try_reserve_exact(w * f * h * f).ok()?;
+        let src = self.surface.pixels();
+        for y in 0..h {
+            let start = (area.y as usize + y) * sw + area.x as usize;
+            let row = out.len();
+            for &pixel in &src[start..start + w] {
+                for _ in 0..f {
+                    out.push(pixel);
+                }
+            }
+            for _ in 1..f {
+                out.extend_from_within(row..row + w * f);
+            }
+        }
+        Some(out)
     }
 
     /// Show the arrow at `at` (or hide it with `None`), restoring what was
@@ -521,6 +605,7 @@ fn enumerate(diag: &mut String) -> Vec<Cand> {
         let format = mode.pixel_format();
         let stride = mode.stride();
         let modes = gop.modes().len() as u32;
+        let panel = panel_size(handle);
         let (base, size) = if format == GopPixelFormat::BltOnly {
             (0, 0)
         } else {
@@ -538,12 +623,159 @@ fn enumerate(diag: &mut String) -> Vec<Cand> {
             size,
             modes,
             console: console == Some(handle),
+            panel,
         };
         logln!("[gop] {}", cand.describe());
         let _ = write!(diag, "{}\r\n", cand.describe());
         found.push(cand);
     }
     found
+}
+
+/// `EFI_EDID_ACTIVE_PROTOCOL`: the EDID of the display this GOP drives.
+#[repr(C)]
+#[unsafe_protocol("bd8c1056-9f36-44ec-92a8-a6337f817986")]
+struct EdidActive {
+    size: u32,
+    edid: *const u8,
+}
+
+/// `EFI_EDID_DISCOVERED_PROTOCOL`: the EDID read from the display (same
+/// layout; some firmware installs only this one).
+#[repr(C)]
+#[unsafe_protocol("1c0c34f6-d380-41fa-a049-8ad06c1a66aa")]
+struct EdidDiscovered {
+    size: u32,
+    edid: *const u8,
+}
+
+/// The native resolution of the display behind `handle`: the first detailed
+/// timing of its EDID (the preferred mode by the EDID rules).
+fn panel_size(handle: Handle) -> Option<(usize, usize)> {
+    fn read<P: uefi::proto::ProtocolPointer + ?Sized>(handle: Handle, get: impl Fn(&P) -> (u32, *const u8)) -> Option<(usize, usize)> {
+        let params = OpenProtocolParams { handle, agent: boot::image_handle(), controller: None };
+        // SAFETY: as in `enumerate`: a read-only look, dropped at once.
+        let proto = unsafe { boot::open_protocol::<P>(params, OpenProtocolAttributes::GetProtocol) }.ok()?;
+        let (size, ptr) = get(&proto);
+        if ptr.is_null() || size < 128 {
+            return None;
+        }
+        // SAFETY: the firmware says `size` bytes live at `ptr` while the
+        // protocol is installed; only the first block is read.
+        let bytes = unsafe { core::slice::from_raw_parts(ptr, 128) };
+        native_of(bytes)
+    }
+    read::<EdidActive>(handle, |p| (p.size, p.edid)).or_else(|| read::<EdidDiscovered>(handle, |p| (p.size, p.edid)))
+}
+
+/// Native resolution from an EDID base block.
+fn native_of(b: &[u8]) -> Option<(usize, usize)> {
+    if b.len() < 128 || b[..8] != [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0] {
+        return None;
+    }
+    let d = &b[54..72];
+    if d[0] == 0 && d[1] == 0 {
+        return None;
+    }
+    let w = d[2] as usize | ((d[4] as usize & 0xF0) << 4);
+    let h = d[5] as usize | ((d[7] as usize & 0xF0) << 4);
+    (w >= 320 && h >= 200).then_some((w, h))
+}
+
+/// What the chosen output must fit into: the smallest EDID resolution, or
+/// (no EDID anywhere) the smallest physical boot mode when the ConsoleOut
+/// splitter reports something larger.
+fn panel_target(cands: &[Cand], chosen: &Cand) -> Option<(usize, usize)> {
+    let edid = cands.iter().filter_map(|c| c.panel).min_by_key(|&(w, h)| w * h);
+    if edid.is_some() {
+        return edid;
+    }
+    if !chosen.console {
+        return None;
+    }
+    cands
+        .iter()
+        .filter(|c| !c.console && c.width >= 640 && c.height >= 480)
+        .filter(|c| c.width <= chosen.width && c.height <= chosen.height && (c.width, c.height) != (chosen.width, chosen.height))
+        .map(|c| (c.width, c.height))
+        .min_by_key(|&(w, h)| w * h)
+}
+
+/// Geometry of the mode the output is in.
+struct Geo {
+    width: usize,
+    height: usize,
+    stride: usize,
+    format: GopPixelFormat,
+    base: u64,
+    size: u64,
+}
+
+fn geo_of(gop: &mut GraphicsOutput) -> Geo {
+    let mode = gop.current_mode_info();
+    let (width, height) = mode.resolution();
+    let format = mode.pixel_format();
+    let stride = mode.stride();
+    let (base, size) = if format == GopPixelFormat::BltOnly {
+        (0, 0)
+    } else {
+        let mut raw = gop.frame_buffer();
+        (raw.as_mut_ptr() as usize as u64, raw.size() as u64)
+    };
+    Geo { width, height, stride, format, base, size }
+}
+
+/// Put the output into a mode no larger than `panel` when its current mode
+/// is larger (the P52 case, see the module notes). Returns the geometry in
+/// effect afterwards; a refused switch leaves the mode as it was (the caller
+/// then composes only the visible part).
+fn fit(gop: &mut ScopedProtocol<GraphicsOutput>, cand: &Cand, panel: Option<(usize, usize)>, diag: &mut String) -> Geo {
+    let current = Geo {
+        width: cand.width,
+        height: cand.height,
+        stride: cand.stride,
+        format: cand.format,
+        base: cand.base,
+        size: cand.size,
+    };
+    let Some((pw, ph)) = panel else {
+        let _ = write!(diag, "panel: unknown (no EDID), mode kept\r\n");
+        return current;
+    };
+    let _ = write!(diag, "panel: {pw}x{ph}\r\n");
+    if cand.width <= pw && cand.height <= ph {
+        return current;
+    }
+    // The panel's own mode, else the largest that fits.
+    let mut best: Option<(uefi::proto::console::gop::Mode, usize)> = None;
+    for mode in gop.modes() {
+        let (w, h) = mode.info().resolution();
+        if w > pw || h > ph {
+            continue;
+        }
+        let score = if (w, h) == (pw, ph) { usize::MAX } else { w * h };
+        if best.as_ref().is_none_or(|(_, s)| score > *s) {
+            best = Some((mode, score));
+        }
+    }
+    let Some((mode, _)) = best else {
+        let _ = write!(diag, "mode {}x{} larger than the panel, no mode fits: drawing in {pw}x{ph}\r\n", cand.width, cand.height);
+        logln!("[gop] no mode fits the panel {pw}x{ph}");
+        return current;
+    };
+    let (w, h) = mode.info().resolution();
+    match gop.set_mode(&mode) {
+        Ok(()) => {
+            let _ = write!(diag, "mode {}x{} larger than the panel: switched to {w}x{h}\r\n", cand.width, cand.height);
+            logln!("[gop] mode {}x{} > panel {pw}x{ph}: switched to {w}x{h}", cand.width, cand.height);
+            geo_of(gop)
+        }
+        Err(err) => {
+            let _ = write!(diag, "switch to {w}x{h} refused ({:?}): drawing in {pw}x{ph}\r\n", err.status());
+            logln!("[gop] set_mode {w}x{h} refused ({:?})", err.status());
+            current
+        }
+    }
 }
 
 /// Open the chosen output: exclusively when it is a plain device (as before:
@@ -575,6 +807,10 @@ fn read_hook() -> Hook {
     hook.stride2 = text.contains("stride2");
     hook.factor2 = text.contains("factor2");
     hook.half = text.contains("half");
+    hook.panel = text.split_whitespace().find_map(|word| {
+        let (w, h) = word.strip_prefix("panel=")?.split_once('x')?;
+        Some((w.parse().ok()?, h.parse().ok()?))
+    });
     hook
 }
 

@@ -18,7 +18,6 @@
 
 use boot_info::{KernelSegment, SEG_EXEC, SEG_READ, SEG_WRITE};
 use uefi::boot::{self, AllocateType, MemoryType, PAGE_SIZE};
-use uefi::println;
 
 use crate::Aborted;
 

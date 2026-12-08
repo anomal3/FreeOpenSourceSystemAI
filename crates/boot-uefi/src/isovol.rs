@@ -21,7 +21,6 @@ use core::mem::ManuallyDrop;
 
 use disk::{BlockDevice, iso9660};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
-use uefi::println;
 use uefi::proto::media::block::BlockIO;
 
 /// Largest single firmware transfer when the firmware wants aligned buffers.

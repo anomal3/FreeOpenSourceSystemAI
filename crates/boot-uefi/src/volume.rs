@@ -13,7 +13,7 @@ use uefi::proto::media::file::{
     Directory, File, FileAttribute, FileInfo, FileMode, FileType, RegularFile,
 };
 use uefi::proto::media::fs::SimpleFileSystem;
-use uefi::{CStr16, Status, println};
+use uefi::{CStr16, Status};
 
 use crate::Aborted;
 

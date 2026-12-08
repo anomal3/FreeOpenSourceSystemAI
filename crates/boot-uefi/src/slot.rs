@@ -19,7 +19,7 @@
 
 use slots::{Attempt, FILE_SIZE, RECORD_SIZE, Slot, State};
 use uefi::proto::media::file::{File, RegularFile};
-use uefi::{CStr16, cstr16, println};
+use uefi::{CStr16, cstr16};
 
 use crate::Aborted;
 use crate::volume::BootVolume;

@@ -25,7 +25,7 @@ use core::time::Duration;
 
 use boot_info::{BOOT_CHECK_DISK, BOOT_ONE_CPU, BOOT_SAFE_MODE, BOOT_VERBOSE};
 use uefi::proto::console::text::{Key, ScanCode};
-use uefi::{boot, println, system};
+use uefi::{boot, system};
 
 /// Сколько ждать нажатия, прежде чем грузиться обычным порядком.
 const WAIT: Duration = Duration::from_millis(500);

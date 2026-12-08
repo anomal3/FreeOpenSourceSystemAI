@@ -28,7 +28,7 @@ use core::ptr::NonNull;
 
 use boot_info::Initrd;
 use uefi::boot::{self, AllocateType, MemoryType, PAGE_SIZE};
-use uefi::{CStr16, cstr16, println};
+use uefi::{CStr16, cstr16};
 
 use crate::Aborted;
 use crate::volume::{BootVolume, Bulk};
@@ -168,7 +168,10 @@ fn read_into(
                 println!("  [fs ] short read: {filled} of {size} bytes before end of file");
                 return Err(Aborted);
             }
-            Ok(n) => filled += n,
+            Ok(n) => {
+                filled += n;
+                crate::splash::reading(true, filled, len);
+            }
             Err(err) => {
                 println!("  [fs ] read error at offset {filled} of {path} ({err:?})");
                 return Err(Aborted);

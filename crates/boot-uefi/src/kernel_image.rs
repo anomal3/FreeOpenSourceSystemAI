@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use slots::Slot;
-use uefi::{CStr16, cstr16, println};
+use uefi::{CStr16, cstr16};
 
 use crate::Aborted;
 use crate::volume::BootVolume;
@@ -76,7 +76,10 @@ pub fn read(volume: &mut BootVolume, path: &CStr16) -> Result<Vec<u8>, Aborted> 
                 );
                 return Err(Aborted);
             }
-            Ok(n) => filled += n,
+            Ok(n) => {
+                filled += n;
+                crate::splash::reading(false, filled, buffer.len());
+            }
             Err(err) => {
                 println!("  [fs ] read error at offset {filled} ({err:?})");
                 return Err(Aborted);

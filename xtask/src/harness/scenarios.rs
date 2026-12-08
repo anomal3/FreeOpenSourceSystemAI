@@ -10271,12 +10271,18 @@ pub const ALL: &[Scenario] = &[
             Step::Key("left"),
             Step::Key("ret"),
             Step::AwaitAny("[choice] picked live", 15_000),
+            Step::AwaitAny("[choice] splash", 15_000),
             Step::AwaitAny("[choice] starting the live loader", 15_000),
             // `Await` is a cursor in the live stream: it goes before the `AwaitAny` steps that read past it.
             Step::Await("FossAi bootloader", BOOT),
+            // 8.12: the loader is quiet (log on the serial line only) and keeps the
+            // start window's "Preparing FossAi" picture with a growing bar.
+            Step::AwaitAny("[live] quiet start", 30_000),
+            Step::AwaitAny("[live] splash on", 30_000),
             Step::AwaitAny("[iso] volume", 30_000),
             Step::AwaitAny("not on the ESP, taking FREEOS/KERNEL.ELF from the ISO tree", 30_000),
             Step::AwaitAny("not on the ESP, taking FREEOS/INITRD.IMG from the ISO tree", 120_000),
+            Step::Shot("iso-choice-cd-preparing"),
             Step::Await(crate::version::KERNEL_BANNER, 90_000),
             Step::Await(PROMPT, 90_000),
             Step::Wait(4_000),

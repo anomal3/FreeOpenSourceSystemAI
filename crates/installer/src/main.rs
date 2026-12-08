@@ -202,7 +202,7 @@ fn main() -> Status {
             match choice::run(&mut display, failed) {
                 choice::Pick::Install => break,
                 choice::Pick::Live => {
-                    choice::start_live();
+                    choice::start_live(&mut display);
                     // Back here: the loader could not start the system.
                     failed = true;
                 }

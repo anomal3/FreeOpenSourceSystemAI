@@ -96,6 +96,46 @@ pub const BOOT_VERBOSE: u64 = 1 << 6;
 /// событий» and the log file (Roman: «at boot a terminal keeps printing logs»).
 pub const BOOT_CONSOLE: u64 = 1 << 7;
 
+/// First bytes of the load options the installer gives the live loader of
+/// the single release ISO (8.12); the address of a [`LiveSplash`] follows as
+/// a little-endian `u64`.
+pub const LIVE_SPLASH_TAG: [u8; 8] = *b"FOSSAIUI";
+
+/// The "Preparing FossAi" picture the start window hands to the live loader
+/// (8.12): the loader reads ~115 MiB from the stick before the kernel runs,
+/// and without this the screen showed the firmware console for that time.
+///
+/// The memory belongs to the installer, which stays loaded while the loader
+/// runs (`StartImage` returns into it only on failure).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct LiveSplash {
+    /// [`LIVE_SPLASH_TAG`] as a number, a cheap check of the pointer.
+    pub magic: u64,
+    /// The picture: `width * height` pixels, words in `Blt` order
+    /// (blue, green, red, reserved bytes = `0x00RRGGBB`), panel pixels.
+    pub pixels: u64,
+    pub width: u32,
+    pub height: u32,
+    /// Where it was shown (panel pixels), to put it back at the same place.
+    pub x: u32,
+    pub y: u32,
+    /// The progress bar inside the picture (picture coordinates). The
+    /// picture shows it empty; `bar_full` is the same rectangle drawn full
+    /// (`bar_w * bar_h` pixels), and the loader copies its left part over.
+    pub bar_x: u32,
+    pub bar_y: u32,
+    pub bar_w: u32,
+    pub bar_h: u32,
+    pub bar_full: u64,
+    /// Colour around the picture when the mode is larger than it.
+    pub backdrop: u32,
+}
+
+impl LiveSplash {
+    pub const MAGIC: u64 = u64::from_le_bytes(LIVE_SPLASH_TAG);
+}
+
 /// Which instruction set the bootloader was built for.
 #[repr(u32)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

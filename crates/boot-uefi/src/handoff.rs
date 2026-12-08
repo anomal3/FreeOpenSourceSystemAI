@@ -37,7 +37,6 @@ use boot_info::{
 };
 use uefi::boot::{self, AllocateType, MemoryType, PAGE_SIZE};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned};
-use uefi::println;
 
 use crate::Aborted;
 

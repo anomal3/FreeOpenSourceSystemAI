@@ -11,7 +11,7 @@ use core::fmt::Write as _;
 use boot_info::{Framebuffer, PixelFormat};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, SearchType};
 use uefi::proto::console::gop::{GraphicsOutput, PixelFormat as GopPixelFormat};
-use uefi::{Identify, println};
+use uefi::Identify;
 
 /// UEFI GOP всегда отдаёт 32 бита на пиксель для форматов Rgb/Bgr.
 const BYTES_PER_PIXEL: usize = 4;
@@ -331,12 +331,15 @@ pub fn probe_framebuffer(policy: Policy) -> Framebuffer {
         framebuffer.width, framebuffer.height, framebuffer.stride, framebuffer.size, framebuffer.base
     );
 
-    println!("  [gop] drawing test pattern: bars are white/yellow/cyan/green/magenta/red/blue/black");
-    // SAFETY: `base`/`size` только что получены у живого GOP, описывают
-    // линейный фреймбуфер текущего режима и остаются валидными, пока `raw`
-    // и `gop` не уронены — а роняются они ниже по стеку. Формат к этому месту
-    // заведомо Rgb или Bgr, то есть 32-битные пиксели; геометрия из того же `mode`.
-    unsafe { draw_test_pattern(base, &framebuffer) };
+    // Not in the quiet start: the start window's picture goes back instead.
+    if !crate::splash::quiet() {
+        println!("  [gop] drawing test pattern: bars are white/yellow/cyan/green/magenta/red/blue/black");
+        // SAFETY: `base`/`size` только что получены у живого GOP, описывают
+        // линейный фреймбуфер текущего режима и остаются валидными, пока `raw`
+        // и `gop` не уронены — а роняются они ниже по стеку. Формат к этому месту
+        // заведомо Rgb или Bgr, то есть 32-битные пиксели; геометрия из того же `mode`.
+        unsafe { draw_test_pattern(base, &framebuffer) };
+    }
 
     // `raw` ронять отдельно не нужно: FrameBuffer ничем не владеет, а
     // заимствование `gop` заканчивается на последнем обращении к нему.

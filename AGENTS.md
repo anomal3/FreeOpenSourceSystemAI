@@ -17,7 +17,8 @@
 - Загрузчик UEFI — `crates/boot-uefi`; загрузка без UEFI (телефон) — `crates/boot-bare`; общие структуры — `crates/boot-info`.
 - A/B-слоты с откатом после неудачных загрузок — `crates/slots`, `crates/kernel/src/slot.rs`.
 - Установщик в стиле Windows 11 с выбором компонентов — `crates/installer`.
-- Экран установщика: все GOP-хэндлы, вывод через GOP Blt, на 4K пиксели вдвое, отчёт `\FREEOS\GOP.TXT` на ESP - `crates/installer/src/screen.rs`, [docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md).
+- Экран установщика: все GOP-хэндлы, вывод через GOP Blt, на 4K пиксели вдвое, отчёт `\FREEOS\GOP.TXT` на ESP - `crates/installer/src/screen.rs`, [docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md). Режим не больше панели по EDID (`fit`, `panel_target`) - [08.12](docs/roadmap/2026-12-08.md).
+- Live из окна выбора: экран «Подготовка FossAi к запуску» с полосой, тихий загрузчик (`LiveSplash` в load options) - `crates/installer/src/choice.rs`, `crates/boot-uefi/src/splash.rs`, [08.12](docs/roadmap/2026-12-08.md).
 - Первая настройка (OOBE), экран блокировки, вход по паролю и ПИН-коду — `crates/kernel/src/ui/{oobe,lock}.rs`, `user/signin.rs`.
 
 ### Обновление и пакеты

@@ -27,6 +27,22 @@
 
 extern crate alloc;
 
+/// `uefi::println!`, except in the quiet start from the release ISO's start
+/// window (see [`splash`]): there the line goes to the serial port only, so
+/// the firmware console does not draw over the "Preparing FossAi" picture.
+macro_rules! println {
+    () => {
+        println!("")
+    };
+    ($($arg:tt)*) => {
+        if $crate::splash::quiet() {
+            $crate::splash::log(format_args!($($arg)*));
+        } else {
+            uefi::println!($($arg)*);
+        }
+    };
+}
+
 mod clock;
 mod elf;
 mod graphics;
@@ -37,6 +53,7 @@ mod kernel_image;
 mod live_keys;
 mod menu;
 mod slot;
+mod splash;
 mod volume;
 
 use core::convert::Infallible;
@@ -44,7 +61,7 @@ use core::time::Duration;
 
 use boot_info::{Arch, BootInfo, Initrd, KernelImage, KernelSegment, MemoryKind};
 use uefi::table::cfg::ConfigTableEntry;
-use uefi::{Status, boot, entry, println, system};
+use uefi::{Status, boot, entry, system};
 
 use handoff::{Handoff, Override};
 
@@ -92,7 +109,11 @@ fn main() -> Status {
     // same fix as in the installer (25.11).
     let _ = boot::set_watchdog_timer(0, 0x1_0000, None);
 
-    let _ = system::with_stdout(|stdout| stdout.clear());
+    // Started by the release ISO's start window with its picture: quiet.
+    splash::init();
+    if !splash::quiet() {
+        let _ = system::with_stdout(|stdout| stdout.clear());
+    }
 
     print_banner();
 
@@ -100,7 +121,9 @@ fn main() -> Status {
     // Спрашивается до всего остального: если что-то не так с диском или с
     // графикой, человек обязан успеть сказать об этом раньше, чем загрузчик
     // до них доберётся.
-    let choice = menu::choose();
+    // The quiet start has no menu: the person has just chosen in the start
+    // window, and a key still held from that choice must not open it.
+    let choice = if splash::quiet() { menu::Choice::default() } else { menu::choose() };
     info.boot_flags = choice.flags | unattended_flag() | live_flag() | boot_cfg_flag() | console_flag();
     if choice.keep_display {
         info.boot_flags |= boot_info::BOOT_FIRMWARE_DISPLAY;
@@ -122,6 +145,8 @@ fn main() -> Status {
         graphics::Policy::Choose(requested)
     };
     info.framebuffer = graphics::probe_framebuffer(policy);
+    // A mode switch above cleared the screen: the picture goes back.
+    splash::show();
     info.acpi_rsdp = find_acpi_rsdp();
     info.set_smbios_entry(find_smbios());
     // Ключи SSH для живой системы — с любой флешки, какую видит прошивка.
@@ -133,14 +158,24 @@ fn main() -> Status {
     // С пятым пунктом тестовая картинка стоит дольше: по ней человек, у
     // которого гас экран, видит, что экран жив до прыжка в ядро, — и успевает
     // это сфотографировать.
-    let handoff_pause = if choice.keep_display { DIAGNOSTIC_LINGER } else { HANDOFF_LINGER };
+    let handoff_pause = if choice.keep_display {
+        DIAGNOSTIC_LINGER
+    } else if splash::quiet() {
+        // Nobody reads the summary in the quiet start: only the full bar.
+        Duration::from_millis(200)
+    } else {
+        HANDOFF_LINGER
+    };
     match boot_kernel(info, handoff_pause) {
         // Ok несёт `Infallible`: успешный путь заканчивается прыжком в ядро.
         Ok(never) => match never {},
         Err(Aborted) => {
             println!("");
             println!("!! boot aborted: the kernel was NOT started, returning to firmware");
-            linger(ERROR_LINGER_SECONDS);
+            // The start window says it itself when we come back.
+            if !splash::quiet() {
+                linger(ERROR_LINGER_SECONDS);
+            }
             Status::LOAD_ERROR
         }
     }
@@ -261,7 +296,7 @@ fn boot_kernel(mut info: BootInfo, linger: Duration) -> Result<Infallible, Abort
     // некуда. Стоит этот шанс одного чтения буфера.
     // A verbose boot from `BOOT.CFG` is not a menu choice: the late menu
     // still gets its chance.
-    if info.boot_flags & !boot_info::BOOT_VERBOSE == 0 {
+    if info.boot_flags & !boot_info::BOOT_VERBOSE == 0 && !splash::quiet() {
         info.boot_flags |= menu::choose_late();
     }
 
