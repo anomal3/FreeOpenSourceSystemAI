@@ -370,6 +370,9 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
             } else if key == Key::Center {
                 st.win_off = (0, 0);
                 logln!("[setup] window centred");
+            } else if key == Key::Report {
+                // The screen report for a photo (8.12).
+                display.show_report();
             } else if let Some(opened) = payload.as_ref() {
                 on_key(&mut st, key, opened);
             } else {

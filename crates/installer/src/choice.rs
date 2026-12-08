@@ -93,7 +93,7 @@ const RU: Text = Text {
     inst_text: "Установите систему на диск компьютера. Мастер подскажет, куда и что ставить, и ничего не сотрёт без вашего согласия.",
     inst_btn: "Установить",
     hint: "Что выбрать? Если вы не уверены, начните с запуска без установки: ничего не запишется на диск, а потом можно перезагрузиться и выбрать установку.",
-    keys: "Стрелки и Enter - выбор. Мышь - нажмите на карточку",
+    keys: "Стрелки и Enter - выбор. Мышь - нажмите на карточку. F11 - другой масштаб, F12 - сведения об экране",
     switch: "English",
     failed: "Не удалось запустить систему с носителя. Выберите ещё раз или перезагрузите компьютер.",
     prep_title: "Подготовка FossAi к запуску...",
@@ -110,7 +110,7 @@ const EN: Text = Text {
     inst_text: "Install the system on the computer's disk. The wizard asks where and what to install and erases nothing without your consent.",
     inst_btn: "Install",
     hint: "Not sure what to pick? Start with running without installing: nothing is written to the disk, and you can restart and choose the installation later.",
-    keys: "Arrows and Enter pick. Mouse: click a card",
+    keys: "Arrows and Enter pick. Mouse: click a card. F11: other scale, F12: screen report",
     switch: "Русский",
     failed: "The system could not be started from this medium. Pick again or restart the computer.",
     prep_title: "Preparing FossAi to start...",
@@ -275,6 +275,15 @@ pub fn run(display: &mut Display, failed: bool) -> Pick {
                 // The language by keys (the test bench presses `e`).
                 Key::Char('e' | 'E') => st.russian = false,
                 Key::Char('r' | 'R') => st.russian = true,
+                // The screen report for a photo (8.12).
+                Key::Report => display.show_report(),
+                // The next way of filling the screen (8.12, the P52).
+                Key::Variant => {
+                    let variant = display.cycle_variant();
+                    logln!("[choice] screen variant {variant}");
+                    let (w, h) = display.size();
+                    pointers = Pointers::open(w, h);
+                }
                 _ => {}
             }
             dirty = true;

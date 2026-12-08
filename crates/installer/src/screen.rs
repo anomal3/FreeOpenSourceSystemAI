@@ -158,6 +158,11 @@ pub struct Display {
     reported: Cell<bool>,
     calls: Cell<u32>,
     tsc_per_us: u64,
+    /// The visible part of the mode (panel pixels) and the automatic factor,
+    /// for [`Display::cycle_variant`].
+    vis: (usize, usize),
+    auto_factor: usize,
+    variant: u8,
 }
 
 impl Display {
@@ -205,6 +210,12 @@ impl Display {
         // The panel: the smallest EDID resolution of any output (the
         // splitter's Blt reaches all of them, the window must fit the
         // smallest), else the hybrid-graphics guess (see the module notes).
+        let _ = write!(diag, "modes of #{}:", cand.index);
+        for (i, mode) in gop.modes().enumerate() {
+            let (w, h) = mode.info().resolution();
+            let _ = write!(diag, "{}{i}:{w}x{h}", if i % 8 == 0 { "\r\n  " } else { " " });
+        }
+        let _ = write!(diag, "\r\n");
         let panel = hook.panel.or_else(|| panel_target(&cands, cand));
         let geo = fit(&mut gop, cand, panel, &mut diag);
         // The part of the mode the panel shows.
@@ -299,7 +310,50 @@ impl Display {
             reported: Cell::new(false),
             calls: Cell::new(0),
             tsc_per_us,
+            vis: (vis_w, vis_h),
+            auto_factor: factor,
+            variant: 0,
         })
+    }
+
+    /// F11 in the start window (8.12): try the next way of filling the
+    /// screen, for a machine where the automatic one is wrong (the P52 under
+    /// Ventoy, mode facts unknown). 0 = automatic; 1 = half the mode's width
+    /// and height, not doubled (fits when the firmware shows the mode at
+    /// twice its size); 2 = half the mode, doubled (fits when the firmware's
+    /// mode is real but the text is too small). Returns the new variant.
+    pub fn cycle_variant(&mut self) -> u8 {
+        let next = (self.variant + 1) % 3;
+        let (vw, vh) = self.vis;
+        let (factor, width, height) = match next {
+            1 => (1, vw / 2, vh / 2),
+            2 => (2, vw / 2, vh / 2),
+            _ => (self.auto_factor, vw / self.auto_factor, vh / self.auto_factor),
+        };
+        let Some(surface) = Surface::new(width as u32, height as u32, mini_ui::widget::DARK.background) else {
+            return self.variant;
+        };
+        // Clear what the old variant left outside the new area.
+        let _ = self.gop.borrow_mut().blt(BltOp::VideoFill {
+            color: BltPixel::new(0, 0, 0),
+            dest: (0, 0),
+            dims: (vw, vh),
+        });
+        self.variant = next;
+        self.factor = factor;
+        self.surface = surface;
+        self.width = width as u32;
+        self.height = height as u32;
+        self.metrics = Metrics::for_screen(self.width, self.height);
+        self.cursor = None;
+        if self.linear.is_some() {
+            // The linear fallback assumes the automatic geometry.
+            self.use_blt.set(true);
+        }
+        let line = format!("variant {next}: surface {width}x{height}, pixel factor {factor}\r\n");
+        logln!("[gop] {}", line.trim_end());
+        self.diag.borrow_mut().push_str(&line);
+        next
     }
 
     #[must_use]
@@ -337,6 +391,23 @@ impl Display {
     #[must_use]
     pub fn size(&self) -> (u32, u32) {
         (self.width, self.height)
+    }
+
+    /// The screen report as text on the firmware console (F10/F12, 8.12):
+    /// what `\FREEOS\GOP.TXT` holds, for a photo when the file cannot be
+    /// written (Ventoy maps the ISO read-only). Waits for a key; the caller
+    /// redraws afterwards.
+    pub fn show_report(&mut self) {
+        let text = self.diag.borrow().clone();
+        logln!("[gop] report shown on the console");
+        let _ = uefi::system::with_stdout(|out| {
+            let _ = out.clear();
+            let _ = write!(out, "{text}\r\nPress any key to go back.\r\n");
+            Ok::<(), ()>(())
+        });
+        let _ = crate::keys::wait();
+        let _ = uefi::system::with_stdout(|out| out.clear());
+        self.set_cursor(None);
     }
 
     /// Panel pixels per surface point (1 or 2).

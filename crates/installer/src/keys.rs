@@ -35,6 +35,12 @@ pub enum Key {
     Move(i32, i32),
     /// F9: put the window back in the centre.
     Center,
+    /// F10 or F12: the screen report (GOP handles, modes, EDID) as text on
+    /// the firmware console, for a photo (8.12: under Ventoy `\FREEOS\GOP.TXT`
+    /// cannot be written, the ISO is read-only there).
+    Report,
+    /// F11: the next way of filling the screen (see `Display::cycle_variant`).
+    Variant,
     /// Всё остальное — чтобы вызывающий мог не разбирать его и не заметить.
     Other,
 }
@@ -93,6 +99,8 @@ fn translate(key: UefiKey) -> Key {
             ScanCode::FUNCTION_7 => Key::Move(0, -1),
             ScanCode::FUNCTION_8 => Key::Move(0, 1),
             ScanCode::FUNCTION_9 => Key::Center,
+            ScanCode::FUNCTION_10 | ScanCode::FUNCTION_12 => Key::Report,
+            ScanCode::FUNCTION_11 => Key::Variant,
             _ => Key::Other,
         },
     }
