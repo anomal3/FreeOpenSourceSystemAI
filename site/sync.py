@@ -93,14 +93,17 @@ def sync_sdk() -> int:
 
 
 def sync_screens() -> int:
+    # The compressed screenshots are committed (site/docs/assets/screens):
+    # photos/tests is not in git, so CI keeps the committed copies and a
+    # developer machine refreshes them from fresh scenario shots.
     dst = SITE_DOCS / "assets" / "screens"
-    if dst.exists():
-        shutil.rmtree(dst)
-    dst.mkdir(parents=True)
+    dst.mkdir(parents=True, exist_ok=True)
     for name, rel in SCREENS.items():
         src = ROOT / rel
         if not src.exists():
-            sys.exit(f"sync.py: нет снимка {rel}")
+            if (dst / f"{name}.jpg").exists():
+                continue
+            sys.exit(f"sync.py: нет снимка {rel} и нет готового {name}.jpg")
         im = Image.open(src).convert("RGB")
         if im.width > MAX_W:
             im = im.resize((MAX_W, round(im.height * MAX_W / im.width)), Image.LANCZOS)

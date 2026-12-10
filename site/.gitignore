@@ -1,4 +1,4 @@
 # Копируется скриптом sync.py из остального репозитория.
+# Сжатые снимки экрана (docs/assets/screens) хранятся в git: photos/tests в git нет.
 docs/ru/sdk/
 docs/en/sdk/
-docs/assets/screens/
