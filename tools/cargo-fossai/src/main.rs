@@ -627,15 +627,21 @@ fn find_csc() -> Option<(PathBuf, bool)> {
     None
 }
 
-fn build_cs(project: &Path, _args: &[String]) -> Res<CsBuild> {
+fn build_cs(project: &Path, args: &[String]) -> Res<CsBuild> {
     let manifest = fs::read_to_string(project.join("fossai.toml")).map_err(|e| format!("fossai.toml: {e}"))?;
     let runtime = field(&manifest, "runtime").unwrap_or_else(|| "clr".into());
     let bin = field(&manifest, "bin").ok_or("fossai.toml has no `bin` (the main assembly, e.g. demo.dll)")?;
     let name = bin.rsplit_once('.').map_or(bin.as_str(), |(stem, _)| stem).to_string();
-    let out = project.join("bin/fossai");
-    // A stale build must not slip into the package.
-    let _ = fs::remove_dir_all(&out);
-    fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    // `--from <dir>` (10.12): the assembly is already built there - by Visual
+    // Studio, Rider or `dotnet build`, whose FossAiPack target calls us after
+    // the build. Nothing is built again; the files are only packed.
+    let from = option(args, "--from").map(PathBuf::from);
+    let out = from.clone().unwrap_or_else(|| project.join("bin/fossai"));
+    if from.is_none() {
+        // A stale build must not slip into the package.
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    }
     // --arch and --release are accepted and ignored: an assembly is the same everywhere.
 
     let project_file = fs::read_dir(project)
@@ -645,8 +651,8 @@ fn build_cs(project: &Path, _args: &[String]) -> Res<CsBuild> {
         .find(|p| p.extension().is_some_and(|x| x == "csproj"))
         .ok_or("no .csproj in the project folder")?;
 
-    let mut done = false;
-    if runtime == "mono" {
+    let mut done = from.is_some();
+    if !done && runtime == "mono" {
         // As ports/mono/samples/build.sh: the csc of .NET Framework; without it - dotnet build.
         if let Some((csc, mcs)) = find_csc() {
             let mut cmd = Command::new(&csc);

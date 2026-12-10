@@ -97,6 +97,19 @@ ssh -p 2222 roman@127.0.0.1 "pkg install /tmp/demo-0.1.0.fpk"
 
 ## Программа на C#
 
+### Шаблон для Visual Studio и Rider (сборка сразу даёт .fpk)
+
+Один раз: `tools\fossai-templates\install.cmd` — собирает упаковщик в `%USERPROFILE%\.fossai\bin` и ставит шаблон проекта (`dotnet new install`). Нужны .NET SDK 10+ и Rust.
+
+После этого:
+- **Visual Studio / Rider:** «Создать проект» → «FossAi: программа с окном (WinForms)» → имя → «Собрать». Рядом с `.dll` в `bin\<Конфигурация>\` появляется `<Имя>.fpk` — его и ставят в FossAi (`pkg install <Имя>.fpk`). В окне вывода сборки: `FossAi: пакет готов - …`.
+- **Командная строка:** `dotnet new fossai-winforms -n MyApp`, `cd MyApp`, `dotnet build`.
+- Имя пакета, версия, описание и разрешения — в `fossai.toml` проекта. Подписать ключом разработчика: `dotnet build -p:FossAiSign=true`.
+- Без установленного упаковщика сборка не падает: собирается только `.dll` и выводится предупреждение, как его поставить.
+- Пакет шаблона для NuGet: `dotnet pack tools\fossai-templates\FossAi.Templates.csproj`.
+
+### Через cargo fossai
+
 Тот же `cargo fossai` делает проект на C# с окном WinForms. Нужен **.NET SDK 10 или новее**
 на вашем ПК (без него `build` скажет об этом и остановится); дерево FossAi для C# не нужно.
 
