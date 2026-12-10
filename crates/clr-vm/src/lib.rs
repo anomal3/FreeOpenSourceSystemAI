@@ -106,6 +106,19 @@ pub use value::{ObjRef, Pointer, Value};
 use alloc::vec::Vec;
 pub use vm::Vm;
 
+/// Имена сборок, на которые ссылается сборка `data` (таблица `AssemblyRef`):
+/// по ним хост находит библиотеки программы рядом с ней.
+pub fn assembly_references(data: &[u8]) -> Result<Vec<String>, VmError> {
+    use clr_meta::tables::id;
+    let assembly = clr_meta::Assembly::parse(data)?;
+    let mut names = Vec::new();
+    for row in 1..=assembly.tables.rows(id::ASSEMBLY_REF) {
+        let name = assembly.root.strings.get(assembly.tables.column(id::ASSEMBLY_REF, row, 6)?)?;
+        names.push(String::from(name));
+    }
+    Ok(names)
+}
+
 /// То, что среда берёт у системы, на которой работает.
 ///
 /// Файловые члены (фаза N5a) получают путь уже полным и разобранным — с `/`,
@@ -167,6 +180,32 @@ pub trait Host {
     fn list_dir(&mut self, path: &str) -> Result<Vec<String>, IoError> {
         let _ = path;
         Err(IoError::Unsupported)
+    }
+
+    /// Работает ли среда внутри FossAi (10.12.2026): `FossAi.Sdk` по этому
+    /// знает, что системные вызовы настоящие.
+    fn is_fossai(&mut self) -> bool {
+        false
+    }
+
+    /// Карточка уведомления на столе (`FossAi.Notifications.Toast`): её
+    /// номер или `None`.
+    fn notify(&mut self, title: &str, body: &str) -> Option<u32> {
+        let _ = (title, body);
+        None
+    }
+
+    /// Строка о системе (`user_abi::SYSTEXT_*`) для `FossAi.SystemInfo`.
+    fn system_text(&mut self, key: u32) -> Option<String> {
+        let _ = key;
+        None
+    }
+
+    /// Сырой системный вызов (`FossAi.Native.Syscall`): ответ ядра или
+    /// `None`, если у хоста вызовов нет.
+    fn raw_syscall(&mut self, number: i32, args: [i64; 3]) -> Option<i64> {
+        let _ = (number, args);
+        None
     }
 
     /// Время суток (фаза N5b): тики по 100 нс от начала эпохи Unix, UTC.

@@ -153,6 +153,12 @@ pub(crate) enum Native {
     DecimalFromFloat,
     /// `System.Drawing.GdiNative` (фаза N9), см. `gdi.rs`.
     Gdi(crate::gdi::Gdi),
+    /// `FossAi.Internal.Interop` — C#-SDK `FossAi.Sdk` (10.12.2026): среда
+    /// связывает его `InternalCall` по полному имени, как члены corelib.
+    SdkIsHost,
+    SdkNotify,
+    SdkSystemText,
+    SdkSyscall,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -365,6 +371,10 @@ const TABLE: &[(&str, Native)] = &[
     ("System.Windows.Forms.FreeOsWindow::Resize(int32,int32,int32)", Native::WindowResize),
     ("System.Windows.Forms.FreeOsFileDialog::Start(string,int32)", Native::FileDialogStart),
     ("System.Windows.Forms.FreeOsFileDialog::Poll(int32,string&)", Native::FileDialogPoll),
+    ("FossAi.Internal.Interop::IsHost()", Native::SdkIsHost),
+    ("FossAi.Internal.Interop::Notify(string,string)", Native::SdkNotify),
+    ("FossAi.Internal.Interop::SystemText(int32)", Native::SdkSystemText),
+    ("FossAi.Internal.Interop::Syscall(int32,int64,int64,int64)", Native::SdkSyscall),
     ("System.Decimal::Arith(int32,int32,int32,int32,int32,int32,int32,int32,int32,int32&,int32&,int32&,int32&)", Native::DecimalArith),
     ("System.Decimal::Cmp(int32,int32,int32,int32,int32,int32,int32,int32)", Native::DecimalCompare),
     ("System.Decimal::RoundTo(int32,int32,int32,int32,int32,int32,int32&,int32&,int32&,int32&)", Native::DecimalRound),
@@ -1065,6 +1075,25 @@ pub(crate) fn call<H: Host>(vm: &mut Vm<'_, H>, native: Native, args: &[Value]) 
             let text: alloc::string::String =
                 char::decode_utf16(units.iter().copied()).map(|c| c.unwrap_or('\u{FFFD}')).collect();
             Some(byte_array(vm, text.into_bytes())?)
+        }
+        Native::SdkIsHost => Some(Value::I32(i32::from(vm.host.is_fossai()))),
+        Native::SdkNotify => {
+            let title = text_arg(vm, arg(0)?)?;
+            let body = text_arg(vm, arg(1)?)?;
+            Some(Value::I32(vm.host.notify(&title, &body).map_or(-1, |id| id as i32)))
+        }
+        Native::SdkSystemText => {
+            let key = vm.int32(arg(0)?)?;
+            match u32::try_from(key).ok().and_then(|key| vm.host.system_text(key)) {
+                Some(line) => text(vm, line)?,
+                None => Some(Value::Obj(None)),
+            }
+        }
+        Native::SdkSyscall => {
+            let number = vm.int32(arg(0)?)?;
+            let (a0, a1, a2) = (vm.int64(arg(1)?)?, vm.int64(arg(2)?)?, vm.int64(arg(3)?)?);
+            // Без хоста-системы вызова нет: -1 (в C# это «не поддерживается»).
+            Some(Value::I64(vm.host.raw_syscall(number, [a0, a1, a2]).unwrap_or(i64::MIN)))
         }
         Native::UtcTicks => Some(Value::I64(vm.host.utc_now())),
         Native::LocalOffset => Some(Value::I32(vm.host.local_offset_minutes())),

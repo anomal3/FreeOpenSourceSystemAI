@@ -1817,6 +1817,52 @@ pub fn live_keys(buffer: &mut [u8]) -> usize {
     if result < 0 { 0 } else { result as usize }
 }
 
+/// Карточка уведомления на столе (10.12.2026, `SYS_NOTIFY`). Номер карточки
+/// или `None` — ядро старее или отказало.
+pub fn notify_post(title: &str, body: &str) -> Option<u32> {
+    notify_post_as("", title, body)
+}
+
+/// То же с именем программы для шапки карточки (`""` — имя задачи).
+pub fn notify_post_as(app: &str, title: &str, body: &str) -> Option<u32> {
+    let app: alloc::string::String = app.chars().filter(|c| *c != '\n').take(48).collect();
+    let mut wire = app.clone();
+    wire.push_str(&title.replace('\n', " "));
+    wire.push('\n');
+    wire.push_str(body);
+    if wire.len() > user_abi::NOTIFY_MAX {
+        let mut end = user_abi::NOTIFY_MAX;
+        while !wire.is_char_boundary(end) {
+            end -= 1;
+        }
+        wire.truncate(end);
+    }
+    // SAFETY: строка живёт в памяти программы, длина — её собственная.
+    let id = unsafe { syscall(user_abi::SYS_NOTIFY, wire.as_ptr() as usize, wire.len(), app.len()) };
+    u32::try_from(id).ok().filter(|id| *id > 0)
+}
+
+/// Строка о системе (10.12.2026, `SYS_SYSTEXT`): `user_abi::SYSTEXT_*`.
+#[must_use]
+pub fn system_text(key: usize) -> Option<alloc::string::String> {
+    let mut buffer = [0u8; 256];
+    // SAFETY: буфер живёт в памяти программы, длина — его собственная.
+    let total = unsafe { syscall(user_abi::SYS_SYSTEXT, key, buffer.as_mut_ptr() as usize, buffer.len()) };
+    let total = usize::try_from(total).ok()?;
+    Some(alloc::string::String::from_utf8_lossy(&buffer[..total.min(buffer.len())]).into_owned())
+}
+
+/// Сырой системный вызов с тремя числами (для `FossAi.Native.Syscall`).
+///
+/// # Safety
+///
+/// Как у любого вызова ядра: числа-адреса должны указывать на живую память
+/// программы; `number` ядро проверяет само.
+pub unsafe fn raw_syscall(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
+    // SAFETY: контракт функции.
+    unsafe { syscall(number, a0, a1, a2) }
+}
+
 /// Положить текст в буфер обмена стола (02.11).
 pub fn clipboard_set(text: &str) -> bool {
     // SAFETY: строка живёт в памяти программы, длина — её собственная.

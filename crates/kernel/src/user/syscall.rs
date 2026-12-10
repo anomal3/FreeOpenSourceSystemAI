@@ -248,6 +248,9 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         SYS_KILL => kill(a0),
         // 25.11.2026: priorities (Task Manager «Задать приоритет»).
         user_abi::SYS_PRIORITY => priority(a0, a1, a2),
+        // 10.12.2026: a card on the desktop from a native program.
+        user_abi::SYS_NOTIFY => notify(a0, a1, a2),
+        user_abi::SYS_SYSTEXT => systext(a0, a1, a2),
         // Фаза С7: диспетчер устройств.
         SYS_DEVICES => devices(a0, a1, a2),
         // Фаза 55b: потоки.
@@ -1492,6 +1495,53 @@ fn live_keys(ptr: usize, len: usize) -> i64 {
 }
 
 /// `SYS_CLIPBOARD`: положить текст в буфер обмена стола или забрать его.
+/// `SYS_NOTIFY`: `title\ntext` as a card of the desktop.
+fn notify(ptr: usize, len: usize, app_len: usize) -> i64 {
+    if len > user_abi::NOTIFY_MAX {
+        return ERR_BAD_PATH;
+    }
+    if len > 0 && !space::user_can(ptr, len, PageFlags::READ) {
+        return ERR_BAD_ADDRESS;
+    }
+    let bytes = if len == 0 { &[][..] } else {
+        // SAFETY: the range is checked against the program's tables for reading.
+        unsafe { core::slice::from_raw_parts(ptr as *const u8, len) }
+    };
+    let Ok(text) = core::str::from_utf8(bytes) else {
+        return ERR_BAD_PATH;
+    };
+    let (app, text) = if app_len > 0 && text.is_char_boundary(app_len.min(text.len())) && app_len <= text.len() {
+        text.split_at(app_len)
+    } else {
+        (crate::sched::current_name(), text)
+    };
+    let (title, body) = text.split_once('\n').unwrap_or((text, ""));
+    i64::from(crate::ui::appnote::post_program(app, title, body))
+}
+
+/// `SYS_SYSTEXT`: a line about the system into the program's buffer.
+fn systext(key: usize, ptr: usize, len: usize) -> i64 {
+    let text = match key {
+        user_abi::SYSTEXT_VERSION => crate::version_text(),
+        user_abi::SYSTEXT_ARCH => alloc::string::String::from(crate::arch::ARCH_NAME),
+        user_abi::SYSTEXT_HOSTNAME => super::signin::hostname(),
+        user_abi::SYSTEXT_USER => {
+            let name = super::session::with_name(|name| alloc::string::String::from(name));
+            if name.is_empty() { alloc::string::String::from("root") } else { name }
+        }
+        _ => return ERR_UNSUPPORTED,
+    };
+    let count = text.len().min(len);
+    if count > 0 {
+        if !space::user_can(ptr, count, PageFlags::WRITE) {
+            return ERR_BAD_ADDRESS;
+        }
+        // SAFETY: the range is checked against the program's tables for writing.
+        unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, count) }.copy_from_slice(&text.as_bytes()[..count]);
+    }
+    text.len() as i64
+}
+
 fn clipboard(action: usize, ptr: usize, len: usize) -> i64 {
     match action {
         user_abi::CLIP_SET | user_abi::CLIP_SET_FILES => {

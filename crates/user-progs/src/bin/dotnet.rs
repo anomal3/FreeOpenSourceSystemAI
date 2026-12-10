@@ -179,6 +179,27 @@ impl Host for Console {
         self.home.clone()
     }
 
+    // `FossAi.Sdk` (10.12.2026): уведомления, сведения и сырой вызов.
+    fn is_fossai(&mut self) -> bool {
+        true
+    }
+
+    fn notify(&mut self, title: &str, body: &str) -> Option<u32> {
+        self.flush_out();
+        user_progs::notify_post_as(&self.program, title, body)
+    }
+
+    fn system_text(&mut self, key: u32) -> Option<String> {
+        user_progs::system_text(key as usize)
+    }
+
+    fn raw_syscall(&mut self, number: i32, args: [i64; 3]) -> Option<i64> {
+        let number = usize::try_from(number).ok()?;
+        // SAFETY: это и есть «сырой» вызов: числа программа выбрала сама, ядро
+        // проверяет адреса и права по таблицам этой задачи.
+        Some(unsafe { user_progs::raw_syscall(number, args[0] as usize, args[1] as usize, args[2] as usize) })
+    }
+
     fn read_file(&mut self, path: &str) -> Result<Vec<u8>, IoError> {
         if self.stat(path)?.0 == FileKind::Directory {
             return Err(IoError::WrongKind);
@@ -636,6 +657,9 @@ extern "C" fn run(start: usize) -> ! {
         program: String::from(name.strip_suffix(".dll").unwrap_or(name)),
         pending: String::new(),
     };
+    // Библиотеки программы рядом с ней (`FossAi.Sdk.dll` и другие): те ссылки
+    // сборок, которых нет среди системных (`System*`, `mscorlib`, `netstandard`).
+    let libraries = load_libraries(path, &data);
     let mut vm = match Vm::new(&data, &corelib, console) {
         Ok(vm) => vm,
         Err(failure) => {
@@ -643,6 +667,13 @@ extern "C" fn run(start: usize) -> ! {
             exit(1)
         }
     };
+    for (library_name, library) in &libraries {
+        if let Err(failure) = vm.add_library(library) {
+            error(&format!("dotnet: error: {library_name}: {failure}\n"));
+            exit(1)
+        }
+        error(&format!("dotnet: library {library_name}: {} bytes\n", library.len()));
+    }
     error(&format!(
         "dotnet: {name}: {} bytes, {} type(s), {} method(s)\n",
         data.len(),
@@ -675,6 +706,26 @@ extern "C" fn run(start: usize) -> ! {
             exit(RUNTIME_FAILED)
         }
     }
+}
+
+/// Библиотеки программы: сборки, на которые она (и они сами) ссылаются, кроме
+/// системных, если файл `<имя>.dll` лежит рядом с программой.
+fn load_libraries(program_path: &str, program: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let dir = program_path.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let system = |name: &str| {
+        name == "mscorlib" || name == "netstandard" || name == "FreeOs.CoreLib" || name.starts_with("System") || name.starts_with("Microsoft")
+    };
+    let mut libraries: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut queue = clr_vm::assembly_references(program).unwrap_or_default();
+    while let Some(name) = queue.pop() {
+        if system(&name) || libraries.iter().any(|(known, _)| *known == name) {
+            continue;
+        }
+        let Ok(bytes) = load(&format!("{dir}/{name}.dll")) else { continue };
+        queue.extend(clr_vm::assembly_references(&bytes).unwrap_or_default());
+        libraries.push((name, bytes));
+    }
+    libraries
 }
 
 /// Прочитать сборку целиком.

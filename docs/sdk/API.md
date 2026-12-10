@@ -13,7 +13,7 @@
 | `app` | `run`, `run_with_period`, признак `App` (все события), `SizeLimits`, `log` | [app.rs](../../crates/fossai-sdk/src/app.rs) |
 | `ui` | `Surface`, `Rect`, `Color`, `Ctx`, `Role`, `Weight`, `text`, `button`, `card`, `progress`, `hit`, `window_background` | [ui.rs](../../crates/fossai-sdk/src/ui.rs) |
 | `input` | `Key::from_code`, `MOD_SHIFT/CTRL/ALT` | [input.rs](../../crates/fossai-sdk/src/input.rs) |
-| `notify` | `Banner` (в окне, работает), `post` (системная карточка, v1: `Unsupported`), `notify` (карточка, иначе плашка) | [notify.rs](../../crates/fossai-sdk/src/notify.rs) |
+| `notify` | `Banner` (в окне, работает), `post` (системная карточка, с 10.12 через `SYS_NOTIFY`), `notify` (карточка, иначе плашка) | [notify.rs](../../crates/fossai-sdk/src/notify.rs) |
 | `tray` | `TrayIcon` (v1: `Unsupported`) | [tray.rs](../../crates/fossai-sdk/src/tray.rs) |
 | `dialog` | `FileDialog::open/save/folder`, `poll` -> `Answer` | [dialog.rs](../../crates/fossai-sdk/src/dialog.rs) |
 | `fs` | `read`, `read_to_string`, `write`, `exists`, `metadata`, `list`, `create_dir`, `remove`, `rename`, `home_dir` | [fs.rs](../../crates/fossai-sdk/src/fs.rs) |
@@ -37,5 +37,6 @@
 
 ## Ограничения версии 1
 
-См. «Честно о версии 1» в [README.md](README.md): `notify::post`, `TrayIcon`,
-запрос разрешения у человека.
+См. «Честно о версии 1» в [README.md](README.md): `TrayIcon`, запрос разрешения у
+человека. `notify::post` работает с 10.12 (`SYS_NOTIFY`); `system::{os_version, architecture,
+machine_name, user_name}` - через `SYS_SYSTEXT`. Для C# - [DOTNET.md](DOTNET.md).

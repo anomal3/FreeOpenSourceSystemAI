@@ -87,3 +87,27 @@ pub fn set_clipboard_text(text: &str) -> bool {
 pub fn exit(code: i64) -> ! {
     user_progs::exit(code)
 }
+
+/// Version of the system in words (`0.9.1205`); `None` on an older kernel.
+#[must_use]
+pub fn os_version() -> Option<alloc::string::String> {
+    user_progs::system_text(user_abi::SYSTEXT_VERSION)
+}
+
+/// Architecture of the machine (`x86_64`, `aarch64`).
+#[must_use]
+pub fn architecture() -> Option<alloc::string::String> {
+    user_progs::system_text(user_abi::SYSTEXT_ARCH)
+}
+
+/// Name of the computer (`/etc/hostname`).
+#[must_use]
+pub fn machine_name() -> Option<alloc::string::String> {
+    user_progs::system_text(user_abi::SYSTEXT_HOSTNAME)
+}
+
+/// Name of the person who is signed in (`root` on the live system).
+#[must_use]
+pub fn user_name() -> Option<alloc::string::String> {
+    user_progs::system_text(user_abi::SYSTEXT_USER)
+}

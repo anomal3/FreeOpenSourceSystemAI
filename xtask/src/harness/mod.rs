@@ -3864,6 +3864,14 @@ fn prepare_drives(
                 let bytes = std::fs::read(&path).with_context(|| format!("sdk-cs: нет пакета {}: cargo fossai new/build/pack в build/sdk-test/demo-cs", path.display()))?;
                 crate::package::place_media_file(&disk, "demo-cs-0.1.0.fpk", &bytes)?;
             }
+            // sdk-dotnet (10.12): проект `SdkDemo` из шаблона fossai-winforms
+            // (`dotnet new fossai-winforms -n SdkDemo` и `dotnet build -c Release`
+            // в `build/sdk-test`) с FossAi.Sdk внутри пакета.
+            if scenario.name == "sdk-dotnet" {
+                let path = paths::build_dir().join("sdk-test/SdkDemo/bin/Release/SdkDemo.fpk");
+                let bytes = std::fs::read(&path).with_context(|| format!("sdk-dotnet: нет пакета {}: dotnet new fossai-winforms -n SdkDemo, dotnet build -c Release в build/sdk-test", path.display()))?;
+                crate::package::place_media_file(&disk, "sdkdemo.fpk", &bytes)?;
+            }
             // Обновление кладётся в образ **до** запуска — так же, как человек
             // положил бы его туда с флешки. Почему не через установочный
             // носитель, сказано в заголовке `crate::diskfile`.

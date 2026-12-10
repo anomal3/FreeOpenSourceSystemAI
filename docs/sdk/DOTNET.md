@@ -1,0 +1,75 @@
+# FossAi.Sdk для C#
+
+Пакет NuGet `FossAi.Sdk` даёт программам на C# доступ к возможностям ОС - так же, как `DllImport`
+даёт доступ к системным DLL в Windows. Исходники: [`tools/fossai-sdk-dotnet/FossAi.Sdk`](../../tools/fossai-sdk-dotnet/FossAi.Sdk).
+Цель сборки - `net10.0`, тот же, что у программ FossAi. XML-документация на русском есть у каждого
+открытого члена (подсказки IntelliSense).
+
+## Установка
+
+`tools\fossai-templates\install.cmd` собирает пакет (`dotnet pack`) в `%USERPROFILE%\.fossai\nuget`,
+регистрирует источник (`dotnet nuget add source ... -n FossAi`, если его ещё нет) и ставит шаблоны.
+Проект из шаблона `fossai-winforms` уже содержит `<PackageReference Include="FossAi.Sdk" Version="1.*" />`;
+в свой проект: `dotnet add package FossAi.Sdk`. Сборка кладёт `FossAi.Sdk.dll` рядом с программой,
+`cargo fossai pack --from` берёт все соседние `.dll` - они попадают в `.fpk` (`/opt/<имя>/`).
+
+## Пространства имён
+
+| Пространство | Что даёт |
+|---|---|
+| `FossAi` | `FossAiRuntime.IsFossAi`, `FossAiRuntime.ApiVersion` (сейчас 1) |
+| `FossAi.Notifications` | `Toast.Show(title, text)` - карточка в правом нижнем углу стола |
+| `FossAi.Shell` | `TrayIcon` - **заглушка**: `TrayIcon.IsSupported == false`, пока в столе нет вызова |
+| `FossAi.SystemInfo` | `Machine.OsName/OsVersion/Architecture/MachineName/UserName` |
+| `FossAi.Packages` | `CurrentPackage.Name/Version/IsInstalled/HasPermission("net")` |
+| `FossAi.Native` | `Syscall.Invoke(номер, a0, a1, a2)` / `TryInvoke` - сырой вызов ядра |
+
+```csharp
+using FossAi.Notifications;
+using FossAi.SystemInfo;
+using FossAi.Packages;
+
+Toast.Show("Готово", $"{Machine.OsName} {Machine.OsVersion} ({Machine.Architecture})");
+if (CurrentPackage.HasPermission("net")) { /* показать «Обновить» */ }
+```
+
+## На Windows (Visual Studio)
+
+Ничего не падает: `IsFossAi == false`, `Toast.Show` пишет в `Debug` и показывает `MessageBox`
+(по имени, через отражение), `Machine` отдаёт значения Windows, `CurrentPackage.IsInstalled == false`,
+`Syscall.Invoke` бросает `PlatformNotSupportedException` (`TryInvoke` отвечает `false`).
+
+## Как работает связь с ядром
+
+1. Методы SDK, которые делает ОС, объявлены в `FossAi.Internal.Interop` как
+   `[MethodImpl(MethodImplOptions.InternalCall)] static extern`. На Windows у них реализации нет,
+   потому каждый вызов закрыт `FossAiRuntime.IsFossAi` (она пробует `Interop.IsHost()` в `try`).
+2. Своя среда (`crates/clr-vm`) связывает `InternalCall` **любой** сборки по полному имени с типами
+   параметров: `FossAi.Internal.Interop::Notify(string,string)` - в таблице
+   [`natives.rs`](../../crates/clr-vm/src/natives.rs) (`TABLE`, варианты `Native::Sdk*`), тем же способом,
+   что члены corelib (`System.Clock::Sleep`). Отдельного механизма `DllImport` в `clr-vm` нет - нативные
+   библиотеки не грузятся.
+3. Реализация - в трейте `Host` (`crates/clr-vm/src/lib.rs`: `is_fossai`, `notify`, `system_text`,
+   `raw_syscall`); `/bin/dotnet` (`crates/user-progs/src/bin/dotnet.rs`) отвечает через `user_progs`
+   системными вызовами.
+4. Новые вызовы ядра (`crates/user-abi`): `SYS_NOTIFY = 103` (`заголовок\nтекст` -> номер карточки; её
+   рисует `ui/appnote.rs`, та же карточка, что у программ Linux через `/dev/fossai-notify`) и
+   `SYS_SYSTEXT = 104` (ключ -> строка: версия, архитектура, имя компьютера, пользователь). Ими же
+   пользуется Rust-SDK (`fossai_sdk::notify::post`, `system::os_version` и др.).
+5. Библиотеки программы: среда раньше знала две сборки (corelib и программу). С 10.12 `/bin/dotnet`
+   находит ссылки программы на несистемные сборки (`FossAi.Sdk`), читает `<имя>.dll` рядом с ней
+   и подключает их (`Vm::add_library`, `clr_vm::assembly_references`); типы, которых нет в corelib, ищутся
+   в них по имени. Так в пакете `.fpk` работает любая библиотека на IL, не только SDK.
+6. Mono (`ports/mono`) работает другим путём (настоящий `DllImport` через libc); для него этот SDK не предназначен.
+
+Добавить свой метод: объявить `extern` с `InternalCall` в `Interop`, добавить строку в `TABLE` и ветку в
+`natives::call`, метод в `Host`.
+
+## Что стабильно
+
+- Стабильно в пределах `ApiVersion = 1`: имена и сигнатуры открытых членов `FossAi.*` (кроме `Native`).
+- Нестабильно: `FossAi.Native.Syscall` (номера и смысл принадлежат ядру), всё в `FossAi.Internal`.
+- Известные ограничения: значка в трее нет; `Toast` не требует разрешений; в шапке карточки - имя
+  программы (имя главной сборки); указатели в `Syscall.Invoke` передать нельзя - у C# нет адресов памяти.
+- Проверка: сценарий `sdk-dotnet` (`cargo xtask test -r -a x86_64 -s install,sdk-dotnet`, пакет из
+  `build/sdk-test/SdkDemo`: `dotnet new fossai-winforms -n SdkDemo`, `dotnet build -c Release`).

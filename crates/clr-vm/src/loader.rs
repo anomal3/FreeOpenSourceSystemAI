@@ -238,8 +238,19 @@ impl<'a, H: Host> Vm<'a, H> {
                 hit
             }
             id::MODULE => self.find_type_def(asm, namespace, name)?.map(|r| (asm, r)),
-            // Всё, что снаружи сборки, ищется в базовой библиотеке по имени.
-            _ => self.find_type_def(CORELIB, namespace, name)?.map(|r| (CORELIB, r)),
+            // Всё, что снаружи сборки, ищется по имени в базовой библиотеке, а
+            // затем в библиотеках программы (`add_library`).
+            _ => {
+                let mut hit = self.find_type_def(CORELIB, namespace, name)?.map(|r| (CORELIB, r));
+                let mut library = PROGRAM + 1;
+                while hit.is_none() && usize::from(library) < self.asms.len() {
+                    if library != asm {
+                        hit = self.find_type_def(library, namespace, name)?.map(|r| (library, r));
+                    }
+                    library += 1;
+                }
+                hit
+            }
         };
         let Some(found) = found else {
             let mut full = String::new();
@@ -812,7 +823,7 @@ impl<'a, H: Host> Vm<'a, H> {
                 }
             }
         }
-        if asm == PROGRAM { self.assembly_name(asm) } else { String::from("the base library") }
+        if asm != CORELIB { self.assembly_name(asm) } else { String::from("the base library") }
     }
 
     /// Метод по имени и ключу — у типа или у его баз.

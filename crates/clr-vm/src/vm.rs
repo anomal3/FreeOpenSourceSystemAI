@@ -84,8 +84,10 @@ impl<'a> Frame<'a> {
 
 /// Среда выполнения программы вместе с базовой библиотекой.
 pub struct Vm<'a, H: Host> {
-    /// Базовая библиотека (`types::CORELIB`) и программа (`types::PROGRAM`).
-    pub(crate) asms: [Assembly<'a>; 2],
+    /// Базовая библиотека (`types::CORELIB`), программа (`types::PROGRAM`) и
+    /// дальше подключённые библиотеки программы (`add_library`, например
+    /// `FossAi.Sdk`): их номера — со второго.
+    pub(crate) asms: Vec<Assembly<'a>>,
     pub(crate) host: H,
     pub(crate) heap: Heap,
     pub(crate) frames: Vec<Frame<'a>>,
@@ -103,7 +105,7 @@ pub struct Vm<'a, H: Host> {
     pub(crate) resolved: BTreeMap<(MethodId, u32), Resolved>,
     /// Владельцы методов и полей: `[сборка * 2 + (поле ли)]`, строятся при
     /// первом обращении.
-    pub(crate) owners: [Vec<u32>; 4],
+    pub(crate) owners: Vec<Vec<u32>>,
     /// Объекты строк `ldstr`: литерал выделяется один раз, как интернированная
     /// строка в .NET, — иначе цикл со строкой внутри рос бы в куче на каждом
     /// обороте.
@@ -123,7 +125,7 @@ impl<'a, H: Host> Vm<'a, H> {
     /// Подготовить программу к запуску поверх базовой библиотеки.
     pub fn new(program: &'a [u8], corelib: &'a [u8], host: H) -> Result<Self, VmError> {
         Ok(Self {
-            asms: [Assembly::parse(corelib)?, Assembly::parse(program)?],
+            asms: alloc::vec![Assembly::parse(corelib)?, Assembly::parse(program)?],
             host,
             heap: Heap::new(),
             frames: Vec::new(),
@@ -138,7 +140,7 @@ impl<'a, H: Host> Vm<'a, H> {
             slots: BTreeMap::new(),
             dispatch_cache: BTreeMap::new(),
             resolved: BTreeMap::new(),
-            owners: [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
+            owners: alloc::vec![Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             strings: BTreeMap::new(),
             type_objects: BTreeMap::new(),
             instructions: 0,
@@ -146,6 +148,19 @@ impl<'a, H: Host> Vm<'a, H> {
             command_line: Vec::new(),
             exited: false,
         })
+    }
+
+    /// Подключить библиотеку программы (10.12.2026, `FossAi.Sdk.dll`): типы,
+    /// которых нет в базовой библиотеке, ссылки программы и самой библиотеки
+    /// ищут в ней по имени. Вызывать до `run_main`.
+    pub fn add_library(&mut self, library: &'a [u8]) -> Result<(), VmError> {
+        let assembly = Assembly::parse(library)?;
+        self.asms.try_reserve(1).map_err(|_| VmError::OutOfMemory)?;
+        self.owners.try_reserve(2).map_err(|_| VmError::OutOfMemory)?;
+        self.asms.push(assembly);
+        self.owners.push(Vec::new());
+        self.owners.push(Vec::new());
+        Ok(())
     }
 
     /// Каким путём запущена сборка: его программа видит первым элементом

@@ -1,0 +1,31 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- FossAi.Sdk: пространства имён FossAi для программ на C# (пакет NuGet).
+       net10.0 - ровно та целевая платформа, под которую собираются программы
+       FossAi (своя среда /bin/dotnet разбирает её ссылки). На Windows (отладка
+       в Visual Studio) методы не падают: см. FossAiRuntime.IsFossAi. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <AssemblyName>FossAi.Sdk</AssemblyName>
+    <RootNamespace>FossAi</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+
+    <PackageId>FossAi.Sdk</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>FossAi</Authors>
+    <Description>SDK FossAi для C#: уведомления, значок в трее, сведения о системе, пакет, сырой системный вызов. На Windows работает заглушками.</Description>
+    <PackageTags>fossai;sdk</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+  </ItemGroup>
+
+</Project>

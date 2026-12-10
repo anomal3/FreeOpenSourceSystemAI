@@ -2016,6 +2016,34 @@ pub const REMOTE_KEY_RELEASED: usize = 0x200;
 /// task — [`ERR_NOT_FOUND`]; nice out of range — [`ERR_BAD_ADDRESS`].
 pub const SYS_PRIORITY: usize = 101;
 
+/// Уведомление программы (10.12.2026): `(адрес, длина, длина имени)` — текст
+/// UTF-8: первые `длина имени` байт — имя программы для шапки карточки (0 —
+/// имя задачи), дальше `заголовок`, перевод строки, `текст` (перевода нет —
+/// всё это заголовок). Не длиннее [`NOTIFY_MAX`] байт. Стол показывает
+/// карточку в правом нижнем углу, как для программ Linux
+/// (`/dev/fossai-notify`). Ответ — номер карточки (больше нуля);
+/// [`ERR_BAD_ADDRESS`] — плохой адрес, [`ERR_BAD_PATH`] — не UTF-8 или длинно.
+/// Права не нужны. Через него работают `fossai_sdk::notify::post` и
+/// `FossAi.Notifications.Toast` (C#).
+pub const SYS_NOTIFY: usize = 103;
+/// Самое длинное тело [`SYS_NOTIFY`], байт.
+pub const NOTIFY_MAX: usize = 1024;
+
+/// Сведения о системе текстом (10.12.2026): `(ключ, адрес, длина)`. Текст
+/// UTF-8 кладётся в буфер; ответ — длина **всего** текста (буфер короче —
+/// обрезано). Ключи — `SYSTEXT_*`. Права не нужны. Неизвестный ключ —
+/// [`ERR_UNSUPPORTED`]. Через него работают `FossAi.SystemInfo` (C#) и
+/// `fossai_sdk::system::{os_version, machine_name, user_name}`.
+pub const SYS_SYSTEXT: usize = 104;
+/// [`SYS_SYSTEXT`]: версия системы словами (`0.9.1205`).
+pub const SYSTEXT_VERSION: usize = 0;
+/// [`SYS_SYSTEXT`]: архитектура (`x86_64`, `aarch64`).
+pub const SYSTEXT_ARCH: usize = 1;
+/// [`SYS_SYSTEXT`]: имя компьютера (`/etc/hostname`).
+pub const SYSTEXT_HOSTNAME: usize = 2;
+/// [`SYS_SYSTEXT`]: имя того, кто вошёл (`root` у живой системы).
+pub const SYSTEXT_USER: usize = 3;
+
 /// [`SYS_PRIORITY`] operations.
 pub const PRIO_GET: usize = 0;
 pub const PRIO_SET_PROCESS: usize = 1;
@@ -3544,7 +3572,7 @@ mod tests {
             SYS_WINOWNER, SYS_WINPOPUP, SYS_WINPLACE, SYS_SOCKFD, SYS_SOCKCTL, SYS_FDCTL,
             SYS_SOUND, SYS_LIVE_KEYS, SYS_KERNEL_COMMAND, SYS_CLIPBOARD, SYS_SETCLOCK, SYS_MODEM, SYS_FLOCK,
             SYS_FSWATCH, SYS_OPEN_WITH, SYS_SCREENCAP, SYS_WINLIMITS,
-            SYS_REGISTRY, SYS_CHMOD, SYS_STATX, SYS_UTIMES, SYS_PRIORITY,
+            SYS_REGISTRY, SYS_CHMOD, SYS_STATX, SYS_UTIMES, SYS_PRIORITY, SYS_NOTIFY, SYS_SYSTEXT,
         ];
         for (at, number) in numbers.iter().enumerate() {
             assert!(

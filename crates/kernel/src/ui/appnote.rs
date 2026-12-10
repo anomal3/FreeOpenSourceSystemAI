@@ -63,6 +63,28 @@ pub struct CapNoteEvent {
 pub const EVENT_ACTIVATED: u32 = 1;
 pub const EVENT_CLOSED: u32 = 2;
 
+/// `owner` of the notifications of native programs (`SYS_NOTIFY`, 10.12.2026):
+/// they have no open of the device, so no answers are kept for them.
+pub const PROGRAM_OWNER: usize = usize::MAX;
+
+/// A native program posts a card with `title` and `body` (`SYS_NOTIFY`).
+/// `app` is the program's name. Answers the number of the card.
+pub fn post_program(app: &str, title: &str, body: &str) -> u32 {
+    fn fill(dst: &mut [u8], src: &str) {
+        // Cut on a character edge, keep a zero at the end.
+        let mut n = src.len().min(dst.len() - 1);
+        while !src.is_char_boundary(n) {
+            n -= 1;
+        }
+        dst[..n].copy_from_slice(&src.as_bytes()[..n]);
+    }
+    let mut note = CapNote { replaces: 0, id: 0, icon_len: 0, flags: 0, icon: 0, app: [0; 64], title: [0; 128], body: [0; 512], action: [0; 64] };
+    fill(&mut note.app, app);
+    fill(&mut note.title, title);
+    fill(&mut note.body, body);
+    post(PROGRAM_OWNER, &note, None)
+}
+
 /// The biggest picture side taken.
 const ICON_SIDE: u32 = 128;
 
@@ -139,6 +161,11 @@ pub fn forget(owner: usize) {
 }
 
 fn answer(state: &mut State, owner: usize, id: u32, kind: u32, reason: u32) {
+    // Native programs (`SYS_NOTIFY`) do not poll the answers: nobody would
+    // ever take them out of the queue.
+    if owner == PROGRAM_OWNER {
+        return;
+    }
     if state.events.try_reserve(1).is_ok() {
         state.events.push((owner, CapNoteEvent { id, kind, reason, pad: 0 }));
     }

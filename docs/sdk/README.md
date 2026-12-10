@@ -87,9 +87,10 @@ ssh -p 2222 roman@127.0.0.1 "pkg install /tmp/demo-0.1.0.fpk"
 
 ## Честно о версии 1
 
-- Уведомление системной карточкой и значок в трее **пока недоступны** программам
-  (нет системного вызова): `notify::post` и `TrayIcon::create` отвечают
-  `Error::Unsupported`; работает `notify::Banner` - плашка в своём окне.
+- Уведомление системной карточкой работает с 10.12 (`SYS_NOTIFY`): `notify::post`
+  отвечает `Error::Unsupported` только на ядре старше. Значок в трее **пока
+  недоступен** (в столе нет вызова для значков чужих программ):
+  `TrayIcon::create` отвечает `Error::Unsupported`. `notify::Banner` - плашка в своём окне.
 - Запроса разрешения у человека во время работы нет: `permissions::request` смотрит
   на манифест установленного пакета.
 - Шаблона на Си в `cargo fossai new` нет (см. COMPAT.md, как собирать Си через
@@ -109,6 +110,12 @@ ssh -p 2222 roman@127.0.0.1 "pkg install /tmp/demo-0.1.0.fpk"
 - Имя пакета, версия, описание и разрешения — в `fossai.toml` проекта. Подписать ключом разработчика: `dotnet build -p:FossAiSign=true`.
 - Без установленного упаковщика сборка не падает: собирается только `.dll` и выводится предупреждение, как его поставить.
 - Пакет шаблона для NuGet: `dotnet pack tools\fossai-templates\FossAi.Templates.csproj`.
+
+### FossAi.Sdk - пространства имён FossAi для C#
+
+Проект из шаблона уже ссылается на пакет NuGet `FossAi.Sdk` (`install.cmd` собирает его в
+`%USERPROFILE%\.fossai\nuget` и регистрирует источник `FossAi`): `Toast.Show`, `Machine`,
+`CurrentPackage`, `Syscall.Invoke`. Подробно - [DOTNET.md](DOTNET.md).
 
 ### Через cargo fossai
 

@@ -1,16 +1,14 @@
 //! Notifications.
 //!
-//! **State of v1.** The desktop has cards in the lower right corner, but the
-//! system call that lets a native program post one is not in the contract yet
-//! (only Linux programs reach them, through `org.freedesktop.Notifications`).
-//! Until it is, the SDK gives two things:
+//! **State (10.12.2026).** The desktop has cards in the lower right corner and
+//! a native program posts one with `user_abi::SYS_NOTIFY`. The SDK gives two
+//! things:
 //!
-//! * [`Banner`] - a notification drawn **inside the window of the program**,
-//!   fully working today: `show`, call `draw` last in `App::draw`, and ask
-//!   [`Banner::is_visible`] in `App::step` to know when to repaint;
-//! * [`post`] - the system card. It answers [`Error::Unsupported`] now and starts
-//!   working without changes of the program when the kernel call arrives
-//!   (`API_VERSION` stays 1: the signature is already final).
+//! * [`Banner`] - a notification drawn **inside the window of the program**:
+//!   `show`, call `draw` last in `App::draw`, and ask [`Banner::is_visible`] in
+//!   `App::step` to know when to repaint;
+//! * [`post`] - the system card. It answers [`Error::Unsupported`] only on a
+//!   kernel older than this call.
 //!
 //! A program that must tell something to the person should call [`post`] and,
 //! if it fails, fall back to [`Banner`]: see [`notify`].
@@ -22,10 +20,9 @@ use crate::{Error, Result};
 
 /// Post a card on the desktop (title and text). Returns the number of the card.
 ///
-/// v1: always [`Error::Unsupported`], see the module description.
+/// [`Error::Unsupported`] on a kernel without `SYS_NOTIFY`.
 pub fn post(title: &str, body: &str) -> Result<u32> {
-    let _ = (title, body);
-    Err(Error::Unsupported)
+    user_progs::notify_post(title, body).ok_or(Error::Unsupported)
 }
 
 /// Tell the person something: the system card if the system can, else the
