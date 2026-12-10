@@ -69,7 +69,8 @@ pub fn read(volume: &mut BootVolume, path: &CStr16) -> Result<Vec<u8>, Aborted> 
     // читаем в цикле, а не одним вызовом.
     let mut filled = 0usize;
     while filled < buffer.len() {
-        match volume.read_bulk(&mut file, &mut buffer[filled..]) {
+        let end = buffer.len().min(filled + crate::READ_CHUNK);
+        match volume.read_bulk(&mut file, &mut buffer[filled..end]) {
             Ok(0) => {
                 println!(
                     "  [fs ] short read: {filled} of {size} bytes before end of file",

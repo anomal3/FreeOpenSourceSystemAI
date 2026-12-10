@@ -202,10 +202,71 @@ impl Display {
                 }
             }
         }
-        let Some((cand, mut gop)) = opened else {
+        let Some((mut cand, mut gop)) = opened else {
             write_diag(&diag);
             return None;
         };
+
+        // 10.12, the P52 report: the ConsoleOut splitter said 1920x1080 stride
+        // 2048 while the real device (#0, the one with EDID, same framebuffer)
+        // was in 640x480 stride 1024 - the panel scaled 640x480 up, so the
+        // window looked three times too large and striped, and Blt failed.
+        // The splitter's mode record is stale: set its mode again (the
+        // splitter passes SetMode on to every device); if the device still
+        // disagrees, take the device itself and put it into the panel's mode.
+        let device_cand;
+        if cand.console {
+            if let Some(real) = stale_device(&cands, cand) {
+                let _ = write!(
+                    diag,
+                    "console #{} says {}x{} stride {}, device #{} on the same framebuffer is in {}x{} stride {}: stale console mode\r\n",
+                    cand.index, cand.width, cand.height, cand.stride, real.index, real.width, real.height, real.stride
+                );
+                logln!("[gop] stale console mode: device #{} is in {}x{} stride {}", real.index, real.width, real.height, real.stride);
+                let want = (cand.width, cand.height);
+                if let Some(mode) = gop.modes().find(|m| m.info().resolution() == want) {
+                    let result = gop.set_mode(&mode);
+                    let _ = write!(diag, "re-set console mode {}x{}: {:?}\r\n", want.0, want.1, result.as_ref().map_err(|e| e.status()));
+                }
+                let fresh = enumerate(&mut String::new());
+                let console_stride = gop.current_mode_info().stride();
+                let still = fresh
+                    .iter()
+                    .find(|c| c.index == real.index)
+                    .is_none_or(|c| (c.width, c.height, c.stride) != (want.0, want.1, console_stride));
+                if still {
+                    match open_gop(&Cand { console: false, ..*real }) {
+                        Some(mut device) => {
+                            let target = real.panel.unwrap_or(want);
+                            if let Some(mode) = device.modes().find(|m| m.info().resolution() == target) {
+                                let result = device.set_mode(&mode);
+                                let _ = write!(diag, "device #{} set to {}x{}: {:?}\r\n", real.index, target.0, target.1, result.as_ref().map_err(|e| e.status()));
+                            }
+                            let g = geo_of(&mut device);
+                            let _ = write!(diag, "using device #{} directly: {}x{} stride {}\r\n", real.index, g.width, g.height, g.stride);
+                            logln!("[gop] using device #{} directly: {}x{} stride {}", real.index, g.width, g.height, g.stride);
+                            device_cand = Cand {
+                                width: g.width,
+                                height: g.height,
+                                stride: g.stride,
+                                format: g.format,
+                                base: g.base,
+                                size: g.size,
+                                console: false,
+                                ..*real
+                            };
+                            cand = &device_cand;
+                            gop = device;
+                        }
+                        None => {
+                            let _ = write!(diag, "device #{} cannot be opened: staying on the console\r\n", real.index);
+                        }
+                    }
+                } else {
+                    let _ = write!(diag, "device #{} now agrees with the console\r\n", real.index);
+                }
+            }
+        }
 
         // The panel: the smallest EDID resolution of any output (the
         // splitter's Blt reaches all of them, the window must fit the
@@ -770,6 +831,19 @@ fn panel_target(cands: &[Cand], chosen: &Cand) -> Option<(usize, usize)> {
         .filter(|c| c.width <= chosen.width && c.height <= chosen.height && (c.width, c.height) != (chosen.width, chosen.height))
         .map(|c| (c.width, c.height))
         .min_by_key(|&(w, h)| w * h)
+}
+
+/// A device (not the console splitter) that scans out the same framebuffer
+/// as `console` but is in another mode: the splitter's mode record is stale
+/// and drawing by it gives a wrong picture (P52, 10.12).
+fn stale_device<'a>(cands: &'a [Cand], console: &Cand) -> Option<&'a Cand> {
+    cands.iter().find(|c| {
+        !c.console
+            && c.linear()
+            && console.linear()
+            && c.base == console.base
+            && (c.width, c.height, c.stride) != (console.width, console.height, console.stride)
+    })
 }
 
 /// Geometry of the mode the output is in.

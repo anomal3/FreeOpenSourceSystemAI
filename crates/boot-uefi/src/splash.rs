@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use boot_info::{LIVE_SPLASH_TAG, LiveSplash};
 use uefi::boot::{self, OpenProtocolAttributes, OpenProtocolParams, ScopedProtocol};
-use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput};
+use uefi::proto::console::gop::{BltOp, BltPixel, BltRegion, GraphicsOutput, PixelFormat as GopPixelFormat};
 use uefi::proto::console::serial::Serial;
 use uefi::proto::loaded_image::LoadedImage;
 
@@ -138,15 +138,50 @@ fn put(gop: &mut GraphicsOutput, src: &[u32], src_w: usize, src_h: usize, at: (i
     }
     let w = (src_w - sx).min(screen.0 - dx);
     let h = (src_h - sy).min(screen.1 - dy);
-    if let Err(err) = gop.blt(BltOp::BufferToVideo {
-        buffer: as_blt(src),
-        src: BltRegion::SubRectangle { coords: (sx, sy), px_stride: src_w },
-        dest: (dx, dy),
-        dims: (w, h),
-    }) {
-        log(format_args!("  [live] splash Blt {w}x{h} at {dx},{dy} failed: {:?}", err.status()));
+    if BLT_BROKEN.load(Ordering::Relaxed) == 0 {
+        match gop.blt(BltOp::BufferToVideo {
+            buffer: as_blt(src),
+            src: BltRegion::SubRectangle { coords: (sx, sy), px_stride: src_w },
+            dest: (dx, dy),
+            dims: (w, h),
+        }) {
+            Ok(()) => return,
+            Err(err) => {
+                log(format_args!("  [live] splash Blt {w}x{h} at {dx},{dy} failed: {:?}; drawing into the framebuffer", err.status()));
+                BLT_BROKEN.store(1, Ordering::Relaxed);
+            }
+        }
+    }
+    // Blt refused (the P52's NVIDIA GOP, 10.12): the splash stood still on
+    // the installer's last frame. Write the pixels into the linear
+    // framebuffer of the current mode instead.
+    let info = gop.current_mode_info();
+    let stride = info.stride();
+    let swap = match info.pixel_format() {
+        GopPixelFormat::Bgr => false,
+        GopPixelFormat::Rgb => true,
+        _ => return,
+    };
+    let mut fb = gop.frame_buffer();
+    let size = fb.size();
+    let base = fb.as_mut_ptr().cast::<u32>();
+    for row in 0..h {
+        let line = (dy + row) * stride + dx;
+        if (line + w) * 4 > size {
+            break;
+        }
+        let from = &src[(sy + row) * src_w + sx..][..w];
+        for (i, &px) in from.iter().enumerate() {
+            let px = if swap { (px & 0xFF00) | ((px >> 16) & 0xFF) | ((px & 0xFF) << 16) } else { px };
+            // SAFETY: `line + i < size / 4` checked above; the framebuffer is
+            // the firmware's for the current mode, written with volatile stores.
+            unsafe { base.add(line + i).write_volatile(px) };
+        }
     }
 }
+
+/// Set after the first refused Blt: draw straight into the framebuffer.
+static BLT_BROKEN: AtomicU32 = AtomicU32::new(0);
 
 /// Put the picture on the screen (after the mode choice), centred when the
 /// mode differs from the one it was made for.
@@ -165,7 +200,15 @@ pub fn show() {
     if (sw, sh) != (w, h) {
         let b = s.backdrop;
         let pixel = BltPixel::new((b >> 16) as u8, (b >> 8) as u8, b as u8);
-        let _ = gop.blt(BltOp::VideoFill { color: pixel, dest: (0, 0), dims: (sw, sh) });
+        let filled = BLT_BROKEN.load(Ordering::Relaxed) == 0
+            && gop.blt(BltOp::VideoFill { color: pixel, dest: (0, 0), dims: (sw, sh) }).is_ok();
+        if !filled {
+            BLT_BROKEN.store(1, Ordering::Relaxed);
+            let row = alloc::vec![b & 0x00FF_FFFF; sw];
+            for y in 0..sh {
+                put(&mut gop, &row, sw, 1, (0, y as i64), (sw, sh));
+            }
+        }
     }
     // SAFETY: the installer owns `w * h` words at `pixels` (see `init`).
     let picture = unsafe { core::slice::from_raw_parts(s.pixels as usize as *const u32, w * h) };

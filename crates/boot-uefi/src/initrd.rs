@@ -163,7 +163,11 @@ fn read_into(
     // читаем в цикле, а не одним вызовом.
     let mut filled = 0usize;
     while filled < len {
-        match volume.read_bulk(file, &mut buffer[filled..]) {
+        // Кусками по 4 МиБ (10.12, P52 с Ventoy): одним вызовом на весь файл
+        // полоса на заставке стояла до самого конца чтения, а огромный запрос
+        // к USB-носителю часть прошивок выполняет с трудом.
+        let end = len.min(filled + crate::READ_CHUNK);
+        match volume.read_bulk(file, &mut buffer[filled..end]) {
             Ok(0) => {
                 println!("  [fs ] short read: {filled} of {size} bytes before end of file");
                 return Err(Aborted);
