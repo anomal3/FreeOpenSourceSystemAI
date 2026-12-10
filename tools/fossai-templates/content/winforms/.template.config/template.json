@@ -4,7 +4,7 @@
   "classifications": [ "FossAi", "Desktop", "WinForms" ],
   "identity": "FossAi.Templates.WinForms.CSharp",
   "groupIdentity": "FossAi.Templates.WinForms",
-  "name": "FossAi: программа с окном (WinForms)",
+  "name": "FossAi WinForms",
   "description": "Программа с окном для FossAi. Сборка в Visual Studio, Rider или dotnet build сразу даёт пакет .fpk для установки в FossAi.",
   "shortName": "fossai-winforms",
   "sourceName": "FossAiApp",

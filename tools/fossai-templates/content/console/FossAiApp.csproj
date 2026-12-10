@@ -20,6 +20,13 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
 
+  <!-- SDK FossAi для C#: пространства имён FossAi.* (уведомления, сведения о системе,
+       пакет, сырой вызов ядра). Пакет NuGet кладёт в локальный источник
+       tools\fossai-templates\install.cmd (%USERPROFILE%\.fossai\nuget). -->
+  <ItemGroup>
+    <PackageReference Include="FossAi.Sdk" Version="1.*" />
+  </ItemGroup>
+
   <!-- Пакет .fpk после каждой сборки. Упаковщик ставит tools\fossai-templates\install.cmd
        (в %USERPROFILE%\.fossai\bin); свой путь - свойство FossAiPacker.
        FossAiSign=true - подписать ключом разработчика (%USERPROFILE%\.fossai\dev-key). -->

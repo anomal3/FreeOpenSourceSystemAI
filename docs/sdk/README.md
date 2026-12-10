@@ -103,9 +103,9 @@ ssh -p 2222 roman@127.0.0.1 "pkg install /tmp/demo-0.1.0.fpk"
 Один раз: `tools\fossai-templates\install.cmd` — собирает упаковщик в `%USERPROFILE%\.fossai\bin` и ставит шаблон проекта (`dotnet new install`). Нужны .NET SDK 10+ и Rust.
 
 После этого:
-- **Visual Studio / Rider:** «Создать проект» → «FossAi: программа с окном (WinForms)» → имя → «Собрать». Рядом с `.dll` в `bin\<Конфигурация>\` появляется `<Имя>.fpk` — его и ставят в FossAi (`pkg install <Имя>.fpk`). В окне вывода сборки: `FossAi: пакет готов - …`.
+- **Visual Studio / Rider:** «Создать проект» → «FossAi WinForms» → имя → «Собрать». Рядом с `.dll` в `bin\<Конфигурация>\` появляется `<Имя>.fpk` — его и ставят в FossAi (`pkg install <Имя>.fpk`). В окне вывода сборки: `FossAi: пакет готов - …`.
 - **Командная строка:** `dotnet new fossai-winforms -n MyApp`, `cd MyApp`, `dotnet build`.
-- **Консольная программа:** шаблон «FossAi: консольная программа» (`dotnet new fossai-console -n MyTool`). В «Пуске» её нет (`console = true` в `fossai.toml`); после `pkg install MyTool.fpk` запуск в Терминале: `/bin/dotnet /opt/mytool/MyTool.dll [аргументы]`.
+- **Консольная программа:** шаблон «FossAi Console» (`dotnet new fossai-console -n MyTool`). В «Пуске» её нет (`console = true` в `fossai.toml`); после `pkg install MyTool.fpk` запуск в Терминале: `/bin/dotnet /opt/mytool/MyTool.dll [аргументы]`.
 - **WPF** своя среда .NET и Mono не поддерживают (нет PresentationFramework/milcore) — шаблона нет; окно — WinForms.
 - Имя пакета, версия, описание и разрешения — в `fossai.toml` проекта. Подписать ключом разработчика: `dotnet build -p:FossAiSign=true`.
 - Без установленного упаковщика сборка не падает: собирается только `.dll` и выводится предупреждение, как его поставить.
