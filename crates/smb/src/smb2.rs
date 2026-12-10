@@ -198,7 +198,10 @@ impl Header {
     /// Parse the 64-byte header at the start of `msg`.
     #[must_use]
     pub fn parse(msg: &[u8]) -> Option<Self> {
-        if msg.get(..4)? != PROTOCOL_ID || u16_at(msg, 4)? != 64 {
+        // Все 64 байта обязаны быть на месте: клиент после разбора берёт тело
+        // ответа как `response[HEADER..]`, и сообщение в 48..63 байта (поля
+        // читаются до сорок восьмого) уронило бы его срезом за границей.
+        if msg.get(..4)? != PROTOCOL_ID || u16_at(msg, 4)? != 64 || msg.len() < HEADER {
             return None;
         }
         let flags = u32_at(msg, 16)?;

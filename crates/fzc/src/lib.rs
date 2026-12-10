@@ -229,9 +229,18 @@ impl Reader {
         if u64::from(count) != size.div_ceil(u64::from(chunk_size)) {
             return Err(Error::BadHeader);
         }
-        let mut raw = Vec::new();
-        raw.resize(count as usize * ENTRY_LEN, 0);
-        src.read_exact_at(HEADER_LEN as u64, &mut raw)?;
+        // Индекс читается кусками и растёт вместе с тем, что источник реально
+        // отдал: `count` приходит из заголовка, чью сумму может посчитать кто
+        // угодно, и выделить по нему сразу `count * 8` байт (до 32 ГиБ) значило
+        // бы уронить загрузчик отказом выделения памяти вместо ошибки.
+        let total = count as usize * ENTRY_LEN;
+        let mut raw: Vec<u8> = Vec::new();
+        while raw.len() < total {
+            let at = raw.len();
+            let step = (total - at).min(64 * 1024);
+            raw.resize(at + step, 0);
+            src.read_exact_at((HEADER_LEN + at) as u64, &mut raw[at..])?;
+        }
         if crc32(&raw) != le32(&head, 24) {
             return Err(Error::BadHeader);
         }

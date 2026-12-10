@@ -394,6 +394,11 @@ fn dmt_or_cvt(w: u32, h: u32, r: u32, source: Source) -> Mode {
 /// ему частот у плоских панелей, иначе — обычный CVT.
 #[must_use]
 pub fn cvt(w: u32, h: u32, refresh: u32, source: Source) -> Mode {
+    // Числа приходят от вызывающего, а тот берёт их из настроек и из EDID:
+    // нулевая высота или частота делила бы на ноль, а частота выше ~1800 Гц
+    // давала бы кадр короче обязательного гашения (вычитание без знака).
+    // Пределы заведомо шире любого монитора.
+    let (w, h, refresh) = (w.clamp(8, 16_384), h.clamp(1, 16_384), refresh.clamp(1, 1_000));
     let reduced = refresh % 60 == 0 || refresh >= 100;
     let mut mode = if reduced { cvt_rb(w, h, refresh) } else { cvt_standard(w, h, refresh) };
     mode.source = source;

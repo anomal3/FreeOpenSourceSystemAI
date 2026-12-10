@@ -25,7 +25,7 @@
 //! арифметики в поле. Цепочка проверяется своими тестами на настоящих
 //! сертификатах.
 
-use crate::seeds;
+use crate::{more, seeds};
 use crate::view::View;
 
 /// Одна цель фаззера.
@@ -282,5 +282,61 @@ pub static TARGETS: &[Target] = &[
                 let _ = answer.head.value("location");
             }
         },
+    },
+    Target {
+        name: "fzc",
+        about: "Контейнер .fzc пакетов ISO: заголовок, индекс кусков, разжатие (с пересчётом crc).",
+        seeds: more::fzc_containers,
+        hot_bytes: usize::MAX,
+        run: more::fzc_run,
+    },
+    Target {
+        name: "iso9660",
+        about: "Каталоги ISO 9660: дескриптор тома, записи, чтение по смещению.",
+        seeds: more::iso_volumes,
+        hot_bytes: usize::MAX,
+        run: more::iso_run,
+    },
+    Target {
+        name: "edid",
+        about: "EDID монитора: базовый блок, CEA-861 и DisplayID (с пересчётом суммы).",
+        seeds: more::edid_blocks,
+        hot_bytes: usize::MAX,
+        run: more::edid_run,
+    },
+    Target {
+        name: "ssh",
+        about: "SSH: пакеты транспорта, KEXINIT, обмен ключами, вход по ключу, SFTP.",
+        seeds: more::ssh_inputs,
+        hot_bytes: usize::MAX,
+        run: more::ssh_run,
+    },
+    Target {
+        name: "smb",
+        about: "SMB2-клиент: заголовок, NTLM, SPNEGO, RPC, каталоги, имена LAN и весь сеанс.",
+        seeds: more::smb_inputs,
+        hot_bytes: usize::MAX,
+        run: more::smb_run,
+    },
+    Target {
+        name: "rdp",
+        about: "RDP-сервер: X.224, MCS, Client Info, Confirm Active, ввод, CredSSP/NTLM, каналы, TLS.",
+        seeds: more::rdp_inputs,
+        hot_bytes: usize::MAX,
+        run: more::rdp_run,
+    },
+    Target {
+        name: "wpa",
+        about: "WPA2: кадры EAPOL-Key, разворот ключа, поиск GTK.",
+        seeds: more::wpa_frames,
+        hot_bytes: usize::MAX,
+        run: more::wpa_run,
+    },
+    Target {
+        name: "osupdate",
+        about: "Текстовые файлы обновления: индекс, каталог драйверов, список ключей, подпись.",
+        seeds: more::update_texts,
+        hot_bytes: usize::MAX,
+        run: more::update_run,
     },
 ];

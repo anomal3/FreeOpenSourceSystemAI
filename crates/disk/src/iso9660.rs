@@ -550,8 +550,11 @@ pub fn read_file<'a>(volume: &'a [u8], path: &str) -> Option<&'a [u8]> {
                 at = (at / SECTOR_SIZE + 1) * SECTOR_SIZE;
                 continue;
             }
-            let name_len = dir[at + 32] as usize;
-            let name = &dir[at + 33..at + 33 + name_len];
+            // Запись обязана уместиться в каталоге целиком, а имя — в записи:
+            // длины приходят с чужого диска.
+            let record = dir.get(at..at + len)?;
+            let name_len = *record.get(32)? as usize;
+            let name = record.get(33..33 + name_len)?;
             if name == wanted.as_bytes() {
                 found = Some((le32(dir, at + 2)?, le32(dir, at + 10)?));
                 break;

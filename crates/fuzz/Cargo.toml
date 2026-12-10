@@ -21,6 +21,17 @@ usb-hid = { path = "../usb-hid" }
 fpk = { path = "../fpk" }
 http = { path = "../http" }
 clr-meta = { path = "../clr-meta" }
+fzc = { path = "../fzc", features = ["encode"] }
+ssh = { path = "../ssh" }
+smb = { path = "../smb" }
+rdp = { path = "../rdp" }
+edid = { path = "../edid" }
+wpa = { path = "../wpa" }
+osupdate = { path = "../osupdate", features = ["build"] }
+
+[[bin]]
+name = "fuzz"
+path = "src/bin/fuzz.rs"
 
 [lints]
 workspace = true
