@@ -1,0 +1,177 @@
+<?xml version="1.0"?>
+<!-- Русские подсказки IntelliSense для FossAi.Sdk. Имена членов (member name) совпадают с английским
+     FossAi.Sdk.xml, который собирается из /// в исходниках. Проверка: tools/fossai-sdk-installer/Check-DocXml.ps1. -->
+<doc>
+    <assembly>
+        <name>FossAi.Sdk</name>
+    </assembly>
+    <members>
+        <member name="T:FossAi.FossAiRuntime">
+            <summary>
+            Где работает программа: в FossAi или в другом месте, например в Visual Studio на Windows.
+            </summary>
+        </member>
+        <member name="F:FossAi.FossAiRuntime.ApiVersion">
+            <summary>
+            Версия API этого SDK. Растёт, когда появляются новые члены; старые остаются.
+            Совпадает с <c>fossai_sdk::API_VERSION</c> Rust-SDK.
+            </summary>
+        </member>
+        <member name="P:FossAi.FossAiRuntime.IsFossAi">
+            <summary>
+            <c>true</c>, если программу исполняет среда FossAi (<c>/bin/dotnet</c>);
+            на Windows и в обычном .NET - <c>false</c>, и все члены SDK работают заглушками, а не падают.
+            </summary>
+        </member>
+        <member name="T:FossAi.Internal.Interop">
+            <summary>
+            Мост к среде выполнения FossAi. Каждый метод здесь - <c>InternalCall</c>: среда FossAi
+            (<c>crates/clr-vm</c>) связывает его с Rust по полному имени
+            (<c>FossAi.Internal.Interop::Notify(string,string)</c>), как члены базовой библиотеки.
+            На Windows и в обычном .NET этих методов нет, поэтому каждый вызов закрыт проверкой
+            <see cref="P:FossAi.FossAiRuntime.IsFossAi"/>. Имена и подписи менять нельзя без правки <c>natives.rs</c>.
+            </summary>
+        </member>
+        <member name="M:FossAi.Internal.Interop.IsHost">
+            <summary>Всегда <c>1</c>, когда программу исполняет среда FossAi.</summary>
+        </member>
+        <member name="M:FossAi.Internal.Interop.Notify(System.String,System.String)">
+            <summary>Карточка на столе; номер карточки или минус один.</summary>
+        </member>
+        <member name="M:FossAi.Internal.Interop.SystemText(System.Int32)">
+            <summary>Строка о системе по ключу (0 версия, 1 архитектура, 2 имя компьютера, 3 пользователь); <c>null</c> - нет.</summary>
+        </member>
+        <member name="M:FossAi.Internal.Interop.Syscall(System.Int32,System.Int64,System.Int64,System.Int64)">
+            <summary>Сырой системный вызов; <c>long.MinValue</c> - у среды вызовов нет.</summary>
+        </member>
+        <member name="T:FossAi.Native.Syscall">
+            <summary>
+            Сырой вызов ядра FossAi - аналог <c>DllImport</c> к системной библиотеке.
+            <para>
+            <b>Нестабильно.</b> Номера и смысл аргументов принадлежат ядру (<c>crates/user-abi</c>) и меняются
+            вместе с ним; пользуйтесь этим, только если нужного нет в <c>FossAi.*</c>, и сверяйтесь с
+            <see cref="F:FossAi.FossAiRuntime.ApiVersion"/> и версией ОС. Адреса (указатели) передать нельзя:
+            среда не показывает C# адресов памяти, только числа.
+            </para>
+            </summary>
+        </member>
+        <member name="M:FossAi.Native.Syscall.Invoke(System.Int32,System.Int64,System.Int64,System.Int64)">
+            <summary>
+            Вызывает системный вызов <paramref name="number"/> с тремя числовыми аргументами.
+            </summary>
+            <param name="number">Номер вызова (<c>user_abi::SYS_*</c>).</param>
+            <param name="a0">Первый аргумент.</param>
+            <param name="a1">Второй аргумент.</param>
+            <param name="a2">Третий аргумент.</param>
+            <returns>Ответ ядра (отрицательное значение - код ошибки <c>user_abi::ERR_*</c>).</returns>
+            <exception cref="T:System.PlatformNotSupportedException">Программа работает не в FossAi.</exception>
+        </member>
+        <member name="M:FossAi.Native.Syscall.TryInvoke(System.Int32,System.Int64@,System.Int64,System.Int64,System.Int64)">
+            <summary>
+            То же, но вне FossAi возвращает <c>false</c> вместо исключения.
+            </summary>
+            <param name="number">Номер вызова.</param>
+            <param name="result">Ответ ядра.</param>
+            <param name="a0">Первый аргумент.</param>
+            <param name="a1">Второй аргумент.</param>
+            <param name="a2">Третий аргумент.</param>
+            <returns><c>true</c>, если вызов выполнен и <paramref name="result"/> действителен.</returns>
+        </member>
+        <member name="T:FossAi.Notifications.Toast">
+            <summary>
+            Уведомления рабочего стола FossAi: карточка в правом нижнем углу.
+            </summary>
+        </member>
+        <member name="M:FossAi.Notifications.Toast.Show(System.String,System.String)">
+            <summary>
+            Показывает уведомление. В FossAi это карточка рабочего стола; на Windows -
+            <see cref="M:System.Diagnostics.Debug.WriteLine(System.String)"/> и окно сообщения, если оно доступно.
+            </summary>
+            <param name="title">Заголовок (одна строка).</param>
+            <param name="text">Текст уведомления.</param>
+            <returns><c>true</c> - показала система FossAi; <c>false</c> - заглушка или отказ.</returns>
+        </member>
+        <member name="T:FossAi.Packages.CurrentPackage">
+            <summary>
+            Пакет <c>.fpk</c>, из которого запущена программа: имя, версия, разрешения.
+            Пакет находится по пути главной сборки (<c>/opt/&lt;имя&gt;/&lt;имя&gt;.dll</c>) и его записи
+            в реестре <c>/var/lib/pkg/&lt;имя&gt;.pkg</c>. Вне FossAi и вне пакета
+            <see cref="P:FossAi.Packages.CurrentPackage.IsInstalled"/> равно <c>false</c>.
+            </summary>
+        </member>
+        <member name="P:FossAi.Packages.CurrentPackage.IsInstalled">
+            <summary>Запущена ли программа из установленного пакета.</summary>
+        </member>
+        <member name="P:FossAi.Packages.CurrentPackage.Name">
+            <summary>Имя пакета (пустое вне пакета).</summary>
+        </member>
+        <member name="P:FossAi.Packages.CurrentPackage.Version">
+            <summary>Версия пакета (пустая, если неизвестна).</summary>
+        </member>
+        <member name="M:FossAi.Packages.CurrentPackage.HasPermission(System.String)">
+            <summary>
+            Дано ли пакету разрешение (<c>net</c>, <c>files</c>, <c>windows</c>, <c>devices</c>, <c>jit</c>).
+            Программа вне пакета (и на Windows) имеет всё, кроме <c>jit</c> - как в ядре.
+            </summary>
+            <param name="permission">Имя разрешения из манифеста.</param>
+            <returns><c>true</c>, если разрешение дано.</returns>
+        </member>
+        <member name="T:FossAi.Shell.TrayIcon">
+            <summary>
+            Значок программы в трее. <b>Пока не поддерживается ОС</b>: в рабочем столе FossAi нет вызова
+            для значков чужих программ, поэтому <see cref="P:FossAi.Shell.TrayIcon.IsSupported"/> всегда <c>false</c>,
+            а значок никуда не попадает. Тип нужен, чтобы программа писалась один раз и начала показывать
+            значок, когда ОС научится (проверяйте <see cref="P:FossAi.Shell.TrayIcon.IsSupported"/>).
+            </summary>
+        </member>
+        <member name="M:FossAi.Shell.TrayIcon.#ctor(System.String)">
+            <summary>Создаёт значок с подсказкой.</summary>
+            <param name="tooltip">Подсказка при наведении указателя.</param>
+        </member>
+        <member name="P:FossAi.Shell.TrayIcon.IsSupported">
+            <summary>Умеет ли эта ОС показывать значки программ в трее.</summary>
+        </member>
+        <member name="P:FossAi.Shell.TrayIcon.IsVisible">
+            <summary>Виден ли значок на экране (сейчас всегда <c>false</c>).</summary>
+        </member>
+        <member name="P:FossAi.Shell.TrayIcon.Tooltip">
+            <summary>Подсказка значка.</summary>
+        </member>
+        <member name="E:FossAi.Shell.TrayIcon.Click">
+            <summary>Возникает при щелчке по значку (в ОС, которая поддерживает значки).</summary>
+        </member>
+        <member name="M:FossAi.Shell.TrayIcon.Show">
+            <summary>Показывает значок.</summary>
+            <returns><c>false</c>, если ОС не умеет.</returns>
+        </member>
+        <member name="M:FossAi.Shell.TrayIcon.Hide">
+            <summary>Убирает значок.</summary>
+        </member>
+        <member name="M:FossAi.Shell.TrayIcon.Dispose">
+            <summary>Убирает значок и освобождает ресурсы.</summary>
+        </member>
+        <member name="M:FossAi.Shell.TrayIcon.RaiseClick">
+            <summary>Вызывает <see cref="E:FossAi.Shell.TrayIcon.Click"/> (для проверки своего кода без ОС).</summary>
+        </member>
+        <member name="T:FossAi.SystemInfo.Machine">
+            <summary>
+            Сведения об ОС и компьютере. На Windows - значения самой Windows.
+            </summary>
+        </member>
+        <member name="P:FossAi.SystemInfo.Machine.OsName">
+            <summary>Название ОС: <c>FossAi</c> (на Windows - <c>Windows</c>).</summary>
+        </member>
+        <member name="P:FossAi.SystemInfo.Machine.OsVersion">
+            <summary>Версия ОС строкой, например <c>0.9.1205</c>.</summary>
+        </member>
+        <member name="P:FossAi.SystemInfo.Machine.Architecture">
+            <summary>Архитектура: <c>x86_64</c> или <c>aarch64</c>.</summary>
+        </member>
+        <member name="P:FossAi.SystemInfo.Machine.MachineName">
+            <summary>Имя компьютера.</summary>
+        </member>
+        <member name="P:FossAi.SystemInfo.Machine.UserName">
+            <summary>Имя вошедшего в систему пользователя (<c>root</c> в живой системе).</summary>
+        </member>
+    </members>
+</doc>

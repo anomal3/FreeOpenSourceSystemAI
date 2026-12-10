@@ -1,0 +1,7 @@
+{
+  "author": "FossAi",
+  "name": "FossAi Console",
+  "description": "Консольная программа для FossAi (запуск в Терминале). Сборка в Visual Studio, Rider или dotnet build сразу даёт пакет .fpk для установки в FossAi.",
+  "symbols/Summary/description": "Описание программы в «Пуске» и в пакете",
+  "symbols/Permissions/description": "Разрешения через пробел: net files windows devices jit"
+}

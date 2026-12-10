@@ -1,0 +1,7 @@
+{
+  "author": "FossAi",
+  "name": "FossAi WinForms",
+  "description": "Программа с окном (WinForms) для FossAi. Сборка в Visual Studio, Rider или dotnet build сразу даёт пакет .fpk для установки в FossAi.",
+  "symbols/Summary/description": "Описание программы в «Пуске» и в пакете",
+  "symbols/Permissions/description": "Разрешения через пробел: net files windows devices jit"
+}

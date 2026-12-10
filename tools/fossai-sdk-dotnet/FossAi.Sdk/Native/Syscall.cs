@@ -4,48 +4,49 @@ using FossAi.Internal;
 namespace FossAi.Native
 {
     /// <summary>
-    /// Сырой вызов ядра FossAi - аналог <c>DllImport</c> к системной библиотеке.
+    /// Raw FossAi kernel call - the counterpart of <c>DllImport</c> to a system library.
     /// <para>
-    /// <b>Нестабильно.</b> Номера и смысл аргументов принадлежат ядру
-    /// (<c>crates/user-abi</c>) и меняются вместе с ним; пользуйтесь им, только
-    /// если нужного в <c>FossAi.*</c> нет, и сверяйтесь с
-    /// <see cref="FossAiRuntime.ApiVersion"/> и версией ОС. Адреса (указатели)
-    /// передать нельзя: среда не даёт C# адресов своей памяти - только числа.
+    /// <b>Unstable.</b> Numbers and the meaning of arguments belong to the kernel
+    /// (<c>crates/user-abi</c>) and change together with it; use this only when
+    /// <c>FossAi.*</c> has nothing for your need, and check <see cref="FossAiRuntime.ApiVersion"/>
+    /// and the OS version. Addresses (pointers) cannot be passed: the runtime does not
+    /// expose memory addresses to C#, only numbers.
     /// </para>
     /// </summary>
     public static class Syscall
     {
         /// <summary>
-        /// Вызвать системный вызов <paramref name="number"/> с тремя числовыми аргументами.
+        /// Invokes system call <paramref name="number"/> with three numeric arguments.
         /// </summary>
-        /// <param name="number">Номер вызова (<c>user_abi::SYS_*</c>).</param>
-        /// <param name="a0">Первый аргумент.</param>
-        /// <param name="a1">Второй аргумент.</param>
-        /// <param name="a2">Третий аргумент.</param>
-        /// <returns>Ответ ядра (отрицательное - код ошибки <c>user_abi::ERR_*</c>).</returns>
-        /// <exception cref="PlatformNotSupportedException">Программа работает не в FossAi.</exception>
+        /// <param name="number">Call number (<c>user_abi::SYS_*</c>).</param>
+        /// <param name="a0">First argument.</param>
+        /// <param name="a1">Second argument.</param>
+        /// <param name="a2">Third argument.</param>
+        /// <returns>The kernel's answer (a negative value is an error code <c>user_abi::ERR_*</c>).</returns>
+        /// <exception cref="PlatformNotSupportedException">The program is not running in FossAi.</exception>
         public static long Invoke(int number, long a0 = 0, long a1 = 0, long a2 = 0)
         {
             if (!FossAiRuntime.IsFossAi)
             {
-                throw new PlatformNotSupportedException("Syscall.Invoke работает только в FossAi.");
+                throw new PlatformNotSupportedException("Syscall.Invoke works only in FossAi.");
             }
             var result = Interop.Syscall(number, a0, a1, a2);
             if (result == long.MinValue)
             {
-                throw new PlatformNotSupportedException("Среда не даёт системных вызовов.");
+                throw new PlatformNotSupportedException("The runtime provides no system calls.");
             }
             return result;
         }
 
         /// <summary>
-        /// То же, но без исключения вне FossAi: возвращает <c>false</c>.
+        /// The same call, but outside FossAi it returns <c>false</c> instead of throwing.
         /// </summary>
-        /// <param name="number">Номер вызова.</param>
-        /// <param name="result">Ответ ядра.</param>
-        /// <param name="a0">Первый аргумент.</param>
-        /// <param name="a1">Второй аргумент.</param>
-        /// <param name="a2">Третий аргумент.</param>
+        /// <param name="number">Call number.</param>
+        /// <param name="result">The kernel's answer.</param>
+        /// <param name="a0">First argument.</param>
+        /// <param name="a1">Second argument.</param>
+        /// <param name="a2">Third argument.</param>
+        /// <returns><c>true</c> if the call was made and <paramref name="result"/> is valid.</returns>
         public static bool TryInvoke(int number, out long result, long a0 = 0, long a1 = 0, long a2 = 0)
         {
             result = 0;

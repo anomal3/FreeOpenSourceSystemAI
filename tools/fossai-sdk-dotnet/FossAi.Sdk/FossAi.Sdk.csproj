@@ -1,9 +1,12 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- FossAi.Sdk: пространства имён FossAi для программ на C# (пакет NuGet).
-       net10.0 - ровно та целевая платформа, под которую собираются программы
-       FossAi (своя среда /bin/dotnet разбирает её ссылки). На Windows (отладка
-       в Visual Studio) методы не падают: см. FossAiRuntime.IsFossAi. -->
+  <!-- FossAi.Sdk: the FossAi namespaces for C# programs (NuGet package).
+       net10.0 is exactly the target that FossAi programs are built for
+       (the FossAi runtime /bin/dotnet resolves its references). On Windows (debugging
+       in Visual Studio) members do not fail: see FossAiRuntime.IsFossAi.
+       IntelliSense: English comments come from the code (lib/net10.0/FossAi.Sdk.xml);
+       Russian ones live in doc/ru/FossAi.Sdk.xml and are packed to lib/net10.0/ru and ru-RU.
+       tools/fossai-sdk-installer/Check-DocXml.ps1 checks that both files cover the same members. -->
   <PropertyGroup>
     <TargetFramework>net10.0</TargetFramework>
     <AssemblyName>FossAi.Sdk</AssemblyName>
@@ -18,7 +21,7 @@
     <PackageId>FossAi.Sdk</PackageId>
     <Version>1.0.0</Version>
     <Authors>FossAi</Authors>
-    <Description>SDK FossAi для C#: уведомления, значок в трее, сведения о системе, пакет, сырой системный вызов. На Windows работает заглушками.</Description>
+    <Description>FossAi SDK for C#: notifications, tray icon, system information, current package, raw system call. Works as stubs on Windows.</Description>
     <PackageTags>fossai;sdk</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
@@ -26,6 +29,9 @@
 
   <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
+    <!-- Russian IntelliSense: Visual Studio picks lib/<tfm>/<culture>/ by UI language. -->
+    <None Include="doc\ru\FossAi.Sdk.xml" Pack="true" PackagePath="lib/net10.0/ru/" />
+    <None Include="doc\ru\FossAi.Sdk.xml" Pack="true" PackagePath="lib/net10.0/ru-RU/" />
   </ItemGroup>
 
 </Project>

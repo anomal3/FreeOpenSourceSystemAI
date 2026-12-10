@@ -2,8 +2,8 @@
 
 Пакет NuGet `FossAi.Sdk` даёт программам на C# доступ к возможностям ОС - так же, как `DllImport`
 даёт доступ к системным DLL в Windows. Исходники: [`tools/fossai-sdk-dotnet/FossAi.Sdk`](../../tools/fossai-sdk-dotnet/FossAi.Sdk).
-Цель сборки - `net10.0`, тот же, что у программ FossAi. XML-документация на русском есть у каждого
-открытого члена (подсказки IntelliSense).
+Цель сборки - `net10.0`, тот же, что у программ FossAi. Подсказки IntelliSense есть у каждого открытого члена на английском (`///` в исходниках) и на русском
+(`doc/ru/FossAi.Sdk.xml`); для сторонних разработчиков есть установщик без дерева FossAi - [docs/sdk/ru](ru/README.md).
 
 ## Установка
 

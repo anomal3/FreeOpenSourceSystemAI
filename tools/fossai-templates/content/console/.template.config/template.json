@@ -5,7 +5,7 @@
   "identity": "FossAi.Templates.Console.CSharp",
   "groupIdentity": "FossAi.Templates.Console",
   "name": "FossAi Console",
-  "description": "Консольная программа для FossAi (запуск в Терминале). Сборка в Visual Studio, Rider или dotnet build сразу даёт пакет .fpk для установки в FossAi.",
+  "description": "A console program for FossAi (runs in the Terminal). Building in Visual Studio, Rider or dotnet build produces a .fpk package to install in FossAi.",
   "shortName": "fossai-console",
   "sourceName": "FossAiApp",
   "preferNameDirectory": true,
@@ -17,14 +17,14 @@
     "Summary": {
       "type": "parameter",
       "datatype": "text",
-      "description": "Описание программы в «Пуске» и в пакете",
-      "defaultValue": "Моя программа для FossAi",
+      "description": "Program description shown in the Start menu and in the package",
+      "defaultValue": "My FossAi program",
       "replaces": "FOSSAI_SUMMARY"
     },
     "Permissions": {
       "type": "parameter",
       "datatype": "text",
-      "description": "Разрешения через пробел: net files windows devices jit",
+      "description": "Permissions, space separated: net files windows devices jit",
       "defaultValue": "files",
       "replaces": "FOSSAI_PERMISSIONS"
     },

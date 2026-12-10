@@ -1,13 +1,17 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Программа для FossAi (своя среда .NET, /bin/dotnet).
-       Поддерживается то же, что в образцах FossAi: net10.0, консоль, базовая
-       библиотека. NuGet-пакеты с машинным кодом и P/Invoke не работают.
+  <!-- A program for FossAi (its own .NET runtime, /bin/dotnet).
+       Supported: net10.0, console, the base class library. NuGet packages with native code
+       and P/Invoke do not work. The build (Visual Studio, Rider, dotnet build) makes the .fpk package:
+       bin\<Configuration>\<name>.fpk. Install it in FossAi with `pkg install <file>.fpk`;
+       run in the Terminal: /bin/dotnet /opt/<package name>/<name>.dll
+       Package description (name, version, permissions) is in fossai.toml.
 
-       Сборка (Visual Studio, Rider, dotnet build) сама делает пакет .fpk:
-       bin\<Конфигурация>\<имя>-<версия>.fpk. Его ставят в FossAi командой
-       pkg install <файл>.fpk; запуск в Терминале:
-       /bin/dotnet /opt/<имя пакета>/<имя>.dll
+       Программа для FossAi (своя среда .NET, /bin/dotnet).
+       Поддерживается: net10.0, консоль, базовая библиотека. NuGet-пакеты с машинным кодом
+       и P/Invoke не работают. Сборка (Visual Studio, Rider, dotnet build) сама делает пакет .fpk:
+       bin\<Конфигурация>\<имя>.fpk. Ставится в FossAi командой `pkg install <файл>.fpk`;
+       запуск в Терминале: /bin/dotnet /opt/<имя пакета>/<имя>.dll
        Описание пакета (имя, версия, разрешения) - в fossai.toml. -->
   <PropertyGroup>
     <OutputType>Exe</OutputType>
@@ -20,14 +24,21 @@
     <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
   </PropertyGroup>
 
-  <!-- SDK FossAi для C#: пространства имён FossAi.* (уведомления, сведения о системе,
-       пакет, сырой вызов ядра). Пакет NuGet кладёт в локальный источник
-       tools\fossai-templates\install.cmd (%USERPROFILE%\.fossai\nuget). -->
+  <!-- FossAi SDK for C# (FossAi.* namespaces: notifications, system info, package, raw call).
+       The NuGet package comes from the local source "FossAi" (%USERPROFILE%\.fossai
+uget),
+       registered by the SDK installer; it works the same in Visual Studio and in FossAi.
+       SDK FossAi для C# (пространства имён FossAi.*). Пакет NuGet берётся из локального
+       источника "FossAi" (%USERPROFILE%\.fossai
+uget), его регистрирует установщик SDK. -->
   <ItemGroup>
     <PackageReference Include="FossAi.Sdk" Version="1.*" />
   </ItemGroup>
 
-  <!-- Пакет .fpk после каждой сборки. Упаковщик ставит tools\fossai-templates\install.cmd
+  <!-- FossAi package (.fpk) after every build. The packer is installed by the FossAi SDK installer
+       (into %USERPROFILE%\.fossai\bin); set the FossAiPacker property for another path.
+       FossAiSign=true signs with the developer key (%USERPROFILE%\.fossai\dev-key).
+       Пакет .fpk после каждой сборки. Упаковщик ставит установщик SDK FossAi
        (в %USERPROFILE%\.fossai\bin); свой путь - свойство FossAiPacker.
        FossAiSign=true - подписать ключом разработчика (%USERPROFILE%\.fossai\dev-key). -->
   <PropertyGroup>
@@ -42,11 +53,11 @@
       <FossAiSignArg Condition="'$(FossAiSign)' != 'true'">--unsigned</FossAiSignArg>
     </PropertyGroup>
     <Warning Condition="!Exists('$(FossAiPacker)')"
-             Text="FossAi: упаковщик не найден ($(FossAiPacker)) - собрана только сборка .dll, пакета .fpk нет. Установите SDK FossAi: tools\fossai-templates\install.cmd" />
+             Text="FossAi: packer not found ($(FossAiPacker)) - only the .dll was built, no .fpk. Install the FossAi SDK (installer from the release page; in the FossAi tree: tools\fossai-templates\install.cmd). / Упаковщик не найден - собрана только .dll, пакета .fpk нет: установите SDK FossAi." />
     <Exec Condition="Exists('$(FossAiPacker)')"
           Command="&quot;$(FossAiPacker)&quot; fossai pack --from &quot;$(TargetDir.TrimEnd('\'))&quot; -o &quot;$(FossAiPackage)&quot; $(FossAiSignArg)"
           WorkingDirectory="$(MSBuildProjectDirectory)" />
-    <Message Condition="Exists('$(FossAiPacker)')" Importance="high" Text="FossAi: пакет готов - $(FossAiPackage)" />
+    <Message Condition="Exists('$(FossAiPacker)')" Importance="high" Text="FossAi: package ready / пакет готов - $(FossAiPackage)" />
   </Target>
 
 </Project>

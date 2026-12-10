@@ -1,15 +1,16 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- Пакет шаблонов для NuGet: dotnet pack -> FossAi.Templates.<версия>.nupkg,
-       установка: dotnet new install FossAi.Templates.<версия>.nupkg.
-       Для своей машины проще tools\fossai-templates\install.cmd. -->
+  <!-- Template package for NuGet: dotnet pack -> FossAi.Templates.<version>.nupkg,
+       install: dotnet new install FossAi.Templates.<version>.nupkg.
+       For a tree developer tools\fossai-templates\install.cmd is simpler.
+       Пакет шаблонов: dotnet pack, затем dotnet new install <файл>.nupkg. -->
   <PropertyGroup>
     <PackageType>Template</PackageType>
     <PackageId>FossAi.Templates</PackageId>
     <PackageVersion>1.0.0</PackageVersion>
     <Title>FossAi project templates</Title>
     <Authors>FossAi</Authors>
-    <Description>Шаблоны проектов для FossAi: сборка сразу даёт пакет .fpk.</Description>
+    <Description>Project templates for FossAi (Console, WinForms): the build produces a .fpk package.</Description>
     <PackageTags>dotnet-new;templates;fossai</PackageTags>
     <TargetFramework>netstandard2.0</TargetFramework>
     <IncludeContentInPack>true</IncludeContentInPack>

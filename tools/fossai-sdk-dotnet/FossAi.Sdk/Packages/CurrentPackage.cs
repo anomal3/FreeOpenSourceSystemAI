@@ -4,10 +4,10 @@ using System.IO;
 namespace FossAi.Packages
 {
     /// <summary>
-    /// Пакет <c>.fpk</c>, из которого запущена программа: имя, версия, разрешения.
-    /// Пакет находится по пути главной сборки (<c>/opt/&lt;имя&gt;/&lt;имя&gt;.dll</c>) и
-    /// его записи в реестре <c>/var/lib/pkg/&lt;имя&gt;.pkg</c>. Вне FossAi и вне пакета
-    /// <see cref="IsInstalled"/> равно <c>false</c>.
+    /// The <c>.fpk</c> package the program was started from: name, version, permissions.
+    /// The package is found by the path of the main assembly (<c>/opt/&lt;name&gt;/&lt;name&gt;.dll</c>)
+    /// and its record in the registry <c>/var/lib/pkg/&lt;name&gt;.pkg</c>. Outside FossAi and
+    /// outside a package <see cref="IsInstalled"/> is <c>false</c>.
     /// </summary>
     public static class CurrentPackage
     {
@@ -17,7 +17,7 @@ namespace FossAi.Packages
         private static string permissions = string.Empty;
         private static bool installed;
 
-        /// <summary>Запущена ли программа из установленного пакета.</summary>
+        /// <summary>Whether the program runs from an installed package.</summary>
         public static bool IsInstalled
         {
             get
@@ -27,7 +27,7 @@ namespace FossAi.Packages
             }
         }
 
-        /// <summary>Имя пакета (пустое вне пакета).</summary>
+        /// <summary>Package name (empty outside a package).</summary>
         public static string Name
         {
             get
@@ -37,7 +37,7 @@ namespace FossAi.Packages
             }
         }
 
-        /// <summary>Версия пакета (пустая, если неизвестна).</summary>
+        /// <summary>Package version (empty if unknown).</summary>
         public static string Version
         {
             get
@@ -48,11 +48,12 @@ namespace FossAi.Packages
         }
 
         /// <summary>
-        /// Дано ли пакету разрешение (<c>net</c>, <c>files</c>, <c>windows</c>,
-        /// <c>devices</c>, <c>jit</c>). Программа вне пакета (и на Windows) имеет
-        /// всё, кроме <c>jit</c> - как в ядре.
+        /// Whether the package has been granted a permission (<c>net</c>, <c>files</c>, <c>windows</c>,
+        /// <c>devices</c>, <c>jit</c>). A program outside a package (and on Windows) has
+        /// everything except <c>jit</c>, as in the kernel.
         /// </summary>
-        /// <param name="permission">Имя разрешения из манифеста.</param>
+        /// <param name="permission">Permission name from the manifest.</param>
+        /// <returns><c>true</c> if the permission is granted.</returns>
         public static bool HasPermission(string permission)
         {
             if (string.IsNullOrEmpty(permission))
@@ -119,7 +120,7 @@ namespace FossAi.Packages
             }
             catch (Exception)
             {
-                // Нет записи или нет чтения - ведём себя как вне пакета.
+                // No record or no read access - behave as if outside a package.
             }
         }
     }

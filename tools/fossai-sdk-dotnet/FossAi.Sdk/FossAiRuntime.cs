@@ -5,22 +5,23 @@ using FossAi.Internal;
 namespace FossAi
 {
     /// <summary>
-    /// Где работает программа: в FossAi или, например, в Visual Studio на Windows.
+    /// Tells where the program runs: inside FossAi or elsewhere, for example
+    /// under Visual Studio on Windows.
     /// </summary>
     public static class FossAiRuntime
     {
         /// <summary>
-        /// Версия API этого SDK. Растёт, когда появляются новые члены; старые
-        /// остаются. Совпадает с <c>fossai_sdk::API_VERSION</c> Rust-SDK.
+        /// Version of this SDK's API. It grows when new members appear; old
+        /// members stay. It matches <c>fossai_sdk::API_VERSION</c> of the Rust SDK.
         /// </summary>
         public const int ApiVersion = 1;
 
-        private static int state; // 0 - не проверяли, 1 - FossAi, 2 - нет
+        private static int state; // 0 - not probed yet, 1 - FossAi, 2 - not FossAi
 
         /// <summary>
-        /// <c>true</c>, если программу исполняет среда FossAi (<c>/bin/dotnet</c>);
-        /// на Windows и в обычном .NET - <c>false</c>, и все члены SDK работают
-        /// заглушками, а не падают.
+        /// <c>true</c> if the program is executed by the FossAi runtime (<c>/bin/dotnet</c>);
+        /// on Windows and in regular .NET it is <c>false</c>, and every SDK member
+        /// works as a stub instead of failing.
         /// </summary>
         public static bool IsFossAi
         {
@@ -43,7 +44,7 @@ namespace FossAi
             }
             catch (Exception)
             {
-                // Обычный .NET: у InternalCall нет реализации.
+                // Regular .NET: the InternalCall has no implementation.
                 return false;
             }
         }

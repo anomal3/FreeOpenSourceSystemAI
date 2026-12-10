@@ -5,7 +5,7 @@
   "identity": "FossAi.Templates.WinForms.CSharp",
   "groupIdentity": "FossAi.Templates.WinForms",
   "name": "FossAi WinForms",
-  "description": "Программа с окном для FossAi. Сборка в Visual Studio, Rider или dotnet build сразу даёт пакет .fpk для установки в FossAi.",
+  "description": "A windowed WinForms program for FossAi. Building in Visual Studio, Rider or dotnet build produces a .fpk package to install in FossAi.",
   "shortName": "fossai-winforms",
   "sourceName": "FossAiApp",
   "preferNameDirectory": true,
@@ -17,14 +17,14 @@
     "Summary": {
       "type": "parameter",
       "datatype": "text",
-      "description": "Описание программы в «Пуске» и в пакете",
-      "defaultValue": "Моя программа для FossAi",
+      "description": "Program description shown in the Start menu and in the package",
+      "defaultValue": "My FossAi program",
       "replaces": "FOSSAI_SUMMARY"
     },
     "Permissions": {
       "type": "parameter",
       "datatype": "text",
-      "description": "Разрешения через пробел: net files windows devices jit",
+      "description": "Permissions, space separated: net files windows devices jit",
       "defaultValue": "windows",
       "replaces": "FOSSAI_PERMISSIONS"
     },

@@ -6,17 +6,17 @@ using FossAi.Internal;
 namespace FossAi.Notifications
 {
     /// <summary>
-    /// Уведомления рабочего стола FossAi: карточка в правом нижнем углу.
+    /// FossAi desktop notifications: a card in the bottom-right corner.
     /// </summary>
     public static class Toast
     {
         /// <summary>
-        /// Показать уведомление. В FossAi это карточка стола; на Windows -
-        /// <see cref="Debug.WriteLine(string)"/> и окно сообщения, если доступно.
+        /// Shows a notification. In FossAi it is a desktop card; on Windows it is
+        /// <see cref="Debug.WriteLine(string)"/> plus a message box, if available.
         /// </summary>
-        /// <param name="title">Заголовок (одна строка).</param>
-        /// <param name="text">Текст уведомления.</param>
-        /// <returns><c>true</c> - показала система FossAi; <c>false</c> - заглушка или отказ.</returns>
+        /// <param name="title">Title (a single line).</param>
+        /// <param name="text">Notification text.</param>
+        /// <returns><c>true</c> if FossAi showed it; <c>false</c> for the stub or a refusal.</returns>
         public static bool Show(string title, string text)
         {
             title ??= string.Empty;
@@ -35,14 +35,14 @@ namespace FossAi.Notifications
             Debug.WriteLine("[Toast] " + title + ": " + text);
             try
             {
-                // Без ссылки на System.Windows.Forms: окно - по имени, если сборка есть.
+                // No reference to System.Windows.Forms: the box is looked up by name if the assembly exists.
                 var box = Type.GetType("System.Windows.Forms.MessageBox, System.Windows.Forms");
                 var show = box?.GetMethod("Show", new[] { typeof(string), typeof(string) });
                 show?.Invoke(null, new object[] { text, title });
             }
             catch (Exception)
             {
-                // Нет окна - остаётся строка в отладочном выводе.
+                // No box - the debug output line remains.
             }
         }
     }

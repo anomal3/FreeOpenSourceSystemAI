@@ -1,3 +1,16 @@
+# FossAi SDK
+
+**C# (Visual Studio / Rider), installer for third-party developers - no FossAi tree, no Rust:**
+
+- [English documentation](en/README.md) - getting started, templates, API reference, packages, compatibility.
+- [Русская документация](ru/README.md) - быстрый старт, шаблоны, справочник API, пакеты, совместимость.
+- Installer and build of the release: `tools/fossai-sdk-installer` (`build-release.ps1` -> `build\sdk-release\`).
+- For tree developers: [DOTNET.md](DOTNET.md) (how the C# SDK talks to the kernel) and `tools\fossai-templates\install.cmd`.
+
+**Rust SDK** (needs the FossAi tree) - the rest of this page (in Russian), [API.md](API.md), [PACKAGES.md](PACKAGES.md), [COMPAT.md](COMPAT.md).
+
+---
+
 # FossAi SDK: первая программа за 15 минут
 
 SDK (`API_VERSION = 1`) позволяет написать программу для FossAi, не зная

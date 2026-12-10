@@ -3,28 +3,28 @@ using System.Runtime.CompilerServices;
 namespace FossAi.Internal
 {
     /// <summary>
-    /// Мост к среде выполнения FossAi. Каждый метод здесь - <c>InternalCall</c>:
-    /// свою среду (<c>crates/clr-vm</c>) связывает его с Rust по полному имени
-    /// (<c>FossAi.Internal.Interop::Notify(string,string)</c>), как члены базовой
-    /// библиотеки. На Windows и в обычном .NET этих методов нет, поэтому каждый
-    /// вызов закрыт проверкой <see cref="FossAiRuntime.IsFossAi"/>.
-    /// Имена и подписи менять нельзя без правки <c>natives.rs</c>.
+    /// Bridge to the FossAi runtime. Every method here is an <c>InternalCall</c>:
+    /// the FossAi runtime (<c>crates/clr-vm</c>) binds it to Rust by full name
+    /// (<c>FossAi.Internal.Interop::Notify(string,string)</c>), like members of the base
+    /// library. On Windows and in regular .NET these methods do not exist, so every
+    /// call is guarded by <see cref="FossAiRuntime.IsFossAi"/>.
+    /// Names and signatures must not change without editing <c>natives.rs</c>.
     /// </summary>
     internal static class Interop
     {
-        /// <summary>Всегда <c>1</c>, когда программу исполняет среда FossAi.</summary>
+        /// <summary>Always <c>1</c> when the FossAi runtime executes the program.</summary>
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int IsHost();
 
-        /// <summary>Карточка на столе; номер карточки или минус один.</summary>
+        /// <summary>Desktop card; the card number or minus one.</summary>
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern int Notify(string title, string text);
 
-        /// <summary>Строка о системе по ключу (0 версия, 1 архитектура, 2 имя компьютера, 3 пользователь); <c>null</c> - нет.</summary>
+        /// <summary>System string by key (0 version, 1 architecture, 2 computer name, 3 user); <c>null</c> if none.</summary>
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern string? SystemText(int key);
 
-        /// <summary>Сырой системный вызов; <c>long.MinValue</c> - у среды вызовов нет.</summary>
+        /// <summary>Raw system call; <c>long.MinValue</c> means the runtime has no calls.</summary>
         [MethodImpl(MethodImplOptions.InternalCall)]
         internal static extern long Syscall(int number, long a0, long a1, long a2);
     }

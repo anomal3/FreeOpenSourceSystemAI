@@ -32,6 +32,7 @@
 - Шаблон проекта C# для Visual Studio/Rider (`dotnet new fossai-winforms`), сборка сразу даёт `.fpk` — `tools/fossai-templates` (установка `install.cmd`).
 - SDK для сторонних программ: `crates/fossai-sdk`, `tools/cargo-fossai` (`cargo fossai new|build|pack|run`, шаблоны Rust и C#: `--lang cs [--runtime clr|mono]`), пример `examples/hello`, документация `docs/sdk/`.
 - **FossAi.Sdk для C#** (пакет NuGet, пространства имён `FossAi.*`; уведомления, сведения об ОС, пакет, сырой вызов): `tools/fossai-sdk-dotnet/FossAi.Sdk`, связь с ядром - `InternalCall` `FossAi.Internal.Interop` в `crates/clr-vm/src/natives.rs`, вызовы ядра `SYS_NOTIFY`/`SYS_SYSTEXT` (`crates/user-abi`), шаблон `tools/fossai-templates`, сценарий `sdk-dotnet`, [docs/sdk/DOTNET.md](docs/sdk/DOTNET.md).
+- **Установщик SDK для C# и двуязычная документация** (`FossAi-SDK-<версия>-setup.exe` Inno Setup и zip с `install.ps1`; подсказки IntelliSense en/ru: `doc/ru/FossAi.Sdk.xml`, проверка `Check-DocXml.ps1`; справочник API из XML): `tools/fossai-sdk-installer` (`build-release.ps1` -> `build\sdk-release`), документация `docs/sdk/en`, `docs/sdk/ru`, [docs/roadmap/2026-12-10.md](docs/roadmap/2026-12-10.md).
 
 ### Ядро и диски
 - Свое ядро x86-64 и aarch64, SMP, вытесняющий планировщик — `crates/kernel/src/{arch,sched,mm,irq}`.
