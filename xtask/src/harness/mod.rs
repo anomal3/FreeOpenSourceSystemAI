@@ -3856,6 +3856,14 @@ fn prepare_drives(
                 }
                 fs.finish()?;
             }
+            // sdk-cs (10.12): пакет, собранный `cargo fossai pack` в
+            // `build/sdk-test/demo-cs`, кладётся в `/media` диска, как его положил бы
+            // человек с флешки.
+            if scenario.name == "sdk-cs" {
+                let path = paths::build_dir().join("sdk-test/demo-cs/target/fossai/demo-cs-0.1.0.fpk");
+                let bytes = std::fs::read(&path).with_context(|| format!("sdk-cs: нет пакета {}: cargo fossai new/build/pack в build/sdk-test/demo-cs", path.display()))?;
+                crate::package::place_media_file(&disk, "demo-cs-0.1.0.fpk", &bytes)?;
+            }
             // Обновление кладётся в образ **до** запуска — так же, как человек
             // положил бы его туда с флешки. Почему не через установочный
             // носитель, сказано в заголовке `crate::diskfile`.

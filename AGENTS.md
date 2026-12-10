@@ -29,7 +29,7 @@
 - Пакеты `.fpk` с подписью и разрешениями — `crates/fpk`, `bin/pkg.rs`.
 - Необязательные пакеты драйверов и служба `drvd` (горячее подключение) — `bin/drvd.rs`, `bin/devmgr.rs`.
 - Восстановление после неудачного обновления: проверка здоровья перед подтверждением слота, сторож, режим восстановления, отзыв выпуска (`revoked=`), отменённая версия не ставится повторно, инъекция отказов (`fault`), сценарии `update-reject|power-cut|panic|nodesktop` — `crates/slots`, `kernel/src/slot.rs`, `boot-uefi/src/slot.rs`, [09.12](docs/roadmap/2026-12-09.md).
-- SDK для сторонних программ: `crates/fossai-sdk`, `tools/cargo-fossai` (`cargo fossai new|build|pack|run`), пример `examples/hello`, документация `docs/sdk/`.
+- SDK для сторонних программ: `crates/fossai-sdk`, `tools/cargo-fossai` (`cargo fossai new|build|pack|run`, шаблоны Rust и C#: `--lang cs [--runtime clr|mono]`), пример `examples/hello`, документация `docs/sdk/`.
 
 ### Ядро и диски
 - Свое ядро x86-64 и aarch64, SMP, вытесняющий планировщик — `crates/kernel/src/{arch,sched,mm,irq}`.

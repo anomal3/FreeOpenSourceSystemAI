@@ -5,7 +5,7 @@ SDK (`API_VERSION = 1`) позволяет написать программу �
 информация о системе. Состав:
 
 - крейт [`crates/fossai-sdk`](../../crates/fossai-sdk) - библиотека (тонкий фасад над тем, чем собраны «Файлы», «Блокнот» и другие программы системы);
-- инструмент [`tools/cargo-fossai`](../../tools/cargo-fossai) - `cargo fossai new|build|pack|run|key`;
+- инструмент [`tools/cargo-fossai`](../../tools/cargo-fossai) - `cargo fossai new|build|pack|run|key` (шаблоны Rust и C#);
 - пример [`examples/hello`](../../examples/hello) - окно с текстом и кнопкой, по кнопке - уведомление.
 
 Справочник: [API.md](API.md). Формат пакета и разрешения: [PACKAGES.md](PACKAGES.md).
@@ -92,5 +92,41 @@ ssh -p 2222 roman@127.0.0.1 "pkg install /tmp/demo-0.1.0.fpk"
   `Error::Unsupported`; работает `notify::Banner` - плашка в своём окне.
 - Запроса разрешения у человека во время работы нет: `permissions::request` смотрит
   на манифест установленного пакета.
-- Шаблона на Си и на C#/WinForms в `cargo fossai new` нет (см. COMPAT.md, как
-  собирать Си через `freeos-cc`).
+- Шаблона на Си в `cargo fossai new` нет (см. COMPAT.md, как собирать Си через
+  `freeos-cc`). Шаблон C# есть - следующий раздел.
+
+## Программа на C#
+
+Тот же `cargo fossai` делает проект на C# с окном WinForms. Нужен **.NET SDK 10 или новее**
+на вашем ПК (без него `build` скажет об этом и остановится); дерево FossAi для C# не нужно.
+
+```text
+cargo fossai new demo-cs --lang cs                  # своя среда .NET (по умолчанию)
+cargo fossai new demo-cs --lang cs --runtime mono   # Mono, программа для .NET Framework 4.x
+cd demo-cs
+cargo fossai build                                  # dotnet build -c Release -> bin/fossai/
+cargo fossai pack --unsigned                        # target/fossai/demo-cs-0.1.0.fpk
+cargo fossai run                                    # шаги установки, как для Rust
+```
+
+В проекте: `demo-cs.csproj`, `Program.cs` (окно с надписью и кнопкой: по щелчку меняется текст,
+на третьем - `MessageBox`) и `fossai.toml` с `type = "dotnet"`, `runtime = "clr"|"mono"` и
+`bin = "demo-cs.dll"` (для Mono `demo-cs.exe`). Остальные поля (`name`, `version`, `summary`,
+`caption`, `permissions`) - те же, что у Rust-проекта; для окна нужно `permissions = "windows"`.
+
+**Как система запускает .NET.** Своя среда: `/bin/dotnet /opt/<имя>/<имя>.dll` (`crates/clr-vm`,
+`crates/clr-meta`; рядом с dll лежит `<имя>.runtimeconfig.json`, как у образцов
+[`tools/dotnet/samples`](../../tools/dotnet/samples)). Mono: `/bin/mono /opt/<имя>/<имя>.exe`
+(образцы [`ports/mono/samples`](../../ports/mono/samples)). `pack` кладёт сборку, runtimeconfig
+(у Mono - `.config`) и соседние dll в корень пакета, то есть в `/opt/<имя>/`, а строку запуска
+пишет в `start=` манифеста: по ней программа попадает в «Пуск». Права порождённой программы -
+из `permissions=` пакета, хотя исполняемый файл - системный `/bin/dotnet`.
+
+**Сборка.** Своя среда: `dotnet build -c Release -o bin/fossai` для `net10.0-windows`
+(`UseWindowsForms`, как у образцов). Mono: `csc` из .NET Framework (путь Windows
+`Framework64\v4.0.30319`) или `csc`/`mcs` из PATH, иначе `dotnet build` проекта под `net472`
+(язык C# 5, ссылочные сборки .NET Framework скачает NuGet). `--arch` и `--release` для C#
+не нужны: сборка одна на все архитектуры.
+
+Что из .NET поддерживает своя среда - в [COMPAT.md](COMPAT.md#программы-на-c-net). Проверка:
+сценарий `cargo xtask test -r -a x86_64 -s sdk-cs` на установленном диске (после `-s install`; нужен пакет `build/sdk-test/demo-cs/target/fossai/demo-cs-0.1.0.fpk` из `new demo-cs --lang cs`, `build`, `pack --unsigned`): ставит `pkg install`, открывает окно из «Пуска», щёлкает кнопку.

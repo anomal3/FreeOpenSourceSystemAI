@@ -1237,6 +1237,35 @@ pub fn place_big_file(disk_path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Положить файл в `/media` корня слота A установленного образа (как с флешки).
+/// Прежний файл с тем же именем заменяется. Для сценария `sdk-cs`.
+pub fn place_media_file(disk_path: &Path, name: &str, data: &[u8]) -> Result<()> {
+    use disk::BlockDevice as _;
+
+    let mut dev = crate::diskfile::DiskFile::open(disk_path, 512)?;
+    let table = disk::gpt::read(&mut dev)
+        .map_err(|err| anyhow::anyhow!("на образе {} нет GPT: {err}", disk_path.display()))?;
+    let root = table
+        .find(disk::gpt::FREEOS_ROOT_TYPE)
+        .ok_or_else(|| anyhow::anyhow!("на образе нет корневого раздела слота A"))?;
+    let mut fs = ext2::Editor::open(&mut dev, root.first_lba)
+        .map_err(|err| anyhow::anyhow!("корневой раздел не открывается: {err}"))?;
+    fs.mark_dirty(&mut dev).map_err(|err| anyhow::anyhow!("не удалось пометить том используемым: {err}"))?;
+    let target = format!("media/{name}");
+    if let Some((dir, _)) = fs.lookup(&mut dev, ext2::ROOT_INODE, "media").map_err(|err| anyhow::anyhow!("{err}"))? {
+        match fs.unlink(&mut dev, dir, name) {
+            Ok(()) | Err(ext2::Error::NotFound) => {}
+            Err(err) => return Err(anyhow::anyhow!("не удалось убрать /{target}: {err}")),
+        }
+    }
+    fs.write_file_path(&mut dev, &target, data, 0o644, 0, 0).map_err(|err| anyhow::anyhow!("не удалось записать /{target}: {err}"))?;
+    say!("стенд: в образ положен /{target} ({} байт)", data.len());
+    fs.flush_everywhere(&mut dev).map_err(|err| anyhow::anyhow!("не удалось сбросить корневой раздел: {err}"))?;
+    fs.mark_clean(&mut dev).map_err(|err| anyhow::anyhow!("не удалось пометить том чистым: {err}"))?;
+    dev.flush().map_err(|err| anyhow::anyhow!("не удалось сбросить образ: {err}"))?;
+    Ok(())
+}
+
 /// Версия, которую несёт обновление в стенде.
 ///
 /// Отличается от версии системы намеренно и заметно: сценарий проверяет, что

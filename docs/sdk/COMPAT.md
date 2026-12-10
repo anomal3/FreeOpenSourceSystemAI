@@ -46,3 +46,31 @@
 обёртки `<арх>-freeos-cc` и sysroot с picolibc). Шаблона `cargo fossai new --lang c`
 в версии 1 нет; пример - `libc/examples`. Готовый `.elf` упаковывается так же:
 положите его в `fossai.toml` как `bin` готового ELF или соберите `.fpk` через `pkg`-совместимый писатель.
+
+## Программы на C# (.NET)
+
+Две среды, обе запускают программу из пакета (`start=/bin/dotnet ...` или `/bin/mono ...`):
+
+- **Своя среда** (`runtime = "clr"`, `crates/clr-vm`, `crates/clr-meta`): сборки, собранные обычным
+  .NET SDK, выполняются без переделки. Цель - `net10.0` или `net10.0-windows`; для окон -
+  `UseWindowsForms`. Рабочий состав - образцы [`tools/dotnet/samples`](../../tools/dotnet/samples)
+  (каждый проверяется `cargo xtask clr-check` против настоящего dotnet и сценарием `dotnet`):
+  базовая библиотека (строки, числа, `decimal`, даты, коллекции, `Dictionary`/`HashSet`,
+  `PriorityQueue`, LINQ, обобщения, исключения, `async`/`await`, `Task`), файлы в своём каталоге
+  (`files`), WinForms: форма, `Button`, `Label`, `TextBox`, `CheckBox`, списки, вкладки,
+  раскладки, `Timer`, рисование `System.Drawing` в `Paint`, клавиатура, `MessageBox`,
+  диалоги открытия и сохранения файла (`winforms`, `controls`, `layout`, `tabs`, `dialogs`,
+  `filedialogs`, `drawing`, `keys`).
+  Чего образцы не покрывают, того не обещано: родной код (P/Invoke, COM, NuGet-пакеты со своими
+  библиотеками), `System.Reflection.Emit`, WPF/MAUI. Масштабирования по DPI у среды нет: размеры
+  форм - в пикселях как в коде (шаблон ставит `AutoScaleMode.None`). Сомневаетесь - соберите малый
+  образец и запустите.
+  Сеть и файлы вне каталога программы идут через `permissions` пакета (`net`, `files`).
+- **Mono** (`runtime = "mono"`, `ports/mono`): `.exe` для .NET Framework 4.x, WinForms
+  и `System.Drawing` на окнах стола, сокеты и HTTP (`net`); язык - тот, что понимает ваш
+  компилятор (шаблон держит C# 5, чтобы собирался и `csc` из .NET Framework). Первый
+  запуск дольше (JIT).
+
+Версия среды привязана к образу системы: сборка для своей среды работает на той системе,
+где есть `/bin/dotnet` (проверить: `pkg list`, `run /bin/dotnet`); Mono - там, где есть `/bin/mono`.
+
