@@ -49,6 +49,29 @@ fn what_the_builder_writes_the_reader_reads() {
     assert!(matches!(index.image("riscv64"), Err(index::Error::NoImage)));
 }
 
+/// Отозванный выпуск виден читателю, остальные нет; `revoked=` в записи
+/// образа (после `[image]`) отзывом не считается.
+#[test]
+fn a_revoked_release_is_seen_by_the_reader() {
+    let offer = index::build::Offer {
+        version: "0.10.3",
+        arch: "x86_64",
+        file: "freeos-0.10.3-x86_64.fpk",
+        size: 1,
+        sha256: [0x33; 32],
+    };
+    let text = index::build::render_with_revoked(&[offer], &["0.10.2", "0.10.3"]);
+    let index = Index::parse(&text).expect("индекс разбирается");
+    assert!(index.revoked("0.10.2") && index.revoked("0.10.3"));
+    assert!(!index.revoked("0.10.4") && !index.revoked("0.10"));
+    // Запись образа читается как раньше.
+    assert_eq!(index.image("x86_64").expect("запись есть").version, "0.10.3");
+    let plain = index::build::render(&[]);
+    assert!(!Index::parse(&plain).expect("разбирается").revoked("0.10.3"));
+    let sneaky = "format=1\n[image]\nrevoked=9.9\nversion=1\narch=x86_64\n";
+    assert!(!Index::parse(sneaky).expect("разбирается").revoked("9.9"));
+}
+
 /// Индекс более нового формата отвергается **своим** отказом.
 ///
 /// Не «файл испорчен»: он не испорчен, он новее. Человеку это говорит

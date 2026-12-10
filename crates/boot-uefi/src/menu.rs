@@ -89,6 +89,39 @@ pub fn pause() {
     let _ = wait_for_key(CHOICE_WAIT);
 }
 
+/// Сколько ждать выбора слота в режиме восстановления.
+const RECOVERY_WAIT: Duration = Duration::from_secs(20);
+
+/// Режим восстановления: оба слота не подтвердились. Показать выбор и вернуть
+/// слот; без нажатия — `default` (слот, на который откатились, то есть
+/// последний, что работал раньше).
+pub fn pick_slot(default: slots::Slot, failed_version: &str) -> slots::Slot {
+    println!("");
+    println!("---- RECOVERY ---------------------------------------------------");
+    println!("  Neither system slot confirmed a successful start.");
+    if !failed_version.is_empty() {
+        println!("  The update {failed_version} was cancelled; your files are untouched.");
+    }
+    println!("  A. Start slot A{}", if default == slots::Slot::A { "  (default)" } else { "" });
+    println!("  B. Start slot B{}", if default == slots::Slot::B { "  (default)" } else { "" });
+    println!("  choose A or B ({} s to the default):", RECOVERY_WAIT.as_secs());
+    loop {
+        match wait_for_key(RECOVERY_WAIT) {
+            None => {
+                println!("  no choice made, starting slot {}", default.name());
+                return default;
+            }
+            Some(Key::Printable(character)) => match char::from(character) {
+                'a' | 'A' => return slots::Slot::A,
+                'b' | 'B' => return slots::Slot::B,
+                '\r' | '\n' => return default,
+                _ => println!("  press A or B"),
+            },
+            Some(Key::Special(_)) => return default,
+        }
+    }
+}
+
 /// Показать меню и дождаться выбора.
 fn ask() -> Choice {
     loop {

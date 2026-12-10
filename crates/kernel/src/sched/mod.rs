@@ -1126,7 +1126,7 @@ pub fn process_cpu_ns() -> u64 {
 /// (Rider в VirtualBox, 29.10) повесила бы и сторожа.
 pub fn lock_watch_task() {
     loop {
-        sleep_ms(5_000);
+        sleep_ms(1_000);
         let now = crate::time::uptime_ms();
         let mut found: alloc::vec::Vec<(usize, &'static str, usize, u64, usize, &'static str, Option<(&'static str, u64)>, usize)> =
             alloc::vec::Vec::new();
@@ -1136,7 +1136,10 @@ pub fn lock_watch_task() {
                 let Some(task) = entry else { continue };
                 let TaskState::Blocked(Wait::Lock(address)) = task.state else { continue };
                 let since = LOCK_SINCE[slot].load(Ordering::Relaxed);
-                if since == 0 || now.saturating_sub(since) < 15_000 || LOCK_REPORTED[slot].load(Ordering::Relaxed) == address {
+                // Стол и оболочка (09.12): три секунды на замке — это уже
+                // замерший экран, и кто держит замок, нужно знать сразу.
+                let limit = if task.name == "shell" { 3_000 } else { 15_000 };
+                if since == 0 || now.saturating_sub(since) < limit || LOCK_REPORTED[slot].load(Ordering::Relaxed) == address {
                     continue;
                 }
                 LOCK_REPORTED[slot].store(address, Ordering::Relaxed);
@@ -3190,6 +3193,10 @@ pub fn on_timer_tick() {
         return;
     }
     let cpu = smp::cpu();
+    // Health watchdog of a not yet confirmed slot (09.12): one processor, no locks.
+    if cpu == 0 {
+        crate::slot::watchdog_tick();
+    }
     // Тик засчитывается той задаче, которую он застал. Холостая считается
     // отдельно: доля её тиков — единственная мера простоя, и мерить её снаружи
     // нечем.

@@ -26,7 +26,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicU64, Ordering};
 
 use disk::BlockDevice as _;
 use disk::gpt;
@@ -84,13 +84,46 @@ pub fn remember(found: &[block::Partition], booted: Option<Slot>) {
     // The first boot of a slot an update has just written: the boot screen
     // says so (03.12, like Windows' «Работа с обновлениями»).
     if let (Some(slot), Some(state)) = (booted, state()) {
-        if !state.confirmed && state.active == slot && state.previous != state.active {
+        let current = release.unwrap_or_else(crate::version_text);
+        if state.rolled_back || state.recovery {
+            // The loader fell back (or asked the person to choose): said
+            // here, early - the record is rewritten by the loader and the
+            // confirmed boot looks like any other. The desktop shows the
+            // notice once the person is there ([`take_notice`]).
+            kprintln!("  slot        : this boot came back to the previous slot after failures");
+            let (title, text) = if state.recovery {
+                (
+                    "Режим восстановления",
+                    alloc::format!("Ни один слот системы не подтвердил запуск. Загружена версия {current} (слот {}). Ваши файлы не затронуты.", slot.name()),
+                )
+            } else if state.bad.is_empty() {
+                (
+                    "Обновление отменено",
+                    alloc::format!("Новая версия не запустилась на этом компьютере. Возвращена версия {current}. Ваши файлы и настройки не затронуты."),
+                )
+            } else {
+                (
+                    "Обновление отменено",
+                    alloc::format!("Версия {} не запустилась на этом компьютере. Возвращена версия {current}. Ваши файлы и настройки не затронуты.", state.bad.as_str()),
+                )
+            };
+            *NOTICE.lock() = Some((alloc::string::String::from(title), text));
+        } else if !state.confirmed && state.active == slot && state.previous != state.active {
             UPDATE_BOOT.store(true, Ordering::Relaxed);
-            let version = release.unwrap_or_else(crate::version_text);
-            kprintln!("  slot        : first boot of the update {version} (slot {}), not confirmed yet", slot.name());
-            crate::console::splash_caption(&alloc::format!("Установка обновления… FossAi {version}"), "Не выключайте компьютер");
+            kprintln!("  slot        : first boot of the update {current} (slot {}), not confirmed yet", slot.name());
+            crate::console::splash_caption(&alloc::format!("Установка обновления… FossAi {current}"), "Не выключайте компьютер");
         }
     }
+}
+
+/// «Обновление отменено, возвращена версия X» (или режим восстановления): ждёт
+/// рабочего стола, который покажет карточку один раз.
+static NOTICE: Mutex<Option<(alloc::string::String, alloc::string::String)>> = Mutex::new(None);
+
+/// Забрать сообщение об откате (заголовок, текст); `None` — нечего сказать.
+#[must_use]
+pub fn take_notice() -> Option<(alloc::string::String, alloc::string::String)> {
+    NOTICE.lock().take()
 }
 
 /// This boot runs an update for the first time (not confirmed when the
@@ -179,43 +212,367 @@ fn write_state(device: &mut Shared, first_lba: u64, state: &State) -> Result<(),
     volume.overwrite_file_path(device, slots::PATH_UNIX, &bytes)
 }
 
-/// Подтвердить, что система, поднявшаяся с активного слота, работает.
+/// Записать запись и прочитать её обратно: принято только то, что разбирается в
+/// то же состояние. Одна повторная попытка. Без сверки «записано» означало бы
+/// «носитель не вернул ошибку».
+fn write_state_verified(device: &mut Shared, first_lba: u64, state: &State) -> Result<(), Error> {
+    for _ in 0..2 {
+        write_state(device, first_lba, state).map_err(Error::Disk)?;
+        if read_state(device, first_lba) == Some(*state) {
+            return Ok(());
+        }
+    }
+    Err(Error::WriteVerify("slot record"))
+}
+
+// ---------------------------------------------------------------------------
+// Проверка здоровья новой системы (09.12) вместо подтверждения «ядро стартовало»
+// ---------------------------------------------------------------------------
+//
+// Слот, ещё не подтверждённый, подтверждается не при старте ядра, а когда
+// система показала, что работает: поднялась сессия (оболочка и планировщик),
+// супервизор служб отработал, стол рисует кадры — и всё это продержалось
+// `HEALTH_SOAK_MS` без перезагрузки. Не уложилась в `HEALTH_DEADLINE_MS` с
+// момента старта — программный сторож (тик таймера, он жив, пока жив
+// планировщик прерываний) перезагружает машину, а загрузчик уже потратил
+// попытку: после `DEFAULT_TRIES` неудач он откатывается сам. Паника и так
+// перезагружается (`panicdump`), так что и она считается как попытка.
+//
+// Чего это не ловит: наглухо зависшее ядро с мёртвым таймером (нужен аппаратный
+// сторож чипсета — в `ROADMAP`-хвостах), и зависание до `slot::start_health`.
+
+/// Сколько система должна проработать здоровой, прежде чем слот подтвердится.
 ///
-/// Ничего не делает на системе без слотов и на уже подтверждённой: лишняя запись
-/// на ESP — это лишний повод его испортить.
-pub fn confirm(rolled_back: bool) {
-    let mut guard = LAYOUT.lock();
-    let Some(layout) = guard.as_mut() else { return };
-    if layout.booted.is_none() {
+/// В тестовой сборке (стенд гоняет цепочку сценариев на одном диске, и многие
+/// из них короче пятнадцати секунд) — три секунды: иначе слот после обновления
+/// не успел бы подтвердиться и растратил бы попытки.
+const HEALTH_SOAK_MS: u64 = if FAULTS_ENABLED { 3_000 } else { 15_000 };
+/// Через сколько мс после старта ядра без подтверждения сторож перезагружает.
+const HEALTH_DEADLINE_MS: u64 = 300_000;
+/// Сколько кадров стола считаются «стол жив».
+const HEALTH_DESKTOP_TICKS: u32 = 3;
+
+/// Сессия: планировщик с вытеснением и оболочка запущены.
+pub const MARK_SESSION: u8 = 1;
+/// Супервизор служб отработал.
+pub const MARK_SERVICES: u8 = 2;
+
+static MARKS: AtomicU8 = AtomicU8::new(0);
+static DESKTOP_TICKS: AtomicU32 = AtomicU32::new(0);
+/// Проверка здоровья идёт (слот не подтверждён).
+static HEALTH_ON: AtomicBool = AtomicBool::new(false);
+/// Когда сторож перезагружает, мс с загрузки; 0 — сторож не взведён.
+static DEADLINE_MS: AtomicU64 = AtomicU64::new(0);
+static SOAK_MS: AtomicU64 = AtomicU64::new(HEALTH_SOAK_MS);
+static WATCHDOG_FIRED: AtomicBool = AtomicBool::new(false);
+
+/// Отметить этап загрузки пройденным (`MARK_*`). Дёшево и всегда безопасно.
+pub fn health_mark(mark: u8) {
+    MARKS.fetch_or(mark, Ordering::Relaxed);
+}
+
+/// Стол отрисовал очередной тик (зовётся из `ui::tick`, в том числе на экране
+/// блокировки: нужно, чтобы стол жил, а не чтобы человек вошёл).
+pub fn health_desktop_tick() {
+    if !HEALTH_ON.load(Ordering::Relaxed) || fault_active(FAULT_NODESKTOP) {
         return;
     }
+    DESKTOP_TICKS.fetch_add(1, Ordering::Relaxed);
+}
+
+fn layout_present() -> bool {
+    LAYOUT.lock().as_ref().is_some_and(|layout| layout.booted.is_some() && layout.esp.is_some())
+}
+
+fn healthy() -> bool {
+    let marks = MARKS.load(Ordering::Relaxed);
+    if marks & (MARK_SESSION | MARK_SERVICES) != (MARK_SESSION | MARK_SERVICES) {
+        return false;
+    }
+    if (crate::ui::graphics() || fault_active(FAULT_NODESKTOP))
+        && DESKTOP_TICKS.load(Ordering::Relaxed) < HEALTH_DESKTOP_TICKS
+    {
+        return false;
+    }
+    layout_present()
+}
+
+/// Взвести проверку здоровья, если загруженный слот ещё не подтверждён. Зовётся
+/// там, где раньше подтверждалась загрузка, — и поэтому до запуска служб и
+/// стола; сама проверка идёт позже, задачей `slothealth`.
+///
+/// `boot_slot` — код слота из hand-off (0 — система без слотов).
+pub fn start_health(boot_slot: u8) {
+    let Some(slot) = slots::slot_from_code(boot_slot) else { return };
+    match state() {
+        // Подтверждён, или активен другой слот (человек запустил старый слот
+        // руками из меню): доказывать нечего.
+        Some(state) if state.confirmed || state.active != slot => return,
+        // Корень не смонтировался (`remember` не вызывался): подтвердить
+        // нельзя, но сторож нужен — иначе зависший слот не потратит попытки.
+        None | Some(_) => {}
+    }
+    HEALTH_ON.store(true, Ordering::Relaxed);
+    load_faults(slot);
+    let deadline = match FAULT_DEADLINE_S.load(Ordering::Relaxed) {
+        0 => HEALTH_DEADLINE_MS,
+        seconds => u64::from(seconds) * 1000,
+    };
+    DEADLINE_MS.store(crate::time::uptime_ms() + deadline, Ordering::Release);
+    kprintln!(
+        "  slot        : slot {} is not confirmed: it is confirmed after the session, services and desktop stay up for {} s; restart after {} s otherwise",
+        slot.name(),
+        SOAK_MS.load(Ordering::Relaxed) / 1000,
+        deadline / 1000
+    );
+    if let Err(err) = crate::sched::spawn_daemon("slothealth", health_task) {
+        kprintln!("  slot        : the health task did not start: {err}");
+    }
+    if fault_active(FAULT_PANIC) {
+        panic!("slot fault injection: the new slot panics while booting (test build)");
+    }
+}
+
+fn health_task() {
+    let mut ok_since: Option<u64> = None;
+    loop {
+        crate::sched::sleep_ms(1_000);
+        if !HEALTH_ON.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = crate::time::uptime_ms();
+        if !healthy() {
+            ok_since = None;
+            continue;
+        }
+        let since = *ok_since.get_or_insert(now);
+        if now.saturating_sub(since) >= SOAK_MS.load(Ordering::Relaxed) {
+            if confirm_now("health check passed") {
+                return;
+            }
+            // Запись не удалась — пробуем ещё раз через секунду; сторож
+            // дожмёт, если ESP недоступен вовсе.
+        }
+    }
+}
+
+/// Тик таймера (из `sched::on_timer_tick`, первый процессор): истёк срок
+/// проверки здоровья — перезагрузить, чтобы загрузчик посчитал попытку.
+///
+/// Без замков и выделений, кроме журнала: сторож обязан срабатывать и когда
+/// планировщик задач и стол уже стоят.
+pub fn watchdog_tick() {
+    let deadline = DEADLINE_MS.load(Ordering::Relaxed);
+    if deadline == 0 || crate::time::uptime_ms() < deadline {
+        return;
+    }
+    if WATCHDOG_FIRED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    kprintln!("  slot        : WATCHDOG: the new system did not become healthy in time (marks {:#x}, desktop ticks {}); restarting, the loader counts the attempt",
+        MARKS.load(Ordering::Relaxed), DESKTOP_TICKS.load(Ordering::Relaxed));
+    crate::serial::drain_and_stop_queue();
+    // SAFETY: машина перезагружается сбросом; всё, что надо сохранить, на
+    // диске уже сохранено или не будет (это и есть сбой).
+    unsafe { crate::arch::reboot(crate::acpi::rsdp()) };
+}
+
+/// Выключение или перезагрузка по просьбе человека: слот, уже показавший
+/// здоровую систему, подтверждается сразу, не дожидаясь `HEALTH_SOAK_MS`.
+pub fn confirm_on_shutdown() {
+    if HEALTH_ON.load(Ordering::Relaxed) && healthy() {
+        let _ = confirm_now("healthy at shutdown");
+    }
+}
+
+/// Подтвердить слот, с которого загрузились. `true` — подтверждён (или
+/// подтверждать уже нечего), `false` — запись не удалась.
+fn confirm_now(why: &str) -> bool {
+    let mut guard = LAYOUT.lock();
+    let Some(layout) = guard.as_mut() else { return false };
+    let Some(booted) = layout.booted else { return false };
     let Some((device, first_lba)) = layout.esp.as_mut() else {
         kprintln!("  slot        : no ESP found; this boot cannot be confirmed");
-        return;
+        return false;
     };
-
-    if rolled_back {
-        // Сказать об откате обязана система: к этому моменту запись на ESP уже
-        // переписана загрузчиком, и «мы на слоте A» ничем не отличается от
-        // обычной загрузки.
-        kprintln!("  slot        : this boot came back to the previous slot after failures");
-    }
-
     let Some(mut state) = read_state(device, *first_lba) else {
         kprintln!("  slot        : the slot record is unreadable; nothing to confirm");
-        return;
+        return false;
     };
+    if state.active != booted {
+        // Запись уже указывает на другой слот (обновление записано при
+        // выключении): подтверждать чужой слот нельзя.
+        kprintln!("  slot        : the record points at slot {}, not at the booted slot {}; not confirming", state.active.name(), booted.name());
+        stop_health();
+        return true;
+    }
     if !state.confirm() {
         kprintln!("  slot        : slot {} was already confirmed", state.active.name());
+        stop_health();
+        return true;
+    }
+    match write_state_verified(device, *first_lba, &state) {
+        Ok(()) => {
+            kprintln!(
+                "  slot        : slot {} confirmed, {} attempt(s) restored ({why})",
+                state.active.name(),
+                DEFAULT_TRIES
+            );
+            *LAST_STATE.lock() = Some(state);
+            // The injected fault of a test run is spent with the first
+            // confirmed boot after it (see `fault_command`).
+            if FAULTS_ENABLED {
+                let _ = write_small(device, *first_lba, FAULT_CFG, b"none\n");
+            }
+            stop_health();
+            true
+        }
+        Err(err) => {
+            kprintln!("  slot        : cannot confirm this boot: {err}");
+            false
+        }
+    }
+}
+
+fn stop_health() {
+    HEALTH_ON.store(false, Ordering::Relaxed);
+    DEADLINE_MS.store(0, Ordering::Release);
+}
+
+// ---------------------------------------------------------------------------
+// Отказы по заказу (только тестовые сборки)
+// ---------------------------------------------------------------------------
+
+/// Отказы включены: отладочная сборка (её гоняет стенд) или явный признак
+/// `fault-inject`. В боевой сборке вся ветка вырезается компилятором.
+pub const FAULTS_ENABLED: bool = cfg!(any(debug_assertions, feature = "fault-inject"));
+
+/// Новый слот паникует при загрузке.
+pub const FAULT_PANIC: u32 = 1;
+/// Стол новой системы «не поднимается» (кадры не засчитываются).
+pub const FAULT_NODESKTOP: u32 = 2;
+/// Питание «пропадает» посреди записи образа корня при установке.
+pub const FAULT_CUT_MID_IMAGE: u32 = 4;
+/// Питание «пропадает» после записи всех файлов, до переключения указателя.
+pub const FAULT_CUT_BEFORE_SWITCH: u32 = 8;
+
+static FAULTS: AtomicU32 = AtomicU32::new(0);
+/// Срок сторожа, секунд, если тест просит короче (0 — обычный).
+static FAULT_DEADLINE_S: AtomicU32 = AtomicU32::new(0);
+
+/// Где на ESP лежит отказ для следующего слота.
+const FAULT_CFG: &str = "FREEOS/FAULT.CFG";
+
+/// Включён ли отказ.
+#[must_use]
+pub fn fault_active(bit: u32) -> bool {
+    FAULTS_ENABLED && FAULTS.load(Ordering::Relaxed) & bit != 0
+}
+
+/// Прочитать отказ для этого слота с ESP (`slot=B` — только для него).
+fn load_faults(slot: Slot) {
+    if !FAULTS_ENABLED {
         return;
     }
-    match write_state(device, *first_lba, &state) {
-        Ok(()) => kprintln!(
-            "  slot        : slot {} confirmed, {} attempt(s) restored",
-            state.active.name(),
-            DEFAULT_TRIES
-        ),
-        Err(err) => kprintln!("  slot        : cannot confirm this boot: {err}"),
+    let mut guard = LAYOUT.lock();
+    let Some(layout) = guard.as_mut() else { return };
+    let Some((device, first_lba)) = layout.esp.as_mut() else { return };
+    let Ok(mut volume) = disk::fat32::open(device, *first_lba) else { return };
+    let mut bytes = [0u8; 512];
+    let Ok(read) = volume.read_file_path(device, FAULT_CFG, &mut bytes) else { return };
+    let Ok(text) = core::str::from_utf8(&bytes[..read.min(bytes.len())]) else { return };
+    let mut mine = false;
+    let (mut bits, mut deadline) = (0u32, 0u32);
+    for line in text.lines().map(str::trim) {
+        match line {
+            "panic" => bits |= FAULT_PANIC,
+            "nodesktop" => bits |= FAULT_NODESKTOP,
+            _ => {
+                if let Some(value) = line.strip_prefix("slot=") {
+                    mine = value == slot.letter();
+                } else if let Some(value) = line.strip_prefix("deadline=") {
+                    deadline = value.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    if mine && bits != 0 {
+        FAULTS.fetch_or(bits, Ordering::Relaxed);
+        FAULT_DEADLINE_S.store(deadline, Ordering::Relaxed);
+        kprintln!("  slot        : TEST FAULT armed for slot {}: {} (deadline {} s)", slot.name(), text.replace('\n', " "), deadline);
+    }
+}
+
+/// Записать маленький файл на ESP (как `BOOT.CFG`): место резервируется, пишется
+/// один сектор, запись каталога правится в конце.
+fn write_small(device: &mut Shared, first_lba: u64, name: &str, bytes: &[u8]) -> Result<(), disk::Error> {
+    let mut esp = device.clone();
+    let mut volume = disk::fat32::open(&mut esp, first_lba)?;
+    let reservation = volume.reserve_file(&mut esp, name, bytes.len() as u64)?;
+    let sector = esp.sector_size() as usize;
+    let mut block = [0u8; disk::MAX_SECTOR_SIZE];
+    block[..bytes.len()].copy_from_slice(bytes);
+    esp.write(reservation.first_lba, &block[..sector])?;
+    volume.commit_file(&mut esp, name, &reservation, bytes.len() as u64)
+}
+
+/// Команда `fault` оболочки (только тестовые сборки):
+///
+/// - `fault panic [секунды]`, `fault nodesktop [секунды]` — **следующий** слот
+///   (не этот) при первой же загрузке паникует / не поднимает стол; секунды —
+///   короткий срок сторожа для теста;
+/// - `fault cut-mid-image`, `fault cut-before-switch` — установка обновления в
+///   этой загрузке «теряет питание» (мгновенный сброс) в названной точке;
+/// - `fault clear` — снять всё.
+pub fn fault_command(argument: &str) -> alloc::string::String {
+    use alloc::string::String;
+    if !FAULTS_ENABLED {
+        return String::from("fault injection is not built into this kernel");
+    }
+    let mut words = argument.split_whitespace();
+    let name = words.next().unwrap_or("");
+    let seconds: u32 = words.next().and_then(|word| word.parse().ok()).unwrap_or(0);
+    match name {
+        "cut-mid-image" => FAULTS.fetch_or(FAULT_CUT_MID_IMAGE, Ordering::Relaxed),
+        "cut-before-switch" => FAULTS.fetch_or(FAULT_CUT_BEFORE_SWITCH, Ordering::Relaxed),
+        "panic" | "nodesktop" => {
+            let Some(other) = booted().map(Slot::other) else {
+                return String::from("fault: this system has no slots");
+            };
+            let mut text = alloc::format!("slot={}\n{name}\n", other.letter());
+            if seconds != 0 {
+                text.push_str(&alloc::format!("deadline={seconds}\n"));
+            }
+            let mut guard = LAYOUT.lock();
+            let Some((device, first_lba)) = guard.as_mut().and_then(|layout| layout.esp.as_mut()) else {
+                return String::from("fault: no ESP");
+            };
+            if let Err(err) = write_small(device, *first_lba, FAULT_CFG, text.as_bytes()) {
+                return alloc::format!("fault: cannot write {FAULT_CFG}: {err}");
+            }
+            0
+        }
+        "clear" => {
+            FAULTS.store(0, Ordering::Relaxed);
+            let mut guard = LAYOUT.lock();
+            if let Some((device, first_lba)) = guard.as_mut().and_then(|layout| layout.esp.as_mut()) {
+                let _ = write_small(device, *first_lba, FAULT_CFG, b"none\n");
+            }
+            0
+        }
+        _ => return String::from("usage: fault panic|nodesktop [seconds] | cut-mid-image | cut-before-switch | clear"),
+    };
+    alloc::format!("fault: {name} armed")
+}
+
+/// Питание «пропало»: мгновенный сброс без записи чего-либо ещё.
+fn power_cut(point: &str) -> ! {
+    kprintln!("  slot        : TEST FAULT: power cut at '{point}'");
+    crate::serial::drain_and_stop_queue();
+    // SAFETY: тестовый сброс; ровно то, что делает выдернутый шнур.
+    unsafe { crate::arch::reboot(crate::acpi::rsdp()) };
+    loop {
+        core::hint::spin_loop();
     }
 }
 
@@ -240,6 +597,15 @@ pub fn describe() -> Vec<alloc::string::String> {
                 state.tries,
                 if state.confirmed { "confirmed" } else { "NOT confirmed" }
             ));
+            if !state.trying.is_empty() {
+                out.push(alloc::format!("trying version {}", state.trying.as_str()));
+            }
+            if !state.bad.is_empty() {
+                out.push(alloc::format!("last cancelled version {}", state.bad.as_str()));
+            }
+            if state.recovery {
+                out.push(alloc::format!("RECOVERY mode: neither slot confirmed a start"));
+            }
         }
         None => out.push(alloc::format!("the slot record on the ESP is unreadable")),
     }
@@ -278,6 +644,11 @@ pub enum Error {
     Busy,
     /// An update is already written and waits for the restart.
     AlreadyPending,
+    /// A part of the container carries no SHA-256 in the signed manifest: only
+    /// the CRC (which an attacker can recompute) would guard it. Refused.
+    Unhashed(&'static str),
+    /// What was written does not read back the same (09.12).
+    WriteVerify(&'static str),
 }
 
 impl Error {
@@ -318,6 +689,8 @@ impl Error {
             Self::WrongArch { image } => alloc::format!("Обновление собрано для {image}, а этот компьютер — {ARCH}"),
             Self::Busy => String::from("Обновление уже устанавливается"),
             Self::AlreadyPending => String::from("Обновление уже скачано и будет установлено при перезагрузке"),
+            Self::Unhashed(what) => alloc::format!("В подписанном описании нет хеша: {} — установка отменена", part(what)),
+            Self::WriteVerify(what) => alloc::format!("После записи не сошлась проверка: {}. Прежняя версия остаётся", if *what == "slot record" { "запись о слотах" } else { part(what) }),
         }
     }
 }
@@ -453,6 +826,20 @@ pub fn report(text: &str) {
     if APPLYING.load(Ordering::Acquire) {
         return;
     }
+    // A version that already failed to start here (the loader rolled back
+    // from it, `bad` in the slot record) is not offered again: «found» for it
+    // becomes «up to date» with the reason, until a newer one is out (09.12).
+    let cancelled;
+    if phase == Some(user_abi::UPDATE_PHASE_FOUND) {
+        if let (Some(offered), Some(state)) = (version, state()) {
+            if !state.bad.is_empty() && state.bad.as_str() == offered {
+                cancelled = alloc::format!("Версия {offered} не запустилась на этом компьютере и была отменена; ждём следующую");
+                kprintln!("  sysupdate   : {offered} is the cancelled version - not offered");
+                set_phase(user_abi::UPDATE_PHASE_UPTODATE, Some(offered), None, &cancelled);
+                return;
+            }
+        }
+    }
     if let Some(phase) = phase {
         if phase != PHASE.load(Ordering::Acquire) || version.is_some() || !error.is_empty() {
             set_phase(phase, version, size, error);
@@ -570,6 +957,8 @@ impl core::fmt::Display for Error {
             ),
             Self::Busy => f.write_str("another update is being written right now"),
             Self::AlreadyPending => f.write_str("an update already waits for the restart"),
+            Self::Unhashed(what) => write!(f, "the signed manifest has no SHA-256 for the {what}; refusing"),
+            Self::WriteVerify(what) => write!(f, "the {what} does not read back as written; the previous system stays"),
         }
     }
 }
@@ -642,7 +1031,12 @@ fn run(node: Box<dyn Node>) -> Result<Slot, Error> {
         return Err(Error::Busy);
     }
     set_phase(user_abi::UPDATE_PHASE_VERIFYING, None, None, "");
-    let result = check(&*node);
+    // Подпись и манифест проверены в `check`; ниже — весь контейнер целиком
+    // (CRC и SHA-256 каждой части против подписанного манифеста) **до** того,
+    // как обновление встанет в очередь на запись. Повреждённая или обрезанная
+    // загрузка отвергается здесь, пока работает прежняя система, а не на
+    // чёрном экране перезагрузки.
+    let result = check(&*node).and_then(|plan| verify_container(&*node, &plan).map(|()| plan));
     APPLYING.store(false, Ordering::Release);
     match result {
         Ok(plan) => {
@@ -658,10 +1052,29 @@ fn run(node: Box<dyn Node>) -> Result<Slot, Error> {
             Ok(target)
         }
         Err(err) => {
+            kprintln!("  sysupdate   : refused before any write: {err}");
             set_phase(user_abi::UPDATE_PHASE_FAILED, None, None, &err.russian());
             Err(err)
         }
     }
+}
+
+/// Прочитать три части контейнера и сверить CRC и SHA-256, ничего не записывая.
+fn verify_container(node: &dyn Node, plan: &Plan) -> Result<(), Error> {
+    let Plan { header, image, kernel, initrd, .. } = *plan;
+    for (blob, what, base) in [
+        (image, "root image", 0),
+        (kernel, "kernel", image.size),
+        (initrd, "initrd", image.size + kernel.size),
+    ] {
+        let all = image.size + kernel.size + initrd.size;
+        stream(node, header.payload_offset() + blob.offset, &blob, what, |offset, chunk| {
+            set_done(base + offset + chunk.len() as u64, all);
+            Ok(())
+        })?;
+    }
+    kprintln!("  sysupdate   : the whole container reads back: sizes, CRC-32 and SHA-256 match the signed manifest");
+    Ok(())
 }
 
 /// The version of the update waiting for the restart, if one waits.
@@ -774,6 +1187,13 @@ fn check(node: &dyn Node) -> Result<Plan, Error> {
     let image = manifest.blob("image").map_err(Error::Container)?;
     let kernel = manifest.blob("kernel").map_err(Error::Container)?;
     let initrd = manifest.blob("initrd").map_err(Error::Container)?;
+    // Хеш каждой части обязателен: без него её охраняла бы одна CRC, которую
+    // подделка пересчитывает. Подпись манифеста держит именно хеши.
+    for (blob, what) in [(&image, "root image"), (&kernel, "kernel"), (&initrd, "initrd")] {
+        if blob.hash.is_none() {
+            return Err(Error::Unhashed(what));
+        }
+    }
     let version = manifest.version().unwrap_or("<unversioned>");
     if let Some(installed) = installed_version() {
         // Откат по версии запрещён: подменённое зеркало иначе возвращает машину
@@ -784,6 +1204,14 @@ fn check(node: &dyn Node) -> Result<Plan, Error> {
                 have: installed,
                 offered: alloc::string::String::from(version),
             });
+        }
+    }
+    // The version that already failed here (`bad`) is not *offered* again
+    // ([`report`] turns «found» into «up to date»), but a file the person
+    // chose by hand is still written: the choice is theirs (09.12).
+    if let Some(state) = state() {
+        if !state.bad.is_empty() && state.bad.as_str() == version {
+            kprintln!("  sysupdate   : {version} failed to start here before; written because it was chosen by hand");
         }
     }
 
@@ -860,9 +1288,15 @@ fn write_slot(node: &dyn Node, plan: &Plan, show: &mut dyn FnMut(u32)) -> Result
             .write(root_lba + offset / sector, chunk)
             .map_err(Error::Disk)?;
         tell(offset + chunk.len() as u64);
+        if fault_active(FAULT_CUT_MID_IMAGE) && offset >= image.size / 2 {
+            power_cut("mid-image");
+        }
         Ok(())
     })?;
     root_device.flush().map_err(Error::Disk)?;
+    // Записанное читается обратно и сверяется с подписанным манифестом: «прошивка
+    // не вернула ошибку» не то же самое, что «на диске то, что отправили».
+    read_back(&mut root_device, root_lba, &image, "root image")?;
     // How long each part took (03.12: ~7 min for 214 MB in QEMU).
     let took = |since: &mut u64| {
         let now = crate::time::uptime_ms();
@@ -895,9 +1329,12 @@ fn write_slot(node: &dyn Node, plan: &Plan, show: &mut dyn FnMut(u32)) -> Result
     }
 
     // --- шаг 3: переключение указателя -------------------------------------
+    if fault_active(FAULT_CUT_BEFORE_SWITCH) {
+        power_cut("before the pointer switch");
+    }
     let mut next = current;
-    next.switch_to_new();
-    write_state(esp_device, esp_lba, &next).map_err(Error::Disk)?;
+    next.switch_to_new(version);
+    write_state_verified(esp_device, esp_lba, &next)?;
     *LAST_STATE.lock() = Some(next);
     tell(all);
     kprintln!(
@@ -1055,7 +1492,36 @@ fn write_esp_file(
 
     volume
         .commit_file(esp, name, &reservation, blob.size)
-        .map_err(Error::Disk)
+        .map_err(Error::Disk)?;
+    // The file is read back from its sectors and checked against the signed
+    // manifest: a torn or misplaced write must not become a slot.
+    read_back(esp, reservation.first_lba, &blob, what)
+}
+
+/// Read `blob.size` bytes back from `first_lba` and check CRC-32 and SHA-256
+/// against the manifest (09.12).
+fn read_back(device: &mut Shared, first_lba: u64, blob: &Blob, what: &'static str) -> Result<(), Error> {
+    let sector = u64::from(device.sector_size());
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(CHUNK).map_err(|_| Error::Unreadable)?;
+    buffer.resize(CHUNK, 0);
+    let mut crc = fpk::CRC32_INIT;
+    let mut hasher = fpk::Hasher::new();
+    let mut done = 0u64;
+    while done < blob.size {
+        let want = (blob.size - done).min(CHUNK as u64);
+        let whole = (want.div_ceil(sector) * sector) as usize;
+        device.read(first_lba + done / sector, &mut buffer[..whole]).map_err(Error::Disk)?;
+        let chunk = &buffer[..want as usize];
+        crc = fpk::crc32_update(crc, chunk);
+        hasher.update(chunk);
+        done += want;
+        crate::sched::yield_now();
+    }
+    if crc != blob.crc || blob.hash.is_some_and(|expected| hasher.finish() != expected) {
+        return Err(Error::WriteVerify(what));
+    }
+    Ok(())
 }
 
 /// Прочитать кусок контейнера по частям, проверяя сумму, и отдать каждую часть

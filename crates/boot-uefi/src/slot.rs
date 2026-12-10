@@ -62,15 +62,26 @@ impl Choice {
 /// хуже его отсутствия. Не прочиталась запись — грузимся тем, что есть, и
 /// говорим об этом вслух.
 pub fn choose(volume: &mut BootVolume) -> Result<Choice, Aborted> {
+    Ok(run(volume, false)?.unwrap_or_else(Choice::none))
+}
+
+/// Ядро или initrd выбранного слота не читаются: отдать попытки слота сразу
+/// и выбрать заново (прежний слот или режим восстановления). `None` — слотов
+/// нет или вернуться некуда.
+pub fn fallback(volume: &mut BootVolume) -> Result<Option<Choice>, Aborted> {
+    run(volume, true)
+}
+
+fn run(volume: &mut BootVolume, abandon: bool) -> Result<Option<Choice>, Aborted> {
     let Some(mut file) = volume.open_read_write(SLOTS_PATH)? else {
         println!("  [slot] {SLOTS_PATH}: absent -- this system has no A/B slots");
-        return Ok(Choice::none());
+        return Ok(if abandon { None } else { Some(Choice::none()) });
     };
 
     let mut bytes = [0u8; FILE_SIZE];
     if !read_whole(&mut file, &mut bytes) {
         println!("  [slot] {SLOTS_PATH} is unreadable -- booting the default kernel");
-        return Ok(Choice::none());
+        return Ok(if abandon { None } else { Some(Choice::none()) });
     }
 
     let Some(mut state) = State::parse(&bytes) else {
@@ -78,11 +89,23 @@ pub fn choose(volume: &mut BootVolume) -> Result<Choice, Aborted> {
         // никто не понимает, и выдумывать его загрузчик не станет.
         println!("  [slot] both copies of the slot record are damaged");
         println!("  [slot] booting the default kernel; the system will say so too");
-        return Ok(Choice::none());
+        return Ok(if abandon { None } else { Some(Choice::none()) });
     };
 
-    let attempt = state.begin_boot();
+    if abandon && !state.abandon_active() {
+        println!("  [slot] there is no other slot to fall back to");
+        return Ok(None);
+    }
+
+    let mut attempt = state.begin_boot();
+    if let Attempt::Recovery { slot } = attempt {
+        // Оба слота не подтвердились: не угадываем, а спрашиваем.
+        let picked = crate::menu::pick_slot(slot, state.bad.as_str());
+        state.choose_recovery(picked);
+        attempt = state.begin_boot();
+    }
     match attempt {
+        Attempt::Recovery { .. } => {}
         Attempt::Confirmed(slot) => {
             println!("  [slot] slot {} is confirmed", slot.name());
         }
@@ -104,18 +127,35 @@ pub fn choose(volume: &mut BootVolume) -> Result<Choice, Aborted> {
 
     // Запись обновляется до возврата — то есть до чтения ядра и тем более до
     // прыжка в него.
-    if !write_whole(&mut file, &state) {
+    if !write_verified(&mut file, &state) {
         // Не записалось — и это стоит сказать, но не стоит останавливать
         // загрузку: система, которую нельзя запустить из-за неудачной записи
         // счётчика, — это неисправность, которую сам счётчик и создал.
         println!("  [slot] WARNING: the slot record could not be updated");
     }
 
-    Ok(Choice {
+    Ok(Some(Choice {
         slot: Some(attempt.slot()),
         tries_left: state.tries,
         rolled_back: state.rolled_back,
-    })
+    }))
+}
+
+/// Записать и прочитать обратно: запись принята прошивкой, только если после
+/// записи разбор файла даёт то же состояние. Одна повторная попытка — носитель
+/// мог моргнуть. Без сверки «записано» означало бы «прошивка не вернула
+/// ошибку», а это не одно и то же.
+fn write_verified(file: &mut RegularFile, state: &State) -> bool {
+    for _ in 0..2 {
+        if !write_whole(file, state) {
+            continue;
+        }
+        let mut back = [0u8; FILE_SIZE];
+        if read_whole(file, &mut back) && State::parse(&back) == Some(*state) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Прочитать файл целиком в буфер фиксированного размера.

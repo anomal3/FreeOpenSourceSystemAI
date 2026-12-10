@@ -36,7 +36,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 use osupdate::drivers;
-use osupdate::index::build::{Offer, hash, render, render_signature};
+use osupdate::index::build::{Offer, hash, render, render_signature, render_with_revoked};
 
 use crate::arch::Arch;
 use crate::package::Flavour;
@@ -111,7 +111,11 @@ pub fn build(builds: &[&build::Built], version: &str, dir: &Path) -> Result<Path
             sha256: *sha256,
         })
         .collect();
-    let index = render(&offers);
+    // Отзыв выпусков (09.12): `FOSSAI_REVOKED=0.10.3,0.10.4` кладёт их в
+    // подписанный индекс, и клиенты перестают предлагать и ставить эти версии.
+    let revoked_text = std::env::var("FOSSAI_REVOKED").unwrap_or_default();
+    let revoked: Vec<&str> = revoked_text.split(',').map(str::trim).filter(|v| !v.is_empty()).collect();
+    let index = render_with_revoked(&offers, &revoked);
     let index_path = dir.join("index");
     fs::write(&index_path, index.as_bytes())
         .with_context(|| format!("не удалось записать {}", index_path.display()))?;

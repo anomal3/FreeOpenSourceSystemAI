@@ -266,6 +266,11 @@ pub fn can_power_off() -> bool {
 pub fn shut_down(restart: bool) {
     announce!("  {}", if restart { "restarting" } else { "shutting down" });
 
+    // A new slot that has already shown a working system (session, services,
+    // desktop) is confirmed here without waiting for the soak time: a person
+    // who shuts the machine down after the update must not use up an attempt.
+    crate::slot::confirm_on_shutdown();
+
     // An update waits (03.12, like Windows): it is written now, before the
     // volumes are flushed - its file lives on the state partition.
     install_update(restart);

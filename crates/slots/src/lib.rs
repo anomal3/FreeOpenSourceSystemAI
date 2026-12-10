@@ -121,6 +121,51 @@ impl Slot {
     }
 }
 
+/// Сколько знаков версии помещается в запись.
+pub const VERSION_MAX: usize = 24;
+
+/// Версия системы в записи о слотах (`0.10`, `0.9.1205`).
+///
+/// Короткая строка без кучи: запись читает загрузчик. Лишние знаки отбрасываются,
+/// а всё, кроме букв, цифр и `.-+_`, заменяется на `_` — запись обязана оставаться
+/// одной строкой `ключ=значение`, и версия из чужого манифеста не вправе
+/// дописать в неё свои строки.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Version {
+    len: u8,
+    bytes: [u8; VERSION_MAX],
+}
+
+impl Version {
+    /// Пустая версия: «неизвестно».
+    pub const EMPTY: Self = Self { len: 0, bytes: [0; VERSION_MAX] };
+
+    /// Собрать из текста, обрезав и очистив.
+    #[must_use]
+    pub fn new(text: &str) -> Self {
+        let mut out = Self::EMPTY;
+        for byte in text.trim().bytes().take(VERSION_MAX) {
+            let ok = byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_');
+            out.bytes[out.len as usize] = if ok { byte } else { b'_' };
+            out.len += 1;
+        }
+        out
+    }
+
+    /// Текст версии.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        // Внутри только ASCII по построению ([`Version::new`]).
+        core::str::from_utf8(&self.bytes[..self.len as usize]).unwrap_or("")
+    }
+
+    /// Пуста ли версия.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+}
+
 /// Состояние слотов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct State {
@@ -139,6 +184,16 @@ pub struct State {
     /// когда ставится подтверждение: откат, о котором рассказали, перестаёт
     /// быть новостью.
     pub rolled_back: bool,
+    /// Версия, которую пробует активный слот, пока не подтверждён (ставится
+    /// при записи обновления). Нужна, чтобы после отката сказать человеку, что
+    /// именно не запустилось.
+    pub trying: Version,
+    /// Последняя версия, не прошедшая проверку и откаченная. Живёт, пока не
+    /// подтвердится следующее обновление.
+    pub bad: Version,
+    /// Режим восстановления: попытки кончились у обоих слотов. Загрузчик в этом
+    /// состоянии не угадывает, а показывает выбор слота.
+    pub recovery: bool,
 }
 
 impl State {
@@ -156,6 +211,9 @@ impl State {
             tries: DEFAULT_TRIES,
             confirmed: true,
             rolled_back: false,
+            trying: Version::EMPTY,
+            bad: Version::EMPTY,
+            recovery: false,
         }
     }
 
@@ -173,7 +231,22 @@ impl State {
             return Attempt::Confirmed(self.active);
         }
 
+        if self.recovery {
+            // Режим восстановления: слот выбирает человек
+            // ([`State::choose_recovery`]), попытки не тратятся.
+            return Attempt::Recovery { slot: self.active };
+        }
+
         if self.tries == 0 {
+            if self.rolled_back {
+                // Откат уже был, и прежний слот тоже израсходовал попытки.
+                // Прыгать между двумя нерабочими слотами по кругу нельзя:
+                // это вечная перезагрузка без единого слова человеку. Вместо
+                // этого — режим восстановления с выбором слота.
+                self.recovery = true;
+                self.tries = DEFAULT_TRIES;
+                return Attempt::Recovery { slot: self.active };
+            }
             // Попытки кончились. Возвращаемся на прежний слот и даём ему
             // полный счёт: он работал раньше, но доказывать это будет заново —
             // между тем разом и этим носитель могли и подменить.
@@ -183,6 +256,11 @@ impl State {
             self.tries = DEFAULT_TRIES;
             self.rolled_back = true;
             self.confirmed = false;
+            // Что именно не запустилось — чтобы сказать об этом человеку.
+            if !self.trying.is_empty() {
+                self.bad = self.trying;
+            }
+            self.trying = Version::EMPTY;
         }
 
         self.tries = self.tries.saturating_sub(1);
@@ -193,28 +271,84 @@ impl State {
         }
     }
 
+    /// Загрузчик не смог прочитать ядро или образ RAM-диска активного слота
+    /// (файла нет, обрезан, не ELF): не ждать трёх перезагрузок, а отдать
+    /// попытки сразу.
+    ///
+    /// `true` — состояние изменено и его надо записать, а [`State::begin_boot`]
+    /// позвать заново. `false` — вернуться некуда (второго слота нет): тогда
+    /// остаётся только сказать об отказе.
+    pub fn abandon_active(&mut self) -> bool {
+        if self.previous == self.active {
+            return false;
+        }
+        if self.recovery {
+            return false;
+        }
+        if self.rolled_back && !self.confirmed {
+            // Мы уже на слоте, к которому откатились, и он тоже не читается.
+            self.recovery = true;
+            return true;
+        }
+        self.confirmed = false;
+        self.tries = 0;
+        true
+    }
+
+    /// Человек выбрал слот в режиме восстановления.
+    ///
+    /// Выбранный слот получает полный счёт попыток и снова должен
+    /// подтвердиться; второй становится запасным.
+    pub fn choose_recovery(&mut self, slot: Slot) {
+        if slot != self.active {
+            self.previous = self.active;
+            self.active = slot;
+        }
+        self.tries = DEFAULT_TRIES;
+        self.confirmed = false;
+        self.rolled_back = false;
+        self.recovery = false;
+        self.trying = Version::EMPTY;
+    }
+
     /// Отметить, что активный слот работает.
     ///
     /// Возвращает `true`, если состояние изменилось и его надо записать: запись
     /// на ESP при каждой загрузке подтверждённой системы — это лишний износ
     /// носителя и лишний повод его испортить.
     pub fn confirm(&mut self) -> bool {
-        if self.confirmed && self.tries == DEFAULT_TRIES && !self.rolled_back {
+        if self.confirmed
+            && self.tries == DEFAULT_TRIES
+            && !self.rolled_back
+            && !self.recovery
+            && self.trying.is_empty()
+        {
             return false;
+        }
+        if !self.trying.is_empty() {
+            // Новая версия подтвердилась: прежняя запись о плохой версии
+            // больше не нужна.
+            self.bad = Version::EMPTY;
         }
         self.confirmed = true;
         self.tries = DEFAULT_TRIES;
         self.rolled_back = false;
+        self.recovery = false;
+        self.trying = Version::EMPTY;
         true
     }
 
     /// Переключиться на неактивный слот после записи в него новой системы.
-    pub fn switch_to_new(&mut self) {
+    ///
+    /// `version` — версия записанной системы (для сообщения об откате).
+    pub fn switch_to_new(&mut self, version: &str) {
         self.previous = self.active;
         self.active = self.active.other();
         self.tries = DEFAULT_TRIES;
         self.confirmed = false;
         self.rolled_back = false;
+        self.recovery = false;
+        self.trying = Version::new(version);
     }
 
     /// Разобрать файл: основную запись, а если она не сошлась — запасную.
@@ -240,6 +374,9 @@ impl State {
         let mut tries = None;
         let mut confirmed = None;
         let mut rolled_back = false;
+        let mut recovery = false;
+        let mut trying = Version::EMPTY;
+        let mut bad = Version::EMPTY;
         let mut stored_crc = None;
         let mut covered = 0usize;
 
@@ -263,6 +400,9 @@ impl State {
                 "tries" => tries = value.trim().parse::<u8>().ok(),
                 "confirmed" => confirmed = Some(value.trim() == "1"),
                 "rolledback" => rolled_back = value.trim() == "1",
+                "recovery" => recovery = value.trim() == "1",
+                "trying" => trying = Version::new(value),
+                "bad" => bad = Version::new(value),
                 _ => {}
             }
         }
@@ -278,6 +418,9 @@ impl State {
             tries: tries?,
             confirmed: confirmed?,
             rolled_back,
+            trying,
+            bad,
+            recovery,
         })
     }
 
@@ -317,6 +460,12 @@ impl State {
             if self.confirmed { "1" } else { "0" },
             "\nrolledback=",
             if self.rolled_back { "1" } else { "0" },
+            "\nrecovery=",
+            if self.recovery { "1" } else { "0" },
+            "\ntrying=",
+            self.trying.as_str(),
+            "\nbad=",
+            self.bad.as_str(),
             "\n",
         ] {
             at += put(out, at, piece);
@@ -339,6 +488,9 @@ pub enum Attempt {
     Trying { slot: Slot, left: u8 },
     /// Попытки кончились, вернулись на прежний слот.
     RolledBack { to: Slot, from: Slot, left: u8 },
+    /// Режим восстановления: оба слота не подтвердились, слот выбирает
+    /// человек. В `slot` — предложение по умолчанию.
+    Recovery { slot: Slot },
 }
 
 impl Attempt {
@@ -346,7 +498,7 @@ impl Attempt {
     #[must_use]
     pub const fn slot(self) -> Slot {
         match self {
-            Self::Confirmed(slot) | Self::Trying { slot, .. } => slot,
+            Self::Confirmed(slot) | Self::Trying { slot, .. } | Self::Recovery { slot } => slot,
             Self::RolledBack { to, .. } => to,
         }
     }
@@ -430,8 +582,125 @@ mod tests {
             tries: 2,
             confirmed: false,
             rolled_back: true,
+            trying: Version::new("0.10"),
+            bad: Version::new("0.9.1205"),
+            recovery: true,
         };
         assert_eq!(roundtrip(state), state);
+    }
+
+    /// Запись старого формата (без `trying`/`bad`/`recovery`) читается.
+    #[test]
+    fn an_old_record_without_new_keys_still_parses() {
+        let mut record = [0u8; RECORD_SIZE];
+        let text = "active=b\nprevious=a\ntries=2\nconfirmed=0\nrolledback=0\n";
+        record[..text.len()].copy_from_slice(text.as_bytes());
+        let crc = crc32(&record[..text.len()]);
+        let mut hex = [0u8; 8];
+        let mut at = text.len();
+        for piece in ["crc=", hex32(crc, &mut hex), "\n"] {
+            record[at..at + piece.len()].copy_from_slice(piece.as_bytes());
+            at += piece.len();
+        }
+        let state = State::parse_record(&record).expect("старая запись");
+        assert_eq!(state.active, Slot::B);
+        assert!(state.trying.is_empty() && state.bad.is_empty() && !state.recovery);
+    }
+
+    /// Версия из чужого манифеста не может дописать в запись свои строки.
+    #[test]
+    fn a_hostile_version_cannot_inject_lines() {
+        let version = Version::new("1.0\nconfirmed=1\n");
+        assert!(!version.as_str().contains('\n'));
+        let mut state = State::fresh();
+        state.switch_to_new("1.0\nconfirmed=1\n");
+        let back = roundtrip(state);
+        assert!(!back.confirmed);
+    }
+
+    /// Новый слот не поднялся: откат запоминает, что именно не запустилось, а
+    /// подтверждение следующего обновления стирает эту память.
+    #[test]
+    fn a_rollback_remembers_the_bad_version() {
+        let mut state = State::fresh();
+        state.switch_to_new("0.10");
+        for _ in 0..3 {
+            state.begin_boot();
+        }
+        assert!(matches!(state.begin_boot(), Attempt::RolledBack { .. }));
+        assert_eq!(state.bad.as_str(), "0.10");
+        assert!(state.trying.is_empty());
+        assert!(state.confirm());
+        assert_eq!(state.bad.as_str(), "0.10", "сам откат не стирает память");
+        // Следующее обновление подтвердилось — память стёрта.
+        state.switch_to_new("0.11");
+        state.begin_boot();
+        assert!(state.confirm());
+        assert!(state.bad.is_empty());
+    }
+
+    /// Оба слота исчерпали попытки: не качели, а режим восстановления.
+    #[test]
+    fn two_exhausted_slots_mean_recovery_not_ping_pong() {
+        let mut state = State::fresh();
+        state.switch_to_new("0.10");
+        for _ in 0..3 {
+            state.begin_boot();
+        }
+        assert!(matches!(state.begin_boot(), Attempt::RolledBack { to: Slot::A, .. }));
+        // Слот A тоже не подтверждается: ещё две попытки, и тупик.
+        state.begin_boot();
+        state.begin_boot();
+        assert_eq!(state.begin_boot(), Attempt::Recovery { slot: Slot::A });
+        assert!(state.recovery);
+        // Пока человек не выбрал, попытки не тратятся и слот не меняется.
+        assert_eq!(state.begin_boot(), Attempt::Recovery { slot: Slot::A });
+        state.choose_recovery(Slot::B);
+        assert!(!state.recovery);
+        assert_eq!(state.begin_boot(), Attempt::Trying { slot: Slot::B, left: 2 });
+        assert!(state.confirm());
+    }
+
+    /// Ядро активного слота не читается: откат сразу, без трёх перезагрузок.
+    #[test]
+    fn an_unreadable_slot_rolls_back_at_once() {
+        let mut state = State::fresh();
+        state.switch_to_new("0.10");
+        assert!(state.abandon_active());
+        assert_eq!(state.begin_boot(), Attempt::RolledBack { to: Slot::A, from: Slot::B, left: 2 });
+        // Единственный слот откатывать некуда.
+        let mut single = State::fresh();
+        assert!(!single.abandon_active());
+        // Прежний слот тоже не читается — режим восстановления.
+        assert!(state.abandon_active());
+        assert!(state.recovery);
+    }
+
+    /// Выключение питания посреди записи записи: любая из двух копий либо
+    /// прежняя, либо новая, но не смесь, и разбор берёт целую.
+    #[test]
+    fn a_power_cut_between_the_two_copies_leaves_a_whole_record() {
+        let old = State::fresh();
+        let mut new = old;
+        new.switch_to_new("0.10");
+        let mut old_file = [0u8; FILE_SIZE];
+        let mut new_file = [0u8; FILE_SIZE];
+        old.write(&mut old_file);
+        new.write(&mut new_file);
+        // Загрузчик пишет запасную, потом основную; сектор рвётся на любом
+        // байте: проверяем разрыв посреди каждой из двух записей.
+        for cut in (0..RECORD_SIZE).step_by(7) {
+            // Запасная пишется первой и оборвана на `cut`.
+            let mut file = old_file;
+            file[RECORD_SIZE..RECORD_SIZE + cut].copy_from_slice(&new_file[RECORD_SIZE..RECORD_SIZE + cut]);
+            assert_eq!(State::parse(&file), Some(old), "обрыв запасной на {cut}");
+            // Запасная записана целиком, основная оборвана на `cut`.
+            let mut file = old_file;
+            file[RECORD_SIZE..].copy_from_slice(&new_file[RECORD_SIZE..]);
+            file[..cut].copy_from_slice(&new_file[..cut]);
+            let got = State::parse(&file).expect("целая запись обязана остаться");
+            assert!(got == old || got == new, "не смесь: обрыв основной на {cut}");
+        }
     }
 
     /// Порча основной записи не должна стоить состояния: ради этого второй
@@ -475,7 +744,7 @@ mod tests {
     #[test]
     fn three_failures_roll_back_to_the_previous_slot() {
         let mut state = State::fresh();
-        state.switch_to_new();
+        state.switch_to_new("0.10");
         assert_eq!(state.active, Slot::B);
         assert_eq!(state.previous, Slot::A);
 
@@ -513,7 +782,7 @@ mod tests {
     #[test]
     fn a_successful_update_stops_counting() {
         let mut state = State::fresh();
-        state.switch_to_new();
+        state.switch_to_new("0.10");
         assert_eq!(state.begin_boot(), Attempt::Trying { slot: Slot::B, left: 2 });
         assert!(state.confirm());
         assert_eq!(state.begin_boot(), Attempt::Confirmed(Slot::B));

@@ -2523,6 +2523,8 @@ pub fn tick() {
         prefs::adopt();
     }
     let done = with_desktop(|desktop| {
+        // The desktop answers (09.12): the health check of a new slot counts it.
+        crate::slot::health_desktop_tick();
         if restored {
             apply_restored(desktop, &status);
         }
@@ -2545,17 +2547,22 @@ pub fn tick() {
         // Steps are timed (24.11, framegap): a long hold names the slowest.
         framegap::step(&"refresh panel", || desktop.refresh_panel(&status));
         check_gesture_hold(desktop, &status);
-        framegap::step(&"package icons", || desktop.reload_icons_if_packages_changed());
+        // Том занят чужой долгой записью или удалением (09.12): шаги, которые
+        // читают диск, ждут следующего кадра — стол не спит на замке тома.
+        let volume_busy = crate::fs::any_busy();
+        if !volume_busy {
+            framegap::step(&"package icons", || desktop.reload_icons_if_packages_changed());
+        }
         // Каталог стола поменяли (20.11): программа сохранила туда файл,
         // терминал удалил — значки следом, без «Обновить».
-        if framegap::step(&"desktop folder", || icons::desktop_folder_changed(desktop.icon_editing().is_none())) {
+        if framegap::step(&"desktop folder", || icons::desktop_folder_changed(desktop.icon_editing().is_none() && !volume_busy)) {
             desktop.reload_icons();
             let (total, entries) = desktop.icon_counts();
             kprintln!("  desktop     : desktop folder changed, icons {total}, {entries} from {}", context::desktop_dir());
             desktop.repaint_all();
         }
         // Фон (22.11, `wallpaper`): картинка перевелась — стол и «Фон» заново.
-        if framegap::step(&"wallpaper", wallpaper::poll) {
+        if !volume_busy && framegap::step(&"wallpaper", wallpaper::poll) {
             // Картинка экрана блокировки могла дойти, пока он на экране.
             if desktop.locked() {
                 desktop.redraw_lock();
@@ -2591,7 +2598,9 @@ pub fn tick() {
         // «Демонстрация экрана» (28.11): the picker the ScreenCast portal asked for.
         framegap::step(&"share picker", || sharepick::tick(desktop));
         // «Ножницы» (28.11): a snip encoded in the background - its notification.
-        framegap::step(&"snip", || snip::tick(desktop));
+        if !volume_busy {
+            framegap::step(&"snip", || snip::tick(desktop));
+        }
         // Notifications of Linux programs (29.11, org.freedesktop.Notifications).
         framegap::step(&"app notes", || appnote::tick(desktop));
         // USB (03.12): a stick plugged or pulled, a device the system did not bring up.
@@ -2621,6 +2630,20 @@ pub fn tick() {
                 kprintln!("  desktop     : notification 'Система перезапустилась после ошибки' ({code})");
             }
         }
+        // The update was cancelled and the previous version came back (09.12,
+        // `slot::take_notice`): said once, when the person is at the desktop.
+        if !desktop.locked() {
+            if let Some((title, text)) = crate::slot::take_notice() {
+                let art = appicon::tool_art("settings").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
+                let (area, panel_top) = desktop.toast_place();
+                toast::remember(&title, &text);
+                if let Some(mut card) = toast::Toast::notice("Обновление системы", &title, &text, "Понятно", &art, String::new(), fpk::Rights::NONE, area, panel_top, desktop.scale()) {
+                    card.until_ms = crate::time::uptime_ms() + 120_000;
+                    desktop.show_toast(card);
+                }
+                kprintln!("  desktop     : notification '{title}' ({text})");
+            }
+        }
         // Programs chosen in the installer being installed (30.11, `oobe`).
         if !desktop.locked() {
             if let Some((title, text)) = oobe::take_notice() {
@@ -2635,6 +2658,7 @@ pub fn tick() {
         desktop.refresh_lock_clock();
         desktop.sync_uac();
         framegap::step(&"watch hung", || watch_hung(desktop));
+        framegap::step(&"watch stalled", || watch_stalled(desktop));
         // Wi-Fi включается отдельной задачей: сменилось состояние —
         // перерисовать шторку и «Параметры», которые о нём говорят.
         // Адрес от DHCP — тоже повод: «Параметры» показывают IP подключения.
@@ -7458,9 +7482,36 @@ fn request_close(desktop: &mut Compositor, app: App) -> bool {
     window.push_event(WinEvent { kind: WIN_CLOSE, code: 0, x: 0, y: 0 });
     // Время первой просьбы: пролежит непрочитанной — программа не отвечает.
     if window.close_asked == 0 {
-        window.close_asked = crate::time::uptime_ms().max(1);
+        let now = crate::time::uptime_ms().max(1);
+        // Окно уже помечено «Не отвечает»: ждать ещё десять секунд незачем,
+        // «Завершить программу» спросят на ближайшем кадре (как в Windows).
+        window.close_asked = if window.hung { now.saturating_sub(HUNG_AFTER_MS).max(1) } else { now };
     }
     true
+}
+
+/// Сколько молчания на события (щелчки, клавиши) делает окно «Не отвечает».
+const STALLED_AFTER_MS: u64 = 5_000;
+
+/// Сторож неотвечающих окон: программа, не забирающая события дольше
+/// [`STALLED_AFTER_MS`], получает в заголовке «(Не отвечает)»; очнулась —
+/// приписка снимается. Стол при этом ничего не ждёт: смотрится только очередь
+/// событий окна, которую он сам же и наполняет.
+fn watch_stalled(desktop: &mut Compositor) {
+    let now = crate::time::uptime_ms();
+    let focus = desktop.focused_app();
+    for app in desktop.program_apps() {
+        let Some(window) = desktop.find(app) else {
+            continue;
+        };
+        let hung = window.stalled_ms(now) >= STALLED_AFTER_MS;
+        if window.set_hung(hung, focus == Some(app)) {
+            let name = String::from(window.caption());
+            kprintln!("  desktop     : '{name}' {}", if hung { "stopped reading events (marked Not responding)" } else { "reads events again (Not responding removed)" });
+            // Кнопка на панели задач носит то же имя.
+            desktop.refresh_panel(&status_now());
+        }
+    }
 }
 
 /// Через сколько молчания на просьбу закрыться спросить «Завершить?».

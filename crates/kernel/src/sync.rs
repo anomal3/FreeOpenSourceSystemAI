@@ -478,6 +478,13 @@ impl<T> Mutex<T> {
         }
     }
 
+    /// Занят ли замок сейчас — ответ устаревает сразу. Стол по нему решает,
+    /// отложить ли работу с томом на следующий кадр, а не спать на замке,
+    /// который держит долгая запись (09.12).
+    pub fn is_locked(&self) -> bool {
+        self.locked.load(Ordering::Relaxed)
+    }
+
     /// Take the lock only if it is free right now, never sleeping (29.11):
     /// the panic dump reaches the disk through the shared device lock, and
     /// in the panic handler there is nobody to wake a sleeper.

@@ -447,6 +447,10 @@ impl FileSystem for Ext2Mount {
         self.0.label.clone()
     }
 
+    fn busy(&self) -> bool {
+        self.0.inner.is_locked()
+    }
+
     fn root(&self) -> VfsResult<Box<dyn Node>> {
         let inode = self.0.root_inode()?;
         Ok(Box::new(Ext2Node { fs: Arc::clone(&self.0), inode }))

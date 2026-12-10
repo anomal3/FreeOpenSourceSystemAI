@@ -708,6 +708,66 @@ pub fn build_system(
     Ok(Package { file_name, path })
 }
 
+/// Чем негоден маленький контейнер для проверок «отвергнут до записи».
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Bad {
+    /// Подпись верная (манифест цел), но байт образа корня перевернут уже после
+    /// подписания: CRC и SHA-256 куска не сойдутся с подписанным манифестом.
+    Corrupt,
+    /// Контейнер целый, но не подписан вовсе.
+    Unsigned,
+}
+
+/// Имя файла негодного контейнера в `/media`.
+pub const fn bad_file_name(bad: Bad) -> &'static str {
+    match bad {
+        Bad::Corrupt => "freeos-corrupt.fpk",
+        Bad::Unsigned => "freeos-unsigned.fpk",
+    }
+}
+
+/// Собрать маленький (около 1 МиБ) негодный контейнер обновления (09.12).
+///
+/// Маленький нарочно: сценарии, которым нужен годный и **новее установленного**
+/// контейнер, берут настоящий `freeos-0.10.fpk`; а «повреждён» и «не подписан»
+/// не требуют ни настоящего корня, ни места на диске стенда (три настоящих
+/// контейнера по 112 МБ там уже едва помещаются). Версия та же, что у годного:
+/// проверка «новее» идёт раньше проверки целостности и обязана её пройти, иначе
+/// сценарий проверял бы отказ по версии, а не по порче.
+pub fn build_small_bad(arch: Arch, bad: Bad) -> Result<Package> {
+    let image: Vec<u8> = (0..(1usize << 20)).map(|i| (i.wrapping_mul(31) >> 3) as u8).collect();
+    let kernel = vec![0x7f_u8; 4096];
+    let initrd = vec![0x5a_u8; 4096];
+
+    let mut system = Builder::new(Kind::System, "freeos", UPDATE_VERSION);
+    system.field("arch", arch.name());
+    system.blob("image", &image);
+    system.blob("kernel", &kernel);
+    system.blob("initrd", &initrd);
+    let mut bytes = system.finish();
+    if bad == Bad::Corrupt {
+        let key = crate::keys::release()?;
+        crate::keys::sign(&mut bytes, &key);
+        // Полезная нагрузка — хвост файла: образ, затем ядро и initrd без
+        // выравнивания. Последний байт образа лежит перед ними.
+        let at = bytes.len() - kernel.len() - initrd.len() - 1;
+        bytes[at] ^= 0xFF;
+    }
+
+    let dir = output_dir();
+    fs::create_dir_all(&dir)
+        .with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
+    let file_name = String::from(bad_file_name(bad));
+    let path = dir.join(&file_name);
+    fs::write(&path, &bytes)
+        .with_context(|| format!("не удалось записать {}", path.display()))?;
+    say!("обновление: {} ({} КиБ, {})", path.display(), bytes.len() / 1024, match bad {
+        Bad::Corrupt => "подписано верно, байт образа перевёрнут",
+        Bad::Unsigned => "не подписано",
+    });
+    Ok(Package { file_name, path })
+}
+
 /// Собрать образ корня для обновления.
 ///
 /// Кладётся туда ровно то, что делает систему системой: `/bin` с программами и
@@ -868,6 +928,9 @@ pub fn place_updates(
     let good = build_system(arch, release, UPDATE_VERSION, kernel, initrd, programs, Flavour::Good)?;
     let broken = build_system(arch, release, UPDATE_VERSION, kernel, initrd, programs, Flavour::Broken)?;
     let forged = build_system(arch, release, UPDATE_VERSION, kernel, initrd, programs, Flavour::Forged)?;
+    // Small hostile containers (09.12): corrupt after signing, and unsigned.
+    let corrupt = build_small_bad(arch, Bad::Corrupt)?;
+    let unsigned = build_small_bad(arch, Bad::Unsigned)?;
 
     let mut dev = crate::diskfile::DiskFile::open(disk_path, 512)?;
     let table = disk::gpt::read(&mut dev)
@@ -905,7 +968,7 @@ pub fn place_updates(
         }
     }
 
-    for package in [&good, &broken, &forged] {
+    for package in [&good, &broken, &forged, &corrupt, &unsigned] {
         let data = fs::read(&package.path)
             .with_context(|| format!("не удалось прочитать {}", package.path.display()))?;
         let target = format!("media/{}", package.file_name);
@@ -1130,6 +1193,8 @@ pub fn place_big_file(disk_path: &Path) -> Result<()> {
             system_file_name(UPDATE_VERSION),
             String::from("freeos-broken.fpk"),
             String::from("freeos-forged.fpk"),
+            String::from(bad_file_name(Bad::Corrupt)),
+            String::from(bad_file_name(Bad::Unsigned)),
         ] {
             match fs.unlink(&mut dev, dir, &name) {
                 Ok(()) => say!("стенд: /media/{name} убран, чтобы освободить место под {BIG_FILE_NAME}"),

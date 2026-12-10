@@ -112,6 +112,28 @@ impl<'a> Index<'a> {
         }
     }
 
+    /// Отозван ли выпуск сервером (09.12).
+    ///
+    /// В заголовке индекса (до первой `[image]`) строки `revoked=0.10.3,0.10.4`.
+    /// Индекс подписан, поэтому отзыв — подписанное решение сервера: плохой
+    /// выпуск, уже выложенный, перестаёт предлагаться и ставиться, не дожидаясь
+    /// выпуска следующего. Версия сравнивается как строка, без разбора.
+    #[must_use]
+    pub fn revoked(&self, version: &str) -> bool {
+        for line in self.text.lines() {
+            let line = line.trim();
+            if line == RECORD {
+                break;
+            }
+            if let Some(list) = line.strip_prefix("revoked=") {
+                if list.split(',').any(|item| item.trim() == version) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Найти запись для архитектуры.
     ///
     /// Первую подходящую, а не «лучшую»: записей на архитектуру ровно одна, и
@@ -243,11 +265,21 @@ pub mod build {
     /// «индекс не разбирается» на машине, которую уже не спросить.
     #[must_use]
     pub fn render(offers: &[Offer<'_>]) -> String {
+        render_with_revoked(offers, &[])
+    }
+
+    /// То же с отозванными выпусками (`revoked=` в заголовке): клиент не
+    /// предложит и не поставит версию из этого списка.
+    #[must_use]
+    pub fn render_with_revoked(offers: &[Offer<'_>], revoked: &[&str]) -> String {
         let mut out = String::new();
         out.push_str("# FossAi update repository index.\n");
         out.push_str("# Signed by index.sig; the signature covers this file byte for byte.\n");
         out.push_str("# One [image] record per architecture, and only what is offered now.\n");
         out.push_str(&alloc::format!("format={}\n", super::FORMAT));
+        if !revoked.is_empty() {
+            out.push_str(&alloc::format!("revoked={}\n", revoked.join(",")));
+        }
         for offer in offers {
             out.push_str("\n[image]\n");
             out.push_str(&alloc::format!("version={}\n", offer.version));

@@ -528,6 +528,10 @@ impl FileSystem for ExfatFs {
         "exFAT"
     }
 
+    fn busy(&self) -> bool {
+        self.0.volume.is_locked()
+    }
+
     fn root(&self) -> VfsResult<Box<dyn Node>> {
         let root = self.0.volume.lock().root();
         Ok(self.node(root))

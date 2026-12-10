@@ -261,22 +261,43 @@ fn boot_kernel(mut info: BootInfo, linger: Duration) -> Result<Infallible, Abort
 
     // Слот выбирается **до** чтения ядра: от него зависит, какое ядро читать, а
     // счётчик попыток обязан уменьшиться даже тогда, когда прочитать не удастся.
-    let choice = slot::choose(&mut volume)?;
-    info.boot_slot = choice.slot.map_or(0, slots::Slot::code);
-    info.slot_tries = choice.tries_left;
-    info.rolled_back = u8::from(choice.rolled_back);
-    print_slot(&info);
+    let mut choice = slot::choose(&mut volume)?;
+    let mut fell_back = false;
+    let (kernel, initrd) = loop {
+        info.boot_slot = choice.slot.map_or(0, slots::Slot::code);
+        info.slot_tries = choice.tries_left;
+        info.rolled_back = u8::from(choice.rolled_back);
+        print_slot(&info);
 
-    // Образ читается в пул прошивки и живёт ровно до конца размещения: держать
-    // его дольше — значит занимать место в карте памяти, которую увидит ядро.
-    let image = kernel_image::read(&mut volume, kernel_image::path_for(choice.slot))?;
-    let kernel = elf::load(&image)?;
-    drop(image);
-
-    // Образ ФС грузится после того, как пул из-под ELF освобождён: он на два
-    // порядка крупнее, и лишние мегабайты занятого пула тут заметны. Его
-    // отсутствие — не отказ, см. модуль `initrd`.
-    info.initrd = initrd::load(&mut volume, initrd::path_for(choice.slot))?;
+        let loaded = (|| -> Result<_, Aborted> {
+            // Образ читается в пул прошивки и живёт ровно до конца размещения:
+            // держать его дольше — значит занимать место в карте памяти,
+            // которую увидит ядро.
+            let image = kernel_image::read(&mut volume, kernel_image::path_for(choice.slot))?;
+            let kernel = elf::load(&image)?;
+            drop(image);
+            // Образ ФС грузится после того, как пул из-под ELF освобождён: он
+            // на два порядка крупнее, и лишние мегабайты занятого пула тут
+            // заметны. Его отсутствие — не отказ, см. модуль `initrd`.
+            let initrd = initrd::load(&mut volume, initrd::path_for(choice.slot))?;
+            Ok((kernel, initrd))
+        })();
+        match loaded {
+            Ok(both) => break both,
+            // Ядро или initrd слота не читаются: ждать три перезагрузки
+            // незачем, попытки отдаются сразу и грузится прежний слот.
+            Err(Aborted) if choice.slot.is_some() && !fell_back => {
+                fell_back = true;
+                println!("  [slot] the kernel or initrd of this slot cannot be loaded -- trying the other slot");
+                match slot::fallback(&mut volume)? {
+                    Some(next) => choice = next,
+                    None => return Err(Aborted),
+                }
+            }
+            Err(aborted) => return Err(aborted),
+        }
+    };
+    info.initrd = initrd;
     drop(volume);
 
     // Куда лёг образ, ядро само выяснить не может: адрес выбрала прошивка, а

@@ -1915,6 +1915,8 @@ fn run_builtin(line: &str) -> bool {
         "acpidump" => acpidump(argument),
         "mounts" => mounts(),
         "slots" => slots(),
+        // Test builds only (09.12): fault injection for the update scenarios.
+        "fault" => sprintln!("  {}", crate::slot::fault_command(argument)),
         #[cfg(target_arch = "x86_64")]
         "intel" => intel(argument),
         "sysupdate" => sysupdate(argument),

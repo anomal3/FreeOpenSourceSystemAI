@@ -28,12 +28,16 @@
 - Подписанные обновления по сети, установка при перезагрузке с процентами — `crates/osupdate`, `crates/user-progs/src/bin/sysupdate.rs`, `xtask/src/repo.rs`, `tools/update-server`.
 - Пакеты `.fpk` с подписью и разрешениями — `crates/fpk`, `bin/pkg.rs`.
 - Необязательные пакеты драйверов и служба `drvd` (горячее подключение) — `bin/drvd.rs`, `bin/devmgr.rs`.
+- Восстановление после неудачного обновления: проверка здоровья перед подтверждением слота, сторож, режим восстановления, отзыв выпуска (`revoked=`), отменённая версия не ставится повторно, инъекция отказов (`fault`), сценарии `update-reject|power-cut|panic|nodesktop` — `crates/slots`, `kernel/src/slot.rs`, `boot-uefi/src/slot.rs`, [09.12](docs/roadmap/2026-12-09.md).
+- SDK для сторонних программ: `crates/fossai-sdk`, `tools/cargo-fossai` (`cargo fossai new|build|pack|run`), пример `examples/hello`, документация `docs/sdk/`.
 
 ### Ядро и диски
 - Свое ядро x86-64 и aarch64, SMP, вытесняющий планировщик — `crates/kernel/src/{arch,sched,mm,irq}`.
 - ACPI/AML — `crates/aml`; PCI — `kernel/src/pci.rs`.
 - AHCI, NVMe, virtio; FAT32, ext2, btrfs, exFAT — `kernel/src/{block,fs}`, `crates/{ext2,btrfs}`.
 - Права `uid`/`gid`/`mode`; подтверждение действий администратора (UAC, пока только сеть) — `kernel/src/ui/uac.rs`.
+- Фаззинг разборщиков внешних данных (19 целей) — `crates/fuzz`, запуск `tools/fuzz/README.md`.
+- Зависшее окно не вешает стол: «(Не отвечает)», «Завершить / Подождать», кадр стола не ждёт занятый том (`fs::any_busy`) — `ui/{mod,window}.rs`, сценарии `hang-window`, `files-cancel`.
 - Экран паники с дампом, отчёты об ошибках — `panicdump.rs`, `bin/bugreport.rs`, `tools/bugtracker`. Отчёт без сети: подписанный файл `.fbr` на рабочий стол (`bugreport save`) и загрузка на странице трекера (`/api/upload`) — [docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md).
 
 ### Рабочий стол

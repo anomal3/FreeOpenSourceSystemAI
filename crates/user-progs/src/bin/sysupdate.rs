@@ -541,6 +541,12 @@ fn offer(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option<
             }
         };
 
+        // Выпуск отозван подписанным индексом: не предлагаем и не качаем.
+        if parsed.revoked(image.version) {
+            Line::to_log().str("sysupdate: версия ").str(image.version).str(" отозвана сервером обновлений — пропускаем").end();
+            continue;
+        }
+
         let mut offer = Offer {
             version: [0; 32],
             version_len: 0,

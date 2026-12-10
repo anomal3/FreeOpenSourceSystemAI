@@ -655,12 +655,21 @@ impl Volume {
         size: u64,
     ) -> Result<Reservation> {
         let (parent, name) = self.walk(dev, path)?;
-        let (short, _) = short_name(name)?;
+        let (short, case) = short_name(name)?;
         if let Some(found) = self.dir_find(dev, parent, &short)? {
             if found.attributes & ATTR_DIRECTORY != 0 {
                 return Err(Error::NotADirectory);
             }
             if found.cluster >= ROOT_CLUSTER {
+                // 09.12: the directory entry is emptied BEFORE the old chain is
+                // freed (one sector, either written or not). Power lost between
+                // the two steps used to leave an entry pointing at freed
+                // clusters that the next file could take over - and the next
+                // `reserve_file` of this name would then free THEIR chain.
+                // Now the file reads as empty (the loader refuses it and falls
+                // back to the other slot) until `commit_file`.
+                self.dir_update(dev, parent, &short, case, 0, 0)?;
+                dev.flush()?;
                 self.free_chain(dev, found.cluster)?;
             }
         }

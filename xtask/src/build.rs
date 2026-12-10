@@ -553,6 +553,13 @@ fn apply_build_std(cmd: &mut Command, component: Component) {
         // memcpy и соседи в freestanding-окружении взять неоткуда: их даёт
         // compiler_builtins, но только с этой фичей.
         .arg("-Zbuild-std-features=compiler-builtins-mem");
+    // Инъекция отказов обновления (команда `fault`, сценарии update-panic,
+    // update-power-cut, update-nodesktop) в выпускной сборке — только по явной
+    // просьбе: `set FOSSAI_FAULT_INJECT=1` (09.12). Отладочная сборка включает
+    // её сама (`debug_assertions`).
+    if std::env::var_os("FOSSAI_FAULT_INJECT").is_some_and(|v| v != "0") {
+        cmd.arg("--features").arg("fault-inject");
+    }
 }
 
 /// Запускает cargo и, если он упал, дописывает к его ошибке разбор причины.

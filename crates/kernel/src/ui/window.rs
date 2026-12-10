@@ -369,6 +369,10 @@ pub struct ProgramView {
     /// в ней, и выбросить его ради очередного щелчка значило бы получить окно,
     /// которое невозможно закрыть.
     events: VecDeque<WinEvent>,
+    /// С какого момента (мс со старта) в очереди лежит событие, которого
+    /// программа не забирает; ноль — очередь пуста или программа читает.
+    /// Сторож неотвечающих окон ([`Window::stalled_ms`]) смотрит на него.
+    unread_since: u64,
 }
 
 /// Сколько событий окно держит непрочитанными.
@@ -438,6 +442,8 @@ pub struct Window {
     /// Когда программу попросили закрыться (мс со старта); ноль — не просили.
     /// Просьба, пролежавшая в очереди непрочитанной, — признак зависания.
     pub close_asked: u64,
+    /// Программа давно не забирает события: в заголовке «(Не отвечает)».
+    pub hung: bool,
     /// В поверхности есть прозрачные точки (альфа в старшем байте, цвет
     /// умножен на неё): стол смешивает окно с тем, что под ним, и углы не
     /// срезает — их рисует программа (окна Wayland: Rider, подсказки JBR).
@@ -771,6 +777,7 @@ impl Window {
             cursor: super::pointer::Shape::Arrow,
             asked: None,
             events: VecDeque::new(),
+            unread_since: 0,
         });
         let mut window = Self::wrap(app, rect, surface, content, scale, own(title)?);
         window.redraw_content();
@@ -789,6 +796,7 @@ impl Window {
             cursor: super::pointer::Shape::Arrow,
             asked: None,
             events: VecDeque::new(),
+            unread_since: 0,
         });
         let mut window = Self::wrap(app, rect, surface, content, scale, own(title)?);
         window.popup = true;
@@ -830,6 +838,7 @@ impl Window {
             raw_keys: false,
             frameless: false,
             close_asked: 0,
+            hung: false,
             translucent: false,
             shaped: false,
             select_from: None,
@@ -3360,10 +3369,14 @@ impl Window {
         if !self.tab_order.is_empty() {
             return self.tab_title(self.session);
         }
-        match self.title.split_once('\x1f') {
+        let mut text = match self.title.split_once('\x1f') {
             Some((_, shown)) if !shown.is_empty() => String::from(shown),
             _ => self.title.clone(),
+        };
+        if self.hung {
+            text.push_str(" (Не отвечает)");
         }
+        text
     }
 
     /// Сменить имя окна программы (фаза 62c, `user_abi::SYS_WINTITLE`).
@@ -3541,6 +3554,31 @@ impl Window {
             return false;
         }
         view.events.push_back(event);
+        if view.unread_since == 0 {
+            view.unread_since = crate::time::uptime_ms().max(1);
+        }
+        true
+    }
+
+    /// Сколько миллисекунд программа не забирает событий окна; 0 — забирает
+    /// (или забирать нечего). Окно, у которого это больше нескольких секунд, —
+    /// «Не отвечает».
+    #[must_use]
+    pub fn stalled_ms(&self, now: u64) -> u64 {
+        match &self.content {
+            Content::Program(view) if view.unread_since != 0 => now.saturating_sub(view.unread_since),
+            _ => 0,
+        }
+    }
+
+    /// Пометить окно «Не отвечает» (или снять метку): заголовок и кнопка
+    /// панели получают приписку. Ответ — изменилась ли метка.
+    pub fn set_hung(&mut self, hung: bool, focused: bool) -> bool {
+        if self.hung == hung {
+            return false;
+        }
+        self.hung = hung;
+        self.draw_decorations(focused);
         true
     }
 
@@ -3598,7 +3636,10 @@ impl Window {
         let Content::Program(view) = &mut self.content else {
             return None;
         };
-        view.events.pop_front()
+        let event = view.events.pop_front();
+        // Программа читает: отсчёт «не отвечает» начинается заново.
+        view.unread_since = if view.events.is_empty() { 0 } else { crate::time::uptime_ms().max(1) };
+        event
     }
 }
 

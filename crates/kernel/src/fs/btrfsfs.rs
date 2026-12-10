@@ -671,6 +671,10 @@ impl FileSystem for BtrfsMount {
         "btrfs"
     }
 
+    fn busy(&self) -> bool {
+        self.0.inner.is_locked()
+    }
+
     fn root(&self) -> VfsResult<Box<dyn Node>> {
         let inode = {
             let mut guard = self.0.inner.lock();
