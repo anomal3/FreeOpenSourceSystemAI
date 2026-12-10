@@ -1,0 +1,40 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "FossAi",
+  "classifications": [ "FossAi", "Console" ],
+  "identity": "FossAi.Templates.Console.CSharp",
+  "groupIdentity": "FossAi.Templates.Console",
+  "name": "FossAi: консольная программа",
+  "description": "Консольная программа для FossAi (запуск в Терминале). Сборка в Visual Studio, Rider или dotnet build сразу даёт пакет .fpk для установки в FossAi.",
+  "shortName": "fossai-console",
+  "sourceName": "FossAiApp",
+  "preferNameDirectory": true,
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "symbols": {
+    "Summary": {
+      "type": "parameter",
+      "datatype": "text",
+      "description": "Описание программы в «Пуске» и в пакете",
+      "defaultValue": "Моя программа для FossAi",
+      "replaces": "FOSSAI_SUMMARY"
+    },
+    "Permissions": {
+      "type": "parameter",
+      "datatype": "text",
+      "description": "Разрешения через пробел: net files windows devices jit",
+      "defaultValue": "files",
+      "replaces": "FOSSAI_PERMISSIONS"
+    },
+    "PackageName": {
+      "type": "generated",
+      "generator": "casing",
+      "parameters": { "source": "name", "toLower": true },
+      "replaces": "fossaipkgname"
+    }
+  },
+  "primaryOutputs": [ { "path": "FossAiApp.csproj" } ],
+  "postActions": []
+}

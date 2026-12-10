@@ -19,6 +19,8 @@ echo       %BIN%\cargo-fossai.exe
 echo [2/2] Project templates ...
 dotnet new install "%HERE%content\winforms" --force
 if errorlevel 1 goto nodotnet
+dotnet new install "%HERE%content\console" --force
+if errorlevel 1 goto nodotnet
 
 echo.
 echo Done. Visual Studio / Rider: New Project - "FossAi".

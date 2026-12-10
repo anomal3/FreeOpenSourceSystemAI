@@ -812,8 +812,15 @@ fn pack(args: &[String]) -> Res<()> {
     for requirement in field(&manifest, "requires").unwrap_or_default().split_whitespace() {
         builder.requires(requirement);
     }
-    // `start=` puts the program into the Start menu.
-    builder.field("start", &start);
+    // `start=` puts the program into the Start menu. A console program
+    // (`console = true` in fossai.toml, 10.12) has no window to show from
+    // there: it is started in the Terminal by its command.
+    let console = field(&manifest, "console").is_some_and(|v| v.trim() == "true");
+    if console {
+        println!("cargo fossai: console program - no Start entry; run it in the Terminal: {start}");
+    } else {
+        builder.field("start", &start);
+    }
     for entry in &files {
         builder.file(entry);
     }

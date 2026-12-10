@@ -1,0 +1,45 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Программа для FossAi (своя среда .NET, /bin/dotnet).
+       Поддерживается то же, что в образцах FossAi: net10.0, консоль, базовая
+       библиотека. NuGet-пакеты с машинным кодом и P/Invoke не работают.
+
+       Сборка (Visual Studio, Rider, dotnet build) сама делает пакет .fpk:
+       bin\<Конфигурация>\<имя>-<версия>.fpk. Его ставят в FossAi командой
+       pkg install <файл>.fpk; запуск в Терминале:
+       /bin/dotnet /opt/<имя пакета>/<имя>.dll
+       Описание пакета (имя, версия, разрешения) - в fossai.toml. -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <UseAppHost>false</UseAppHost>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+
+  <!-- Пакет .fpk после каждой сборки. Упаковщик ставит tools\fossai-templates\install.cmd
+       (в %USERPROFILE%\.fossai\bin); свой путь - свойство FossAiPacker.
+       FossAiSign=true - подписать ключом разработчика (%USERPROFILE%\.fossai\dev-key). -->
+  <PropertyGroup>
+    <FossAiPacker Condition="'$(FossAiPacker)' == ''">$(USERPROFILE)\.fossai\bin\cargo-fossai.exe</FossAiPacker>
+    <FossAiPacker Condition="!Exists('$(FossAiPacker)') And Exists('$(HOME)/.fossai/bin/cargo-fossai')">$(HOME)/.fossai/bin/cargo-fossai</FossAiPacker>
+    <FossAiSign Condition="'$(FossAiSign)' == ''">false</FossAiSign>
+  </PropertyGroup>
+
+  <Target Name="FossAiPack" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <FossAiPackage>$(TargetDir)$(AssemblyName).fpk</FossAiPackage>
+      <FossAiSignArg Condition="'$(FossAiSign)' != 'true'">--unsigned</FossAiSignArg>
+    </PropertyGroup>
+    <Warning Condition="!Exists('$(FossAiPacker)')"
+             Text="FossAi: упаковщик не найден ($(FossAiPacker)) - собрана только сборка .dll, пакета .fpk нет. Установите SDK FossAi: tools\fossai-templates\install.cmd" />
+    <Exec Condition="Exists('$(FossAiPacker)')"
+          Command="&quot;$(FossAiPacker)&quot; fossai pack --from &quot;$(TargetDir.TrimEnd('\'))&quot; -o &quot;$(FossAiPackage)&quot; $(FossAiSignArg)"
+          WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <Message Condition="Exists('$(FossAiPacker)')" Importance="high" Text="FossAi: пакет готов - $(FossAiPackage)" />
+  </Target>
+
+</Project>

@@ -1,0 +1,14 @@
+# Описание пакета FossAi: его читает упаковщик после каждой сборки.
+name = "fossaipkgname"
+version = "0.1.0"
+summary = "FOSSAI_SUMMARY"
+# Что нужно программе: net files windows devices jit (через пробел).
+permissions = "FOSSAI_PERMISSIONS"
+# Программа .NET: запускается своей средой /bin/dotnet (runtime = "clr").
+type = "dotnet"
+runtime = "clr"
+# Главная сборка - имя проекта.
+bin = "FossAiApp.dll"
+# Консольная программа: в «Пуске» её нет, запуск в Терминале:
+# /bin/dotnet /opt/fossaipkgname/FossAiApp.dll
+console = true
