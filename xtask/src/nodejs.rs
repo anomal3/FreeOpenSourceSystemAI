@@ -69,7 +69,7 @@ pub fn enabled() -> bool {
 /// Пакеты Debian 12 (снимок 20261020): git, ripgrep, OpenSSH и то, чего из их
 /// зависимостей нет в корне `debian-12` (замыкание `Depends` без perl, git-man
 /// и служебных пакетов). Путь в архиве и SHA-256 из `Packages`.
-const PACKAGES: [(&str, &str); 36] = [
+const PACKAGES: [(&str, &str); 43] = [
     ("pool/main/g/git/git_2.39.5-0+deb12u3_amd64.deb", "637a85ddd6247fab13bdd0592f2f39aff04ce4dbf0655d3ab553ac359a38ce6f"),
     ("pool/main/r/rust-ripgrep/ripgrep_13.0.0-4+b2_amd64.deb", "feba1aea6022d84c67293686fe82132f7283d3c485a2cbd5af5c0e210615ecc2"),
     ("pool/main/o/openssh/openssh-client_9.2p1-2+deb12u10_amd64.deb", "42c250b8b9110382488c53c066a960bc564ddac2cb9e449f47b6cdbb5fc1cb60"),
@@ -106,13 +106,23 @@ const PACKAGES: [(&str, &str); 36] = [
     ("pool/main/libf/libffi/libffi8_3.4.4-1_amd64.deb", "6d9f6c25c30efccce6d4bceaa48ea86c329a3432abb360a141f76ac223a4c34a"),
     ("pool/main/c/cyrus-sasl2/libsasl2-modules-db_2.1.28+dfsg-10_amd64.deb", "3ac4fd6cbe3b3b06e68d24b931bf3eb9385b42f15604a37ed25310e948ca0ee6"),
     ("pool/main/d/db5.3/libdb5.3_5.3.28+dfsg2-1_amd64.deb", "7dc5127b8dd0da80e992ba594954c005ae4359d839a24eb65d0d8129b5235c84"),
+    // 10.12: what the sites' installers (`curl ... | bash`) expect of a system:
+    // curl (libcurl with OpenSSL; the roots come from the kernel's
+    // /etc/ssl/certs/ca-certificates.crt), sed, find/xargs, unzip, tar.
+    ("pool/main/c/curl/curl_7.88.1-10+deb12u15_amd64.deb", "0dd9b6bf7a0bd11af2d68a52ec44c2a223fa7c11f9104c36ce1047e1137d4a8f"),
+    ("pool/main/c/curl/libcurl4_7.88.1-10+deb12u15_amd64.deb", "3042904de01f9c4fbdcf1452b8f81abedcf2b015f9b9deba109063322b5bd68b"),
+    ("pool/main/s/sed/sed_4.9-1+deb12u1_amd64.deb", "fd557efeee8aae4619c2cb7f68aadccb804322ad4a99ab048aaae5901d253885"),
+    ("pool/main/f/findutils/findutils_4.9.0-4_amd64.deb", "5dd86bd0af4aa73f067dfd6b8339dd868f2dd84056aa79db29d1206d4fbc5e04"),
+    ("pool/main/u/unzip/unzip_6.0-28_amd64.deb", "b3d9529c34382cc8d2e6cc8299a18536504edbc284b9133ffbe522704865068e"),
+    ("pool/main/t/tar/tar_1.34+dfsg-1.2+deb12u1_amd64.deb", "24fb92e98c2969171f81a8b589263d705f6b1670f95d121cd74c810d4605acc3"),
+    ("pool/main/b/bzip2/libbz2-1.0_1.0.8-5+b1_amd64.deb", "54149da3f44b22d523b26b692033b84503d822cc5122fed606ea69cc83ca5aeb"),
 ];
 
 /// Где искать библиотеки в пакетах Debian.
 const LIB_DIRS: [&str; 4] = ["usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib", "lib"];
 
 /// Программы Debian: путь в пакете и имя в `libexec` (в `bin` — сценарий).
-const PROGRAMS: [(&str, &str); 8] = [
+const PROGRAMS: [(&str, &str); 15] = [
     ("usr/bin/git", "git-core/git"),
     ("usr/bin/rg", "rg"),
     ("usr/bin/ssh", "ssh"),
@@ -121,6 +131,13 @@ const PROGRAMS: [(&str, &str); 8] = [
     ("usr/bin/ssh-keygen", "ssh-keygen"),
     ("usr/bin/ssh-add", "ssh-add"),
     ("usr/bin/ssh-agent", "ssh-agent"),
+    ("usr/bin/curl", "curl"),
+    ("bin/sed", "sed"),
+    ("usr/bin/find", "find"),
+    ("usr/bin/xargs", "xargs"),
+    ("usr/bin/unzip", "unzip"),
+    ("bin/tar", "tar"),
+    ("usr/bin/funzip", "funzip"),
 ];
 
 /// Общее окружение сценариев пакета: `PATH` с Node, программами npm и

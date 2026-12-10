@@ -1095,6 +1095,12 @@ fn run_builtin(line: &str) -> bool {
         None => (line, ""),
     };
 
+    // `VAR=значение программа …` — окружение для одного запуска (10.12).
+    if is_assignment(command) {
+        run_program(line);
+        return false;
+    }
+
     match command {
         "" => {}
         "cd" => change_dir(argument),
@@ -1992,7 +1998,15 @@ fn find_program(name: &str) -> Option<String> {
     // Then the user's own programs, `~/.local/bin` (29.11): the scripts the
     // nodejs package writes there for `npm install -g` (claude, codex, ...).
     let local = alloc::format!("{}/.local/bin/{name}", crate::ui::context::home_dir().trim_end_matches('/'));
-    let path = packages.iter().map(|pkg| alloc::format!("/opt/{pkg}/bin/{name}")).chain(core::iter::once(local)).find(|path| exists(path))?;
+    // 10.12: the Debian root has `usr/bin` too (`env`, `mktemp`, `tr`...):
+    // `VAR=1 cmd` and the pipes of site installers need them by name.
+    let debian_usr = alloc::format!("{}/usr/bin/{name}", crate::linux_path::LINUX_ROOT);
+    let path = packages
+        .iter()
+        .map(|pkg| alloc::format!("/opt/{pkg}/bin/{name}"))
+        .chain(core::iter::once(debian_usr))
+        .chain(core::iter::once(local))
+        .find(|path| exists(path))?;
     let head = match fs::read(&path, 128) {
         Some(Ok((bytes, _))) => bytes,
         _ => return Some(path),
@@ -3452,6 +3466,66 @@ fn whoami() {
     sprintln!("  programs run with these credentials; the shell itself runs in the kernel");
 }
 
+/// Слово вида `NAME=значение` в начале команды (как в sh: переменная
+/// окружения для одной программы).
+fn is_assignment(word: &str) -> bool {
+    match word.split_once('=') {
+        Some((name, _)) => {
+            !name.is_empty() && !name.starts_with(|ch: char| ch.is_ascii_digit()) && name.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        }
+        None => false,
+    }
+}
+
+/// Первая `|` строки вне двойных кавычек (их понимает и разбор аргументов
+/// программы, `user::launch_words`).
+fn split_pipe(line: &str) -> Option<(&str, &str)> {
+    let mut quoted = false;
+    for (at, ch) in line.char_indices() {
+        match ch {
+            '"' => quoted = !quoted,
+            '|' if !quoted => return Some((&line[..at], &line[at + 1..])),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Команда как строка запуска (10.12): имя без пути ищется так же, как у
+/// одиночной команды ([`find_program`]), а `NAME=значение` в начале становится
+/// окружением программы — через `env` корня Debian (`VAR=1 bash` = `env VAR=1
+/// /opt/debian/bin/bash`), как в sh. Что не программа, остаётся как есть.
+fn resolve_command(command: &str) -> String {
+    let mut rest = command.trim();
+    let mut assigns: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    loop {
+        let (word, tail) = rest.split_once(' ').unwrap_or((rest, ""));
+        if is_assignment(word) {
+            assigns.push(word);
+            rest = tail.trim_start();
+        } else {
+            break;
+        }
+    }
+    let (name, tail) = rest.split_once(' ').map_or((rest, ""), |(name, tail)| (name, tail.trim_start()));
+    let program = if name.is_empty() || name.contains('/') {
+        String::from(rest)
+    } else {
+        match find_program(name) {
+            Some(path) if tail.is_empty() => path,
+            Some(path) => alloc::format!("{path} {tail}"),
+            None => String::from(rest),
+        }
+    };
+    if assigns.is_empty() {
+        return program;
+    }
+    match find_program("env") {
+        Some(env) => alloc::format!("{env} {} {program}", assigns.join(" ")),
+        None => String::from(command),
+    }
+}
+
 /// Запустить программу вне ядра.
 ///
 /// Программа исполняется отдельной задачей, поэтому «в фоне» — это не режим, а
@@ -3470,28 +3544,21 @@ fn run_program(argument: &str) {
         sprintln!("  usage: run [-b] <path> [args]");
         return;
     }
-    // `run -b fossai-obs --gpu`: имя без пути ищется, как у команды (24.11).
-    let found;
-    let line = match line.split_once(' ').map_or((line, ""), |(name, rest)| (name, rest)) {
-        (name, rest) if !name.contains('/') && !line.contains('|') => match find_program(name) {
-            Some(path) => {
-                found = if rest.is_empty() { path } else { alloc::format!("{path} {rest}") };
-                found.as_str()
-            }
-            None => line,
-        },
-        _ => line,
-    };
-
     // Вертикальная черта — это канал, и разбирает её оболочка, а не ядро:
-    // ядру предъявляют уже готовые концы. Одна черта, а не сколько угодно:
-    // конвейер из трёх звеньев потребовал бы держать список задач и их концов,
-    // а проверять его было бы нечем — вторая черта не добавляет ни одного
-    // нового вопроса к первой.
-    if let Some((left, right)) = line.split_once('|') {
-        run_pipeline(left.trim(), right.trim(), background);
+    // ядру предъявляют уже готовые концы. Черта внутри кавычек (`bash -c
+    // "curl … | bash"`) принадлежит программе, а не оболочке (10.12). Одна
+    // черта, а не сколько угодно: конвейер из трёх звеньев потребовал бы держать
+    // список задач и их концов, а проверять его было бы нечем.
+    //
+    // `run -b fossai-obs --gpu`: имя без пути ищется, как у команды (24.11), и
+    // у **обоих** звеньев конвейера (`curl … | bash`, 10.12): `bash` — это
+    // `/opt/debian/bin/bash`, а не `/bin/bash`, которого у системы нет.
+    if let Some((left, right)) = split_pipe(line) {
+        run_pipeline(&resolve_command(left.trim()), &resolve_command(right.trim()), background);
         return;
     }
+    let resolved = resolve_command(line);
+    let line = resolved.as_str();
     // Всё, что после пути, уезжает программе как аргументы; разбирает строку
     // сама задача, которой предстоит их получить. Оболочка здесь ничего не
     // разбирает намеренно: путь ей нужен только для сообщения об ошибке.

@@ -3386,6 +3386,32 @@ fn place_args(frame: PhysAddr, args: &[&str], layout: Layout) -> (usize, usize, 
     (pointers.len(), argv, stack)
 }
 
+/// `PATH` программы Linux, которую запустила система (10.12): то, что и у
+/// оболочки FossAi, — `~/.local/bin` и `bin` пакетов (`/opt/<имя>/bin`, кроме
+/// корня Debian), затем обычное. Без этого `bash` из `curl … | bash` не видел
+/// бы ни `node`, ни `curl`, ни `unzip` пакета `nodejs`, а сценарий установки с
+/// сайта — `bluegent`, который он сам положил в `~/.local/bin`.
+fn default_path() -> alloc::string::String {
+    let mut path = alloc::format!("PATH={}/.local/bin", crate::ui::context::home_dir().trim_end_matches('/'));
+    if let Some(Ok(entries)) = crate::fs::list("/opt") {
+        let mut names: Vec<alloc::string::String> = entries
+            .into_iter()
+            .filter(|entry| entry.kind == crate::vfs::NodeKind::Directory && entry.name != "debian")
+            .map(|entry| entry.name)
+            .collect();
+        names.sort();
+        for name in names {
+            let bin = alloc::format!("/opt/{name}/bin");
+            if matches!(crate::fs::resolve_as(crate::vfs::perm::Credentials::ROOT, &bin, crate::vfs::perm::Access::NONE), Some(Ok(_))) {
+                path.push(':');
+                path.push_str(&bin);
+            }
+        }
+    }
+    path.push_str(":/usr/local/bin:/usr/bin:/bin");
+    path
+}
+
 /// Сложить стек программы Linux (фаза 71a) так, как его складывает `execve`:
 /// на вершине `argc`, за ним `argv` с нулём, `envp` с нулём и вектор `auxv`
 /// парами «ключ, значение» до `AT_NULL`; выше — строки и 16 случайных байт
@@ -3475,7 +3501,8 @@ fn place_linux_args(
     // the capacity went negative and `process.title = ...` of npm wrote past
     // the top of the stack (SIGSEGV of every `npm`).
     let home = alloc::format!("HOME={}", crate::ui::context::home_dir());
-    let defaults = [ENV[0], home.as_str(), ENV[1], ENV[2]];
+    let path = default_path();
+    let defaults = [path.as_str(), home.as_str(), ENV[1], ENV[2]];
     let mut strings: Vec<&str> = Vec::new();
     let mut argc = 0;
     let mut room = top - floor;

@@ -436,7 +436,25 @@ fn open(ptr: usize, len: usize, flags: usize) -> i64 {
     };
 
     let cred = super::credentials();
-    match files::open_in_current(cred, path, flags) {
+    let mut opened = files::open_in_current(cred, path, flags);
+    // 10.12: `/etc/<имя>` читается, а правки человека там нет, — берётся
+    // эталон образа (`/usr/share/defaults/etc/<имя>`), как у `config::read`
+    // (см. `config.rs`). Так родные программы, у которых путь зашит в сборку
+    // (`/etc/ca.pem` у curl на mbedTLS), видят то же, что видят `fetch` и
+    // `sysupdate`; на установленной системе в `/etc` этого файла нет. Только
+    // чтение: запись и создание идут в `/etc`, в эталон — никогда.
+    if let (Some(Err(files::FileError::Vfs(crate::vfs::VfsError::NotFound))), Some(name)) = (&opened, path.strip_prefix("/etc/")) {
+        let read_only = flags & (user_abi::O_WRITE | user_abi::O_CREATE | user_abi::O_TRUNC) == 0;
+        if read_only && !name.is_empty() {
+            let mut fallback = alloc::string::String::from(crate::config::DEFAULTS);
+            fallback.push('/');
+            fallback.push_str(name);
+            if let Some(Ok(fd)) = files::open_in_current(cred, &fallback, flags) {
+                opened = Some(Ok(fd));
+            }
+        }
+    }
+    match opened {
         Some(Ok(fd)) => fd as i64,
         Some(Err(err)) => errno(err),
         None => ERR_NO_PROGRAM,
