@@ -1,0 +1,64 @@
+# Копируется в репозиторий fossai-os/fossai-os.github.io как .github/workflows/pages.yml.
+# Исходники сайта лежат в публичном anomal3/FreeOpenSourceSystemAI (папка site/);
+# здесь только сборка и публикация. Токены не нужны.
+# В настройках репозитория: Settings -> Pages -> Source: GitHub Actions.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+  schedule:
+    - cron: "17 3 * * *"   # раз в сутки
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout FossAi (main)
+        uses: actions/checkout@v4
+        with:
+          repository: anomal3/FreeOpenSourceSystemAI
+          ref: main
+          fetch-depth: 1
+          sparse-checkout: |
+            site
+            docs
+            photos/tests
+          sparse-checkout-cone-mode: true
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: site/requirements.txt
+
+      - run: pip install -r site/requirements.txt
+      - run: python site/sync.py
+      - run: mkdocs build -f site/mkdocs.yml -d ../_site
+        env:
+          NO_MKDOCS_2_WARNING: "1"
+
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - id: deployment
+        uses: actions/deploy-pages@v4

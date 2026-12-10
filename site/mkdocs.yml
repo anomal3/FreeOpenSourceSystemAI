@@ -1,0 +1,105 @@
+site_name: FossAi
+site_url: https://fossai-os.github.io/
+site_description: FossAi - своя операционная система на Rust / FossAi - an operating system written from scratch in Rust
+repo_url: https://github.com/anomal3/FreeOpenSourceSystemAI
+repo_name: anomal3/FreeOpenSourceSystemAI
+copyright: GPL-3.0 · © 2026 Роман Кощеев, Виталий Ардашов
+strict: true
+
+theme:
+  name: material
+  language: ru
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/weather-night
+        name: Тёмная тема / Dark theme
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: indigo
+      accent: blue
+      toggle:
+        icon: material/weather-sunny
+        name: Светлая тема / Light theme
+  features:
+    - navigation.tabs
+    - navigation.top
+    - navigation.sections
+    - content.code.copy
+    - search.highlight
+    - search.suggest
+
+extra_css:
+  - assets/extra.css
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.superfences
+  - pymdownx.details
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.emoji:
+      emoji_index: !!python/name:material.extensions.emoji.twemoji
+      emoji_generator: !!python/name:material.extensions.emoji.to_svg
+
+plugins:
+  - search
+  - i18n:
+      docs_structure: folder
+      reconfigure_material: true
+      reconfigure_search: true
+      languages:
+        - locale: ru
+          default: true
+          name: Русский
+          build: true
+        - locale: en
+          name: English
+          build: true
+          site_name: FossAi
+          nav_translations:
+            Главная: Home
+            Установка: Install
+            Для разработчиков: For developers
+            Обзор SDK: SDK overview
+            Быстрый старт: Getting started
+            Шаблоны проектов: Project templates
+            Справочник API: API reference
+            Обзор: Overview
+            Пакет .fpk и fossai.toml: The .fpk package and fossai.toml
+            Совместимость: Compatibility
+            Rust SDK: Rust SDK
+            О проекте: About
+
+nav:
+  - Главная: index.md
+  - Установка: install.md
+  - Для разработчиков:
+      - Обзор SDK: sdk/README.md
+      - Быстрый старт: sdk/getting-started.md
+      - Шаблоны проектов: sdk/templates.md
+      - Справочник API:
+          - Обзор: sdk/api/README.md
+          - FossAi: sdk/api/FossAi.md
+          - FossAi.Notifications: sdk/api/FossAi.Notifications.md
+          - FossAi.Shell: sdk/api/FossAi.Shell.md
+          - FossAi.SystemInfo: sdk/api/FossAi.SystemInfo.md
+          - FossAi.Packages: sdk/api/FossAi.Packages.md
+          - FossAi.Native: sdk/api/FossAi.Native.md
+      - Пакет .fpk и fossai.toml: sdk/packages.md
+      - Совместимость: sdk/compatibility.md
+      - Rust SDK: sdk/rust-sdk.md
+  - О проекте: about.md
+
+extra:
+  social:
+    - icon: fontawesome/brands/github
+      link: https://github.com/anomal3/FreeOpenSourceSystemAI
