@@ -179,6 +179,7 @@ version = "0.9.0"
 dependencies = [
  "boot-info",
  "calendar",
+ "disk",
  "slots",
  "uefi",
 ]
@@ -200,6 +201,15 @@ checksum = "1fd0f2584146f6f2ef48085050886acf353beff7305ebd1ae69500e27c67f64b"
 [[package]]
 name = "calendar"
 version = "0.9.0"
+
+[[package]]
+name = "cargo-fossai"
+version = "0.9.0"
+dependencies = [
+ "ed25519-dalek",
+ "fpk",
+ "getrandom",
+]
 
 [[package]]
 name = "cc"
@@ -585,6 +595,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
+name = "fossai-hello"
+version = "0.9.0"
+dependencies = [
+ "fossai-sdk",
+]
+
+[[package]]
+name = "fossai-sdk"
+version = "0.9.0"
+dependencies = [
+ "fpk",
+ "mini-ui",
+ "user-abi",
+ "user-progs",
+]
+
+[[package]]
 name = "fpk"
 version = "0.9.0"
 dependencies = [
@@ -603,11 +630,18 @@ dependencies = [
  "btrfs",
  "clr-meta",
  "disk",
+ "edid",
  "ext2",
  "fpk",
+ "fzc",
  "http",
+ "osupdate",
+ "rdp",
+ "smb",
+ "ssh",
  "tls",
  "usb-hid",
+ "wpa",
  "x509",
 ]
 

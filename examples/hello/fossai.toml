@@ -1,0 +1,9 @@
+# The manifest of the package (read by `cargo fossai pack`).
+name = "fossai-hello"
+version = "0.1.0"
+summary = "SDK example: a window and a notification"
+caption = "Hello"
+# What the program needs from the system: net files windows devices jit
+permissions = "windows"
+# The binary built by `cargo fossai build`, and the command the Start menu runs.
+bin = "fossai-hello"

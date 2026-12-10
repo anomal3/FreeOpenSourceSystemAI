@@ -1,0 +1,14 @@
+[package]
+name = "fossai-hello"
+description = "SDK example: a window with a text and a button that posts a notification."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+fossai-sdk = { path = "../../crates/fossai-sdk" }
+
+[lints]
+workspace = true

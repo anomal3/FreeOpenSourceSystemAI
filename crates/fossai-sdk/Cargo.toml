@@ -1,0 +1,20 @@
+[package]
+name = "fossai-sdk"
+description = "The FossAi SDK: a small stable facade over the system libraries, for programs written by third parties."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+# Фасад ничего не дублирует: окно, рисование, диалог выбора файла и системные
+# вызовы живут в этих крейтах, а здесь они собраны под одним устойчивым именем
+# (см. docs/sdk/COMPAT.md).
+[dependencies]
+user-progs = { path = "../user-progs" }
+user-abi = { path = "../user-abi" }
+mini-ui = { path = "../mini-ui" }
+fpk = { path = "../fpk" }
+
+[lints]
+workspace = true

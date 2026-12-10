@@ -1,0 +1,23 @@
+[package]
+name = "cargo-fossai"
+description = "cargo fossai new|build|pack|run|key: the developer tool of the FossAi SDK (a host program)."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "cargo-fossai"
+path = "src/main.rs"
+
+[dependencies]
+# The same container writer the system build uses; `build` brings the writer.
+fpk = { path = "../../crates/fpk", features = ["build"] }
+# Signing: the same algorithm and the same digest as `xtask` (`keys::sign`).
+ed25519-dalek = { version = "2", default-features = false }
+# Entropy for a new developer key.
+getrandom = "0.2"
+
+[lints]
+workspace = true
