@@ -22641,7 +22641,7 @@ pub const ALL: &[Scenario] = &[
     // пакет на `/media`, и первое ожидание сценария сказало бы об этом прямо.
     Scenario {
         name: "ldhost-e1000",
-        about: "Драйвер-хост Linux (11.12, этап 2): e1000 QEMU с настройкой «предпочитать слой» (строка SMBIOS fossai.linux-layer=8086:100e) ядро не берёт, drvd ставит с /media пакет ldhost и запускает его; процесс сам читает конфигурацию PCI, отображает BAR0, берёт DMA, читает адрес из EEPROM, получает прерывание и регистрирует интерфейс `e1000 (linux)`; DHCP, ping, 576044 байта по HTTP, перепись показывает origin linux-layer; убитый ldhost поднимается снова, а система живёт. Интернет не нужен: файл отдаёт сайт на хосте.",
+        about: "Драйвер-хост Linux (11.12, этап 3): в процессе ldhost работает НАСТОЯЩИЙ драйвер e1000 из Linux v6.12 (tools/ldhost/linux, без правок) поверх слоя linux-compat (tools/ldhost/compat). e1000 QEMU с настройкой «предпочитать слой» (строка SMBIOS fossai.linux-layer=8086:100e) ядро не берёт, drvd ставит с /media пакет ldhost и запускает его; module_init драйвера регистрирует pci_driver, хост находит его по таблице pci_device_id, probe() драйвера читает EEPROM и печатает свои строки («Intel(R) PRO/1000 Network Connection»), watchdog драйвера поднимает линк («NIC Link is Up»), прерывание и NAPI драйвера, интерфейс `e1000 (linux)`; DHCP, ping, 576044 байта по HTTP, перепись показывает origin linux-layer; убитый ldhost поднимается снова, а система живёт. Интернет не нужен: файл отдаёт сайт на хосте.",
         // Installed system: the package goes to `/opt` on the state partition.
         target: Target::Installed,
         usb_only: false,
@@ -22681,20 +22681,32 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("pkg: ldhost drives 8086:100e", 30_000),
             Step::AwaitAny("pkg: ldhost may use devices", 30_000),
             Step::Await("drvd: started /opt/ldhost/bin/ldhost for 8086:100e", 30_000),
+            // module_init() of the driver of Linux: its own banner (pr_info
+            // with the driver's pr_fmt "e1000: ").
+            Step::Await("ldhost: e1000: Intel(R) PRO/1000 Network Driver", 30_000),
             Step::Await("given to", 30_000),
             // The process reads the configuration space by itself...
             Step::Await("ldhost: PCI 8086:100e subsystem 1af4:1100", 30_000),
-            // ...and the card's own EEPROM (QEMU: 52:54:00:12:34:56).
-            Step::Await("ldhost: e1000 EEPROM address 52:54:00:12:34:56", 30_000),
-            Step::Await("ldhost: e1000 link is up", 30_000),
+            // ...the layer matches the pci_device_id table of the driver...
+            Step::Await("ldhost: linux driver e1000 claims 0000:00:04.0 8086:100e", 30_000),
+            // ...and e1000_probe() of Linux speaks: the address it read from
+            // the EEPROM (QEMU: 52:54:00:12:34:56, printed with %pM) and its
+            // closing line. These strings exist only in the C of Linux.
+            Step::Await("ldhost: e1000 0000:00:04.0 eth0: (PCI:33MHz:32-bit) 52:54:00:12:34:56", 30_000),
+            Step::Await("ldhost: e1000 0000:00:04.0 eth0: Intel(R) PRO/1000 Network Connection", 30_000),
+            Step::Await("ldhost: linux driver e1000 registered eth0, hardware address 52:54:00:12:34:56", 30_000),
             // The kernel's own lines come before the program's: anywhere.
             Step::AwaitAny("network     : e1000 (linux), hardware address 52:54:00:12:34:56", 30_000),
             Step::AwaitAny("ldhost: e1000 (linux) is a network interface of the system", 30_000),
+            // e1000_watchdog() of Linux: the link (a work item the layer runs).
+            Step::AwaitAny("ldhost: e1000: eth0 NIC Link is Up 1000 Mbps Full Duplex", 30_000),
+            Step::AwaitAny("ldhost: e1000 (linux) eth0 link is up, 1000 Mbit/s", 30_000),
             Step::AwaitAny(PROMPT, BOOT),
             Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
-            Step::AwaitAny("ldhost: e1000 interrupt arrived, causes 0x", 30_000),
-            Step::AwaitAny("ldhost: e1000 first frame from the wire", 30_000),
-            Step::AwaitAny("ldhost: e1000 first frame to the wire", 30_000),
+            // e1000_intr() and the NAPI poll e1000_clean() of Linux.
+            Step::AwaitAny("ldhost: first interrupt handled by the driver", 30_000),
+            Step::AwaitAny("ldhost: e1000 0000:00:04.0 eth0: first frame from the wire", 30_000),
+            Step::AwaitAny("ldhost: e1000 0000:00:04.0 eth0: first frame to the wire", 30_000),
             Step::Wait(2_000),
             Step::Line("ping 10.0.2.2 1"),
             Step::Await("reply from 10.0.2.2, seq 1", 30_000),

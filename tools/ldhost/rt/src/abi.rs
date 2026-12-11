@@ -28,6 +28,8 @@ pub const SYS_MMAP: usize = 42;
 /// `(vendor << 16 | device, index) -> handle`: take a PCI function as its driver.
 pub const SYS_DEVICE_OPEN: usize = 68;
 /// `(handle, bar) -> address`: map a register window (uncached, whole BAR).
+/// With [`DEVICE_MAP_SIZE`] in the second argument: the size of the memory
+/// BAR in bytes, nothing mapped (11.12).
 pub const SYS_DEVICE_MAP: usize = 69;
 /// `(handle, ms) -> interrupts since the last call` (0 - the time ran out).
 pub const SYS_DEVICE_WAIT: usize = 70;
@@ -51,14 +53,27 @@ pub const DEVICE_CONFIG_WRITE: usize = 1 << 24;
 /// [`SYS_DEVICE_CONFIG`]: the width (1, 2, 4) sits in bits 16-23.
 pub const DEVICE_CONFIG_WIDTH_SHIFT: usize = 16;
 
+/// [`SYS_DEVICE_MAP`]: only say how big the memory BAR is (bit 16 of the
+/// second argument).
+pub const DEVICE_MAP_SIZE: usize = 1 << 16;
+
 /// [`SYS_NETDEV`]: register the interface.
 pub const NETDEV_REGISTER: usize = 1;
 /// [`SYS_NETDEV`]: take the interface away.
 pub const NETDEV_UNREGISTER: usize = 2;
 /// [`SYS_NETDEV`]: "frames are in the rx ring" - wake the kernel's network task.
 pub const NETDEV_DOORBELL: usize = 3;
-/// Driver id in the ring header: Intel e1000.
+/// Driver id in the ring header: Intel e1000 (the kernel names the interface
+/// `e1000 (linux)`).
 pub const NETDEV_DRIVER_E1000: u32 = 1;
+/// Intel e1000e (11.12): `e1000e (linux)`.
+pub const NETDEV_DRIVER_E1000E: u32 = 2;
+/// Intel igb: `igb (linux)`.
+pub const NETDEV_DRIVER_IGB: u32 = 3;
+/// Intel igc: `igc (linux)`.
+pub const NETDEV_DRIVER_IGC: u32 = 4;
+/// Realtek r8169: `r8169 (linux)`.
+pub const NETDEV_DRIVER_R8169: u32 = 5;
 
 // --- The network ring (SYS_NETDEV) ------------------------------------------------
 //

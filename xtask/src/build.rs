@@ -538,6 +538,9 @@ pub fn build_ldhost(arch: Arch, release: bool) -> Result<PathBuf> {
         cmd.arg("--release");
     }
     cmd.env("RUSTFLAGS", program_rustflags(arch, &script, "ldhost_rt_entry"));
+    // The C part (the layer `compat` and the drivers of Linux, 11.12):
+    // `tools/ldhost/build.rs` links the archive it names.
+    cmd.env("LDHOST_LINUX_LIB", crate::ldhost_c::build(arch, release)?);
     util::run(&mut cmd, &format!("cargo build (ldhost, {triple})"))?;
     ldhost_program(arch, release)
 }
@@ -919,6 +922,9 @@ pub fn check(arches: &[Arch]) -> Result<()> {
             .arg(ldhost_target_dir())
             .arg("-Zbuild-std=core,alloc,compiler_builtins")
             .arg("-Zbuild-std-features=compiler-builtins-mem");
+        // The C part is compiled too: a header of the layer that a driver
+        // cannot compile against is an error of the check, not of the image.
+        cmd.env("LDHOST_LINUX_LIB", crate::ldhost_c::build(arch, false)?);
         util::run(&mut cmd, &format!("cargo check (ldhost, {})", user_triple(arch)))?;
     }
 

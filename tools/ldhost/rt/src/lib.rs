@@ -22,7 +22,7 @@
 //! * the log: [`Line`], [`println`], [`eprintln`];
 //! * the driver calls the host uses: [`device_open`], [`device_map`],
 //!   [`device_wait`], [`dma_alloc`], [`device_config_read`] /
-//!   [`device_config_write`], [`netdev_register`] / [`netdev_unregister`] /
+//!   [`device_config_write`], [`device_bar_size`], [`netdev_register`] / [`netdev_unregister`] /
 //!   [`netdev_doorbell`], [`sleep_ms`], [`uptime_ms`], [`yield_now`], [`exit`].
 //!
 //! The image is linked with `ldhost.ld` of this crate (`xtask::build::build_ldhost`).
@@ -39,7 +39,7 @@ pub use start::Args;
 use core::panic::PanicInfo;
 
 use abi::{
-    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, FD_STDERR, FD_STDOUT, NETDEV_DOORBELL, NETDEV_REGISTER,
+    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, DEVICE_MAP_SIZE, FD_STDERR, FD_STDOUT, NETDEV_DOORBELL, NETDEV_REGISTER,
     NETDEV_UNREGISTER, SYS_DEVICE_CONFIG, SYS_DEVICE_MAP, SYS_DEVICE_OPEN, SYS_DEVICE_WAIT, SYS_DMA_ALLOC, SYS_EXIT,
     SYS_MMAP, SYS_NETDEV, SYS_SLEEP, SYS_UPTIME, SYS_WRITE, SYS_YIELD,
 };
@@ -138,6 +138,13 @@ pub fn device_open(vendor: u16, device: u16, index: usize) -> i64 {
 pub fn device_map(handle: usize, bar: usize) -> i64 {
     // SAFETY: numbers.
     unsafe { syscall(SYS_DEVICE_MAP, handle, bar, 0) }
+}
+
+/// The size of memory BAR `bar` of the held device (nothing is mapped); an
+/// error for an I/O BAR, a missing one, or a kernel before 11.12.
+pub fn device_bar_size(handle: usize, bar: usize) -> i64 {
+    // SAFETY: numbers.
+    unsafe { syscall(SYS_DEVICE_MAP, handle, bar | DEVICE_MAP_SIZE, 0) }
 }
 
 /// Wait at most `ms` for an interrupt of the device (or the kernel's doorbell

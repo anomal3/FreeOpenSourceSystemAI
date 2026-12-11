@@ -1,6 +1,6 @@
 # Драйвер-хост Linux (`ldhost`)
 
-Решение владельца (11.12.2026): драйверы Linux запускаются **в отдельном процессе пользовательского пространства**, а не в нашем ядре. Образец - DDE Linux в Genode и rump-ядра NetBSD. Статус: этап 1-2 сделан (этот документ, системные вызовы, `tools/ldhost`, сценарий `ldhost-e1000`); этапы 3-4 - открытая задача в [ROADMAP.md](../ROADMAP.md).
+Решение владельца (11.12.2026): драйверы Linux запускаются **в отдельном процессе пользовательского пространства**, а не в нашем ядре. Образец - DDE Linux в Genode и rump-ядра NetBSD. Статус: этапы 1-3 сделаны - в процессе `ldhost` работает **настоящий драйвер `e1000` из Linux v6.12** (исходники без правок, `tools/ldhost/linux`) поверх своего слоя `linux-compat` (`tools/ldhost/compat`), сценарий `ldhost-e1000` (11.12); дальше - остальные сетевые драйверы, USB, Wi-Fi (`mac80211`), устройства платы, см. раздел 7 и [ROADMAP.md](../ROADMAP.md).
 
 Зачем так:
 
@@ -39,9 +39,9 @@
 | Вызов | Номер | Что делает | Статус |
 |---|---|---|---|
 | `SYS_DEVICE_OPEN` | 68 | Занять PCI-функцию по `vendor:device` (не занятую встроенным драйвером). Включает bus master, выбирает MSI или линию INTx. Только право `devices` (подписанный пакет). | было |
-| `SYS_DEVICE_MAP` | 69 | Отобразить BAR (память, некешируемо, до 16 МиБ) в процесс. | было |
+| `SYS_DEVICE_MAP` | 69 | Отобразить BAR (память, некешируемо, до 16 МиБ) в процесс. С `DEVICE_MAP_SIZE` (бит 16 номера BAR) - только размер BAR памяти, без отображения (`pci_resource_len` слоя). | было; размер - **11.12, этап 3** |
 | `SYS_DEVICE_WAIT` | 70 | Ждать прерывания (MSI или INTx) с таймаутом; для INTx ядро гасит линию и вновь открывает при следующем ожидании. Возвращает число пришедших. | было |
-| `SYS_DMA_ALLOC` | 71 | Физически непрерывная, некешируемая, обнулённая память; физический адрес возвращается программе. Предел на программу `MAX_DMA_BYTES` - с 64 до **512 КиБ** (кольцо сети 132 КиБ, кольца и буферы e1000 132 КиБ). | предел изменён |
+| `SYS_DMA_ALLOC` | 71 | Физически непрерывная, некешируемая, обнулённая память; физический адрес возвращается программе. Предел на программу `MAX_DMA_BYTES` - с 64 до 512 КиБ (этап 2), с 512 КиБ до **1 МиБ** (этап 3: `e1000` Linux держит 256 буферов приёма по 2 КиБ; на стенде хост берёт 640 КиБ вместе с кольцом сети). | предел изменён |
 | `SYS_DEVICE_CONFIG` | 105 | Чтение/запись конфигурационного пространства PCI (1/2/4 байта, 0..255) занятой функции. Запись в BAR (0x10-0x27) и ROM (0x30-0x33) отказ `ERR_PERMISSION`; `Status` стирается только явной записью единиц. | **новое** |
 | `SYS_NETDEV` | 106 | Сделать занятую функцию сетевым интерфейсом системы: кольцо в DMA-памяти программы (физический адрес из `SYS_DMA_ALLOC`), только root. | **новое** |
 
@@ -82,16 +82,20 @@
 | Шина и модель устройств | `module_init`, `module_pci_driver`, `struct pci_driver`/`pci_device_id`, `MODULE_*`, `EXPORT_SYMBOL` | таблица драйверов хоста; `probe` зовётся с найденной функцией; `MODULE_*` - пустые |
 | Прочее | `ktime_get`, `get_random_bytes`, `jiffies_to_msecs`, `ether_addr_*`, `crc32`, bitops, `container_of`, `list_head`, `likely/unlikely` | свои реализации и заголовки |
 
+**Этап 3 (11.12): всё из таблицы сделано** в `tools/ldhost/compat` (подробно - `tools/ldhost/README.md`), кроме двух вещей: `request_firmware` отвечает `-ENOENT` (у рантайма хоста пока нет вызовов файлов), порты ввода-вывода (`inb/outl`) не работают (нет системного вызова; см. раздел 6). Вместо потоков - один поток и цикл `ldh_poll` (обработчики прерываний, NAPI, таймеры, workqueue, tasklet по очереди), вместо фьютексов - замки, которые ничего не исключают: исключать нечего. Около 240 функций в `compat/src/*.c`, около 170 `static inline` и около 1100 макросов-функций в заголовках (вместе ~1500 имён API ядра Linux); 9 заголовков слоя (`compat/include/ldhost/*.h`) и ~130 однострочных `linux/*.h`, `asm/*.h`, `net/*.h`.
+
 Для Wi-Fi дальше: `cfg80211_ops`, `wiphy`, `ieee80211_hw`, `ieee80211_ops`, `rfkill`, `regulatory`, `nl80211` (внутри хоста вместо netlink - вызовы), `crypto` (AES-CCM/GCM, нужны `mac80211` без аппаратного шифрования). Для видео - `drm_*`, `ttm`, `dma_buf`, `i2c` для DDC.
 
-## 4. Как собирается драйвер Linux
+## 4. Как собирается драйвер Linux (сделано на этапе 3)
 
-1. **Исходник драйвера в репозиторий не кладётся.** `cargo xtask ldhost-fetch --tag v6.12.<N>` (этап 3) скачивает с kernel.org архив выбранного тега в `build/ldhost/linux-<тег>/` и распаковывает **только** нужные подкаталоги (`drivers/net/ethernet/intel/e1000`, `include/uapi` по необходимости), проверяя SHA-256 архива по подписанной таблице тегов в репозитории. Тег фиксирован в `tools/ldhost/linux.tag`: драйверы обновляются вместе с тегом.
-2. **Заголовки - свой минимальный набор `linux-compat`** в `tools/ldhost/compat/` под `GPL-2.0-only` (написаны заново по интерфейсу, не копируются из Linux: список имён и сигнатур - факты; тела - свои). `#include <linux/...>` драйвера разрешается в них; чего нет - ошибка компиляции, и недостающее дописывается. Параллельный путь, если вручную не выйдет: брать заголовки Linux **из того же тега** в `build/` (они `GPL-2.0` и в репозиторий не попадают).
-3. **Компилятор - наш clang через `freeos-cc`** (`crates/freeos-cc`: обёртка `x86_64-freeos-cc`, свой `lld`, как у программ на C в `xtask/src/cbuild.rs`). Флаги `-ffreestanding -nostdinc -isystem tools/ldhost/compat -D__KERNEL__ -fno-strict-aliasing -fwrapv`, цель - тот же `x86_64-unknown-none`-подобный триплет программ. Объектники драйвера линкуются с Rust-частью хоста (`tools/ldhost/src`) в один исполняемый файл `ldhost`.
-4. Результат - пакет `ldhost-<версия>.fpk` (подпись, `devices`, `drives = <список vendor:device драйверов внутри>`, `share/licenses/ldhost/LICENSE` + текст GPL-2.0 и уведомление о том, откуда исходники драйвера; в пакет едет и **исходный код** хоста и драйвера, потому что бинарник под GPL-2.0 обязывает его предложить).
+1. **Исходники драйвера лежат в репозитории**, неизменённые и только нужные: `tools/ldhost/linux/<путь как в Linux>` (`drivers/net/ethernet/intel/e1000/*`), тег - `tools/ldhost/linux/VERSION` (`v6.12`), лицензия - `tools/ldhost/linux/COPYING` и `tools/ldhost/LICENSE` (GPL-2.0), SHA-256 файлов - `tools/ldhost/linux/README.md`. Решение владельца 11.12 (план этапа 2 «скачивать в `build/`» отменён: без сети сборка не воспроизводилась бы). Какие модули собираются - `tools/ldhost/linux/MODULES` (`<модуль> <каталог> [CONFIG_X ...]`); исходники модуля xtask берёт из `Makefile` каталога, как Kbuild (`<модуль>-y`, `<модуль>-objs`, `<модуль>-$(CONFIG_X)`).
+2. **Заголовки - свой слой** `tools/ldhost/compat/include` (GPL-2.0-only, написан заново по интерфейсу: имена, сигнатуры и номера uapi - факты, тела свои). `ldhost/*.h` - девять тематических файлов (`types`, `mm`, `time`, `device`, `pci`, `net`, `ethtool`, `host`, `linux`); каждый `linux/*.h`, `asm/*.h`, `net/*.h` - однострочник `#include <ldhost/linux.h>`, так что драйвер видит весь слой, что бы он ни включал. Чего нет - ошибка компиляции, и недостающее дописывается (раздел 7). Настоящие заголовки ядра не берутся.
+3. **Компилятор - наш clang** с флагами программ системы (`freeos_cc::compile_flags`: цель, `-ffreestanding`, `-fPIE`, канарейки) плюс `-std=gnu11 -nostdinc -fno-strict-aliasing -fwrapv -fno-common -fno-delete-null-pointer-checks -D__KERNEL__ -DKBUILD_MODNAME=... -DLDH_MODULE=...`; код драйвера - с `-w` (это чужой код фиксированного тега), код слоя - с `-Wall`. `xtask/src/ldhost_c.rs` собирает всё в `target/ldhost/c/<цель>/<профиль>/libldhost_linux.a` (пересборка изменённого, параллельно; изменённый заголовок пересобирает всё) и порождает таблицу `module_init` (`modules.c`: `module_init(fn)` слоя определяет `ldh_module_init_<модуль>`). `tools/ldhost/build.rs` линкует архив в `ldhost` целиком. `cargo xtask check` компилирует C под обе архитектуры.
+4. Результат - тот же пакет `ldhost-1.0.fpk` (подпись, `devices`, `drives = 8086:100e`, `share/licenses/ldhost/LICENSE`). Исходники хоста и драйверов - в этом же репозитории (`tools/ldhost`), их и предлагает GPL-2.0.
 
-Что **не проверено** на момент записи: собирает ли `freeos-cc` ядровой C без доработок (нужны `-fgnu89-inline`/расширения GNU, `asm goto` - в e1000 их нет, в `iwlwifi` и `mac80211` есть); размер хоста с `mac80211` в оперативной памяти; скорость цикла «прерывание -> `napi_poll` -> кольцо» с настоящим драйвером (у заменителя на Rust измерено: 6,4 МиБ/с на приём, пинг шлюза 0-2 мс).
+**Как хост выбирает драйвер и ведёт его** (`tools/ldhost/src/main.rs`): `module_init` всех модулей (они регистрируют `pci_driver`, как при загрузке Linux) -> `ldh_pci_claims(vendor, device)` по таблицам `pci_device_id` -> `SYS_DEVICE_OPEN` -> `ldh_pci_probe` (слой строит `pci_dev` из конфигурации: id, класс, ревизия, BAR с размерами, capabilities; зовёт `probe` драйвера) -> первый `net_device`, зарегистрированный драйвером, -> кольцо сети с номером драйвера (`RING_DRIVERS`) -> `dev_open` (`ndo_open`, `ndo_set_rx_mode`) -> `SYS_NETDEV`. Цикл: `SYS_DEVICE_WAIT` -> `ldh_poll` (обработчики, NAPI с бюджетом не больше свободных мест кольца ядра, таймеры, работы) -> кадры ядра в `ndo_start_xmit` (не больше 32 неосвобождённых `sk_buff`) -> звонок ядру. Линк и скорость (`get_link_ksettings` драйвера) - в заголовок кольца после каждого оборота.
+
+**Что не проверено на момент записи:** `asm goto`, `static_call`, `__percpu` реальных подсистем (`iwlwifi`, `mac80211`) - у `e1000` их нет; размер хоста с `mac80211`; MSI-X.
 
 ## 5. Лицензирование
 
@@ -99,7 +103,7 @@
 |---|---|---|
 | Ядро FossAi, `user-abi`, `user_progs`, остальные программы | GPL-3.0 | как раньше |
 | `tools/ldhost` (хост, его рантайм `rt`, `compat`, будущие драйверы Linux) | **GPL-2.0-only** | `tools/ldhost/LICENSE`, `tools/ldhost/README.md`; в каждом файле `SPDX-License-Identifier: GPL-2.0-only` |
-| Исходники драйверов Linux | GPL-2.0-only (как в теге) | только в `build/`, в репозиторий не кладутся |
+| Исходники драйверов Linux | GPL-2.0-only (как в теге) | `tools/ldhost/linux/` - неизменённые, только нужные каталоги, тег в `VERSION`, `COPYING` ядра (11.12) |
 
 Граница лицензий - **системные вызовы**: ядро FossAi и хост общаются через `SYS_*`, код друг друга не линкуют. Номера вызовов и раскладка кольца - описание интерфейса (факты): для программ FossAi они записаны в `crates/user-abi`, для хоста - числами в `tools/ldhost/rt/src/abi.rs` («ABI ядра FossAi, номера стабильны»).
 
@@ -110,9 +114,26 @@
 - Зависимости хоста: только `ldhost-rt` и сторонние крейты под MIT/Apache-2.0 (`linked_list_allocator`). Крейт FossAi под GPL-3.0 туда добавлять нельзя.
 - Сборка: `xtask/src/build.rs`, `build_ldhost` (отдельный запуск cargo, каталог `target/ldhost`, флаги программ со своим сценарием и входом); пакет `ldhost-1.0.fpk` собирается как раньше (`package::ldhost_driver`).
 
-## 6. Что сделано на этапах 1-2 и что осталось
+## 6. Что сделано и что осталось
 
-**Сделано (11.12).**
+**Этап 3 (11.12).**
+
+- `tools/ldhost/compat` - слой `linux-compat` (GPL-2.0-only): заголовки и реализация (`printk.c`, `lib.c`, `mm.c`, `dma.c`, `pci.c`, `sched.c`, `net.c`, `skbuff.c`, `ethtool.c`), состав и модель исполнения - `tools/ldhost/README.md`.
+- `tools/ldhost/linux` - `e1000` из Linux v6.12 без правок; `MODULES`; `xtask/src/ldhost_c.rs` - сборка C; `tools/ldhost/build.rs` - компоновка.
+- Rust-часть хоста: `src/linux.rs` (шов со слоем), `src/dma.rs` (память DMA для слоя), `src/clock.rs` (`udelay`, `ktime` по TSC/`cntvct`), `src/main.rs` (выбор драйвера по таблице, probe, кольцо, цикл). **Ручной `e1000.rs` удалён**: настоящий драйвер его полностью заменил (кольцо 256 дескрипторов вместо 16, NAPI, динамический ITR, watchdog линка). Он есть в истории git (`1dd076cf`).
+- Ядро: `SYS_DEVICE_MAP` с `DEVICE_MAP_SIZE` (размер BAR), `MAX_DMA_BYTES` 1 МиБ, номера колец `NETDEV_DRIVER_E1000E/IGB/IGC/R8169` (2-5) и их имена `<драйвер> (linux)`; перепись (`devnames`) относит любое `<имя> (linux)` к `linux-layer`.
+- Сценарий `ldhost-e1000` ждёт строк самого драйвера Linux (`e1000: Intel(R) PRO/1000 Network Driver` из `module_init`, `e1000 0000:00:04.0 eth0: (PCI:33MHz:32-bit) 52:54:00:12:34:56` и `... Intel(R) PRO/1000 Network Connection` из `e1000_probe`, `e1000: eth0 NIC Link is Up 1000 Mbps Full Duplex, Flow Control: RX` из `e1000_watchdog`). Скорость приёма на стенде: 576044 байта по HTTP за 51-65 мс (8,6-11 МиБ/с; замена на Rust этапа 2 - 88 мс, родной `e1000e` ядра - 35 мс). Первая версия без учёта места в кольце ядра давала 1516 мс: бюджет NAPI 64 больше 32 мест кольца, лишние кадры терялись, TCP ждал повторов - бюджет теперь не больше свободных мест.
+
+**Не сделано.**
+
+1. Порты ввода-вывода (`inb/outl`): нужен вызов «доступ к I/O BAR занятого устройства» (ядро проверяет порт по BAR). `e1000` на 82540/82544/82545/82546/82541 делает сброс MAC записью в I/O-порт (обход ошибки 64-битной записи); без вызова слой пишет в журнал `port I/O (outl 0x0) is not available` и запись теряется - в QEMU это безвредно (карта и так в исходном состоянии), на настоящем железе с этими чипами сброс не случится. Нужно и старым картам (`e100`, `8139too`).
+2. `request_firmware`: чтение `/opt/ldhost/lib/firmware/<имя>` (нужны вызовы файлов в `ldhost-rt`); `r8169` без прошивки работает, `iwlwifi` - нет.
+3. MSI-X/несколько векторов, `SYS_DMA_ALLOC` с порогом адреса, более одного устройства на процесс.
+4. IOMMU (VT-d / AMD-Vi) и его моделирование в QEMU.
+5. Блочные устройства, звук; Wi-Fi (`mac80211`/`cfg80211`, мост к `wifi::pc`); видео.
+6. Установщик не знает пакета `ldhost` (`crates/installer/src/payload.rs`) - не трогалось по условию задачи.
+
+**Этапы 1-2 (11.12).**
 
 - Этот документ и план; `tools/ldhost` (лицензия, README, каталог `compat`).
 - Ядро: `SYS_DEVICE_CONFIG`, `SYS_NETDEV`, интерфейс из процесса (`net/ldhost.rs`), предел DMA 512 КиБ, `devices::reclaim` (драйвер в переписи называет сам хост), настройка «предпочитать слой» (строка OEM в SMBIOS, только для теста), замена мёртвого интерфейса перезапущенным.
@@ -121,11 +142,14 @@
 - Сценарий `ldhost-e1000`.
 - Лицензия рантайма решена: свой рантайм `tools/ldhost/rt` под GPL-2.0-only, хост - отдельное рабочее пространство без крейтов FossAi под GPL-3.0 (раздел 5).
 
-**Не сделано (в ROADMAP: «Драйвер-хост Linux: этапы 3-4»).**
+## 7. Следующие сетевые драйверы: чего им не хватает (v6.12)
 
-1. `tools/ldhost/compat` и сборка настоящего `e1000` из Linux (шаги 1-4 раздела 4); замена `e1000.rs`.
-2. Вызовы: порты ввода-вывода, MSI-X/несколько векторов, `SYS_DMA_ALLOC` с порогом адреса, более одного хоста на `MAX_DEVICES`.
-3. IOMMU (VT-d / AMD-Vi) и его моделирование в QEMU.
-4. Блочные устройства, звук.
-5. Этап 3 - `mac80211`/`cfg80211` и Wi-Fi через мост к `wifi::pc`; этап 4 - видео.
-6. Установщик не знает пакета `ldhost` (`crates/installer/src/payload.rs` `PACKAGES`, `components.rs`): на установленной системе он появится, только если его положить в `/media` (как `place_media_file` в сценарии) или обновить установщик - не трогалось по условию задачи.
+Проверено компиляцией их исходников v6.12 против слоя (11.12, `gcc -fsyntax-only`): общий механизм (модуль, таблица id, probe, net_device, NAPI, sk_buff, DMA, ethtool, PCI) у всех уже работает; не хватает следующего.
+
+| Драйвер | Заголовки (однострочники) | Что дописать в слой |
+|---|---|---|
+| `e1000e` (82571-82583, ICH8-ICH10, PCH: I217/I218/I219) | `linux/cpu.h`, `timecounter.h`, `pm_qos.h`, `ptp_clock_kernel.h`, `ptp_classify.h`, `suspend.h` | PTP: `struct ptp_clock_info`, `ptp_clock_register` -> `ERR_PTR(-EOPNOTSUPP)` (драйвер живёт без PTP), `timecounter`/`cyclecounter`; `pm_qos` (`cpu_latency_qos_*` - пустые); `ethtool_rxnfc` + константы потоков (`TCP_V4_FLOW`..., `RXH_*`, `ETHTOOL_GRXFH`); `struct ethtool_keee`, `MDIO_EEE_*`; полный список `HWTSTAMP_FILTER_*`; `PCI_LTR_*`; поля `pci_dev` `pme_poll`, `state_saved`; `passthru_features_check`; `dev_pm_set_driver_flags`/`DPM_FLAG_*`. MSI-X драйвер просит и при отказе берёт MSI - уже работает. |
+| `igb` (82575/82576/82580, I350, I210/I211) | `linux/i2c.h`, `i2c-algo-bit.h`, `sctp.h`, `bpf.h`, `bpf_trace.h`, `sysfs.h`, `kobject.h`, `lockdep.h`, `hwmon.h`, `net/pkt_cls.h`, `net/xdp.h` | всё из строки `e1000e` (PTP, rxnfc, keee) плюс: `rxfh` (`ethtool_rxfh_param`, `ETH_RSS_HASH_*`), модуль SFP (`ETH_MODULE_SFF_*`), структуры XDP (`xdp_buff`, `xdp_frame`, `netdev_bpf`, `XDP_*` - XDP не включается, нужны для компиляции), tc flower/cbs/etf/taprio (структуры для компиляции), `i2c_algo_bit_data` + `i2c_bit_add_bus` -> ошибка (термодатчик/SFP по I2C - без них), `ifla_vf_info`, `sctphdr`; `CONFIG_IGB_HWMON` не задавать. |
+| `r8169` (RTL8169/8168/8101/8125/8126) | `linux/clk.h`, `phy.h`, `net/netdev_queues.h` | **phylib**: `phy_device`, `mii_bus`, `phy_connect_direct`, `phy_start/stop`, `phy_ethtool_*`, `phy_do_ioctl_running`, машина состояний PHY, и PHY-драйвер `drivers/net/phy/realtek.c`. Путь - собрать `drivers/net/phy/{phy.c,phy_device.c,phy-core.c,mdio_bus.c,mdio_device.c,realtek.c,...}` из того же тега отдельными модулями (`MODULES`), а не писать свой; плюс `ethtool_keee`, `MDIO_MMD_AN`/`MDIO_AN_EEE_ADV`, `NETDEV_PCPU_STAT_TSTATS`, `PCIBIOS_SUCCESSFUL`, `ELNRNG`/`EUNATCH`; прошивка (`rtl_fw`) - после `request_firmware`. В QEMU карты нет: проверка только на железе. |
+
+После компиляции компоновка скажет о функциях, которые объявлены, но не написаны (`ptp_clock_register`, `i2c_bit_add_bus` и т. п.) - их тела в `compat/src`. Номера колец для `e1000e`, `igb`, `igc`, `r8169` уже заведены (раздел 6). Порядок шагов - `tools/ldhost/README.md`, «Как добавить драйвер Linux».

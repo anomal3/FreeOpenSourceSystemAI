@@ -307,7 +307,8 @@ impl Program {
     /// (`SYS_NETDEV`).
     pub fn netdev_register(&mut self, handle: usize, ring_phys: u64) -> Result<&'static str, DriverError> {
         use user_abi::{
-            NETDEV_DRIVER_E1000, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT,
+            NETDEV_DRIVER_E1000, NETDEV_DRIVER_E1000E, NETDEV_DRIVER_IGB, NETDEV_DRIVER_IGC, NETDEV_DRIVER_R8169,
+            NETRING_BYTES, NETRING_DRIVER_AT, NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT,
         };
         let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
         let (slot, address) = (held.slot, held.device.address);
@@ -334,6 +335,10 @@ impl Program {
         }
         let name = match driver {
             NETDEV_DRIVER_E1000 => "e1000 (linux)",
+            NETDEV_DRIVER_E1000E => "e1000e (linux)",
+            NETDEV_DRIVER_IGB => "igb (linux)",
+            NETDEV_DRIVER_IGC => "igc (linux)",
+            NETDEV_DRIVER_R8169 => "r8169 (linux)",
             _ => return Err(DriverError::Invalid),
         };
         if !crate::net::ldhost::attach(base, slot, mac, name) {
@@ -374,6 +379,14 @@ impl Program {
         mapped.map_err(|_| DriverError::NoMemory)?;
         self.remember(Mapping { base, pages, blocks: 0, source: Source::Device });
         Ok(base)
+    }
+
+    /// Размер BAR `bar` устройства `handle` в байтах, без отображения
+    /// (`SYS_DEVICE_MAP` с `DEVICE_MAP_SIZE`, 11.12). Только BAR памяти.
+    pub fn device_bar_size(&self, handle: usize, bar: usize) -> Result<u64, DriverError> {
+        let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
+        held.device.memory_bar(bar).ok_or(DriverError::NotFound)?;
+        held.device.memory_bar_size(bar).ok_or(DriverError::NotFound)
     }
 
     /// Ждать прерывания устройства `handle` не дольше `ms`.

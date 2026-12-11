@@ -1377,7 +1377,12 @@ pub const SYS_DEVICE_OPEN: usize = 68;
 /// `arg0` — номер устройства от [`SYS_DEVICE_OPEN`], `arg1` — номер BAR (0–5).
 /// Возвращает адрес; отображение некешируемое, размер — весь BAR. Отказ
 /// [`ERR_NOT_FOUND`] — такого BAR нет или он в пространстве портов.
+/// С [`DEVICE_MAP_SIZE`] в `arg1` (11.12) ничего не отображается: ответ —
+/// размер BAR в байтах (`pci_resource_len` слоя Linux драйвер-хоста).
 pub const SYS_DEVICE_MAP: usize = 69;
+
+/// [`SYS_DEVICE_MAP`]: только узнать размер BAR, не отображая (бит 16 `arg1`).
+pub const DEVICE_MAP_SIZE: usize = 1 << 16;
 
 /// Ждать прерывания от своего устройства.
 ///
@@ -2148,6 +2153,14 @@ pub const NETRING_TX_HEAD_AT: usize = 192;
 pub const NETRING_TX_TAIL_AT: usize = 256;
 /// Driver id: Intel 8254x, shown as `e1000 (linux)`.
 pub const NETDEV_DRIVER_E1000: u32 = 1;
+/// Driver id: Intel e1000e of Linux in the host, `e1000e (linux)` (11.12).
+pub const NETDEV_DRIVER_E1000E: u32 = 2;
+/// Driver id: Intel igb of Linux in the host, `igb (linux)`.
+pub const NETDEV_DRIVER_IGB: u32 = 3;
+/// Driver id: Intel igc of Linux in the host, `igc (linux)`.
+pub const NETDEV_DRIVER_IGC: u32 = 4;
+/// Driver id: Realtek r8169 of Linux in the host, `r8169 (linux)`.
+pub const NETDEV_DRIVER_R8169: u32 = 5;
 
 /// [`SYS_PRIORITY`] operations.
 pub const PRIO_GET: usize = 0;
@@ -2552,8 +2565,10 @@ pub const DEVICE_OPEN_INTX: usize = 1 << 16;
 pub const DEVICE_OPEN_INDEX_MASK: usize = 0xFFFF;
 
 /// Сколько памяти для DMA получает одна программа. Берётся она из окна ядра,
-/// общего со встроенными драйверами, поэтому помалу.
-pub const MAX_DMA_BYTES: usize = 512 * 1024;
+/// общего со встроенными драйверами, поэтому помалу. 11.12: с 512 КиБ до
+/// 1 МиБ — настоящий драйвер Linux в драйвер-хосте держит 256 буферов приёма
+/// по 2 КиБ (кольцо `e1000` по умолчанию) плюс кольцо сети ядра (132 КиБ).
+pub const MAX_DMA_BYTES: usize = 1024 * 1024;
 
 /// [`SYS_FUTEX_WAIT`]: по адресу лежало не то, чего ждали, — спать не о чем.
 ///

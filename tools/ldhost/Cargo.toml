@@ -14,6 +14,9 @@ edition = "2024"
 license = "GPL-2.0-only"
 rust-version = "1.85"
 publish = false
+# Links the C part (the layer `compat/` and the drivers in `linux/`), which
+# `cargo xtask` compiles first: see build.rs.
+build = "build.rs"
 
 [[bin]]
 name = "ldhost"
@@ -23,6 +26,8 @@ bench = false
 
 [dependencies]
 ldhost-rt = { path = "rt" }
+# The free lists of the DMA memory (src/dma.rs); MIT OR Apache-2.0.
+linked_list_allocator = { version = "0.10.6", default-features = false }
 
 [lints]
 workspace = true

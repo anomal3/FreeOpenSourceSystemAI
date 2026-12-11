@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Modules of Linux built into the driver host (xtask/src/ldhost_c.rs).
+# A line: <module> <directory under tools/ldhost/linux> [CONFIG_X ...]
+#   module    - KBUILD_MODNAME, a C identifier; its sources are the
+#               <module>-y / <module>-objs lines of the directory's Makefile
+#   CONFIG_X  - Kbuild options taken as "y" for <module>-$(CONFIG_X) lines
+# All sources come from the tag in VERSION.
+
+e1000 drivers/net/ethernet/intel/e1000

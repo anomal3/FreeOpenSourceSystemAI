@@ -1,0 +1,359 @@
+// SPDX-License-Identifier: GPL-2.0-only
+// Copyright (C) 2026 Виталий Ардашов, Роман Кощеев
+
+//! The seam with the Linux layer (`compat/`, C): what the layer gives the
+//! host (`ldh_*`) and what the host gives the layer (`ldh_host_*`). The C
+//! side of the same list is `compat/include/ldhost/host.h`; the two are kept
+//! in step by hand, a signature at a time.
+
+use core::alloc::Layout;
+use core::cell::UnsafeCell;
+use core::ffi::{CStr, c_char, c_int, c_long, c_void};
+
+use ldhost_rt::abi::{FD_STDOUT, NETRING_SLOT_BYTES, NETRING_SLOTS};
+use ldhost_rt::{
+    Line, device_bar_size, device_config_read, device_config_write, device_map, device_wait, exit,
+    netdev_doorbell, sleep_ms, uptime_ms, write,
+};
+
+use crate::{Ring, clock, dma};
+
+// --- The layer (compat/src/*.c and the drivers) --------------------------------
+
+unsafe extern "C" {
+    fn ldh_modules_init() -> c_int;
+    fn ldh_pci_claims(vendor: u16, device: u16) -> *const c_char;
+    fn ldh_pci_probe(handle: c_long, address: *const c_char) -> c_int;
+    fn ldh_netdev_first() -> *mut c_void;
+    fn ldh_netdev_name(netdev: *mut c_void) -> *const c_char;
+    fn ldh_netdev_driver(netdev: *mut c_void) -> *const c_char;
+    fn ldh_netdev_mac(netdev: *mut c_void, mac: *mut u8);
+    fn ldh_netdev_open(netdev: *mut c_void) -> c_int;
+    fn ldh_netdev_xmit(netdev: *mut c_void, frame: *const u8, len: u32) -> c_int;
+    fn ldh_netdev_rx_frames(netdev: *mut c_void) -> u64;
+    fn ldh_netdev_tx_frames(netdev: *mut c_void) -> u64;
+    fn ldh_poll(irqs: c_long) -> u32;
+}
+
+/// A text of C as `&str` ("?" if it is not UTF-8).
+fn text<'a>(ptr: *const c_char) -> &'a str {
+    if ptr.is_null() {
+        return "?";
+    }
+    // SAFETY: the layer gives zero-terminated strings that live as long as
+    // the driver (names of drivers and interfaces).
+    unsafe { CStr::from_ptr(ptr) }.to_str().unwrap_or("?")
+}
+
+/// Run `module_init()` of every driver linked in; how many registered.
+pub fn modules_init() -> i32 {
+    // SAFETY: called once, before anything else of the layer.
+    unsafe { ldh_modules_init() }
+}
+
+/// The driver of the layer that claims `vendor:device`, by its id table.
+pub fn claims(vendor: u16, device: u16) -> Option<&'static str> {
+    // SAFETY: numbers in, a static name or null out.
+    let name = unsafe { ldh_pci_claims(vendor, device) };
+    (!name.is_null()).then(|| text(name))
+}
+
+/// Probe the held function at `address` ("0000:00:04.0").
+pub fn probe(handle: usize, address: &str) -> i32 {
+    let mut buffer = [0u8; 32];
+    let len = address.len().min(buffer.len() - 1);
+    buffer[..len].copy_from_slice(&address.as_bytes()[..len]);
+    // SAFETY: the handle is the held device; the address is zero-terminated.
+    unsafe { ldh_pci_probe(handle as c_long, buffer.as_ptr().cast()) }
+}
+
+/// A `net_device` of the layer.
+#[derive(Clone, Copy)]
+pub struct NetDev(*mut c_void);
+
+impl NetDev {
+    /// The first registered interface.
+    pub fn first() -> Option<Self> {
+        // SAFETY: no arguments.
+        let dev = unsafe { ldh_netdev_first() };
+        (!dev.is_null()).then_some(Self(dev))
+    }
+
+    pub fn name(self) -> &'static str {
+        // SAFETY: a live net_device of the layer.
+        text(unsafe { ldh_netdev_name(self.0) })
+    }
+
+    /// The Linux driver behind it ("e1000").
+    pub fn driver(self) -> &'static str {
+        // SAFETY: as above.
+        text(unsafe { ldh_netdev_driver(self.0) })
+    }
+
+    pub fn mac(self) -> [u8; 6] {
+        let mut mac = [0u8; 6];
+        // SAFETY: six bytes to write.
+        unsafe { ldh_netdev_mac(self.0, mac.as_mut_ptr()) };
+        mac
+    }
+
+    /// `dev_open()`: 0 or a negative errno.
+    pub fn open(self) -> i32 {
+        // SAFETY: a live net_device.
+        unsafe { ldh_netdev_open(self.0) }
+    }
+
+    /// A frame to the wire: `false` - the driver's queue is full, offer it later.
+    pub fn xmit(self, frame: &[u8]) -> bool {
+        // SAFETY: the frame is ours for the call; the layer copies it.
+        unsafe { ldh_netdev_xmit(self.0, frame.as_ptr(), frame.len() as u32) == 0 }
+    }
+
+    /// Frames received and sent through the driver.
+    pub fn counters(self) -> (u64, u64) {
+        // SAFETY: a live net_device.
+        unsafe { (ldh_netdev_rx_frames(self.0), ldh_netdev_tx_frames(self.0)) }
+    }
+}
+
+/// One turn of the layer's loop; how long the host may sleep.
+pub fn poll(irqs: i64) -> u32 {
+    // SAFETY: the layer's loop, from the host's only thread.
+    unsafe { ldh_poll(irqs as c_long) }
+}
+
+// --- The host's state the layer reaches ------------------------------------------
+
+struct State {
+    /// The held device (for `ldh_host_wait_irq`).
+    handle: usize,
+    /// The network ring, once there is one.
+    ring: Option<Ring>,
+    /// The link as the driver last said it (before the ring exists too).
+    link: (bool, u32),
+    /// A frame went into the receive ring since the last doorbell.
+    rx_pending: bool,
+}
+
+struct Global(UnsafeCell<State>);
+
+// SAFETY: one thread.
+unsafe impl Sync for Global {}
+
+static STATE: Global = Global(UnsafeCell::new(State {
+    handle: usize::MAX,
+    ring: None,
+    link: (false, 0),
+    rx_pending: false,
+}));
+
+fn state() -> &'static mut State {
+    // SAFETY: one thread; no reference is kept across a call into the layer.
+    unsafe { &mut *STATE.0.get() }
+}
+
+pub fn set_handle(handle: usize) {
+    state().handle = handle;
+}
+
+/// The ring is there: it gets the link the driver already reported.
+pub fn set_ring(ring: Ring) {
+    let st = state();
+    ring.set_link(st.link.0, st.link.1);
+    st.ring = Some(ring);
+}
+
+pub fn ring() -> Option<&'static Ring> {
+    state().ring.as_ref()
+}
+
+/// Frames went to the kernel since the last call.
+pub fn take_rx_pending() -> bool {
+    core::mem::take(&mut state().rx_pending)
+}
+
+// --- What the host gives the layer (compat/include/ldhost/host.h) -------------------
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_log(text: *const u8, len: usize) {
+    if text.is_null() {
+        return;
+    }
+    // SAFETY: the layer passes its buffer and its length.
+    write(FD_STDOUT, unsafe { core::slice::from_raw_parts(text, len) });
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_abort(text: *const u8, len: usize) -> ! {
+    ldh_host_log(text, len);
+    exit(101)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_alloc(size: usize, align: usize) -> *mut c_void {
+    let Ok(layout) = Layout::from_size_align(size.max(1), align.max(1)) else {
+        return core::ptr::null_mut();
+    };
+    // SAFETY: a non-zero layout.
+    unsafe { alloc::alloc::alloc(layout).cast() }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_free(ptr: *mut c_void, size: usize, align: usize) {
+    let Ok(layout) = Layout::from_size_align(size.max(1), align.max(1)) else {
+        return;
+    };
+    if !ptr.is_null() {
+        // SAFETY: the block came from `ldh_host_alloc` with this layout (the
+        // layer keeps the size in front of it).
+        unsafe { alloc::alloc::dealloc(ptr.cast(), layout) };
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_dma_alloc(size: usize, align: usize, phys: *mut u64) -> *mut c_void {
+    match dma::alloc(size, align) {
+        Some((virt, bus)) => {
+            if !phys.is_null() {
+                // SAFETY: the layer passes a live u64.
+                unsafe { phys.write(bus) };
+            }
+            virt as *mut c_void
+        }
+        None => core::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_dma_free(ptr: *mut c_void, size: usize, align: usize) {
+    dma::free(ptr as usize, size, align);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_dma_phys(ptr: *const c_void) -> u64 {
+    dma::phys(ptr as usize).unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_dma_virt(phys: u64) -> *mut c_void {
+    dma::virt(phys).map_or(core::ptr::null_mut(), |at| at as *mut c_void)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_config_read(handle: c_long, offset: u32, width: u32) -> c_long {
+    device_config_read(handle as usize, offset as usize, width as usize) as c_long
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_config_write(handle: c_long, offset: u32, width: u32, value: u32) -> c_long {
+    device_config_write(handle as usize, offset as usize, width as usize, value) as c_long
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_map_bar(handle: c_long, bar: u32) -> *mut c_void {
+    let base = device_map(handle as usize, bar as usize);
+    if base < 0 {
+        Line::new()
+            .str("ldhost: the kernel refused to map BAR ")
+            .num(u64::from(bar))
+            .str(" (")
+            .signed(base)
+            .str(")")
+            .end();
+        return core::ptr::null_mut();
+    }
+    base as usize as *mut c_void
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_bar_size(handle: c_long, bar: u32) -> c_long {
+    device_bar_size(handle as usize, bar as usize) as c_long
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_wait_irq(ms: u32) -> c_long {
+    let handle = state().handle;
+    if handle == usize::MAX {
+        sleep_ms(u64::from(ms));
+        return 0;
+    }
+    let came = device_wait(handle, u64::from(ms));
+    if came < 0 {
+        sleep_ms(u64::from(ms.max(1)));
+        return 0;
+    }
+    came as c_long
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_uptime_ms() -> u64 {
+    uptime_ms()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_uptime_ns() -> u64 {
+    clock::uptime_ns()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_sleep_ms(ms: u32) {
+    sleep_ms(u64::from(ms));
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_udelay(us: u32) {
+    clock::udelay(us);
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_rx(_netdev: *mut c_void, frame: *const u8, len: u32) -> c_int {
+    let st = state();
+    let Some(ring) = st.ring.as_ref() else {
+        return 0;
+    };
+    if frame.is_null() || len as usize > NETRING_SLOT_BYTES - 4 {
+        return 0;
+    }
+    // SAFETY: the layer passes its frame buffer and its length.
+    let frame = unsafe { core::slice::from_raw_parts(frame, len as usize) };
+    let taken = ring.rx_push(frame);
+    if taken && !st.rx_pending {
+        // The first frame of a batch: wake the kernel's network task now, so
+        // that it drains the ring while the driver fills it.
+        netdev_doorbell();
+    }
+    st.rx_pending |= taken;
+    c_int::from(taken)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_rx_room() -> u32 {
+    state()
+        .ring
+        .as_ref()
+        .map_or(NETRING_SLOTS as u32, Ring::rx_room)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_link(netdev: *mut c_void, up: c_int, mbit: u32) {
+    let st = state();
+    st.link = (up != 0, mbit);
+    if let Some(ring) = st.ring.as_ref() {
+        ring.set_link(up != 0, mbit);
+    }
+    let dev = NetDev(netdev);
+    let mut line = Line::new();
+    line.str("ldhost: ")
+        .str(dev.driver())
+        .str(" (linux) ")
+        .str(dev.name());
+    if up != 0 {
+        line.str(" link is up, ")
+            .num(u64::from(mbit))
+            .str(" Mbit/s")
+            .end();
+    } else {
+        line.str(" link is down").end();
+    }
+    st.rx_pending = true;
+}

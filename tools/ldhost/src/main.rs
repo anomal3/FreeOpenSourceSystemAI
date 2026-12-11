@@ -21,14 +21,22 @@
 //! the interface with `SYS_NETDEV`. If it dies, the kernel takes everything
 //! back and the system carries on.
 //!
-//! # What is in here today (stage 2)
+//! # What is in here (stage 3, 11.12)
 //!
-//! The host's own part - [`Ring`], the loop, the log - and one driver module,
-//! [`e1000`], written in Rust against the 8254x register description. It is the
-//! **stand-in** that proves the layer end to end (claim, BAR, DMA, interrupt,
-//! frames both ways) before the C code of Linux's `drivers/net/ethernet/intel/
-//! e1000` is built on top of the `linux-compat` headers (stage 3, see the
-//! document). When that driver replaces it, only `e1000.rs` goes away.
+//! * the drivers themselves: C code of Linux (`linux/`, tag in
+//!   `linux/VERSION`), built unchanged against the layer `compat/` (C: the
+//!   functions and headers of the Linux kernel a driver needs) - both linked
+//!   into this binary by `xtask` (`build.rs` here picks the archive up);
+//! * the host's own part in Rust: [`Ring`] (the network ring of the kernel),
+//!   [`dma`] (DMA memory for the layer), [`clock`] (`udelay`, `ktime`),
+//!   [`linux`] (the seam with the layer), and the loop below: wait for the
+//!   interrupt, let the layer run handlers, NAPI, timers and work, pass the
+//!   frames of the kernel to the driver.
+//!
+//! Which driver: the one whose `pci_device_id` table claims the device
+//! (`module_init` of every linked module registers its `pci_driver`, as in
+//! Linux). The stage 2 stand-in written in Rust (`e1000.rs`) is gone: the
+//! real `e1000` of Linux does its work.
 //!
 //! # The runtime
 //!
@@ -39,18 +47,38 @@
 #![no_std]
 #![no_main]
 
-mod e1000;
+extern crate alloc;
+
+mod clock;
+mod dma;
+mod linux;
 
 use core::sync::atomic::{Ordering, fence};
 
 use ldhost_rt::abi::{
-    NETDEV_DRIVER_E1000, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_HEADER_BYTES, NETRING_LINK_AT, NETRING_MAC_AT,
-    NETRING_MAGIC, NETRING_MAGIC_AT, NETRING_RX_HEAD_AT, NETRING_RX_TAIL_AT, NETRING_SLOT_BYTES, NETRING_SLOTS,
-    NETRING_SPEED_AT, NETRING_TX_HEAD_AT, NETRING_TX_TAIL_AT,
+    NETDEV_DRIVER_E1000, NETDEV_DRIVER_E1000E, NETDEV_DRIVER_IGB, NETDEV_DRIVER_IGC,
+    NETDEV_DRIVER_R8169, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_HEADER_BYTES, NETRING_LINK_AT,
+    NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT, NETRING_RX_HEAD_AT, NETRING_RX_TAIL_AT,
+    NETRING_SLOT_BYTES, NETRING_SLOTS, NETRING_SPEED_AT, NETRING_TX_HEAD_AT, NETRING_TX_TAIL_AT,
 };
-use ldhost_rt::{Args, Line, device_open, device_wait, dma_alloc, exit, netdev_register, println, sleep_ms, uptime_ms};
+use ldhost_rt::{
+    Args, Line, device_config_read, device_open, device_wait, dma_alloc, exit, netdev_doorbell,
+    netdev_register, println, sleep_ms, uptime_ms,
+};
 
 ldhost_rt::entry!(main);
+
+/// The interface name the kernel gives a Linux driver: its id in the ring
+/// header (`NETDEV_DRIVER_*`, the kernel's table in `user/driver.rs` names it
+/// `<driver> (linux)`). A driver not listed cannot be a network interface of
+/// the system yet: one line here and one in the kernel.
+const RING_DRIVERS: [(&str, u32); 5] = [
+    ("e1000", NETDEV_DRIVER_E1000),
+    ("e1000e", NETDEV_DRIVER_E1000E),
+    ("igb", NETDEV_DRIVER_IGB),
+    ("igc", NETDEV_DRIVER_IGC),
+    ("r8169", NETDEV_DRIVER_R8169),
+];
 
 /// The ring that the kernel's network stack reads and writes (`NETRING_*`).
 pub struct Ring {
@@ -71,18 +99,21 @@ impl Ring {
     }
 
     /// Allocate the ring and write the header.
-    fn create(mac: [u8; 6]) -> Result<Self, i64> {
+    fn create(mac: [u8; 6], driver: u32) -> Result<Self, i64> {
         let mut phys = 0u64;
         let base = dma_alloc(NETRING_BYTES, &mut phys);
         if base < 0 {
             return Err(base);
         }
-        let ring = Self { base: base as usize, phys };
+        let ring = Self {
+            base: base as usize,
+            phys,
+        };
         for (at, byte) in mac.iter().enumerate() {
             // SAFETY: inside the header.
             unsafe { ((ring.base + NETRING_MAC_AT + at) as *mut u8).write_volatile(*byte) };
         }
-        ring.w32(NETRING_DRIVER_AT, NETDEV_DRIVER_E1000);
+        ring.w32(NETRING_DRIVER_AT, driver);
         ring.w32(NETRING_MAGIC_AT, NETRING_MAGIC);
         Ok(ring)
     }
@@ -93,25 +124,36 @@ impl Ring {
         self.w32(NETRING_LINK_AT, u32::from(up));
     }
 
-    /// A frame from the card to the kernel. `false` - the ring is full, the
-    /// frame is lost (the stack is slower than the wire).
+    /// A frame from the card to the kernel. `false` - the ring is full (the
+    /// layer gives NAPI no bigger budget than [`Ring::rx_room`], so it should
+    /// not be).
     pub fn rx_push(&self, frame: &[u8]) -> bool {
         let head = self.r32(NETRING_RX_HEAD_AT);
         let tail = self.r32(NETRING_RX_TAIL_AT);
-        if head.wrapping_sub(tail) as usize >= NETRING_SLOTS || frame.len() > NETRING_SLOT_BYTES - 4 {
+        if head.wrapping_sub(tail) as usize >= NETRING_SLOTS || frame.len() > NETRING_SLOT_BYTES - 4
+        {
             return false;
         }
-        let at = self.base + NETRING_HEADER_BYTES + (head as usize % NETRING_SLOTS) * NETRING_SLOT_BYTES;
-        // SAFETY: the slot is inside the ring and the frame fits it.
+        let at =
+            self.base + NETRING_HEADER_BYTES + (head as usize % NETRING_SLOTS) * NETRING_SLOT_BYTES;
+        // SAFETY: the slot is inside the ring and the frame fits it. One copy,
+        // not a volatile write per byte: the kernel reads the slot only after
+        // the head moves, and the fence below orders that.
         unsafe {
             (at as *mut u16).write_volatile(frame.len() as u16);
-            for (index, byte) in frame.iter().enumerate() {
-                ((at + 4 + index) as *mut u8).write_volatile(*byte);
-            }
+            core::ptr::copy_nonoverlapping(frame.as_ptr(), (at + 4) as *mut u8, frame.len());
         }
         fence(Ordering::Release);
         self.w32(NETRING_RX_HEAD_AT, head.wrapping_add(1));
         true
+    }
+
+    /// Free slots in the rx ring (the kernel has not taken the rest yet).
+    pub fn rx_room(&self) -> u32 {
+        let used = self
+            .r32(NETRING_RX_HEAD_AT)
+            .wrapping_sub(self.r32(NETRING_RX_TAIL_AT));
+        (NETRING_SLOTS as u32).saturating_sub(used)
     }
 
     /// The next frame from the kernel, copied into `out`; it stays in the ring
@@ -130,10 +172,9 @@ impl Ring {
         // SAFETY: the slot is inside the ring; the kernel published it before the head.
         let length = unsafe { (at as *const u16).read_volatile() } as usize;
         let length = length.min(NETRING_SLOT_BYTES - 4);
-        for (index, byte) in out.iter_mut().take(length).enumerate() {
-            // SAFETY: `index < length`, inside the slot.
-            *byte = unsafe { ((at + 4 + index) as *const u8).read_volatile() };
-        }
+        // SAFETY: `length` fits the slot and `out`; the kernel wrote the slot
+        // before it moved the head (the fence above).
+        unsafe { core::ptr::copy_nonoverlapping((at + 4) as *const u8, out.as_mut_ptr(), length) };
         Some(length)
     }
 
@@ -168,14 +209,23 @@ pub fn mac_text<'a>(mac: &[u8; 6], buf: &'a mut [u8; 17]) -> &'a str {
 }
 
 fn fail(what: &str, code: i64) -> ! {
-    Line::new().str("ldhost: ").str(what).str(" (").signed(code).str(")").end();
+    Line::new()
+        .str("ldhost: ")
+        .str(what)
+        .str(" (")
+        .signed(code)
+        .str(")")
+        .end();
     exit(1)
 }
 
 /// `vvvv:dddd` of the command line.
 fn parse_id(text: &str) -> Option<(u16, u16)> {
     let (vendor, device) = text.split_once(':')?;
-    Some((u16::from_str_radix(vendor, 16).ok()?, u16::from_str_radix(device, 16).ok()?))
+    Some((
+        u16::from_str_radix(vendor, 16).ok()?,
+        u16::from_str_radix(device, 16).ok()?,
+    ))
 }
 
 /// The host: `ldhost vvvv:dddd [place]` (entered from `ldhost_rt`).
@@ -184,7 +234,7 @@ fn main(args: Args) -> ! {
         println("usage: ldhost vvvv:dddd [place]");
         exit(2)
     };
-    let place = args.get(2).unwrap_or("?");
+    let place = args.get(2).unwrap_or("0000:00:00.0");
 
     let mut b1 = [0u8; 16];
     let mut b2 = [0u8; 16];
@@ -197,59 +247,158 @@ fn main(args: Args) -> ! {
         .str(place)
         .end();
 
-    if !e1000::drives(vendor, device) {
-        Line::new().str("ldhost: no driver for this device in this host").end();
+    clock::calibrate();
+    // Every module linked in registers its pci_driver (module_init), as at
+    // boot of Linux; the id tables decide who gets the device.
+    let drivers = linux::modules_init();
+    let Some(driver) = linux::claims(vendor, device) else {
+        Line::new()
+            .str("ldhost: no Linux driver in this host claims the device (")
+            .num(drivers as u64)
+            .str(" registered)")
+            .end();
         exit(2)
-    }
+    };
+    let Some(ring_id) = RING_DRIVERS
+        .iter()
+        .find(|(name, _)| *name == driver)
+        .map(|(_, id)| *id)
+    else {
+        Line::new()
+            .str("ldhost: Linux driver ")
+            .str(driver)
+            .str(" has no network ring name in the kernel yet")
+            .end();
+        exit(2)
+    };
 
     let handle = device_open(vendor, device, 0);
     if handle < 0 {
         fail("cannot take the device", handle);
     }
     let handle = handle as usize;
+    linux::set_handle(handle);
 
-    let mut nic = match e1000::E1000::open(handle) {
-        Ok(nic) => nic,
-        Err((what, code)) => fail(what, code),
+    let id = device_config_read(handle, 0x00, 4);
+    let sub = device_config_read(handle, 0x2C, 4);
+    let command = device_config_read(handle, 0x04, 2);
+    if id < 0 || sub < 0 || command < 0 {
+        fail(
+            "cannot read the PCI configuration space",
+            id.min(sub).min(command),
+        );
+    }
+    Line::new()
+        .str("ldhost: PCI ")
+        .str(hex(id as u64 & 0xFFFF, 4, &mut b1))
+        .str(":")
+        .str(hex((id as u64 >> 16) & 0xFFFF, 4, &mut b2))
+        .str(" subsystem ")
+        .str(hex(sub as u64 & 0xFFFF, 4, &mut [0u8; 16]))
+        .str(":")
+        .str(hex((sub as u64 >> 16) & 0xFFFF, 4, &mut [0u8; 16]))
+        .str(" command ")
+        .str(hex(command as u64, 4, &mut [0u8; 16]))
+        .str(", counter ")
+        .num(clock::hz() / 1_000_000)
+        .str(" MHz")
+        .end();
+
+    let code = linux::probe(handle, place);
+    if code < 0 {
+        fail("the Linux driver did not take the device", i64::from(code));
+    }
+    let Some(netdev) = linux::NetDev::first() else {
+        fail("the Linux driver registered no network interface", -1)
     };
-    let mac = nic.mac();
-    let ring = match Ring::create(mac) {
+    let mac = netdev.mac();
+    let mut text = [0u8; 17];
+    Line::new()
+        .str("ldhost: linux driver ")
+        .str(netdev.driver())
+        .str(" registered ")
+        .str(netdev.name())
+        .str(", hardware address ")
+        .str(mac_text(&mac, &mut text))
+        .end();
+
+    let ring = match Ring::create(mac, ring_id) {
         Ok(ring) => ring,
         Err(code) => fail("no DMA memory for the network ring", code),
     };
-    nic.refresh_link(&ring);
-
-    let code = netdev_register(handle, ring.phys);
+    let ring_phys = ring.phys;
+    linux::set_ring(ring);
+    let code = netdev.open();
+    if code < 0 {
+        fail(
+            "the Linux driver could not open the interface",
+            i64::from(code),
+        );
+    }
+    let code = netdev_register(handle, ring_phys);
     if code < 0 {
         fail("the kernel refused the network interface", code);
     }
-    Line::new().str("ldhost: e1000 (linux) is a network interface of the system").end();
+    Line::new()
+        .str("ldhost: ")
+        .str(driver)
+        .str(" (linux) is a network interface of the system (")
+        .str(netdev.name())
+        .str(", DMA memory ")
+        .num(dma::taken() as u64 / 1024)
+        .str(" KiB)")
+        .end();
 
+    let mut frame = [0u8; NETRING_SLOT_BYTES];
     let mut last_report = uptime_ms();
-    let mut shown = (0u64, 0u64, 0u64);
+    let mut shown = (0u64, 0u64);
+    let mut sleep = 0u32;
     loop {
-        // Sleeps until the card interrupts or the kernel rings the doorbell
-        // after putting a frame into the tx ring.
-        let came = device_wait(handle, 20);
-        if came < 0 {
-            // No interrupts for this device: poll.
-            sleep_ms(1);
+        // Sleeps until the card interrupts, the kernel rings the doorbell
+        // after putting a frame into the tx ring, or a timer of the driver is
+        // due. 0: NAPI has more to do, no waiting.
+        let mut came = 0i64;
+        if sleep > 0 {
+            came = device_wait(handle, u64::from(sleep.min(1000)));
+            if came < 0 {
+                // No interrupts for this device: poll.
+                sleep_ms(1);
+                came = 0;
+            }
         }
-        nic.service(&ring);
+        sleep = linux::poll(came);
+
+        // The frames of the kernel to the driver, while its queue takes them.
+        let mut sent = false;
+        if let Some(ring) = linux::ring() {
+            while let Some(len) = ring.tx_peek(&mut frame) {
+                if !netdev.xmit(&frame[..len]) {
+                    break;
+                }
+                ring.tx_done();
+                sent = true;
+            }
+        }
+        if sent {
+            sleep = sleep.min(linux::poll(0));
+        }
+        if linux::take_rx_pending() {
+            netdev_doorbell();
+        }
 
         let now = uptime_ms();
         if now.saturating_sub(last_report) >= 5_000 {
             last_report = now;
-            let counters = nic.counters();
+            let counters = netdev.counters();
             if counters != shown {
                 shown = counters;
                 Line::new()
-                    .str("ldhost: e1000 (linux) frames received ")
+                    .str("ldhost: ")
+                    .str(driver)
+                    .str(" (linux) frames received ")
                     .num(counters.0)
                     .str(", sent ")
                     .num(counters.1)
-                    .str(", interrupts ")
-                    .num(counters.2)
                     .end();
             }
         }

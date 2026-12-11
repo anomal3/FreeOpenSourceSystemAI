@@ -2814,6 +2814,15 @@ fn device_open(id: usize, index: usize) -> i64 {
 
 /// `device_map(номер, bar) -> адрес`: см. [`user_abi::SYS_DEVICE_MAP`].
 fn device_map(handle: usize, bar: usize) -> i64 {
+    if bar & user_abi::DEVICE_MAP_SIZE != 0 {
+        // Только размер (11.12): `pci_resource_len` слоя Linux драйвер-хоста.
+        let bar = bar & !user_abi::DEVICE_MAP_SIZE;
+        return match super::with_current(|program| program.device_bar_size(handle, bar)) {
+            Some(Ok(size)) => i64::try_from(size).unwrap_or(i64::MAX),
+            Some(Err(err)) => driver_error(err),
+            None => user_abi::ERR_NO_PROGRAM,
+        };
+    }
     match super::with_current(|program| program.map_device(handle, bar)) {
         Some(Ok(base)) => base as i64,
         Some(Err(err)) => driver_error(err),

@@ -33,6 +33,7 @@ mod initrd;
 mod inspect;
 mod iwlfw;
 mod keys;
+mod ldhost_c;
 mod package;
 mod paths;
 mod phone;

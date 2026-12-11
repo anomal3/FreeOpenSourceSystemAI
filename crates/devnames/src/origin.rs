@@ -54,7 +54,7 @@ pub static ORIGINS: &[(&str, &str)] = &[
     ("ath9k", LINUX_PORT),   // crates/ath9k-hw: "transcribed from Linux ath9k"
     ("iwlwifi", LINUX_PORT), // crates/iwlwifi: Linux iwlwifi/iwlmvm
     // --- the Linux driver host (11.12): a driver of Linux runs in a program ----
-    ("e1000 (linux)", LINUX_LAYER), // tools/ldhost: the 8254x in the host (stage 2 stand-in)
+    ("e1000 (linux)", LINUX_LAYER), // tools/ldhost: e1000 of Linux v6.12 in the host (stage 3); any "<x> (linux)" too
     // --- ours: written for this kernel ---------------------------------------
     ("e1000", NATIVE), // Intel 8254x, QEMU's card; from the datasheet
     ("ahci", NATIVE),
@@ -87,7 +87,15 @@ pub static ORIGINS: &[(&str, &str)] = &[
 /// Origin of a driver by its name; `unknown` when it is not listed.
 #[must_use]
 pub fn origin_of(driver: &str) -> &'static str {
-    ORIGINS.iter().find(|(name, _)| *name == driver).map_or(UNKNOWN, |(_, origin)| *origin)
+    if let Some((_, origin)) = ORIGINS.iter().find(|(name, _)| *name == driver) {
+        return origin;
+    }
+    // Any driver of Linux running in the driver host is named `<name> (linux)`
+    // by the kernel (`user/driver.rs`, 11.12): the Linux layer, whatever card.
+    if driver.ends_with(" (linux)") {
+        return LINUX_LAYER;
+    }
+    UNKNOWN
 }
 
 /// Does the origin mean "Linux code is involved"?
@@ -140,6 +148,8 @@ mod tests {
     #[test]
     fn the_driver_host_is_the_linux_layer() {
         assert_eq!(origin_of("e1000 (linux)"), LINUX_LAYER);
+        assert_eq!(origin_of("igb (linux)"), LINUX_LAYER);
+        assert_eq!(origin_of("r8169 (linux)"), LINUX_LAYER);
         assert!(is_linux(origin_of("e1000 (linux)")));
         assert_eq!(origin_of("e1000"), NATIVE);
     }
