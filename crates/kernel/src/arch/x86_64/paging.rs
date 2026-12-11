@@ -1952,3 +1952,30 @@ pub unsafe fn switch_stack<T>(
     }
 }
 
+
+/// Make sure `phys..phys + len` is reachable through the direct map (11.12,
+/// ThinkPad P52: an ACPI table in a big Reserved region the boot-time direct
+/// map skips as a device window). Missing pages are mapped read/write with
+/// Device semantics; pages already there stay as they are. Before the
+/// kernel's own tables are active nothing is done (the firmware's identity
+/// map is still in charge then).
+pub fn ensure_direct(phys: u64, len: usize) {
+    if KERNEL_ROOT.load(Ordering::Relaxed) == 0 || len == 0 {
+        return;
+    }
+    let first = phys & !(PAGE_SIZE as u64 - 1);
+    let last = phys.saturating_add(len as u64 - 1) & !(PAGE_SIZE as u64 - 1);
+    let mut page = first;
+    while page <= last {
+        let p = PhysAddr::new(page);
+        if translate(kernel_root(), p.to_direct_map()).is_none() {
+            // SAFETY: the kernel's tables are active (checked above); the
+            // direct map is one-to-one, so this adds a missing page only.
+            match unsafe { map_device_page(p) } {
+                Ok(_) => crate::kprintln!("  paging      : mapped {page:#x} for a firmware table"),
+                Err(error) => crate::kprintln!("  paging      : cannot map {page:#x}: {error}"),
+            }
+        }
+        page += PAGE_SIZE as u64;
+    }
+}

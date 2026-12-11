@@ -117,6 +117,11 @@ impl core::fmt::Display for Signature {
 /// их в памяти типа `AcpiReclaimable`, а ядро её не переиспользует, пока
 /// таблицы нужны.
 pub unsafe fn phys_slice(phys: u64, len: usize) -> &'static [u8] {
+    // 11.12, ThinkPad P52: an ACPI table may sit in a big Reserved region the
+    // direct map skips as a device window (or in a hole of the memory map):
+    // map the missing pages first instead of a #PF at boot.
+    #[cfg(target_arch = "x86_64")]
+    crate::arch::ensure_direct(phys, len);
     let virt = PhysAddr::new(phys).to_direct_map();
     // SAFETY: условия делегированы вызывающему контрактом функции. Время жизни
     // `'static` корректно: физическая память под таблицами не освобождается.
