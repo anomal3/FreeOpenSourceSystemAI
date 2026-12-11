@@ -146,6 +146,13 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
     if let Some(wifi) = crate::ath12k::package(arch, release)? {
         samples.push((crate::ath12k::FILE_NAME, wifi));
     }
+    // Intel Wi-Fi firmware (03.12): x86-64 only — the driver is not built for
+    // aarch64. On every medium, so that `drvd` finds it without a network.
+    if arch == Arch::X86_64 {
+        if let Some(firmware) = crate::iwlfw::package_if_possible()? {
+            samples.push((Box::leak(crate::iwlfw::file_name().into_boxed_str()), firmware));
+        }
+    }
     if let Some(game) = freedoom(arch)? {
         samples.push(("freedoom-0.13.fpk", game));
     }
@@ -541,6 +548,13 @@ pub fn drivers(arch: Arch, release: bool) -> Result<Vec<Vec<u8>>> {
     let mut out = vec![edu_driver(arch, release)?];
     if let Some(wifi) = crate::ath12k::package(arch, release)? {
         out.push(wifi);
+    }
+    // Intel Wi-Fi firmware (03.12): the catalogue delivers it to a machine
+    // whose medium did not carry it.
+    if arch == Arch::X86_64 {
+        if let Some(firmware) = crate::iwlfw::package_if_possible()? {
+            out.push(firmware);
+        }
     }
     Ok(out)
 }

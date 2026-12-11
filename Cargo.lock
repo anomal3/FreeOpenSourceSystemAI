@@ -434,6 +434,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7cd812cc2bc1d69d4764bd80df88b4317eaef9e773c75226407d9bc0876b211c"
 
 [[package]]
+name = "devnames"
+version = "0.9.0"
+dependencies = [
+ "aq-nic",
+ "atheros-nic",
+ "bcm-nic",
+ "intel-nic",
+ "yukon-nic",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -772,6 +783,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a6cb138bb79a146c1bd460005623e142ef0181e3d0219cb493e02f7d08a35695"
 
 [[package]]
+name = "iwlwifi"
+version = "0.9.0"
+
+[[package]]
 name = "kernel"
 version = "0.9.0"
 dependencies = [
@@ -784,6 +799,7 @@ dependencies = [
  "boot-info",
  "btrfs",
  "calendar",
+ "devnames",
  "disk",
  "ed25519-dalek",
  "edid",
@@ -796,6 +812,7 @@ dependencies = [
  "hda-quirks",
  "intel-disp",
  "intel-nic",
+ "iwlwifi",
  "linked_list_allocator",
  "mini-ui",
  "nvgpu",
@@ -806,6 +823,7 @@ dependencies = [
  "smb",
  "swipe",
  "sysconf",
+ "touchpad",
  "ttf",
  "usb-hid",
  "user-abi",
@@ -1335,6 +1353,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "touchpad"
+version = "0.9.0"
+
+[[package]]
 name = "ttf"
 version = "0.9.0"
 
@@ -1435,6 +1457,7 @@ dependencies = [
  "bcm-nic",
  "calendar",
  "clr-vm",
+ "devnames",
  "fpk",
  "http",
  "intel-nic",
@@ -1628,6 +1651,7 @@ dependencies = [
  "freeos-cc",
  "freeos-fuzz",
  "fzc",
+ "iwlwifi",
  "lzma-rs",
  "mini-ui",
  "osupdate",

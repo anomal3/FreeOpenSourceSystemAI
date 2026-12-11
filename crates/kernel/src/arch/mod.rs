@@ -32,6 +32,23 @@ pub use x86_64::{
     wait_for_interrupt_unless,
 };
 
+/// Touchpad gestures (11.12): two-finger scroll, tap, direction. Only the
+/// PS/2 Synaptics pad of x86-64 has them; elsewhere the page stays hidden.
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::i8042::{set_touch_settings, touch_settings, touchpad_present};
+#[cfg(not(target_arch = "x86_64"))]
+#[must_use]
+pub fn touchpad_present() -> bool {
+    false
+}
+#[cfg(not(target_arch = "x86_64"))]
+#[must_use]
+pub fn touch_settings() -> touchpad::Settings {
+    touchpad::Settings::DEFAULT
+}
+#[cfg(not(target_arch = "x86_64"))]
+pub fn set_touch_settings(_: touchpad::Settings) {}
+
 /// The panic screen's countdown (29.11): a key restarts at once, after
 /// `seconds` the machine restarts by itself; `tick` gets the seconds left.
 ///

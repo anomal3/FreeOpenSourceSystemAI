@@ -1225,6 +1225,16 @@ pub const SYS_KILL: usize = 60;
 /// `display` (кадровый буфер и его драйвер). Читающий шесть полей и три шины
 /// продолжает работать.
 ///
+/// **С 11.12 (отчёт об ошибках).** Восьмое поле у `pci`, `usb` и `input` —
+/// происхождение драйвера: `native` (написан здесь), `linux-port` (код
+/// перенесён из Linux), `linux-layer` (работает слой Linux), `unknown` (имя ещё
+/// не разобрано) или `-` (драйвера нет). У `pci` дальше: девятое — подсистема
+/// `vvvv:dddd` (`-` у мостов), десятое — код класса `cc:ss:pp`. Шина `input` —
+/// устройства ввода не на PCI: `ps/2 port 1|2` (клавиатура, мышь или тачпад) и
+/// `acpi` (устройства ввода на I2C/SPI, найденные в `_HID`/`_CID`);
+/// девятое поле у неё — примечание словами. Читающий меньше полей и три шины
+/// продолжает работать.
+///
 /// Не поместившееся отбрасывается по границе строки, как у [`SYS_MOUNTS`].
 /// Появился ради диспетчера устройств (фаза С7).
 ///
@@ -2044,6 +2054,96 @@ pub const SYSTEXT_HOSTNAME: usize = 2;
 /// [`SYS_SYSTEXT`]: имя того, кто вошёл (`root` у живой системы).
 pub const SYSTEXT_USER: usize = 3;
 
+/// PCI configuration space of a device the program holds (11.12, the Linux
+/// driver host `ldhost`, `docs/LINUX_DRIVER_HOST.md`).
+///
+/// `a0` - the device number from [`SYS_DEVICE_OPEN`]; `a1` - the register
+/// offset (bits 0-15, 0..255), the width in bytes (bits 16-23: 1, 2 or 4) and
+/// [`DEVICE_CONFIG_WRITE`]; `a2` - the value to write. Returns what was read
+/// (zero-extended), or - for a write - the value now in the register. The
+/// offset must be a multiple of the width.
+///
+/// Only the device the program holds, only the legacy 256 bytes. A write that
+/// would move a BAR (0x10-0x27) or the expansion ROM (0x30-0x33) is refused
+/// with [`ERR_PERMISSION`]: the kernel gave the windows out and keeps them. A
+/// write to `Command` never reaches the status half of the word (its bits clear
+/// by writing a one); the status bits are cleared only by a 2-byte write at
+/// 0x06. Refusals: [`ERR_BAD_FD`] - no such device number, [`ERR_UNSUPPORTED`]
+/// - a width or offset that does not fit, [`ERR_PERMISSION`] - no `devices`
+/// right.
+pub const SYS_DEVICE_CONFIG: usize = 105;
+/// [`SYS_DEVICE_CONFIG`]: write (bit 24 of `a1`); without it - read.
+pub const DEVICE_CONFIG_WRITE: usize = 1 << 24;
+/// [`SYS_DEVICE_CONFIG`]: the width sits in bits 16-23 of `a1`.
+pub const DEVICE_CONFIG_WIDTH_SHIFT: usize = 16;
+
+/// A network interface that lives in a program (11.12, `ldhost`): the kernel
+/// sees an ordinary network card, the frames travel through a ring in memory
+/// shared with the program.
+///
+/// `a0` - [`NETDEV_REGISTER`] or [`NETDEV_UNREGISTER`]; `a1` - the device
+/// number from [`SYS_DEVICE_OPEN`]; `a2` - the **physical** address that
+/// [`SYS_DMA_ALLOC`] returned for the ring (at least [`NETRING_BYTES`] long;
+/// the kernel finds its own mapping of that very buffer, so it never trusts
+/// an address of the program).
+///
+/// Before the call the program fills the ring's header: [`NETRING_MAGIC`],
+/// the driver id, the hardware address, the link. Root only (the program of a
+/// package does not become the machine's network without a person), and the
+/// program must hold the device: the interface dies with it. A second ring
+/// from the same program is [`ERR_EXISTS`]; a wrong header - [`ERR_UNSUPPORTED`];
+/// an address that is not a buffer of the caller's - [`ERR_NOT_FOUND`].
+///
+/// # The ring
+///
+/// One page of header, then [`NETRING_SLOTS`] slots of [`NETRING_SLOT_BYTES`]
+/// for frames *from the card to the kernel* (rx), then as many for frames *from
+/// the kernel to the card* (tx). A slot: `u16` length at 0, the frame from 4.
+/// The four indexes are free-running `u32` counters (slot = index modulo the
+/// count), each written by one side only: rx head - the program, rx tail - the
+/// kernel, tx head - the kernel, tx tail - the program. A frame is published
+/// by writing the slot first and the head after it (release). The kernel
+/// rings the program's doorbell after every tx frame: it wakes
+/// [`SYS_DEVICE_WAIT`] as an interrupt would, so the program sleeps on one
+/// call for the card's interrupt and for the kernel's frames both. The kernel
+/// polls the rx ring on its network task's timer (5 ms).
+pub const SYS_NETDEV: usize = 106;
+/// [`SYS_NETDEV`]: register the interface.
+pub const NETDEV_REGISTER: usize = 1;
+/// [`SYS_NETDEV`]: take the interface away (the program also loses it by
+/// ending).
+pub const NETDEV_UNREGISTER: usize = 2;
+/// First word of the ring's header: `LDN1`.
+pub const NETRING_MAGIC: u32 = 0x314E_444C;
+/// Slots in each direction.
+pub const NETRING_SLOTS: usize = 16;
+/// Bytes of one slot: `u16` length, two spare bytes, the frame.
+pub const NETRING_SLOT_BYTES: usize = 2048;
+/// The header takes one page.
+pub const NETRING_HEADER_BYTES: usize = 4096;
+/// The whole ring: the header and both directions.
+pub const NETRING_BYTES: usize = NETRING_HEADER_BYTES + 2 * NETRING_SLOTS * NETRING_SLOT_BYTES;
+/// Header: `u32` [`NETRING_MAGIC`].
+pub const NETRING_MAGIC_AT: usize = 0;
+/// Header: `u32` driver id, `NETDEV_DRIVER_*`.
+pub const NETRING_DRIVER_AT: usize = 4;
+/// Header: six bytes of the hardware address.
+pub const NETRING_MAC_AT: usize = 8;
+/// Header: `u32`, bit 0 - the cable is in. The program keeps it current.
+pub const NETRING_LINK_AT: usize = 16;
+/// Header: `u32`, Mbit/s (0 - unknown).
+pub const NETRING_SPEED_AT: usize = 20;
+/// Header: rx head (the program writes), a cache line of its own.
+pub const NETRING_RX_HEAD_AT: usize = 64;
+/// Header: rx tail (the kernel writes).
+pub const NETRING_RX_TAIL_AT: usize = 128;
+/// Header: tx head (the kernel writes).
+pub const NETRING_TX_HEAD_AT: usize = 192;
+/// Header: tx tail (the program writes).
+pub const NETRING_TX_TAIL_AT: usize = 256;
+/// Driver id: Intel 8254x, shown as `e1000 (linux)`.
+pub const NETDEV_DRIVER_E1000: u32 = 1;
+
 /// [`SYS_PRIORITY`] operations.
 pub const PRIO_GET: usize = 0;
 pub const PRIO_SET_PROCESS: usize = 1;
@@ -2448,7 +2548,7 @@ pub const DEVICE_OPEN_INDEX_MASK: usize = 0xFFFF;
 
 /// Сколько памяти для DMA получает одна программа. Берётся она из окна ядра,
 /// общего со встроенными драйверами, поэтому помалу.
-pub const MAX_DMA_BYTES: usize = 64 * 1024;
+pub const MAX_DMA_BYTES: usize = 256 * 1024;
 
 /// [`SYS_FUTEX_WAIT`]: по адресу лежало не то, чего ждали, — спать не о чем.
 ///
@@ -3573,6 +3673,7 @@ mod tests {
             SYS_SOUND, SYS_LIVE_KEYS, SYS_KERNEL_COMMAND, SYS_CLIPBOARD, SYS_SETCLOCK, SYS_MODEM, SYS_FLOCK,
             SYS_FSWATCH, SYS_OPEN_WITH, SYS_SCREENCAP, SYS_WINLIMITS,
             SYS_REGISTRY, SYS_CHMOD, SYS_STATX, SYS_UTIMES, SYS_PRIORITY, SYS_NOTIFY, SYS_SYSTEXT,
+            SYS_DEVICE_CONFIG, SYS_NETDEV,
         ];
         for (at, number) in numbers.iter().enumerate() {
             assert!(

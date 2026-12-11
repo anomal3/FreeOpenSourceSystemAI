@@ -1,0 +1,10 @@
+[package]
+name = "iwlwifi"
+description = "Intel Wi-Fi (iwlwifi/iwlmvm: 7260/3160/7265/3165/3168, 8260/8265, 9260/9560, AX200/AX201/AX210/AX211): PCI ID table and firmware choice, the .ucode TLV format, register map, TFD/RX descriptors, context info, firmware commands and their answers - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true

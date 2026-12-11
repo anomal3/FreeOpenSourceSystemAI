@@ -1,0 +1,13 @@
+[package]
+name = "touchpad"
+description = "Synaptics PS/2 touchpad protocol: identify, absolute-mode packets, two-finger scroll and tap - pure logic, no port access."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+
+[lints]
+workspace = true

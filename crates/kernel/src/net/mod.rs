@@ -38,6 +38,7 @@ pub mod dns;
 pub mod e1000;
 pub mod igc;
 pub mod intel_gbe;
+pub mod iwlwifi;
 pub mod sky2;
 pub mod atlantic;
 pub mod r8169;
@@ -308,6 +309,9 @@ pub unsafe fn init(rsdp: u64) {
     // package is there (see `ath12k`).
     // SAFETY: контракт функции.
     unsafe { ath12k::note_at_boot(rsdp) };
+    // Intel Wi-Fi: found here, booted by its task when the firmware package is on the disk.
+    // SAFETY: контракт функции.
+    unsafe { iwlwifi::note_at_boot(rsdp) };
     // Wi-Fi cards (03.12) — after the wired card: both may be there, the
     // stack picks by priority (`attach_wifi`).
     // SAFETY: контракт функции.

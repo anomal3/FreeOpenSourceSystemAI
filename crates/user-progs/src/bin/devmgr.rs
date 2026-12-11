@@ -100,10 +100,12 @@ enum Bus {
     Usb,
     Disk,
     Sys,
+    /// PS/2 and I2C-HID devices, which are not on the PCI bus (11.12).
+    Input,
 }
 
 impl Bus {
-    const ALL: [Self; 4] = [Self::Sys, Self::Pci, Self::Usb, Self::Disk];
+    const ALL: [Self; 5] = [Self::Sys, Self::Pci, Self::Usb, Self::Input, Self::Disk];
 
     fn parse(text: &str) -> Option<Self> {
         match text {
@@ -111,6 +113,7 @@ impl Bus {
             "usb" => Some(Self::Usb),
             "disk" => Some(Self::Disk),
             "sys" => Some(Self::Sys),
+            "input" => Some(Self::Input),
             _ => None,
         }
     }
@@ -121,6 +124,7 @@ impl Bus {
             Self::Usb => "usb",
             Self::Disk => "disk",
             Self::Sys => "sys",
+            Self::Input => "input",
         }
     }
 
@@ -130,6 +134,7 @@ impl Bus {
             Self::Usb => "USB",
             Self::Disk => "Диски",
             Self::Sys => "Система",
+            Self::Input => "Ввод (PS/2, I2C)",
         }
     }
 
@@ -139,6 +144,7 @@ impl Bus {
             Self::Usb => "USB",
             Self::Disk => "Блочное устройство",
             Self::Sys => "Системная плата",
+            Self::Input => "PS/2 или I2C (ACPI)",
         }
     }
 
@@ -148,6 +154,7 @@ impl Bus {
             Self::Usb => Fi::Usb,
             Self::Disk => Fi::Drive,
             Self::Sys => Fi::Cpu,
+            Self::Input => Fi::Mouse,
         }
     }
 }
@@ -158,6 +165,8 @@ enum State {
     Idle,
     Missing,
     NotNeeded,
+    /// Built-in driver without its firmware (03.12, Intel Wi-Fi).
+    Firmware,
 }
 
 impl State {
@@ -167,6 +176,7 @@ impl State {
             "idle" => Some(Self::Idle),
             "none" => Some(Self::Missing),
             "not-needed" => Some(Self::NotNeeded),
+            "firmware" => Some(Self::Firmware),
             _ => None,
         }
     }
@@ -177,6 +187,7 @@ impl State {
             Self::Idle => "idle",
             Self::Missing => "none",
             Self::NotNeeded => "not-needed",
+            Self::Firmware => "firmware",
         }
     }
 
@@ -186,6 +197,7 @@ impl State {
             Self::Idle => "Драйвер есть, не занят",
             Self::Missing => "Нет драйвера",
             Self::NotNeeded => "Драйвер не нужен",
+            Self::Firmware => "Нет прошивки",
         }
     }
 
@@ -195,6 +207,7 @@ impl State {
             Self::Idle => Tone::Accent,
             Self::Missing => Tone::Warn,
             Self::NotNeeded => Tone::Muted,
+            Self::Firmware => Tone::Warn,
         }
     }
 }
@@ -271,6 +284,15 @@ struct Device {
     state: State,
     /// Чем устройство прерывает (только PCI, с 69d).
     signal: Option<String>,
+    /// Откуда код драйвера: `native`, `linux-port`, `linux-layer`, `unknown`
+    /// (с 11.12; пусто у устройства без драйвера и у ядра старее программы).
+    origin: Option<String>,
+    /// Подсистема `vvvv:dddd` (PCI, с 11.12).
+    subsystem: Option<String>,
+    /// Код класса `cc:ss:pp` (PCI, с 11.12).
+    class_code: String,
+    /// Примечание ядра словами (шина `input`, с 11.12).
+    note: Option<String>,
 }
 
 impl Device {
@@ -285,7 +307,12 @@ impl Device {
         let driver = fields.next()?;
         let state = State::parse(fields.next()?)?;
         let signal = fields.next().filter(|text| !text.is_empty()).map(String::from);
-        Some(Self { bus, place, id, what, driver: (driver != "-").then(|| driver.to_string()), state, signal })
+        let origin = fields.next().filter(|text| !text.is_empty() && *text != "-").map(String::from);
+        // PCI: подсистема и класс; шина `input`: примечание.
+        let tail = fields.next().filter(|text| !text.is_empty() && *text != "-").map(String::from);
+        let class_code = fields.next().unwrap_or("").to_string();
+        let (subsystem, note) = if bus == Bus::Input { (None, tail) } else { (tail, None) };
+        Some(Self { bus, place, id, what, driver: (driver != "-").then(|| driver.to_string()), state, signal, origin, subsystem, class_code, note })
     }
 
     fn kind(&self) -> Kind {
@@ -295,6 +322,7 @@ impl Device {
             Bus::Sys if what == "framebuffer" => Kind::Display,
             Bus::Sys => Kind::System,
             Bus::Disk => Kind::Disks,
+            Bus::Input => Kind::Input,
             Bus::Usb if what.contains("keyboard") || what.contains("mouse") || what.contains("tablet") || what.contains("pointer") => Kind::Input,
             Bus::Usb if what.contains("storage") => Kind::Disks,
             Bus::Usb if what.contains("net") => Kind::Network,
@@ -311,7 +339,7 @@ impl Device {
 
     fn icon(&self) -> Fi {
         match self.kind() {
-            Kind::Input if self.what.contains("keyboard") => Fi::Keyboard,
+            Kind::Input if self.what.contains("keyboard") || self.what.contains("клавиатур") => Fi::Keyboard,
             Kind::Input => Fi::Mouse,
             Kind::System if self.what == "memory" => Fi::Memory,
             Kind::System if self.what == "firmware" => Fi::Layers,
@@ -339,7 +367,19 @@ impl Device {
             Bus::Usb => format!("USB · {}", self.place),
             Bus::Disk => self.place.clone(),
             Bus::Sys => String::from("Системная плата"),
+            Bus::Input => format!("Ввод · {}", self.place),
         }
+    }
+
+    /// Откуда код драйвера, словами (`None` — драйвера нет или ядро старее).
+    fn origin_title(&self) -> Option<&'static str> {
+        self.driver.as_ref()?;
+        self.origin.as_deref().map(devnames::origin::title)
+    }
+
+    /// Работает ли устройство через код, перенесённый из Linux.
+    fn through_linux(&self) -> bool {
+        self.state != State::Missing && self.origin.as_deref().is_some_and(devnames::is_linux)
     }
 }
 
@@ -388,6 +428,16 @@ fn russian(what: &str) -> String {
     text.to_string()
 }
 
+/// «1 драйвер», «2 драйвера», «5 драйверов».
+fn drivers_word(n: usize) -> &'static str {
+    match (n % 10, n % 100) {
+        (_, 11..=14) => "драйверов",
+        (1, _) => "драйвер",
+        (2..=4, _) => "драйвера",
+        _ => "драйверов",
+    }
+}
+
 /// Имя устройства в дереве: класс словами, у процессора — его номер, у диска
 /// — номер носителя.
 fn display_name(device: &Device) -> String {
@@ -398,9 +448,17 @@ fn display_name(device: &Device) -> String {
         // «Видеоадаптер VGA». Теперь производитель и, где знаем, модель.
         Bus::Pci => match pci_model(&device.id) {
             Some(model) => model.to_string(),
-            None => match pci_vendor(&device.id) {
-                Some(vendor) => format!("{} ({vendor})", russian(&device.what)),
-                None => russian(&device.what),
+            None => match devnames::describe_text(&device.id, &device.class_code, &device.what) {
+                // 11.12: the table of `devnames` knows the model (Wi-Fi 9560,
+                // card reader RTS525A, chipset I2C ...).
+                Some(named) if named.exact() => named.model.unwrap_or_default().to_string(),
+                // A device without a driver is named by vendor and kind, so
+                // that the line says what to look for.
+                Some(named) if device.state == State::Missing => format!("{named}"),
+                _ => match pci_vendor(&device.id) {
+                    Some(vendor) => format!("{} ({vendor})", russian(&device.what)),
+                    None => russian(&device.what),
+                },
             },
         },
         _ => russian(&device.what),
@@ -689,6 +747,7 @@ fn served_text(state: &str) -> &'static str {
         "unreachable" => "Каталог драйверов не ответил",
         "declined" => "Вы удалили драйвер — служба не ищет его сама",
         "searching" => "Служба ищет драйвер…",
+        "firmware" => "Пакет прошивки установлен — драйвер ядра загрузит её сам",
         _ => "Служба drvd ещё не смотрела это устройство",
     }
 }
@@ -759,7 +818,7 @@ impl Filter {
         match self {
             Filter::All => true,
             Filter::Working => device.state == State::Active,
-            Filter::Attention => matches!(device.state, State::Missing | State::Idle),
+            Filter::Attention => matches!(device.state, State::Missing | State::Idle | State::Firmware),
             Filter::Quiet => device.state == State::NotNeeded,
         }
     }
@@ -948,6 +1007,14 @@ impl Manager {
             if let Some(name) = device.bus.eq(&Bus::Pci).then(|| network_card(&device.id)).flatten() {
                 log.push_str(&format!("devmgr: name {} {} '{name}'\n", device.place, device.id));
             }
+            // 11.12: the human name of a device without a driver and the origin
+            // of a driver, for the harness: the same words the window shows.
+            if device.bus == Bus::Pci && device.state == State::Missing {
+                log.push_str(&format!("devmgr: no driver {} {} '{}'\n", device.place, device.id, display_name(device)));
+            }
+            if let (Some(driver), Some(origin)) = (&device.driver, &device.origin) {
+                log.push_str(&format!("devmgr: origin {} {driver} {origin}\n", device.place));
+            }
         }
         let count = |bus: Bus| self.devices.iter().filter(|device| device.bus == bus).count();
         let missing = self.devices.iter().filter(|device| device.state == State::Missing).count();
@@ -1135,7 +1202,8 @@ impl Manager {
 
     /// Обслуживает ли устройство драйвер-программа — или могла бы.
     fn package_side(device: &Device) -> bool {
-        device.bus == Bus::Pci && (device.driver.as_deref() == Some(PROGRAM_DRIVER) || device.state == State::Missing)
+        device.bus == Bus::Pci
+            && (device.driver.as_deref() == Some(PROGRAM_DRIVER) || matches!(device.state, State::Missing | State::Firmware))
     }
 
     fn source_of(&self, device: &Device) -> String {
@@ -1169,20 +1237,44 @@ impl Manager {
                 None => String::from("Нового для устройства в каталоге нет"),
             };
             facts.push(("Каталог", catalogue));
+            facts.push(("Устройство", display_name(device)));
             facts.push(("Идентификатор", device.id.clone()));
+            if let Some(subsystem) = &device.subsystem {
+                facts.push(("Подсистема", subsystem.clone()));
+            }
             return facts;
         }
         match &device.driver {
-            Some(driver) => vec![
-                ("Драйвер", driver.clone()),
-                ("Где живёт", String::from("Встроен в ядро FossAi")),
-                ("Состояние", device.state.title().to_string()),
-                ("Выгрузка", String::from("Нельзя: драйверы ядра не выгружаются")),
-            ],
+            Some(driver) => {
+                let mut facts = vec![
+                    ("Драйвер", driver.clone()),
+                    ("Происхождение", device.origin_title().unwrap_or("не определено").to_string()),
+                    ("Где живёт", String::from("Встроен в ядро FossAi")),
+                    ("Состояние", device.state.title().to_string()),
+                    ("Выгрузка", String::from("Нельзя: драйверы ядра не выгружаются")),
+                ];
+                if let Some(note) = &device.note {
+                    facts.push(("Примечание", note.clone()));
+                }
+                facts
+            }
             None if device.state == State::NotNeeded => {
                 vec![("Драйвер", String::from("Не нужен")), ("Почему", String::from("Устройство настроила прошивка"))]
             }
-            None => vec![("Драйвер", String::from("Нет")), ("Идентификатор", device.id.clone())],
+            None => {
+                let mut facts = vec![
+                    ("Драйвер", String::from("Нет")),
+                    ("Устройство", display_name(device)),
+                    ("Идентификатор", device.id.clone()),
+                ];
+                if let Some(subsystem) = &device.subsystem {
+                    facts.push(("Подсистема", subsystem.clone()));
+                }
+                if let Some(note) = &device.note {
+                    facts.push(("Примечание", note.clone()));
+                }
+                facts
+            }
         }
     }
 
@@ -1512,6 +1604,10 @@ impl Manager {
                     State::Idle => (format!("Драйвер {} есть в ядре, но этим устройством не занят.", device.driver.as_deref().unwrap_or("—")), Tone::Accent),
                     State::Missing => (String::from("Драйвера для этого устройства в системе нет."), Tone::Warn),
                     State::NotNeeded => (String::from("Устройство настраивает прошивка — драйвер не нужен."), Tone::Muted),
+                    State::Firmware => (
+                        format!("Драйвер {} встроен в ядро, но прошивки для устройства нет — её ставит служба drvd пакетом.", device.driver.as_deref().unwrap_or("—")),
+                        Tone::Warn,
+                    ),
                 };
                 let mut y = banner(ctx, s, area, &text, tone);
                 let kind = device.kind().title();
@@ -1536,6 +1632,7 @@ impl Manager {
                     Bus::Usb => facts.push(("Порт", device.place.clone())),
                     Bus::Disk => facts.push(("Объём", device.id.clone())),
                     Bus::Sys => facts.push(("Сведения", device.id.clone())),
+                    Bus::Input => facts.push(("Подключение", device.place.clone())),
                 }
                 facts_table(ctx, s, area, area.y, &facts);
             }
@@ -1790,7 +1887,17 @@ impl App for Manager {
         let attention = self.devices.iter().filter(|device| matches!(device.state, State::Missing)).count();
         // Строка состояния единого вида (20.11).
         let shown = self.order().len();
-        let parts = [format!("Устройств: {total}"), format!("Показано: {shown}"), format!("Без драйвера: {attention}")];
+        // 11.12: how many drivers at work were not written here but taken from Linux.
+        let mut linux: Vec<&str> =
+            self.devices.iter().filter(|device| device.through_linux()).filter_map(|device| device.driver.as_deref()).collect();
+        linux.sort_unstable();
+        linux.dedup();
+        let parts = [
+            format!("Устройств: {total}"),
+            format!("Показано: {shown}"),
+            format!("Без драйвера: {attention}"),
+            format!("Через Linux: {} {}", linux.len(), drivers_word(linux.len())),
+        ];
         let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
         let right = match self.devices.get(self.selected) {
             Some(device) => format!("{} · {}", device.id, device.location()),

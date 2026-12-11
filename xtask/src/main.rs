@@ -31,6 +31,7 @@ mod icons;
 mod image;
 mod initrd;
 mod inspect;
+mod iwlfw;
 mod keys;
 mod package;
 mod paths;
@@ -155,6 +156,9 @@ enum Command {
     /// Fetch the Qualcomm WCN7850 Wi-Fi firmware (linux-firmware, fixed
     /// revision, SHA-256) for the driver package `wifi-ath12k`.
     Ath12kFirmware,
+    /// Intel Wi-Fi: принести прошивки из linux-firmware (закреплённая
+    /// ревизия, SHA-256), разобрать каждую и собрать пакет `wifi-iwlwifi`.
+    Iwlwifi,
     /// Снять экран телефона по кабелю в PNG (`oem shot` + `get_staged`).
     /// Том ext2 с браузером OBSOS для раздела `cache` телефона (10.11.2026):
     /// в `boot` вместе с ядром он не помещается. Записать —
@@ -998,6 +1002,10 @@ fn real_main() -> Result<()> {
             if !ath12k::fetch()? {
                 anyhow::bail!("the ath12k firmware did not download");
             }
+        }
+
+        Command::Iwlwifi => {
+            iwlfw::report()?;
         }
 
         Command::PhoneShot { out } => {

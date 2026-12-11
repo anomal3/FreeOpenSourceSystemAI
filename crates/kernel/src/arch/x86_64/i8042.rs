@@ -291,6 +291,7 @@ pub unsafe fn init() -> Result<Ps2Devices, Ps2Error> {
     flush();
 
     let keyboard = start_keyboard();
+    crate::input::probe::set_keyboard(keyboard);
     let mouse = start_mouse();
 
     // Прерывания разрешаются последним действием: к этому моменту в буфере
@@ -373,20 +374,248 @@ fn start_mouse() -> bool {
     let test = read_data().unwrap_or(0);
     let id = read_data().unwrap_or(0xFF);
     flush();
-    // Умолчания (100 отчётов в секунду, обычный режим) и включение отчётов.
-    let defaults = mouse_command(0xF6);
-    let enable = mouse_command(KBD_ENABLE_SCANNING);
-    match (defaults, enable) {
-        (_, Ok(())) => {
-            crate::kprintln!("  ps2         : mouse on port 2 (self-test {test:#04x}, id {id:#04x}), 3-byte packets");
+
+    // Тачпад Synaptics (11.12, ThinkPad P52: у владельца нет прокрутки
+    // двумя пальцами): абсолютный режим вместо трёхбайтовых пакетов. Любая
+    // осечка - полный сброс и обычная мышь, как до этого.
+    let mut kind = MouseKind::Plain;
+    match start_synaptics() {
+        Ok(Some(info)) => {
+            *PAD.lock() = Some(touchpad::Pad::new(info));
+            kind = MouseKind::Synaptics;
+        }
+        Ok(None) => {}
+        Err(err) => {
+            crate::kprintln!("  ps2         : touchpad Synaptics setup failed ({err}); back to a plain mouse");
+            if mouse_command(KBD_RESET).is_ok() {
+                let _ = read_data();
+                let _ = read_data();
+            }
+            flush();
+        }
+    }
+
+    // 11.12: a touchpad of another make (Elantech, ALPS) is not driven here yet,
+    // but the bug report must name it: knock the two scaling sequences and read
+    // the status (Linux `elantech_detect`/`alps_detect`); the defaults below
+    // undo them. Reporting is still off.
+    let other_pad = if kind == MouseKind::Plain { identify_other_pad() } else { "" };
+
+    if kind == MouseKind::Plain {
+        // Умолчания (100 отчётов в секунду, обычный режим) и колесо
+        // IntelliMouse: 200, 100, 80 - и устройство отвечает номером 3
+        // (Explorer: 200, 200, 80 - номер 4, пять кнопок).
+        let _ = mouse_command(0xF6);
+        kind = probe_wheel();
+        flush();
+    }
+    MOUSE_KIND.store(kind as u8, core::sync::atomic::Ordering::Relaxed);
+    // For the device census and the bug report (`input` lines).
+    let shown_id = match kind {
+        MouseKind::Wheel => 3,
+        MouseKind::Explorer => 4,
+        _ => id,
+    };
+    crate::input::probe::set_pointer(if kind == MouseKind::Synaptics { "Synaptics" } else { other_pad }, shown_id);
+
+    match mouse_command(KBD_ENABLE_SCANNING) {
+        Ok(()) => {
+            let shape = match kind {
+                MouseKind::Plain => "3-byte packets",
+                MouseKind::Wheel => "4-byte packets with a wheel (IntelliMouse)",
+                MouseKind::Explorer => "4-byte packets with a wheel (Explorer)",
+                MouseKind::Synaptics => "Synaptics absolute packets",
+            };
+            crate::kprintln!("  ps2         : mouse on port 2 (self-test {test:#04x}, id {id:#04x}), {shape}");
             true
         }
-        (_, Err(err)) => {
+        Err(err) => {
             crate::kprintln!("  ps2         : the mouse did not enable reporting: {err}");
             let _ = write_port(PORT_COMMAND, CMD_DISABLE_PORT2);
             false
         }
     }
+}
+
+/// The status reply (`0xE9`, three bytes) after a sequence of mouse commands.
+fn mouse_status(commands: &[u8]) -> Option<[u8; 3]> {
+    for &command in commands {
+        mouse_command(command).ok()?;
+    }
+    mouse_command(0xE9).ok()?;
+    Some([read_data().ok()?, read_data().ok()?, read_data().ok()?])
+}
+
+/// Name an Elantech or ALPS touchpad; empty for an ordinary mouse.
+fn identify_other_pad() -> &'static str {
+    let e6 = mouse_status(&[0xE6, 0xE6, 0xE6]);
+    let e7 = mouse_status(&[0xE7, 0xE7, 0xE7]);
+    flush();
+    match (e6, e7) {
+        (Some(e6), Some(e7)) => devnames::input::ps2_pointer([0; 3], e6, e7),
+        _ => {
+            // A command that gets no answer may leave the device waiting for a
+            // parameter: reset it, as the Synaptics branch above does.
+            if mouse_command(KBD_RESET).is_ok() {
+                let _ = read_data();
+                let _ = read_data();
+            }
+            flush();
+            ""
+        }
+    }
+}
+
+/// Какими пакетами говорит мышь второго порта.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum MouseKind {
+    Plain = 0,
+    Wheel = 3,
+    Explorer = 4,
+    Synaptics = 1,
+}
+
+static MOUSE_KIND: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Состояние тачпада Synaptics, если он поднят.
+static PAD: SpinLock<Option<touchpad::Pad>> = SpinLock::new(None);
+
+// Настройки жестов тачпада (<Параметры>, клавиатура).
+
+static TOUCH_SCROLL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static TOUCH_NATURAL: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+static TOUCH_TAP: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+static TOUCH_PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Настройки жестов сейчас.
+#[must_use]
+pub fn touch_settings() -> touchpad::Settings {
+    use core::sync::atomic::Ordering::Relaxed;
+    touchpad::Settings { scroll: TOUCH_SCROLL.load(Relaxed), natural: TOUCH_NATURAL.load(Relaxed), tap: TOUCH_TAP.load(Relaxed) }
+}
+
+/// Поменять настройки жестов (применяются со следующего пакета).
+pub fn set_touch_settings(settings: touchpad::Settings) {
+    use core::sync::atomic::Ordering::Relaxed;
+    TOUCH_SCROLL.store(settings.scroll, Relaxed);
+    TOUCH_NATURAL.store(settings.natural, Relaxed);
+    TOUCH_TAP.store(settings.tap, Relaxed);
+}
+
+/// Поднят ли тачпад Synaptics в абсолютном режиме (есть что настраивать).
+#[must_use]
+pub fn touchpad_present() -> bool {
+    TOUCH_PRESENT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Скорость отчётов (`0xF3` и число).
+fn set_rate(rate: u8) -> Result<(), Ps2Error> {
+    mouse_command(0xF3)?;
+    mouse_command(rate)
+}
+
+/// Колесо: последовательность скоростей и вопрос «кто ты».
+fn probe_wheel() -> MouseKind {
+    let ask = |rates: [u8; 3]| -> Option<u8> {
+        for rate in rates {
+            set_rate(rate).ok()?;
+        }
+        mouse_command(0xF2).ok()?;
+        read_data().ok()
+    };
+    let kind = match ask([200, 100, 80]) {
+        Some(3) => match ask([200, 200, 80]) {
+            Some(4) => MouseKind::Explorer,
+            _ => MouseKind::Wheel,
+        },
+        _ => MouseKind::Plain,
+    };
+    if kind == MouseKind::Plain {
+        // Обычная мышь после неудачной пробы: вернуть умолчания.
+        let _ = mouse_command(0xF6);
+    }
+    kind
+}
+
+/// Особая команда Synaptics: байт - четырьмя парами битов через «Set Resolution».
+fn syn_sliced(byte: u8) -> Result<(), Ps2Error> {
+    for pair in touchpad::slices(byte) {
+        mouse_command(0xE8)?;
+        mouse_command(pair)?;
+    }
+    Ok(())
+}
+
+/// Запрос Synaptics: «Set Scaling 1:1», аргумент, «Status Request» - три байта.
+fn syn_query(query: u8) -> Result<[u8; 3], Ps2Error> {
+    mouse_command(0xE6)?;
+    syn_sliced(query)?;
+    mouse_command(0xE9)?;
+    Ok([read_data()?, read_data()?, read_data()?])
+}
+
+/// Опознать Synaptics и включить абсолютный режим.
+///
+/// `Ok(None)` - это другая мышь (в журнал идёт её ответ на запрос); `Err` -
+/// Synaptics, но настройка оборвалась, и вызывающий сбросит устройство.
+fn start_synaptics() -> Result<Option<touchpad::Info>, Ps2Error> {
+    use touchpad::{Info, query};
+    let Ok(identity) = syn_query(query::IDENTIFY) else {
+        // Не ответила даже на «Status Request»: сбросить и не гадать.
+        return Err(Ps2Error::Timeout);
+    };
+    let Some(mut info) = Info::identify(identity) else {
+        crate::kprintln!(
+            "  ps2         : pointer is not Synaptics (identify {:02x} {:02x} {:02x}); wheel probe next",
+            identity[0], identity[1], identity[2]
+        );
+        return Ok(None);
+    };
+    if let Ok(resp) = syn_query(query::MODES) {
+        info.model = touchpad::word(resp);
+    }
+    info.caps = touchpad::word(syn_query(query::CAPABILITIES)?);
+    if info.ext_requests() >= 2 {
+        if let Ok(resp) = syn_query(query::EXT_CAPS_0C) {
+            info.ext_0c = touchpad::word(resp);
+        }
+    }
+    if info.major >= 4 {
+        if let Some((x, y)) = syn_query(query::RESOLUTION).ok().and_then(Info::resolution) {
+            info.x_res = x;
+            info.y_res = y;
+        }
+    }
+    if info.has_max() {
+        if let Ok(resp) = syn_query(query::MAX_COORDS) {
+            (info.x_max, info.y_max) = Info::coords(resp);
+        }
+    }
+    if info.has_min() {
+        if let Ok(resp) = syn_query(query::MIN_COORDS) {
+            (info.x_min, info.y_min) = Info::coords(resp);
+        }
+    }
+    let mode = info.mode_byte();
+    syn_sliced(mode)?;
+    set_rate(touchpad::MODE_RATE)?;
+    // TrackPoint за панелью работает через неё: в абсолютном режиме его
+    // пакеты приходят обёрнутыми (разбирает крейт), но включить его надо.
+    if info.pass_through() {
+        let _ = syn_sliced(KBD_ENABLE_SCANNING);
+        let _ = set_rate(touchpad::GUEST_RATE);
+    }
+    crate::kprintln!(
+        "  ps2         : touchpad Synaptics {}.{} id {:02x} {:02x} {:02x}/caps {:#08x}/model {:#08x}/ext0c {:#08x}/res {}x{}/range {}..{} x {}..{}/mode {mode:#04x}{}{}{}",
+        info.major, info.minor, identity[0], identity[1], identity[2], info.caps, info.model, info.ext_0c,
+        info.x_res, info.y_res, info.x_min, info.x_max, info.y_min, info.y_max,
+        if info.multifinger() { "/multifinger" } else { "" },
+        if info.clickpad() { "/clickpad" } else { "" },
+        if info.pass_through() { "/guest" } else { "" },
+    );
+    TOUCH_PRESENT.store(true, core::sync::atomic::Ordering::Relaxed);
+    Ok(Some(info))
 }
 
 // --- Разбор scancode set 1 ----------------------------------------------------
@@ -452,11 +681,70 @@ struct MousePacket {
 
 static MOUSE: SpinLock<MousePacket> = SpinLock::new(MousePacket { bytes: [0; 3], len: 0 });
 
+/// Четырёхбайтовый пакет мыши с колесом (IntelliMouse и Explorer).
+static WHEEL_PACKET: SpinLock<([u8; 4], usize)> = SpinLock::new(([0; 4], 0));
+
+/// Байт мыши второго порта: разбор зависит от того, как мышь настроена.
+fn feed_mouse(byte: u8) {
+    use core::sync::atomic::Ordering::Relaxed;
+    match MOUSE_KIND.load(Relaxed) {
+        1 => feed_synaptics(byte),
+        kind @ (3 | 4) => feed_wheel(byte, kind == 4),
+        _ => feed_plain(byte),
+    }
+}
+
+/// Тачпад: байты разбирает крейт `touchpad`, отчёты уходят в очередь указателя.
+fn feed_synaptics(byte: u8) {
+    let Some(mut guard) = PAD.try_lock() else {
+        return;
+    };
+    let Some(pad) = guard.as_mut() else {
+        return;
+    };
+    let settings = touch_settings();
+    let now = crate::time::uptime_ms();
+    pad.feed(byte, now, settings, |report| {
+        // `hwheel` пока некому отдать: очередь указателя знает одно колесо.
+        crate::input::post_pointer(report.dx, report.dy, report.wheel, crate::input::Buttons::from_bits(report.buttons & 0x07));
+    });
+}
+
+/// IntelliMouse (номер 3): четвёртый байт - колесо знаковым числом; Explorer
+/// (номер 4): младшие четыре бита - колесо, биты 4 и 5 - кнопки 4 и 5.
+fn feed_wheel(byte: u8, explorer: bool) {
+    let packet = {
+        let Some(mut state) = WHEEL_PACKET.try_lock() else {
+            return;
+        };
+        if state.1 == 0 && byte & 0x08 == 0 {
+            return;
+        }
+        let at = state.1;
+        state.0[at] = byte;
+        state.1 += 1;
+        if state.1 < 4 {
+            return;
+        }
+        state.1 = 0;
+        state.0
+    };
+    let [flags, x, y, extra] = packet;
+    if flags & 0xC0 != 0 {
+        return;
+    }
+    let dx = i32::from(x) - if flags & 0x10 != 0 { 256 } else { 0 };
+    let dy = i32::from(y) - if flags & 0x20 != 0 { 256 } else { 0 };
+    // Колесо PS/2: плюс - к себе; у очереди плюс - от себя.
+    let z = if explorer { i32::from(extra & 7) - i32::from(extra & 8) } else { i32::from(extra as i8) };
+    crate::input::post_pointer(dx, -dy, -z.clamp(-8, 8), crate::input::Buttons::from_bits(flags & 0x07));
+}
+
 /// Принять байт мыши; третий байт пакета — событие.
 ///
 /// Первый байт пакета узнаётся по биту 3 (всегда единица): потерянный байт
 /// иначе сдвинул бы все следующие пакеты, и курсор поехал бы наискось.
-fn feed_mouse(byte: u8) {
+fn feed_plain(byte: u8) {
     let packet = {
         let Some(mut mouse) = MOUSE.try_lock() else {
             return;

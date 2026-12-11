@@ -20,7 +20,7 @@ use crate::input::keymap::Layout as KeyLayout;
 use crate::{arch, config, fs};
 
 use super::kit::{self, Ctl, Pass, line_h, row};
-use super::{Deed, Field, LookDeed, MODES, PanelPref, Programs, Section, SettingsView};
+use super::{Deed, Field, LookDeed, MODES, PanelPref, Programs, Section, SettingsView, TouchDeed};
 
 impl SettingsView {
     /// Тело страницы: от `y` (уже с учётом прокрутки) вниз.
@@ -1018,6 +1018,14 @@ fn keyboard(pass: &mut Pass, x: i32, y: i32, w: u32) {
     for layout in [KeyLayout::Us, KeyLayout::Ru] {
         let desc = if layout == KeyLayout::Us { "QWERTY" } else { "ЙЦУКЕН" };
         y = row(pass, x, y, w, None, layout.name(), desc, Ctl::Radio(current == layout), Some(Deed::Layout(layout)));
+    }
+    // Тачпад Synaptics в абсолютном режиме (11.12): жесты настраиваются здесь.
+    if arch::touchpad_present() {
+        let touch = arch::touch_settings();
+        y = pass.group(x, y, w, "Тачпад");
+        y = row(pass, x, y, w, Some(Fi::Keyboard), "Прокрутка двумя пальцами", "Ведите двумя пальцами по тачпаду вверх и вниз (вбок - в стороны)", Ctl::Toggle(touch.scroll), Some(Deed::Touch(TouchDeed::Scroll(!touch.scroll))));
+        y = row(pass, x, y, w, Some(Fi::Keyboard), "Обратное направление прокрутки", "Страница идёт за пальцами, как на телефоне", Ctl::Toggle(touch.natural), Some(Deed::Touch(TouchDeed::Natural(!touch.natural))));
+        y = row(pass, x, y, w, Some(Fi::Keyboard), "Касание как щелчок", "Одно касание - левая кнопка, касание двумя пальцами - правая", Ctl::Toggle(touch.tap), Some(Deed::Touch(TouchDeed::Tap(!touch.tap))));
     }
     y = pass.group(x, y, w, "Горячие клавиши");
     for (title, desc, keys) in [

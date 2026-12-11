@@ -188,6 +188,7 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
         (vendor, model, ..) if crate::net::e1000::supports(vendor, model) => Some("e1000"),
         (vendor, model, ..) if crate::net::intel_gbe::supports(vendor, model) => crate::net::intel_gbe::driver_for(vendor, model),
         (vendor, model, ..) if crate::net::r8169::supports(vendor, model) => crate::net::r8169::driver_for(vendor, model),
+        (vendor, model, ..) if crate::net::iwlwifi::supports(vendor, model) => Some("iwlwifi"),
         (vendor, model, ..) if crate::net::atl1c::supports(vendor, model) => Some("atl1c"),
         (vendor, model, ..) if crate::net::igc::supports(vendor, model) => Some("igc"),
         (vendor, model, ..) if crate::net::alx::supports(vendor, model) => Some("alx"),
@@ -211,6 +212,9 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
         Some("xhci") if crate::usb::xhci::drives(device.address) => ("xhci", "active"),
         Some("ohci") if crate::usb::ohci::summary().is_some() => ("ohci", "active"),
         Some("ehci") if crate::usb::ehci::summary().is_some() => ("ehci", "active"),
+        // Intel Wi-Fi (03.12): `firmware` while the firmware file is missing -
+        // `drvd` then installs the package `wifi-iwlwifi`.
+        Some("iwlwifi") => ("iwlwifi", crate::net::iwlwifi::census_state(device.address)),
         Some(driver) => (driver, "idle"),
         None if device.class == 0x06 => ("-", "not-needed"),
         // Контроллер SMBus (`0c:05`): через него читают датчики и SPD памяти,
@@ -252,7 +256,7 @@ pub fn add_fake(vendor: u16, device: u16) {
 pub fn report() -> String {
     let mut out = String::new();
     for (index, (vendor, device)) in FAKE.lock().iter().enumerate() {
-        let _ = writeln!(out, "pci\t0000:ff:1f.{index}\t{vendor:04x}:{device:04x}\tnetwork controller\t-\tnone\tno interrupt");
+        let _ = writeln!(out, "pci\t0000:ff:1f.{index}\t{vendor:04x}:{device:04x}\tnetwork controller\t-\tnone\tno interrupt\t-\t-\t02:80:00");
     }
 
     // Системные устройства (фаза 69d): процессоры, память, прошивка, кадровый
@@ -288,14 +292,22 @@ pub fn report() -> String {
                 let (driver, state) = driver_for(device);
                 // Седьмое поле — способ прерывания (фаза 69d, вкладка
                 // «Ресурсы» диспетчера устройств).
+                // Поля 8-10 (11.12, отчёт об ошибках): происхождение драйвера,
+                // подсистема `vvvv:dddd` (по ней ищут точную модель платы) и
+                // код класса `cc:ss:pp` (по нему программа называет устройство).
                 let _ = writeln!(
                     out,
-                    "pci\t{}\t{:04x}:{:04x}\t{}\t{driver}\t{state}\t{}",
+                    "pci\t{}\t{:04x}:{:04x}\t{}\t{driver}\t{state}\t{}\t{}\t{}\t{:02x}:{:02x}:{:02x}",
                     device.address,
                     device.vendor,
                     device.device,
                     class_name(device.class, device.subclass, device.prog_if),
                     signalling(device),
+                    origin(driver),
+                    subsystem(device),
+                    device.class,
+                    device.subclass,
+                    device.prog_if,
                 );
             }
         }
@@ -310,6 +322,9 @@ pub fn report() -> String {
     if let Some(summary) = crate::usb::ehci::summary() {
         usb_lines(&mut out, "ehci", &summary.attached);
     }
+
+    // Устройства ввода, которых нет на шине PCI: PS/2 и I2C-HID из ACPI.
+    input_lines(&mut out);
 
     for disk in DISKS.lock().iter().flatten() {
         let _ = writeln!(
@@ -365,6 +380,10 @@ pub fn census_text() -> String {
             "active" => alloc::format!("{driver}, working"),
             "idle" => alloc::format!("{driver} is in this kernel, but not on this device"),
             "not-needed" => String::from("set up by the firmware, no driver needed"),
+            "firmware" => {
+                without += 1;
+                alloc::format!("{driver} is in this kernel and waits for its firmware package")
+            }
             // ath12k (03.12): the driver is here, the firmware comes in a package.
             _ if crate::net::ath12k::census_note(device.address).is_some() => {
                 without += 1;
@@ -433,11 +452,101 @@ pub fn log_census() {
 }
 
 fn usb_lines(out: &mut String, driver: &str, attached: &[crate::usb::Attached]) {
+    // Поле 7 пусто (у USB нет способа прерывания), поле 8 - происхождение
+    // драйвера контроллера.
     for device in attached.iter().filter(|device| device.port != 0) {
         let _ = writeln!(
             out,
-            "usb\tport {}\t{:04x}:{:04x}\t{}\t{driver}\tactive",
-            device.port, device.vendor, device.product, device.kind
+            "usb\tport {}\t{:04x}:{:04x}\t{}\t{driver}\tactive\t\t{}",
+            device.port,
+            device.vendor,
+            device.product,
+            device.kind,
+            origin(driver),
+        );
+    }
+}
+
+/// Происхождение драйвера по его имени в переписи: `native`, `linux-port`,
+/// `linux-layer` или `unknown`; `-` у устройства без драйвера.
+///
+/// Таблица - `devnames::origin::ORIGINS` (крейт проверен на хосте): новый
+/// драйвер, который ставит отметку [`claim`] или отвечает из [`driver_for`],
+/// добавляет туда одну строку со своим именем. Имя, которого в таблице нет,
+/// честно показывается как `unknown`, а не как `native`.
+#[must_use]
+pub fn origin(driver: &str) -> &'static str {
+    if driver == "-" { "-" } else { devnames::origin_of(driver) }
+}
+
+/// Подсистема функции (`vvvv:dddd`): производитель и модель платы, на которой
+/// стоит чип. У мостов (заголовок типа 1) этих регистров нет.
+fn subsystem(device: &pci::Device) -> String {
+    if device.class == 0x06 {
+        return String::from("-");
+    }
+    let word = device.config32(0x2C);
+    alloc::format!("{:04x}:{:04x}", word & 0xFFFF, word >> 16)
+}
+
+/// Что нашли в ACPI: имена `_HID`/`_CID` устройств ввода на I2C/SPI. Таблицы
+/// читаются один раз - перепись зовут чаще, чем что-то на машине меняется.
+static ACPI_INPUT: SpinLock<Option<Vec<String>>> = SpinLock::new(None);
+
+fn acpi_input() -> Vec<String> {
+    if let Some(known) = ACPI_INPUT.lock().as_ref() {
+        return known.clone();
+    }
+    let mut ids: Vec<String> = Vec::new();
+    let rsdp = crate::acpi::rsdp();
+    if rsdp != 0 {
+        let mut note = |id: &str| {
+            if !ids.iter().any(|known| known == id) {
+                ids.push(String::from(id));
+            }
+        };
+        // SAFETY: RSDP из хэндоффа, прямое отображение активно; таблицы только
+        // читаются.
+        unsafe {
+            if let Ok(table) = crate::acpi::dsdt(rsdp) {
+                devnames::input::scan_acpi_input(table, &mut note);
+            }
+            if let Ok(table) = crate::acpi::find_table(rsdp, b"SSDT") {
+                devnames::input::scan_acpi_input(table, &mut note);
+            }
+        }
+    }
+    *ACPI_INPUT.lock() = Some(ids.clone());
+    ids
+}
+
+/// Строки `input`: `input<TAB>место<TAB>id<TAB>что<TAB>драйвер<TAB>состояние
+/// <TAB>(пусто)<TAB>происхождение<TAB>примечание`.
+fn input_lines(out: &mut String) {
+    let ps2 = crate::input::probe::ps2();
+    if ps2.keyboard {
+        let _ = writeln!(out, "input\tps/2 port 1\t-\tPS/2 клавиатура\ti8042 keyboard\tactive\t\t{}\t", origin("i8042 keyboard"));
+    }
+    if let Some(pointer) = ps2.pointer {
+        let title = devnames::input::ps2_title(pointer.kind, pointer.mouse_id);
+        // Synaptics ведёт свой драйвер (абсолютный режим, жесты); Elantech и
+        // ALPS только названы, работают как обычная мышь.
+        let (state, note) = match pointer.kind {
+            "" | "Synaptics" => ("active", ""),
+            _ => ("idle", "работает как обычная мышь: жесты и точное позиционирование не поддержаны, нативного драйвера нет"),
+        };
+        let _ = writeln!(
+            out,
+            "input\tps/2 port 2\tps2:{:02x}\t{title}\ti8042 mouse\t{state}\t\t{}\t{note}",
+            pointer.mouse_id,
+            origin("i8042 mouse"),
+        );
+    }
+    for id in acpi_input() {
+        let vendor = devnames::input::hid_vendor(&id).unwrap_or("");
+        let _ = writeln!(
+            out,
+            "input\tacpi\t{id}\t{vendor}: устройство ввода на I2C/SPI (HID over I2C, ACPI)\t-\tnone\t\t-\tв ядре нет драйвера I2C-HID (шина I2C чипсета не поднята)"
         );
     }
 }

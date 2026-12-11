@@ -18,6 +18,9 @@
 //!   drvd remove <пакет>     убрать пакет-драйвер; устройству больше не искать
 //!   drvd check              обновить каталог драйверов из сети сейчас
 //!   drvd status             что служба знает (файл /var/lib/drvd/status)
+//!   drvd which vvvv:dddd    какой пакет обслужил бы устройство: установленный,
+//!                           на /media, в каталоге на диске (без самого
+//!                           устройства — проверка выбора пакета)
 //! ```
 //!
 //! # Где ищется драйвер
@@ -83,9 +86,18 @@
 //!   catalogue <время проверки, Unix> <записей для этой архитектуры>
 //! ```
 //!
+//! # Прошивка для встроенного драйвера (03.12)
+//!
+//! Некоторые драйверы встроены в ядро, но без прошивки производителя карта
+//! молчит (Intel Wi-Fi). Ядро тогда пишет в переписи состояние `firmware`, и
+//! служба ищет пакет тем же порядком, что драйвер-программу. Пакет прошивки
+//! вместо `driver=` несёт `firmware=`: программы нет, файлы ложатся в
+//! `/opt/<пакет>/firmware/`, а ядро находит их само (состояние `firmware`).
+//!
 //! Состояния: `running`, `restarting`, `ended`, `failed`, `missing` (нет нигде),
 //! `not-asked` (память отказов), `no-network`, `refused` (`pkg` отказал),
-//! `unreachable` (загрузка не удалась), `declined`, `searching`.
+//! `unreachable` (загрузка не удалась), `declined`, `searching`, `firmware`
+//! (поставлен пакет прошивки для встроенного драйвера).
 
 #![no_std]
 #![no_main]
@@ -172,6 +184,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
             Some(id) => ask(if verb == "install" { "find" } else { verb }, Some(id)),
             None => usage(),
         },
+        Some("which") => match args.get(2) {
+            Some(id) => which(id),
+            None => usage(),
+        },
         Some("remove") => match args.get(2).filter(|name| fpk::is_safe_component(name)) {
             Some(name) => ask("remove", Some(name)),
             None => usage(),
@@ -182,7 +198,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
 }
 
 fn usage() -> i64 {
-    println("usage: drvd [watch | status | scan | check | find vvvv:dddd | update vvvv:dddd | remove <package>]");
+    println("usage: drvd [watch | status | scan | check | find vvvv:dddd | update vvvv:dddd | which vvvv:dddd | remove <package>]");
     println("  without arguments: the boot pass of the service (run by init)");
     2
 }
@@ -202,7 +218,7 @@ fn service() -> i64 {
     let mut book = Book::default();
     let mut missing = 0u64;
     for found in census() {
-        if found.driver != "-" || found.state != "none" {
+        if !found.wants_package() {
             continue;
         }
         missing += 1;
@@ -303,10 +319,12 @@ enum State {
     Unreachable,
     Declined,
     Searching,
+    /// Firmware package installed for a built-in driver.
+    Firmware,
 }
 
 impl State {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Running,
         Self::Restarting,
         Self::Ended,
@@ -318,6 +336,7 @@ impl State {
         Self::Unreachable,
         Self::Declined,
         Self::Searching,
+        Self::Firmware,
     ];
 
     const fn tag(self) -> &'static str {
@@ -333,6 +352,7 @@ impl State {
             Self::Unreachable => "unreachable",
             Self::Declined => "declined",
             Self::Searching => "searching",
+            Self::Firmware => "firmware",
         }
     }
 
@@ -522,6 +542,10 @@ impl Book {
                 self.start(at, found);
                 return;
             }
+            if let Some(found) = firmware_package(vendor, device) {
+                self.firmware_ready(at, found);
+                return;
+            }
             if let Some(file) = on_media(vendor, device) {
                 println(&format!("drvd: {id} is driven by {MEDIA}/{file}; installing it"));
                 let code = wait(spawn(&format!("/bin/pkg install {MEDIA}/{file}")));
@@ -530,9 +554,10 @@ impl Book {
                     self.set(at, State::Refused, &format!("pkg refused {file} ({code})"));
                     return;
                 }
-                match installed(vendor, device) {
-                    Some(found) => self.start(at, found),
-                    None => {
+                match (installed(vendor, device), firmware_package(vendor, device)) {
+                    (Some(found), _) => self.start(at, found),
+                    (None, Some(found)) => self.firmware_ready(at, found),
+                    (None, None) => {
                         println("drvd: the package installed, but does not name a driver program");
                         self.set(at, State::Refused, "the package names no driver program");
                     }
@@ -629,9 +654,10 @@ impl Book {
             self.set(at, State::Refused, &format!("pkg refused the downloaded package ({code})"));
             return;
         }
-        match installed(vendor, device) {
-            Some(found) => self.start(at, found),
-            None => {
+        match (installed(vendor, device), firmware_package(vendor, device)) {
+            (Some(found), _) => self.start(at, found),
+            (None, Some(found)) => self.firmware_ready(at, found),
+            (None, None) => {
                 println("drvd: the package installed, but does not name a driver program");
                 self.set(at, State::Refused, "the package names no driver program");
             }
@@ -655,6 +681,23 @@ impl Book {
         }
         self.set(at, State::Running, "");
         self.entries[at].task = task;
+    }
+
+    /// A firmware package for a built-in driver is in place: nothing to run,
+    /// the kernel takes the files from `/opt/<package>/firmware`.
+    fn firmware_ready(&mut self, at: usize, found: Found) {
+        let entry = &mut self.entries[at];
+        entry.package = found.package;
+        entry.version = found.version;
+        entry.driver.clear();
+        println(&format!(
+            "drvd: {}: firmware package {} {} is installed; the kernel driver loads it from /opt/{}/firmware",
+            entry.id(),
+            entry.package,
+            entry.version,
+            entry.package
+        ));
+        self.set(at, State::Firmware, "firmware for the kernel driver");
     }
 
     /// Остановить свой драйвер устройства и дождаться его конца.
@@ -733,16 +776,25 @@ impl Book {
                 self.entries[at].seen = true;
                 continue;
             }
-            if found.driver != "-" || found.state != "none" {
+            if !found.wants_package() {
                 // Встроенный драйвер, мост — или драйвер-программа, которую
                 // запустил человек: это не дело службы.
                 continue;
             }
-            println(&format!(
-                "drvd: {} appeared at {} after boot; looking for its driver",
-                hex_id(found.vendor, found.device),
-                found.place
-            ));
+            if found.state == "firmware" {
+                println(&format!(
+                    "drvd: {} at {}: the kernel driver {} has no firmware; looking for its package",
+                    hex_id(found.vendor, found.device),
+                    found.place,
+                    found.driver
+                ));
+            } else {
+                println(&format!(
+                    "drvd: {} appeared at {} after boot; looking for its driver",
+                    hex_id(found.vendor, found.device),
+                    found.place
+                ));
+            }
             self.serve(&found.place, found.vendor, found.device, Why::Plugged);
             if let Some(at) = self.find(&found.place, found.vendor, found.device) {
                 self.entries[at].seen = true;
@@ -856,7 +908,7 @@ impl Book {
             .find(|found| {
                 found.vendor == vendor
                     && found.device == device
-                    && (found.driver == "-" || found.driver == "a driver program")
+                    && (found.driver == "-" || found.driver == "a driver program" || found.state == "firmware")
                     && found.state != "not-needed"
             })
             .map(|found| found.place)
@@ -1034,6 +1086,38 @@ fn ask(verb: &str, argument: Option<&str>) -> i64 {
     0
 }
 
+/// Which package would serve a device (`drvd which`), without the device:
+/// installed (driver program or firmware), on `/media`, in the catalogue kept
+/// on disk. 3 — none.
+fn which(id: &str) -> i64 {
+    let Some((vendor, device)) = parse_drive(id) else {
+        return usage();
+    };
+    let id = hex_id(vendor, device);
+    let mut any = false;
+    if let Some(found) = installed(vendor, device) {
+        println(&format!("drvd: {id}: installed {} {} (driver /opt/{}/{})", found.package, found.version, found.package, found.driver));
+        any = true;
+    }
+    if let Some(found) = firmware_package(vendor, device) {
+        println(&format!("drvd: {id}: installed {} {} (firmware for the kernel driver)", found.package, found.version));
+        any = true;
+    }
+    if let Some(file) = on_media(vendor, device) {
+        println(&format!("drvd: {id}: on the medium {MEDIA}/{file}"));
+        any = true;
+    }
+    if let Some((package, version)) = catalogue_entry(vendor, device) {
+        println(&format!("drvd: {id}: in the driver catalogue: {package} {version}"));
+        any = true;
+    }
+    if !any {
+        println(&format!("drvd: {id}: no package for it here (installed, {MEDIA}, the catalogue on disk)"));
+        return 3;
+    }
+    0
+}
+
 fn status() -> i64 {
     match read_text(STATUS, 64 * 1024) {
         Some(text) => {
@@ -1060,6 +1144,14 @@ struct OnBus {
     device: u16,
     driver: String,
     state: String,
+}
+
+impl OnBus {
+    /// Does the device need a package: no driver at all, or a built-in
+    /// driver waiting for its firmware.
+    fn wants_package(&self) -> bool {
+        (self.driver == "-" && self.state == "none") || self.state == "firmware"
+    }
 }
 
 fn census() -> Vec<OnBus> {
@@ -1186,6 +1278,20 @@ fn installed(vendor: u16, device: u16) -> Option<Found> {
                 version: manifest.version().unwrap_or("?").to_string(),
                 driver: driver.to_string(),
             })
+        })
+    })
+}
+
+/// Installed firmware package (`firmware=`, no `driver=`) for the device.
+fn firmware_package(vendor: u16, device: u16) -> Option<Found> {
+    registry_files().into_iter().find_map(|file| {
+        let name = file.strip_suffix(".pkg")?.to_string();
+        with_registry(&file, |manifest| {
+            if !manifest.drives().any(|drive| drive == Some((vendor, device))) {
+                return None;
+            }
+            manifest.field("firmware")?;
+            Some(Found { package: name, version: manifest.version().unwrap_or("?").to_string(), driver: String::new() })
         })
     })
 }

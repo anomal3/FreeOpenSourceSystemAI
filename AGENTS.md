@@ -43,6 +43,7 @@
 - Фаззинг разборщиков внешних данных (19 целей) — `crates/fuzz`, запуск `tools/fuzz/README.md`.
 - Зависшее окно не вешает стол: «(Не отвечает)», «Завершить / Подождать», кадр стола не ждёт занятый том (`fs::any_busy`) — `ui/{mod,window}.rs`, сценарии `hang-window`, `files-cancel`.
 - Экран паники с дампом, отчёты об ошибках — `panicdump.rs`, `bin/bugreport.rs`, `tools/bugtracker`. Отчёт без сети: подписанный файл `.fbr` на рабочий стол (`bugreport save`) и загрузка на странице трекера (`/api/upload`) — [docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md).
+- **Нет драйвера и происхождение драйвера** (11.12): имена устройств и таблица происхождения (`native` / `linux-port` / `linux-layer`; новому драйверу — строка в `ORIGINS`) — `crates/devnames`; поля переписи `SYS_DEVICES` и шина `input` (PS/2, I2C-HID из ACPI) — `kernel/src/devices.rs`, `input/probe.rs`; отчёт — `bin/bugreport.rs`; диспетчер устройств — `bin/devmgr.rs`; раздел «Нет драйвера», `/bugs/drivers` — `tools/bugtracker/server.py`, [docs/roadmap/2026-12-11.md](docs/roadmap/2026-12-11.md).
 
 ### Рабочий стол
 - Свой композитор, окна, Snap, «Пуск», панель задач, трей, уведомления, темы — `kernel/src/ui`.
@@ -56,9 +57,10 @@
 ### Сеть
 - Свой стек (Ethernet, IPv4, TCP, UDP, DHCP, DNS) — `kernel/src/net`, `bin/dhcp.rs`; TLS 1.3 и HTTP — `crates/{tls,x509,http}`.
 - LAN: Realtek (`crates/rtl-nic`), Intel e1000e/igb/igc (`crates/intel-nic`), Killer/Atheros (`crates/atheros-nic`), Broadcom (`crates/bcm-nic`), Marvell (`crates/yukon-nic`), Aquantia (`crates/aq-nic`).
-- Wi-Fi: общий слой и WPA2/WPA3 (`crates/{wifi,wpa}`), Atheros AR92xx (`crates/ath9k-hw`), Qualcomm WCN7850 (`crates/ath12k`) — на железе не проверены; Intel Wi-Fi — не в main (ветка `iwl`).
+- Wi-Fi: общий слой и WPA2/WPA3 (`crates/{wifi,wpa}`), Atheros AR92xx (`crates/ath9k-hw`), Qualcomm WCN7850 (`crates/ath12k`) — на железе не проверены; Intel Wi-Fi — `crates/iwlwifi` и `kernel/src/net/iwlwifi` (11.12, см. ниже).
 - **RDP-сервер** (вход из Windows через `mstsc`) — `crates/rdp`, `bin/rdpd.rs`. RDP-клиент — не в main (ветка `rdpc`).
 - SMB — `crates/smb`; SSH/SFTP — `crates/ssh`, `bin/{sshd,sftp-server}.rs`.
+- **Intel Wi-Fi** (11.12; на железе не проверено): gen2 (AX200/AX201/AX210/AX211) и gen1 — Wireless-AC 9560 на CNVi Cannon Lake (`8086:a370`, ThinkPad P52) и 9260; код по Linux iwlwifi (`origin` = `linux-port`). Транспорт gen1 (загрузка прошивки через FH, планировщик SCD, RFH) — `net/iwlwifi/trans1.rs`, порядок команд (INIT-образ, PHY DB, paging, скан, подключение) — `mvm1.rs`, форматы — `crates/iwlwifi/src/gen1.rs`; прошивка живой системы читается с флешки (`\FREEOS\PKG\IWLWIFI.FPK`); радио отдаётся общему слою `wifi::pc`; сценарий `iwlwifi-nodevice` — [docs/roadmap/2026-12-11.md](docs/roadmap/2026-12-11.md).
 
 ### Видео, звук, USB
 - **NVIDIA:** GSP-RM, вывод на мониторы, Vulkan через Mesa NVK — `display/nvidia*.rs`, `crates/nvgpu`, `linux/drm/nouveau.rs`, [docs/NVK.md](docs/NVK.md).
@@ -67,6 +69,7 @@
 - Несколько мониторов, EDID — `kernel/src/display`, `crates/edid`.
 - Звук HDA и микрофон — `kernel/src/sound`, `crates/hda-quirks`.
 - USB xHCI/EHCI/OHCI: клавиатуры, мыши, флешки, геймпады — `kernel/src/usb`, `crates/usb-hid`.
+- **Полоса прокрутки и тачпад** (11.12): полоса «Параметров» - общая `mini_ui::kit::ScrollBar` (бегунок, дорожка, наведение); PS/2 Synaptics в абсолютном режиме с прокруткой двумя пальцами и касанием, колесо IntelliMouse - `crates/touchpad`, `kernel/src/arch/x86_64/i8042.rs`, «Параметры -> Клавиатура -> Тачпад», сценарий `settings-scrollbar`, [docs/roadmap/2026-12-11.md](docs/roadmap/2026-12-11.md).
 
 ### Программы Linux, Windows и .NET
 - Слой Linux (системные вызовы, DRM, программы Debian без пересборки) — `kernel/src/linux`, `xtask/src/debian.rs`.

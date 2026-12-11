@@ -193,7 +193,13 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
             for package in crate::package::build_samples(opts.arch, opts.release)? {
                 // Приложения Craft (десятки мегабайт) — тоже только носитель
                 // установки; на живую флешку они едут файлами ESP (image.rs).
-                if crate::package::GAMES.contains(&package.file_name.as_str()) || crate::craft::is_package_file(&package.file_name) {
+                // Intel Wi-Fi firmware (03.12, 29 MB) — the RAM disk has no
+                // room; the live kernel reads it from the stick
+                // (`\FREEOS\PKG\IWLWIFI.FPK`).
+                if crate::package::GAMES.contains(&package.file_name.as_str())
+                    || crate::craft::is_package_file(&package.file_name)
+                    || package.file_name == crate::iwlfw::file_name()
+                {
                     continue;
                 }
                 extra.push((format!("media/{}", package.file_name), package.path));
@@ -780,7 +786,7 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // EEPROM maps, PDADC curves, synthesizer words and descriptors are proven
     // here against vectors of a literal transcription of the Linux C.
     for package in [
-        "aq-nic", "ath12k", "ath9k-hw", "atheros-nic", "bcm-nic", "btrfs", "fdt", "fpk", "http", "intel-nic", "mini-ui", "rtl-nic",
+        "aq-nic", "ath12k", "ath9k-hw", "atheros-nic", "bcm-nic", "btrfs", "devnames", "fdt", "fpk", "http", "intel-nic", "iwlwifi", "mini-ui", "rtl-nic",
         "slots", "ssh", "sysconf", "ttf", "user-abi", "wifi", "wpa", "xtask", "yukon-nic",
     ] {
         let mut cmd = cargo();

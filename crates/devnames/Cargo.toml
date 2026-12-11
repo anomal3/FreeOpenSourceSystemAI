@@ -1,0 +1,18 @@
+[package]
+name = "devnames"
+description = "Names of devices for the bug report and the device manager: a compact table of common PCI IDs (Wi-Fi, LAN, audio, card readers, I2C/SPI of the chipset, GPUs) with a vendor+class fallback, the origin of each driver (native / linux-port / linux-layer), the PS/2 touchpad identification and the ACPI scan for I2C-HID devices - pure logic, tested on the host."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+intel-nic = { path = "../intel-nic" }
+atheros-nic = { path = "../atheros-nic" }
+bcm-nic = { path = "../bcm-nic" }
+yukon-nic = { path = "../yukon-nic" }
+aq-nic = { path = "../aq-nic" }
+
+[lints]
+workspace = true

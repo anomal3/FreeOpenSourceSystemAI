@@ -733,6 +733,9 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     .file_name
                     .rsplit_once('-')
                     .map_or("PKG", |(name, _)| name)
+                    // Wi-Fi firmware packages (`wifi-iwlwifi`, 03.12): the
+                    // family name alone fits 8.3 — `IWLWIFI.FPK`.
+                    .trim_start_matches("wifi-")
                     .chars()
                     .filter(|c| *c != '-')
                     .collect::<String>()

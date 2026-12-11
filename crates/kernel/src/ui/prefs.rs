@@ -134,6 +134,17 @@ pub fn adopt() {
     super::appicon::adopt(text, &path);
     // Панель задач и «Пуск» одним набором (20.11, см. `deskcfg`).
     super::deskcfg::adopt(text, &path);
+    // Жесты тачпада (11.12, <Клавиатура>): ключи touch_scroll, touch_natural,
+    // touch_tap; нет ключа - остаётся умолчание.
+    let mut touch = crate::arch::touch_settings();
+    for (key, slot) in [("touch_scroll", &mut touch.scroll), ("touch_natural", &mut touch.natural), ("touch_tap", &mut touch.tap)] {
+        match sysconf::value(text, key) {
+            Some("on") => *slot = true,
+            Some("off") => *slot = false,
+            _ => {}
+        }
+    }
+    crate::arch::set_touch_settings(touch);
     // Заставка (22.11, `saver`).
     super::saver::adopt(text, &path);
     // Подробная загрузка (24.11): what «Восстановление» shows; the loader

@@ -70,6 +70,8 @@ screencast = { path = "../screencast" }
 bcm-nic = { path = "../bcm-nic" }
 yukon-nic = { path = "../yukon-nic" }
 aq-nic = { path = "../aq-nic" }
+# Names of PCI devices, driver origin, input devices: bug report and Device Manager (11.12).
+devnames = { path = "../devnames" }
 # `log`, `floor`, `sqrtf` для кодеров на C в `screenrec` (23.11): своей libm
 # у программы на Rust нет. Та же версия, что у `raster` и `clr-vm`.
 libm = "0.2"

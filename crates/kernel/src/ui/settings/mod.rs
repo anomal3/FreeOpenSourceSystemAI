@@ -344,7 +344,7 @@ impl Section {
             Section::About => "о системе версия архитектура процессор память время работы сборка",
             Section::Remote => "удалённый рабочий стол удаленный rdp mstsc remote desktop 3389 nla подключение терминал",
             Section::Devices => "устройства",
-            Section::Keyboard => "клавиатура раскладка горячие клавиши alt shift",
+            Section::Keyboard => "клавиатура раскладка горячие клавиши alt shift тачпад touchpad прокрутка двумя пальцами касание",
             Section::Usb => "usb xhci ehci ohci контроллер мышь планшет",
             Section::Network => "сеть адрес dhcp шлюз ip mac dns",
             Section::Sharing => "общий доступ сетевое обнаружение компьютеры сети smb общие папки парольная защита netbios",
@@ -424,6 +424,14 @@ pub enum Request {
     DesktopIcons,
 }
 
+/// Жест тачпада, который переключают в <Клавиатуре> (11.12).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TouchDeed {
+    Scroll(bool),
+    Natural(bool),
+    Tap(bool),
+}
+
 /// Что делает пункт, по которому нажали.
 #[derive(Clone, PartialEq, Eq)]
 enum Deed {
@@ -469,6 +477,8 @@ enum Deed {
     /// Тема значков (22.11, номер в `mini_ui::image::ICON_THEMES`).
     IconTheme(u8),
     Layout(crate::input::keymap::Layout),
+    /// Жесты тачпада (11.12): прокрутка двумя пальцами, направление, касание.
+    Touch(TouchDeed),
     Timezone(i32),
     /// «Аппаратные часы»: местное время (`true`) или UTC (24.11).
     RtcLocal(bool),
@@ -758,6 +768,13 @@ pub struct SettingsView {
     displays: displays::Displays,
     /// Ползунок размера значков Dock держат (20.11): его место в окне.
     dock_slider: Option<Rect>,
+    /// Полоса прокрутки (11.12): захват бегунка и подсветка живут здесь,
+    /// смещение - в `scroll` (копируется туда и обратно).
+    bar_scroll: mini_ui::kit::Scroll,
+    /// Последняя раскладка полосы: видимая часть и высота содержимого.
+    bar_view: Cell<Option<(Rect, u32)>>,
+    /// Для какой раскладки полосы в журнал уже записан бегунок.
+    bar_logged: Cell<Option<(Rect, u32)>>,
     /// Пакет, поставленный из этого окна (28.11): его строка в «Установлено»
     /// получает фокус, когда в список заходят снова, - а не первая по
     /// алфавиту (чужой пакет под «Удалить»).
@@ -798,6 +815,9 @@ impl SettingsView {
             seen: Cell::new(None),
             displays: displays::Displays::load(),
             dock_slider: None,
+            bar_scroll: mini_ui::kit::Scroll::new(),
+            bar_view: Cell::new(None),
+            bar_logged: Cell::new(None),
             fresh_package: None,
         };
         view.refresh();
@@ -1030,11 +1050,42 @@ impl SettingsView {
     /// Тянут ли монитор на холсте «Дисплея».
     #[must_use]
     pub fn dragging(&self) -> bool {
-        self.displays.dragging() || self.dock_slider.is_some()
+        self.displays.dragging() || self.dock_slider.is_some() || self.bar_scroll.dragging()
+    }
+
+    /// Полоса прокрутки по последней раскладке (`None` - страница помещается).
+    fn bar(&self) -> Option<mini_ui::kit::ScrollBar> {
+        let (view, content) = self.bar_view.get()?;
+        let ctx = self.seen.get()?.ctx;
+        mini_ui::kit::ScrollBar::vertical(ctx, view, content, &self.bar_scroll)
+    }
+
+    /// Бегунок тянут: указатель в точке окна `x`, `y`. `true` - страница сдвинулась.
+    fn drag_bar(&mut self, x: i32, y: i32) -> bool {
+        let Some(bar) = self.bar() else {
+            return false;
+        };
+        if !bar.drag(&self.bar_scroll, x, y) {
+            return false;
+        }
+        let at = self.bar_scroll.offset();
+        let moved = at != self.scroll;
+        self.scroll = at;
+        moved
+    }
+
+    /// Указатель над окном (точка окна `x`, `y`): полоса под ним утолщается.
+    /// `true` - подсветка сменилась и окно надо перерисовать.
+    pub fn hover(&self, x: i32, y: i32) -> bool {
+        let bar = self.bar();
+        self.bar_scroll.hover(bar.as_ref(), x, y)
     }
 
     /// Монитор тянут: указатель в точке окна `x`, `y`.
     pub fn drag_to(&mut self, x: i32, y: i32) -> bool {
+        if self.bar_scroll.dragging() {
+            return self.drag_bar(x, y);
+        }
         if let Some(track) = self.dock_slider {
             return self.slide_dock(track, x);
         }
@@ -1055,6 +1106,9 @@ impl SettingsView {
 
     /// Монитор отпустили.
     pub fn drop_drag(&mut self) {
+        if self.bar_scroll.release() {
+            kprintln!("  settings    : scroll bar released, page at {}", self.scroll);
+        }
         if self.dock_slider.take().is_some() {
             kprintln!("  settings    : dock icon size {} (slider released)", super::deskcfg::taskbar().icon);
         }
@@ -1285,6 +1339,15 @@ impl SettingsView {
     pub fn click(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
         self.seen.set(Some(Seen { area, ctx }));
         let layout = self.run(ctx, area, None);
+        // Полоса прокрутки (11.12) - раньше карточек: бегунок берут, дорожка
+        // листает страницами.
+        if let Some(bar) = self.bar() {
+            if bar.press(&self.bar_scroll, x, y) {
+                self.scroll = self.bar_scroll.offset();
+                kprintln!("  settings    : scroll bar pressed at {x},{y}, page {}", self.scroll);
+                return true;
+            }
+        }
         let Some(hit) = layout.hits.into_iter().find(|hit| hit.rect.contains(x, y)) else {
             return false;
         };
@@ -1683,6 +1746,31 @@ impl SettingsView {
                         Report::ok(format!("раскладка «{}» запомнена", layout.name()))
                     }
                     Err(err) => Report::bad(format!("раскладка включена, но не запомнена: {err}")),
+                });
+            }
+            Deed::Touch(deed) => {
+                let mut now = crate::arch::touch_settings();
+                let (key, on) = match deed {
+                    TouchDeed::Scroll(on) => {
+                        now.scroll = on;
+                        ("touch_scroll", on)
+                    }
+                    TouchDeed::Natural(on) => {
+                        now.natural = on;
+                        ("touch_natural", on)
+                    }
+                    TouchDeed::Tap(on) => {
+                        now.tap = on;
+                        ("touch_tap", on)
+                    }
+                };
+                crate::arch::set_touch_settings(now);
+                self.report = Some(match super::prefs::store_line(key, if on { "on" } else { "off" }) {
+                    Ok(()) => {
+                        kprintln!("  settings    : touchpad {key} {}", if on { "on" } else { "off" });
+                        Report::ok(String::from("настройка тачпада запомнена"))
+                    }
+                    Err(err) => Report::bad(format!("настройка применена, но не запомнена: {err}")),
                 });
             }
             Deed::RtcLocal(local) => {
@@ -2283,12 +2371,35 @@ impl SettingsView {
         // Полоса прокрутки — тонкая, у правого края, только когда есть куда.
         let room = pass.limit - top;
         let full = extent + self.scroll - top;
+        // 11.12: общая полоса стола (`mini_ui::kit::ScrollBar`, как в «Файлах»
+        // и «Пуске»): её берут мышью, щелчок по дорожке - страница, под
+        // указателем она толще. Раскладка запоминается для щелчка и наведения.
+        self.bar_view.set(None);
         if full > room && room > 0 {
-            let track = Rect::new(area.right() - ctx.px(8) as i32, top, ctx.px(4), room as u32);
-            let thumb_h = ((room as i64 * room as i64) / full as i64).max(ctx.px(24) as i64) as u32;
-            let thumb_y = top + ((self.scroll as i64 * (room as i64 - thumb_h as i64)) / (full - room).max(1) as i64) as i32;
-            let thumb = Rect::new(track.x, thumb_y, track.w, thumb_h);
-            pass.on(|s| mini_ui::draw::rounded(s, thumb, ctx.px(2), p.line3.over(ctx.under), 255));
+            // Правые 6 точек окна - край для растяжки (`EDGE_GRAB`): полоса
+            // стоит левее него, иначе щелчок по ней тянул бы окно.
+            let view = Rect::new(area.x, top, area.w.saturating_sub(ctx.px(8)), room as u32);
+            // Запас 16 точек внизу - тот же, что в `clamp_scroll`.
+            let content = (full + 16) as u32;
+            self.bar_view.set(Some((view, content)));
+            self.bar_scroll.set(self.scroll);
+            if let Some(bar) = mini_ui::kit::ScrollBar::vertical(ctx, view, content, &self.bar_scroll) {
+                // Для сценариев (`settings-scrollbar`): где бегунок, в точках
+                // содержимого окна; пишется, когда меняется раскладка.
+                if self.bar_logged.get() != Some((view, content)) && !self.bar_scroll.dragging() {
+                    self.bar_logged.set(Some((view, content)));
+                    let origin = self.seen.get().map_or((0, 0), |seen| (seen.area.x, seen.area.y));
+                    kprintln!(
+                        "  settings    : scroll thumb at {},{} (track {}x{}, page {})",
+                        bar.thumb.x + bar.thumb.w as i32 / 2 - origin.0,
+                        bar.thumb.y + bar.thumb.h as i32 / 2 - origin.1,
+                        bar.track.w,
+                        bar.track.h,
+                        self.scroll
+                    );
+                }
+                pass.on(|s| bar.draw(ctx, s, &self.bar_scroll));
+            }
         }
 
         let limit = pass.limit;

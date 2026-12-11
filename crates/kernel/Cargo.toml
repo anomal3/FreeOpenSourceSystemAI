@@ -71,6 +71,7 @@ ed25519-dalek = { version = "2", default-features = false }
 # Отдельным крейтом — числа проверяются векторами стандарта на хосте.
 wpa = { path = "../wpa" }
 # Wi-Fi of the PC (03.12): station, keys, ciphers, the driver contract (host tests).
+iwlwifi = { path = "../iwlwifi" }
 wifi = { path = "../wifi" }
 smb = { path = "../smb" }
 # Разбор дерева устройств: описание машины на тех платформах, где нет ни UEFI,
@@ -87,6 +88,7 @@ osupdate = { path = "../osupdate" }
 # который ездит наискось в эмуляторе.
 usb-hid = { path = "../usb-hid" }
 edid = { path = "../edid" }
+touchpad = { path = "../touchpad" }
 # QR code of the bug tracker on the panic screen (29.11): no heap.
 qrcode = { path = "../qrcode" }
 # Realtek r8169 family: chip table, ring descriptors, PHY sequences (host tests).
@@ -99,6 +101,8 @@ atheros-nic = { path = "../atheros-nic" }
 bcm-nic = { path = "../bcm-nic" }
 yukon-nic = { path = "../yukon-nic" }
 aq-nic = { path = "../aq-nic" }
+# Names and driver origins of the device census, PS/2 touchpad knock, ACPI scan (11.12, host tests).
+devnames = { path = "../devnames" }
 # Qualcomm WCN7850 Wi-Fi (03.12): MHI, QRTR, QMI, CE/HTC/WMI, board data - host-tested.
 ath12k = { path = "../ath12k" }
 # Qualcomm Atheros ath9k AR9002 (AR9280/AR9285/AR9287): initvals, EEPROM,

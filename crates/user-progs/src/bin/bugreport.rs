@@ -656,7 +656,7 @@ fn hardware(j: &mut Json) {
     // more than the model (USB ports and PCI addresses are fine: they are
     // the board's, not the person's).
     let census = call_text(user_progs::devices, 32 * 1024);
-    for (bus, key) in [("pci", "pci"), ("usb", "usb"), ("disk", "disks")] {
+    for (bus, key) in [("pci", "pci"), ("usb", "usb"), ("input", "input"), ("disk", "disks")] {
         j.key(key);
         j.array_open();
         for line in census.lines().filter(|line| line.split('\t').next() == Some(bus)) {
@@ -670,11 +670,36 @@ fn hardware(j: &mut Json) {
                     j.str("class", field(3));
                     j.str("driver", field(4));
                     j.str("state", field(5));
+                    // 11.12: what the tracker needs to say "no driver for
+                    // <this>" and to search for it: the human name and the kind
+                    // from the tables of `devnames`, the subsystem, the class
+                    // code, and where the driver's code comes from.
+                    j.str("origin", field(7));
+                    j.str("subsystem", field(8));
+                    j.str("class_code", field(9));
+                    if let Some(named) = devnames::describe_text(field(2), field(9), field(3)) {
+                        j.str("name", &format!("{named}"));
+                        j.str("model", named.model.unwrap_or(""));
+                        j.str("vendor_name", named.vendor.unwrap_or(""));
+                        j.str("device_kind", named.kind);
+                    }
                 }
                 "usb" => {
                     j.str("id", field(2));
                     j.str("kind", field(3));
                     j.str("driver", field(4));
+                    j.str("origin", field(7));
+                }
+                // PS/2 pointer, I2C-HID of the ACPI tables (11.12): the touchpad
+                // is one of them, and the driver to write differs.
+                "input" => {
+                    j.str("place", field(1));
+                    j.str("id", field(2));
+                    j.str("what", field(3));
+                    j.str("driver", field(4));
+                    j.str("state", field(5));
+                    j.str("origin", field(7));
+                    j.str("note", field(8));
                 }
                 _ => {
                     j.str("kind", field(4));

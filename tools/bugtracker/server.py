@@ -331,6 +331,23 @@ class Store:
                 "SELECT COUNT(*) FROM reports WHERE machine IS NULL AND install IS NULL AND kind='hardware'").fetchone()[0]
             return by_machine + with_id + without
 
+    def hardware_latest(self, limit=3000):
+        """The newest report with a hardware profile of every machine (its `machine`
+        id, else its install id, else the report itself): [(id, hardware dict)]."""
+        with self.lock:
+            rows = self.db.execute(
+                "SELECT id, machine, install, hardware FROM reports WHERE hardware IS NOT NULL ORDER BY id DESC LIMIT ?",
+                (limit,)).fetchall()
+        seen, out = set(), []
+        for row in rows:
+            key = row["machine"] or ("i" + row["install"] if row["install"] else f"r{row['id']}")
+            hw = load_json(row["hardware"])
+            if key in seen or not isinstance(hw, dict) or not (hw.get("pci") or hw.get("input")):
+                continue
+            seen.add(key)
+            out.append((row["id"], hw))
+        return out
+
     # GitHub bookkeeping.
     def set_issue(self, sig, url, count, at):
         with self.lock:
@@ -662,6 +679,244 @@ def load_json(text):
 
 def vendor_name(pci_id):
     return PCI_VENDORS.get(str(pci_id or "").split(":")[0].lower(), "")
+
+
+# ── Devices without a driver, names, origin of drivers (11.12) ───────────────
+#
+# A report of a client of 11.12 or newer carries, per PCI function, the human
+# `name` (the client's table, crates/devnames), the `subsystem`, the `class_code`
+# and the driver's `origin`; an older report has only vendor:device, the class
+# words and the driver name. Both are read here: what the client did not say the
+# tracker works out itself - from `pci.ids` when the server has one (hwdata),
+# else from the vendor table above and the class.
+
+# Where a driver's code comes from, by the name the kernel prints. A mirror of
+# crates/devnames/src/origin.rs (ORIGINS): `native` is written here, `linux-port`
+# is re-typed from a Linux driver, `linux-layer` is Linux code running on top.
+ORIGINS = {
+    "e1000e": "linux-port", "igb": "linux-port", "igc": "linux-port", "alx": "linux-port",
+    "atl1c": "linux-port", "tg3": "linux-port", "sky2": "linux-port", "atlantic": "linux-port",
+    "rtl8169": "linux-port", "rtl8101": "linux-port", "rtl8168": "linux-port", "rtl8125": "linux-port",
+    "rtl8126": "linux-port", "rtl8127": "linux-port",
+    "ath12k": "linux-port", "ath9k": "linux-port", "iwlwifi": "linux-port",
+    "e1000": "native", "ahci": "native", "nvme": "native", "xhci": "native", "ehci": "native", "ohci": "native",
+    "hda": "native", "bochs vbe": "native", "vmsvga": "native", "virtio-blk": "native", "virtio-net": "native",
+    "virtio-gpu": "native", "virtio-input": "native", "virtio-snd": "native", "intel display": "native",
+    "nvidia (read-only)": "native", "amdgpu (read-only)": "native", "i8042 keyboard": "native",
+    "i8042 mouse": "native", "usb hid": "native", "kernel": "native",
+}
+ORIGIN_TITLES = {
+    "native": "своё", "linux-port": "перенос из Linux", "linux-layer": "через слой Linux", "unknown": "не определено",
+}
+ORIGIN_CSS = {"native": "ok", "linux-port": "warn", "linux-layer": "warn"}
+STATE_TITLES = {
+    "active": "работает", "idle": "драйвер есть, не занят этим устройством", "none": "нет драйвера",
+    "firmware": "драйвер встроен, нет прошивки", "not-needed": "драйвер не нужен",
+}
+
+# The census words of the kernel (an old report has only these) and the class
+# codes (a new one) as a kind of device in Russian.
+KIND_BY_WORDS = {
+    "ethernet controller": "Ethernet", "network controller": "Wi-Fi или сетевой адаптер",
+    "vga display": "видеокарта", "display controller": "видеокарта", "multimedia controller": "звук/мультимедиа",
+    "memory controller": "служебный блок памяти (PMC/P2SB)", "communication controller": "контроллер связи (MEI/UART)",
+    "system peripheral": "системное устройство (кардридер, DMA, таймер)", "input controller": "устройство ввода",
+    "smbus controller": "SMBus", "serial bus controller": "последовательная шина (SPI/I2C/Type-C)",
+    "sata controller (ahci)": "контроллер SATA", "sata controller": "контроллер SATA", "nvme controller": "контроллер NVMe",
+    "storage controller": "контроллер хранилища", "scsi storage controller": "контроллер SCSI/SAS",
+    "ide controller": "контроллер IDE", "usb controller (xhci)": "контроллер USB 3", "usb controller (ehci)": "контроллер USB 2",
+    "usb controller (ohci)": "контроллер USB", "usb controller (uhci)": "контроллер USB", "usb controller": "контроллер USB",
+    "host bridge": "хост-мост", "isa bridge": "мост ISA/LPC", "pci bridge": "мост PCI", "bridge": "мост",
+    "unclassified device": "устройство без класса", "other device": "прочее устройство",
+}
+KIND_BY_CODE = {
+    (0x01, 0x06): "контроллер SATA", (0x01, 0x08): "контроллер NVMe", (0x01, 0x04): "RAID", (0x02, 0x00): "Ethernet",
+    (0x02, 0x80): "Wi-Fi", (0x03, None): "видеокарта", (0x04, 0x03): "звук (HD Audio, в том числе по HDMI/DP)",
+    (0x04, 0x01): "аудио", (0x05, None): "служебный блок памяти (PMC/P2SB)", (0x07, 0x80): "контроллер связи (MEI/UART)",
+    (0x08, 0x05): "кардридер (SD)", (0x0C, 0x03): "контроллер USB", (0x0C, 0x05): "SMBus",
+    (0x0C, 0x80): "последовательная шина (SPI/I2C/Type-C)", (0x0D, None): "беспроводной контроллер",
+    (0x11, 0x80): "датчики/термоконтроллер", (0xFF, None): "нестандартное устройство",
+}
+
+PCI_IDS_FILES = (os.environ.get("PCI_IDS", ""), "/usr/share/hwdata/pci.ids", "/usr/share/misc/pci.ids", "/usr/share/pci.ids")
+_pci_ids_cache = {}
+
+
+def pci_ids(files=None):
+    """`pci.ids` as {vendor: (name, {device: name})}; empty when the server has none.
+    Read once per process (the file is a few hundred KiB)."""
+    key = tuple(files) if files is not None else PCI_IDS_FILES
+    if key in _pci_ids_cache:
+        return _pci_ids_cache[key]
+    vendors = {}
+    for path in key:
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                current = None
+                for line in f:
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    if line.startswith("C "):  # the class list follows the devices
+                        break
+                    if line[0] != "\t":
+                        vid, _, name = line.rstrip("\n").partition("  ")
+                        current = vid.strip().lower()
+                        vendors[current] = (name.strip(), {})
+                    elif line.startswith("\t\t") or current is None:
+                        continue  # subsystems
+                    else:
+                        did, _, name = line.strip().partition("  ")
+                        vendors[current][1][did.lower()] = name.strip()
+        except OSError:
+            continue
+        if vendors:
+            break
+    _pci_ids_cache[key] = vendors
+    return vendors
+
+
+def class_tuple(dev):
+    """(class, subclass) from `class_code` (`cc:ss:pp`), or None."""
+    m = re.fullmatch(r"([0-9a-fA-F]{2}):([0-9a-fA-F]{2})(?::[0-9a-fA-F]{2})?", str(dev.get("class_code") or ""))
+    return (int(m.group(1), 16), int(m.group(2), 16)) if m else None
+
+
+def device_kind(dev):
+    """What kind of device it is, in Russian."""
+    given = dev.get("device_kind")
+    if isinstance(given, str) and given:
+        return given
+    code = class_tuple(dev)
+    if code:
+        kind = KIND_BY_CODE.get(code) or KIND_BY_CODE.get((code[0], None))
+        if kind:
+            return kind
+    return KIND_BY_WORDS.get(str(dev.get("class") or ""), str(dev.get("class") or "устройство"))
+
+
+# What the name of a device says about its kind, for the classes that say little
+# (an old report has only "other device", "system peripheral" ...).
+GENERIC_CLASSES = {"other device", "system peripheral", "memory controller", "serial bus controller",
+                   "communication controller", "unclassified device", "network controller", "input controller"}
+KIND_HINTS = (
+    ("card reader", "кардридер"), ("sd host", "кардридер"), ("mmc", "кардридер"), ("cardbus", "CardBus"),
+    ("wireless", "Wi-Fi"), ("wifi", "Wi-Fi"), ("wi-fi", "Wi-Fi"), ("wlan", "Wi-Fi"), ("802.11", "Wi-Fi"),
+    ("thermal", "термодатчик"), ("i2c", "I2C"), ("spi controller", "SPI (флэш прошивки)"),
+    ("uart", "UART"), ("management engine", "Management Engine"), ("mei", "Management Engine"),
+    ("hd audio", "звук"), ("high definition audio", "звук"), ("audio", "звук"), ("smbus", "SMBus"),
+    ("sensor hub", "датчики (ISH)"), ("p2sb", "служебный блок чипсета"), ("pmc", "управление питанием (PMC)"),
+    ("gaussian", "ускоритель ИИ (GMM)"), ("bluetooth", "Bluetooth"), ("ethernet", "Ethernet"), ("thunderbolt", "Thunderbolt"),
+)
+VENDOR_NOISE = (" Corporation", ", Inc.", " Inc.", " Co., Ltd.", " Co.,Ltd.", " Semiconductor", " Technologies", " Technology")
+
+
+def short_vendor(name):
+    for noise in VENDOR_NOISE:
+        name = name.replace(noise, "")
+    return name.strip(" ,")
+
+
+def describe_device(dev, files=None):
+    """(model_or_vendor, kind, exact): the person's name of a PCI function, its
+    kind in Russian, and whether the model is known (not only vendor and kind).
+    The client's own table (the `model` it sends) wins; then `pci.ids`; then the
+    vendor table."""
+    vid, _, did = str(dev.get("id") or "").lower().partition(":")
+    kind = device_kind(dev)
+    if dev.get("model"):
+        return str(dev["model"]), kind, True
+    vendor, devices = pci_ids(files).get(vid, ("", {}))
+    model = devices.get(did)
+    if model:
+        if str(dev.get("class") or "") in GENERIC_CLASSES and not dev.get("device_kind"):
+            low = model.lower()
+            kind = next((k for needle, k in KIND_HINTS if needle in low), kind)
+        return f"{short_vendor(vendor)} {model}".strip(), kind, True
+    if dev.get("name"):
+        return str(dev["name"]).split(" — ")[0], kind, False
+    vendor = PCI_VENDORS.get(vid) or short_vendor(vendor)
+    return vendor or "устройство", kind, False
+
+
+def device_name(dev, files=None):
+    """(`name — kind`, exact), as one line."""
+    name, kind, exact = describe_device(dev, files)
+    return (f"{name} — {kind}" if kind and kind not in name else name), exact
+
+
+def driver_origin(dev):
+    """native / linux-port / linux-layer / unknown for a device that has a driver;
+    '' for one that has none."""
+    driver = str(dev.get("driver") or "-")
+    if driver in ("", "-"):
+        return ""
+    given = dev.get("origin")
+    if given in ORIGIN_TITLES:
+        return given
+    return ORIGINS.get(driver, "unknown")
+
+
+def pci_functions(hw):
+    return [d for d in (hw.get("pci") or []) if isinstance(d, dict)] if isinstance(hw, dict) else []
+
+
+def input_devices(hw):
+    return [d for d in (hw.get("input") or []) if isinstance(d, dict)] if isinstance(hw, dict) else []
+
+
+def lacks_driver(dev):
+    """A PCI function that needs a driver and has none (bridges and what the
+    kernel marks `not-needed` are not it). A built-in driver that waits for its
+    firmware counts: the device does not work."""
+    if dev.get("state") not in ("none", "firmware"):
+        return False
+    return "bridge" not in str(dev.get("class") or "") and (class_tuple(dev) or (0, 0))[0] != 0x06
+
+
+def no_driver_list(hw):
+    """The devices without a driver, as dicts for the page: PCI functions, then
+    the input devices the kernel found but cannot drive."""
+    out = []
+    for d in pci_functions(hw):
+        if lacks_driver(d):
+            name, kind, exact = describe_device(d)
+            out.append({"name": name, "exact": exact, "kind": kind, "id": d.get("id") or "",
+                        "subsystem": d.get("subsystem") or "", "where": d.get("address") or "",
+                        "state": d.get("state"), "driver": d.get("driver") or "-", "bus": "pci"})
+    for d in input_devices(hw):
+        if d.get("state") == "none":
+            out.append({"name": str(d.get("what") or "устройство ввода"), "exact": True, "kind": "ввод",
+                        "id": d.get("id") or "", "subsystem": "", "where": d.get("place") or "",
+                        "state": "none", "driver": "-", "bus": "input", "note": d.get("note") or ""})
+    return out
+
+
+def partial_list(hw):
+    """Devices that work, but not with a driver of their own (a touchpad that the
+    kernel only drives as an ordinary mouse)."""
+    return [{"name": str(d.get("what") or ""), "id": d.get("id") or "", "where": d.get("place") or "", "note": d.get("note") or ""}
+            for d in input_devices(hw) if d.get("state") == "idle" and d.get("note")]
+
+
+def origin_summary(hw):
+    """{origin: sorted driver names} for the drivers that serve something on this
+    machine (state `active`): PCI functions, USB controllers, PS/2 and the rest."""
+    found = {}
+    for d in pci_functions(hw) + input_devices(hw) + [u for u in (hw.get("usb") or []) if isinstance(u, dict)]:
+        if d.get("state", "active") != "active":
+            continue
+        origin = driver_origin(d)
+        if origin:
+            found.setdefault(origin, set()).add(str(d.get("driver")))
+    return {k: sorted(v) for k, v in found.items()}
+
+
+def linux_count(hw):
+    """How many drivers at work here are not ours: ported or through the Linux layer."""
+    summary = origin_summary(hw)
+    return len(summary.get("linux-port", [])) + len(summary.get("linux-layer", []))
 
 
 def size_gib(mib):
@@ -1221,6 +1476,7 @@ def page(title, body, hero=""):
         "<header class=site><div class=bar>"
         f"<a class=brand href='/bugs/' aria-label='FossAi, отчёты об ошибках: на главную'>{LOGO}<b>FossAi</b><span>Отчёты об ошибках</span></a>"
         "<nav class=links aria-label='Ссылки проекта'>"
+        "<a href='/bugs/drivers'>Драйверы</a>"
         f"<a href='{REPO}' rel='noopener noreferrer'>GitHub</a>"
         f"<a href='{REPO}/blob/HEAD/ROADMAP.md' rel='noopener noreferrer'>Roadmap</a>"
         f"<a href='{REPO}/releases' rel='noopener noreferrer'>Скачать</a></nav></div></header>"
@@ -1239,6 +1495,8 @@ def search_text(r, hw, brief):
     """What the page's search box looks in: title, system, CPU, video, board, machine."""
     parts = [card_title(r, hw), KIND_NAMES.get(r.get("kind"), ""), os_line(r), brief.get("cpu"), brief.get("gpu"),
              brief.get("ram"), brief.get("board"), r.get("machine")]
+    # Also the devices that have no driver: "RTS525A" finds the machines that need it.
+    parts += [f"{d['name']} {d['id']}" for d in no_driver_list(hw)]
     return " ".join(str(p) for p in parts if p).lower()
 
 
@@ -1269,6 +1527,10 @@ def render_card(r, base):
         rows.append(("Машина", r["machine"][:8] + (f" · повторов: {again}" if again > 0 else "")))
     if r.get("kind") != "hardware" or card_title(r, hw) != brief.get("board"):
         rows.append(("Плата", brief.get("board")))
+    missing = no_driver_list(hw)
+    if missing:
+        names = ", ".join(d["name"].split(" — ")[0] for d in missing[:2]) + ("…" if len(missing) > 2 else "")
+        rows.append(("Без драйвера", f"{len(missing)}: {names}"))
     dl = "".join(f"<dt>{k}</dt><dd>{esc(v)}</dd>" for k, v in rows if v)
     foot = []
     if not r.get("demo") and r.get("group_count", 1) > 1:
@@ -1396,6 +1658,88 @@ def table(head, rows):
     return f"<div class=tw><table><tr>{th}</tr>{body}</table></div>"
 
 
+def render_drivers(store):
+    """/drivers: across all machines that sent a hardware profile (the newest
+    report of each) - which devices have no driver and how many machines they
+    are on, and which drivers at work are taken from Linux. The list of what to
+    write natively."""
+    machines = store.hardware_latest()
+    missing, linux = {}, {}
+    for rid, hw in machines:
+        for d in no_driver_list(hw):
+            m = missing.setdefault((d["bus"], d["id"] or d["name"]), {"d": d, "ids": [], "subs": set()})
+            m["ids"].append(rid)
+            if d["subsystem"] not in ("", "-"):
+                m["subs"].add(d["subsystem"])
+        for origin, names in origin_summary(hw).items():
+            if origin in ("linux-port", "linux-layer"):
+                for name in names:
+                    linux.setdefault(name, {"origin": origin, "ids": []})["ids"].append(rid)
+
+    def links(ids):
+        return " ".join(f"<a href='./r/{i}'>#{i}</a>" for i in ids[:6]) + (" …" if len(ids) > 6 else "")
+
+    n = len(machines)
+    out = ["<p class=back><a href='./'>← ко всем отчётам</a></p><h2 class=t>Драйверы: чего нет и что взято из Linux</h2>",
+           f"<p class=muted>По последнему профилю железа каждой из {n} {plural(n, 'машины', 'машин', 'машин')}, приславших его.</p>"]
+    rows = sorted(missing.values(), key=lambda m: (-len(m["ids"]), m["d"]["name"]))
+    out.append("<section><h3>Нет драйвера</h3>" + (table(
+        ["Устройство", "Тип", "vendor:device", "Подсистемы", "Машин", "Отчёты"],
+        [[f"<b>{esc(m['d']['name'])}</b>", esc(m["d"]["kind"]), f"<code>{esc(m['d']['id'])}</code>",
+          " ".join(f"<code>{esc(s)}</code>" for s in sorted(m["subs"])[:4]), esc(len(m["ids"])), links(m["ids"])] for m in rows])
+        if rows else "<p class=muted>Нет данных или у всех всё работает.</p>") + "</section>")
+    rows = sorted(linux.items(), key=lambda kv: (-len(kv[1]["ids"]), kv[0]))
+    out.append("<section><h3>Работает через Linux</h3>" + (table(
+        ["Драйвер", "Происхождение", "Машин", "Отчёты"],
+        [[f"<code>{esc(name)}</code>", origin_badge(v["origin"]), esc(len(v["ids"])), links(v["ids"])] for name, v in rows])
+        if rows else "<p class=muted>Нет данных.</p>") + "</section>")
+    return page("Драйверы", "".join(out))
+
+
+def origin_badge(origin):
+    return f"<span class='{ORIGIN_CSS.get(origin, '')}'>{esc(ORIGIN_TITLES.get(origin, origin))}</span>" if origin else ""
+
+
+def render_nodriver(hw):
+    """'Нет драйвера' (what has no driver, with what to search for) and the
+    summary of where the working drivers come from (11.12)."""
+    if not isinstance(hw, dict) or not (hw.get("pci") or hw.get("input")):
+        return ""
+    missing = no_driver_list(hw)
+    partial = partial_list(hw)
+    summary = origin_summary(hw)
+    out = ["<section id=nodriver><h3>Нет драйвера</h3>"]
+    if missing:
+        rows = []
+        for d in missing:
+            note = f"<br><small class=muted>{esc(d['note'])}</small>" if d.get("note") else ""
+            sub = d["subsystem"] if d["subsystem"] not in ("", "-") else ""
+            rows.append([f"<b>{esc(d['name'])}</b>", esc(d["kind"]), f"<code>{esc(d['id'])}</code>",
+                         f"<code>{esc(sub)}</code>" if sub else "", esc(d["where"]),
+                         f"<span class=warn>{esc(STATE_TITLES.get(d['state'], d['state']))}</span>{note}"])
+        n = len(missing)
+        out.append(f"<p>В ядре нет драйвера для {n} {plural(n, 'устройства', 'устройств', 'устройств')}. "
+                   "Искать по <code>vendor:device</code> (подсистема уточняет плату, на которой стоит чип).</p>")
+        out.append(table(["Устройство", "Тип", "vendor:device", "Подсистема", "Место", "Состояние"], rows))
+    else:
+        out.append("<p class=muted>Устройств без драйвера в отчёте нет.</p>")
+    if partial:
+        out.append("<h4>Работают не полностью</h4>" + table(
+            ["Устройство", "Идентификатор", "Что не так"],
+            [[f"<b>{esc(p['name'])}</b>", f"<code>{esc(p['id'])}</code>", esc(p["note"])] for p in partial]))
+    linux = summary.get("linux-port", []) + summary.get("linux-layer", [])
+    own = summary.get("native", [])
+    unknown = summary.get("unknown", [])
+    out.append("<h4>Происхождение драйверов</h4>" + dl([
+        ("Через Linux", f"{len(linux)} {plural(len(linux), 'драйвер', 'драйвера', 'драйверов')}"
+                        + (f": {esc(', '.join(linux))}" if linux else "")),
+        ("Свои", f"{len(own)}: {esc(', '.join(own))}" if own else ""),
+        ("Не определено", esc(", ".join(unknown))),
+    ]))
+    out.append("</section>")
+    return "".join(out)
+
+
 def render_report(r, dump, base):
     hw = load_json(r.get("hardware")) or {}
     brief = hw_brief(hw)
@@ -1464,6 +1808,9 @@ def render_report(r, dump, base):
         ("Повторов", esc(r["seen_count"] - 1) + (f" (последний {tm(r['seen_at'])})" if r.get("seen_at") else "") if (r.get("seen_count") or 1) > 1 else ""),
     ]) + "</section>")
 
+    # What has no driver and where the drivers come from (11.12).
+    out.append(render_nodriver(hw))
+
     # Hardware.
     if hw:
         def obj(name):
@@ -1485,14 +1832,25 @@ def render_report(r, dump, base):
         pci = [d for d in hw.get("pci") or [] if isinstance(d, dict)]
         state_cls = {"active": "ok", "none": "warn"}
         parts.append(f"<h4>PCI-устройства ({len(pci)})</h4>" + table(
-            ["Адрес", "vendor:device", "Производитель", "Класс", "Драйвер", "Состояние"],
-            [[esc(d.get("address")), f"<code>{esc(d.get('id'))}</code>", esc(vendor_name(d.get("id"))), esc(d.get("class")),
-              esc(d.get("driver")), f"<span class='{state_cls.get(d.get('state'), '')}'>{esc(d.get('state'))}</span>"] for d in pci],
+            ["Адрес", "Устройство", "vendor:device", "Подсистема", "Класс", "Драйвер", "Происхождение", "Состояние"],
+            [[esc(d.get("address")), esc(describe_device(d)[0]), f"<code>{esc(d.get('id'))}</code>",
+              f"<code>{esc(d.get('subsystem'))}</code>" if d.get("subsystem") not in (None, "", "-") else "",
+              esc(d.get("class")), esc(d.get("driver")), origin_badge(driver_origin(d)),
+              f"<span class='{state_cls.get(d.get('state'), '')}'>{esc(STATE_TITLES.get(d.get('state'), d.get('state')))}</span>"]
+             for d in pci],
         ) if pci else "")
         usb = [d for d in hw.get("usb") or [] if isinstance(d, dict)]
         parts.append(f"<h4>USB ({len(usb)})</h4>" + table(
-            ["vendor:product", "Тип", "Драйвер"],
-            [[f"<code>{esc(d.get('id'))}</code>", esc(d.get("kind")), esc(d.get("driver"))] for d in usb]) if usb else "")
+            ["vendor:product", "Тип", "Драйвер", "Происхождение"],
+            [[f"<code>{esc(d.get('id'))}</code>", esc(d.get("kind")), esc(d.get("driver")), origin_badge(driver_origin(d))]
+             for d in usb]) if usb else "")
+        inputs = input_devices(hw)
+        parts.append(f"<h4>Устройства ввода (PS/2, I2C) ({len(inputs)})</h4>" + table(
+            ["Подключение", "Идентификатор", "Устройство", "Драйвер", "Происхождение", "Состояние"],
+            [[esc(d.get("place")), f"<code>{esc(d.get('id'))}</code>", esc(d.get("what")), esc(d.get("driver")),
+              origin_badge(driver_origin(d)),
+              f"<span class='{state_cls.get(d.get('state'), '')}'>{esc(STATE_TITLES.get(d.get('state'), d.get('state')))}</span>"]
+             for d in inputs]) if inputs else "")
         disks = [d for d in hw.get("disks") or [] if isinstance(d, dict)]
         parts.append("<h4>Диски</h4>" + table(
             ["Тип", "Размер"], [[esc(d.get("kind")), esc(d.get("size"))] for d in disks]) if disks else "")
@@ -1628,6 +1986,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 offset = 0
             return self.send(200, render_index(store, demo, kind, offset))
+        if path in ("/drivers", "/drivers/"):
+            return self.send(200, render_drivers(store))
         if path == "/app.js":
             # An external file: the front nginx allows scripts only from 'self'.
             return self.send(200, JS, "application/javascript; charset=utf-8")

@@ -4725,7 +4725,7 @@ fn menu_place(area: Rect, panel: Rect, cfg: deskcfg::Taskbar, w: u32, h: u32, ga
 /// Тонкая полоса прокрутки у правого края поверхности колонки.
 fn draw_bar(s: &mut Surface, ctx: Ctx, view: u32, content: u32, scroll: i32, hot: bool) {
     let p = ctx.palette;
-    let w = ctx.px(if hot { 6 } else { 4 });
+    let w = ctx.px(if hot { 10 } else { 4 });
     let x = s.width() as i32 - w as i32 - ctx.px(1) as i32;
     let track = Rect::new(x, 0, w, view);
     draw::rounded(s, track, w / 2, p.ink6, 60);

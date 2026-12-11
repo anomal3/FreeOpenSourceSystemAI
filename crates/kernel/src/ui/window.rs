@@ -2755,7 +2755,21 @@ impl Window {
         moved
     }
 
-    /// Кнопку отпустили — монитор встал на место.
+    /// Указатель над окном (точка экрана `x`, `y`): полоса прокрутки
+    /// «Параметров» под ним утолщается (11.12). `true` - окно перерисовано.
+    pub fn settings_hover(&mut self, x: i32, y: i32) -> bool {
+        let local = (x - self.rect.x, y - self.rect.y);
+        let changed = match &self.content {
+            Content::Settings(view) => view.hover(local.0, local.1),
+            _ => false,
+        };
+        if changed {
+            self.redraw_content();
+        }
+        changed
+    }
+
+    /// Кнопку отпустили — монитор (или бегунок полосы) встал на место.
     pub fn settings_drop(&mut self) {
         if let Content::Settings(view) = &mut self.content {
             view.drop_drag();

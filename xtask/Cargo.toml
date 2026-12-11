@@ -33,6 +33,7 @@ btrfs = { path = "../crates/btrfs" }
 # одним и тем же кодом: контейнер, который пишет одна реализация, а читает
 # другая, расходится с ней ровно в той мере, в какой их потом правят порознь.
 fpk = { path = "../crates/fpk", features = ["build"] }
+iwlwifi = { path = "../crates/iwlwifi" }
 # Container of the compressed ISO payload (ISO plan, stage 3): the writer here,
 # the readers in the installer and the kernel.
 fzc = { path = "../crates/fzc", features = ["encode"] }

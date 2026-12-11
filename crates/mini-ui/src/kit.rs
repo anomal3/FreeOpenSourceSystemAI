@@ -894,7 +894,7 @@ pub const ROW_GAP: u32 = 2;
 /// Высота шапки столбцов таблицы.
 pub const HEAD_H: u32 = 30;
 /// Толщина полосы прокрутки (дорожка; бегунок внутри тоньше).
-pub const SCROLLBAR_W: u32 = 12;
+pub const SCROLLBAR_W: u32 = 16;
 /// Высота полосы вкладок над панелью (вкладки «Файлов», 20.11).
 pub const TAB_STRIP_H: u32 = 38;
 /// Самый короткий бегунок: за меньший не ухватиться.
@@ -1210,7 +1210,9 @@ impl ScrollBar {
         if hot {
             draw::rounded(s, self.track, ctx.px(theme::R_ROW), p.line2.color, p.line2.alpha);
         }
-        let thick = if hot { ctx.px(8) } else { ctx.px(4) };
+        // 11.12 (P52): под указателем - толще (10 вместо 8), зона захвата - вся
+        // дорожка в SCROLLBAR_W, а видимый бегунок в покое - 4.
+        let thick = if hot { ctx.px(10) } else { ctx.px(4) };
         let inset = ctx.px(2);
         let rect = if self.vertical {
             Rect::new(
@@ -1232,7 +1234,8 @@ impl ScrollBar {
         } else if hot {
             p.ink3
         } else {
-            p.ink5
+            // 11.12: ink5 на тёмной теме сливался с фоном (полосы не было видно).
+            p.ink4
         };
         draw::rounded(s, rect, thick / 2, ink, 255);
     }

@@ -3304,6 +3304,14 @@ fn release_pointer(desktop: &mut Compositor, x: i32, y: i32, button: u32, status
 /// принадлежит им, и программе не достаётся ничего — иначе подсказка всплывала
 /// бы под открытым меню запуска.
 fn hover(desktop: &mut Compositor, x: i32, y: i32, buttons: Buttons, status: &Status) {
+    // The scroll bar of the settings window grows under the pointer (11.12).
+    if desktop.find(App::Settings).is_some() {
+        let over = !desktop.menu_open() && !desktop.context_open() && desktop.window_under(x, y) == Some(App::Settings);
+        let (hx, hy) = if over { (x, y) } else { (i32::MIN / 2, i32::MIN / 2) };
+        if desktop.find(App::Settings).is_some_and(|window| window.settings_hover(hx, hy)) {
+            desktop.present();
+        }
+    }
     let mut mask = 0;
     if buttons.contains(Buttons::LEFT) {
         mask |= 1;

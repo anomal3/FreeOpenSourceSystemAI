@@ -46,6 +46,8 @@
 pub mod ascii;
 pub mod keymap;
 pub mod line;
+// 11.12: what the PS/2 ports hold, for the device census and the bug report.
+pub mod probe;
 // 29.11: keys and pointer of a remote desktop session (`/bin/rdpd`).
 pub mod remote;
 

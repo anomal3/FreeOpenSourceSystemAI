@@ -1222,6 +1222,12 @@ fn run_builtin(line: &str) -> bool {
             },
             None => sprintln!("  devices fake vvvv:dddd - a driverless device in the census (for the harness)"),
         },
+        // Intel Wi-Fi (03.12): status, scan.
+        "iwlwifi" => {
+            for line in crate::net::iwlwifi::shell(argument) {
+                sprintln!("  {line}");
+            }
+        }
         // Qualcomm WCN7850 Wi-Fi (03.12): status, start, diag.
         "ath12k" => {
             for line in crate::net::ath12k::shell(argument) {
