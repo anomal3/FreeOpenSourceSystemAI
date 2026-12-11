@@ -1,0 +1,46 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The Linux driver host of FossAi. A workspace of its own, built apart from the
+# rest of the repository (GPL-3.0): `xtask::build::build_ldhost` runs
+# `cargo build --manifest-path tools/ldhost/Cargo.toml` into `target/ldhost`.
+# No crate of FossAi under GPL-3.0 may appear in the dependencies here (see
+# README.md and docs/LINUX_DRIVER_HOST.md, section 5); third-party crates under
+# MIT/Apache-2.0 are fine.
+[package]
+name = "ldhost"
+description = "FossAi Linux driver host: drivers that come from Linux, in a process of their own."
+version = "1.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+rust-version = "1.85"
+publish = false
+
+[[bin]]
+name = "ldhost"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+ldhost-rt = { path = "rt" }
+
+[lints]
+workspace = true
+
+[workspace]
+resolver = "2"
+members = [".", "rt"]
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# The same as the programs of the system: optimised in the debug build too
+# (per-pixel/per-byte loops cost seconds in the emulator otherwise), small and
+# whole-program in release.
+[profile.dev]
+opt-level = 2
+
+[profile.release]
+lto = true
+opt-level = "s"
+codegen-units = 1

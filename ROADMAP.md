@@ -44,7 +44,7 @@
 - Wi-Fi ПК: роуминг, энергосбережение, 802.1X, WEP/OWE, SAE H2E, пункт «Скрытая сеть», несколько интерфейсов сразу, шифрование паролей ключом машины, ANI в ath9k — [03.12](docs/roadmap/2026-12-03.md).
 - Qualcomm WCN7850 (ath12k): написан по Linux, нужен `LOG.TXT` с железа — [03.12](docs/roadmap/2026-12-03.md).
 - Wi-Fi Intel 9560 (P52) и gen2: код влит в рабочее дерево 11.12, на железе не запускался; на P52 снять LOG.TXT (строки `iwlwifi`), дальше NVM-секции, `LQ_CMD`, time events, ключи в прошивке; установщик ещё не кладёт `IWLWIFI.FPK` в `/media` (два хунка), сценарий `iwlwifi-package` на установленной системе от них зависит - [11.12](docs/roadmap/2026-12-11.md).
-- Драйвер-хост Linux: этапы 3–4 (mac80211/Wi-Fi, видео): `linux-compat`, настоящий e1000 из Linux вместо заменителя на Rust, решение по лицензии рантайма (до первой строки кода Linux), порты ввода-вывода/MSI-X/порог адреса DMA/IOMMU, блочные и звук, `cfg80211`-мост к `wifi::pc`; установщик не кладёт `LDHOST.FPK` в `/media` - [11.12](docs/roadmap/2026-12-11.md), [docs/LINUX_DRIVER_HOST.md](docs/LINUX_DRIVER_HOST.md).
+- Драйвер-хост Linux: этапы 3–4 (mac80211/Wi-Fi, видео): `linux-compat`, настоящий e1000 из Linux вместо заменителя на Rust, порты ввода-вывода/MSI-X/порог адреса DMA/IOMMU, блочные и звук, `cfg80211`-мост к `wifi::pc`; установщик не кладёт `LDHOST.FPK` в `/media` - [11.12](docs/roadmap/2026-12-11.md), [docs/LINUX_DRIVER_HOST.md](docs/LINUX_DRIVER_HOST.md).
 - Realtek r8169 (прошивки PHY, DASH, jumbo, разгрузки) и HDA (headset mode, светодиоды mute, unsolicited, второй кодек) — [30.11](docs/roadmap/2026-11-30.md).
 - USB: составные устройства и подключение на ходу сделаны в QEMU; проверить на железе — [03.12](docs/roadmap/2026-12-03.md).
 

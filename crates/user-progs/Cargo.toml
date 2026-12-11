@@ -87,8 +87,5 @@ workspace = true
 # стратегия паники — abort по самой спецификации таргета. Обработчик паники в
 # программе свой и заканчивается системным вызовом.
 
-# The Linux driver host lives in tools/ldhost under a licence of its own (GPL-2.0-only,
-# see tools/ldhost/README.md); it is built with the other programs, and only here.
-[[bin]]
-name = "ldhost"
-path = "../../tools/ldhost/src/main.rs"
+# The Linux driver host (tools/ldhost, GPL-2.0-only) is not a program of this
+# package: it links no crate of FossAi and is built apart (xtask::build::build_ldhost).

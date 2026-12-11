@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+[package]
+name = "ldhost-rt"
+description = "The runtime of the Linux driver host of FossAi: entry, panic, raw system calls, heap, log. No FossAi (GPL-3.0) crate is linked in."
+version = "1.0.0"
+edition = "2024"
+license = "GPL-2.0-only"
+rust-version = "1.85"
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# The heap (MIT OR Apache-2.0, both compatible with GPL-2.0). No default
+# features: the spinning lock is not needed, the host has one thread.
+linked_list_allocator = { version = "0.10.6", default-features = false }
+
+[lints]
+workspace = true

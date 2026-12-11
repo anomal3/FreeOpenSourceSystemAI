@@ -73,7 +73,7 @@
 
 ### Программы Linux, Windows и .NET
 - Слой Linux (системные вызовы, DRM, программы Debian без пересборки) — `kernel/src/linux`, `xtask/src/debian.rs`.
-- **Драйвер-хост Linux** (11.12, этап 1-2; драйверы Linux - в процессе, не в ядре; лицензия каталога GPL-2.0-only): план `docs/LINUX_DRIVER_HOST.md`, хост `tools/ldhost` (e1000 на Rust - заменитель, настоящий драйвер Linux - этап 3), вызовы `SYS_DEVICE_CONFIG`/`SYS_NETDEV` и кольцо сети (`user/driver.rs`, `net/ldhost.rs`, `NETRING_*` в `user-abi`), пакет `ldhost` (`xtask/src/package.rs`), `origin = linux-layer` (`devnames::origin`), сценарий `ldhost-e1000`, [docs/roadmap/2026-12-11.md](docs/roadmap/2026-12-11.md).
+- **Драйвер-хост Linux** (11.12, этап 1-2; драйверы Linux - в процессе, не в ядре; лицензия каталога GPL-2.0-only): план `docs/LINUX_DRIVER_HOST.md`, хост `tools/ldhost` (e1000 на Rust - заменитель, настоящий драйвер Linux - этап 3; отдельное рабочее пространство, свой рантайм GPL-2.0 `tools/ldhost/rt` без крейтов FossAi под GPL-3.0, сборка `xtask::build::build_ldhost`), вызовы `SYS_DEVICE_CONFIG`/`SYS_NETDEV` и кольцо сети (`user/driver.rs`, `net/ldhost.rs`, `NETRING_*` в `user-abi`), пакет `ldhost` (`xtask/src/package.rs`), `origin = linux-layer` (`devnames::origin`), сценарий `ldhost-e1000`, [docs/roadmap/2026-12-11.md](docs/roadmap/2026-12-11.md).
 - **Wine и Proton**, DXVK — `xtask/src/{wine,proton}.rs`, `xtask/src/mesa.rs`.
 - Chromium (демонстрация экрана, микрофон), OBS Studio, VLC, Node.js, Java — `xtask/src/{chromium,obs,vlc,nodejs,java}.rs`.
 - Свой .NET-рантайм и Mono, C# и WinForms — `crates/{clr-meta,clr-vm}`, `ports/mono`, `tools/dotnet`.

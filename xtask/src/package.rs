@@ -555,7 +555,7 @@ pub fn edu_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
 /// the card drives it natively. The scenario `ldhost-e1000` puts the file into
 /// `/media` of its disk (`harness::mod`).
 pub fn ldhost_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
-    let host = build::packaged_program(arch, release, "ldhost")?;
+    let host = build::ldhost_program(arch, release)?;
     let host_bytes = fs::read(&host).with_context(|| format!("не удалось прочитать {}", host.display()))?;
     let license_path = paths::workspace_root().join("tools/ldhost/LICENSE");
     let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;

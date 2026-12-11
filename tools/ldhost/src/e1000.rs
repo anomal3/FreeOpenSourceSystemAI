@@ -17,7 +17,7 @@
 //! 6. rx/tx rings of 16 descriptors (`e1000_clean_rx_irq`, `e1000_xmit_frame`);
 //!    the frames cross into the kernel through the network ring.
 
-use user_progs::{device_config_read, device_config_write, device_map, dma_alloc, sleep_ms};
+use ldhost_rt::{device_config_read, device_config_write, device_map, dma_alloc, sleep_ms};
 
 use crate::{Ring, hex, mac_text};
 
@@ -161,7 +161,7 @@ impl E1000 {
         }
         let mut b = [[0u8; 16]; 4];
         let [b0, b1, b2, b3] = &mut b;
-        user_progs::Line::new()
+        ldhost_rt::Line::new()
             .str("ldhost: PCI ")
             .str(hex((id & 0xFFFF) as u64, 4, b0))
             .str(":")
@@ -181,7 +181,7 @@ impl E1000 {
         }
         // The BARs are the kernel's: the write is refused.
         let refused = device_config_write(handle, 0x10, 4, 0);
-        if refused != user_abi::ERR_PERMISSION {
+        if refused != ldhost_rt::abi::ERR_PERMISSION {
             return Err(("the kernel let the program move a BAR", refused));
         }
 
@@ -240,7 +240,7 @@ impl E1000 {
         let high = nic.read(REG_RAH0);
         let filter = [low[0], low[1], low[2], low[3], high as u8, (high >> 8) as u8];
         let (mut t1, mut t2) = ([0u8; 17], [0u8; 17]);
-        user_progs::Line::new()
+        ldhost_rt::Line::new()
             .str("ldhost: e1000 EEPROM address ")
             .str(mac_text(&mac, &mut t1))
             .str(if filter == mac && high & RAH_AV != 0 { ", the receive filter agrees: " } else { ", the receive filter says " })
@@ -303,9 +303,9 @@ impl E1000 {
         if up != self.link_up {
             self.link_up = up;
             if up {
-                user_progs::Line::new().str("ldhost: e1000 link is up, ").num(u64::from(mbit)).str(" Mbit/s").end();
+                ldhost_rt::Line::new().str("ldhost: e1000 link is up, ").num(u64::from(mbit)).str(" Mbit/s").end();
             } else {
-                user_progs::println("ldhost: e1000 link is down");
+                ldhost_rt::println("ldhost: e1000 link is down");
             }
         }
     }
@@ -319,7 +319,7 @@ impl E1000 {
             if !self.announced_irq {
                 self.announced_irq = true;
                 let mut b = [0u8; 16];
-                user_progs::Line::new()
+                ldhost_rt::Line::new()
                     .str("ldhost: e1000 interrupt arrived, causes 0x")
                     .str(hex(u64::from(causes), 8, &mut b))
                     .end();
@@ -348,7 +348,7 @@ impl E1000 {
                     self.received += 1;
                     if !self.announced_rx {
                         self.announced_rx = true;
-                        user_progs::Line::new().str("ldhost: e1000 first frame from the wire, ").num(length as u64).str(" bytes").end();
+                        ldhost_rt::Line::new().str("ldhost: e1000 first frame from the wire, ").num(length as u64).str(" bytes").end();
                     }
                 }
             }
@@ -360,7 +360,7 @@ impl E1000 {
 
         if pushed {
             // The kernel's network task takes them now, not on its timer.
-            user_progs::netdev_doorbell();
+            ldhost_rt::netdev_doorbell();
         }
 
         // Frames from the kernel.
@@ -408,7 +408,7 @@ impl E1000 {
         self.sent += 1;
         if !self.announced_tx {
             self.announced_tx = true;
-            user_progs::Line::new().str("ldhost: e1000 first frame to the wire, ").num(frame.len() as u64).str(" bytes").end();
+            ldhost_rt::Line::new().str("ldhost: e1000 first frame to the wire, ").num(frame.len() as u64).str(" bytes").end();
         }
         true
     }

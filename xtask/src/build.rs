@@ -402,9 +402,9 @@ pub const USER_PROGRAMS: [&str; 70] = [
 /// программой, которая и так лежит на диске. Собираются они вместе со всеми
 /// (`cargo build --bins` строит их в любом случае), а вот в initrd и на
 /// установочный носитель не попадают.
-// `ldhost` (11.12): the Linux driver host, `tools/ldhost` (GPL-2.0-only) - in the
-// package `ldhost-1.0.fpk` ([`crate::package::ldhost_driver`]), not in `/bin`.
-pub const PACKAGED_PROGRAMS: [&str; 4] = ["greet", "edudrv", "ath12kfw", "ldhost"];
+// `ldhost` (11.12), the Linux driver host, is not here: it is GPL-2.0-only and is
+// built apart, see [`build_ldhost`].
+pub const PACKAGED_PROGRAMS: [&str; 3] = ["greet", "edudrv", "ath12kfw"];
 
 /// Собрать программы, исполняющиеся вне ядра.
 ///
@@ -469,12 +469,98 @@ pub fn build_user_programs(arch: Arch, release: bool) -> Result<Vec<PathBuf>> {
     // вход — `__freeos_entry` из `user_progs`, который применяет перемещения
     // и только потом зовёт `_start` программы. `-u` держит этот символ в сборке:
     // без ссылки на него компоновщик вправе не взять его из библиотеки.
+    cmd.env("RUSTFLAGS", program_rustflags(arch, &script, "__freeos_entry"));
+
+    run_cargo(&mut cmd, "build", Component::Kernel, triple)?;
+
+    let dir = paths::artifact_dir(triple, release);
+    let mut built = Vec::new();
+    for name in USER_PROGRAMS.iter().chain(PACKAGED_PROGRAMS.iter()) {
+        let path = dir.join(name);
+        if !path.is_file() {
+            bail!(
+                "программа {name} не собралась: нет {}\n\
+                 Ожидались бинарники: {}",
+                path.display(),
+                USER_PROGRAMS.join(", ")
+            );
+        }
+        if USER_PROGRAMS.contains(name) {
+            built.push(path);
+        }
+    }
+    // The Linux driver host is built with the programs, as before 11.12, but
+    // apart from them (GPL-2.0-only): see `build_ldhost`.
+    build_ldhost(arch, release)?;
+    Ok(built)
+}
+
+/// Manifest of the Linux driver host: a workspace of its own.
+fn ldhost_manifest() -> PathBuf {
+    paths::workspace_root().join("tools/ldhost/Cargo.toml")
+}
+
+/// Where the host's workspace builds: apart from the main `target/`, so that
+/// its `-Zbuild-std` (other RUSTFLAGS: its own linker script and entry) does
+/// not rebuild `core` of the programs back and forth.
+fn ldhost_target_dir() -> PathBuf {
+    paths::target_dir().join("ldhost")
+}
+
+/// Build the Linux driver host `tools/ldhost` (11.12).
+///
+/// GPL-2.0-only: it will carry driver code of Linux, and GPL-2.0-only and
+/// GPL-3.0 do not mix in one binary. So it links no crate of FossAi (no
+/// `user_progs`, no `user-abi`): its entry, panic, system calls, heap and log
+/// are its own runtime `tools/ldhost/rt` (`docs/LINUX_DRIVER_HOST.md`,
+/// section 5). It is a workspace of its own, built by a cargo run of its own,
+/// with its own linker script (`tools/ldhost/rt/ldhost.ld`) and entry
+/// (`ldhost_rt_entry`); the flags are otherwise those of the programs.
+pub fn build_ldhost(arch: Arch, release: bool) -> Result<PathBuf> {
+    let triple = user_triple(arch);
+    let script = paths::workspace_root().join("tools/ldhost/rt/ldhost.ld");
+    if !script.is_file() {
+        bail!("нет компоновочного сценария драйвер-хоста: {}", script.display());
+    }
+    let mut cmd = cargo();
+    cmd.arg("build")
+        .arg("--manifest-path")
+        .arg(ldhost_manifest())
+        .arg("--bin")
+        .arg("ldhost")
+        .arg("--target")
+        .arg(triple)
+        .arg("--target-dir")
+        .arg(ldhost_target_dir())
+        .arg("-Zbuild-std=core,alloc,compiler_builtins")
+        .arg("-Zbuild-std-features=compiler-builtins-mem");
+    if release {
+        cmd.arg("--release");
+    }
+    cmd.env("RUSTFLAGS", program_rustflags(arch, &script, "ldhost_rt_entry"));
+    util::run(&mut cmd, &format!("cargo build (ldhost, {triple})"))?;
+    ldhost_program(arch, release)
+}
+
+/// The built Linux driver host (`build_ldhost`).
+pub fn ldhost_program(arch: Arch, release: bool) -> Result<PathBuf> {
+    let path = ldhost_target_dir().join(user_triple(arch)).join(paths::profile_dir_name(release)).join("ldhost");
+    if !path.is_file() {
+        bail!("драйвер-хост ldhost не собран: нет {}", path.display());
+    }
+    Ok(path)
+}
+
+/// RUSTFLAGS of a program outside the kernel: the linker script `script`, the
+/// entry symbol `entry` (kept in the link with `-u`), PIE, stack canaries,
+/// vectors on x86-64. One place for `user-progs` and `ldhost` (11.12).
+fn program_rustflags(arch: Arch, script: &Path, entry: &str) -> String {
     let mut flags = format!(
         "-C link-arg=-T{} -C link-arg=-z -C link-arg=max-page-size=0x1000 \
          -C relocation-model=pie -C link-arg=--defsym=__freeos_pie=1 \
-         -C link-arg=-e -C link-arg=__freeos_entry -C link-arg=-u -C link-arg=__freeos_entry \
+         -C link-arg=-e -C link-arg={entry} -C link-arg=-u -C link-arg={entry} \
          -C strip=debuginfo -Z stack-protector=strong",
-        script.display()
+        script.display(),
     );
     if arch == Arch::X86_64 {
         // Модель кода — обычная, малая. Большая стояла здесь, пока программа
@@ -504,27 +590,7 @@ pub fn build_user_programs(arch: Arch, release: bool) -> Result<Vec<PathBuf>> {
         // обычной `ET_EXEC` без `_DYNAMIC`, и стартовый код не компонуется.
         flags.push_str(" -C link-arg=-pie");
     }
-    cmd.env("RUSTFLAGS", flags);
-
-    run_cargo(&mut cmd, "build", Component::Kernel, triple)?;
-
-    let dir = paths::artifact_dir(triple, release);
-    let mut built = Vec::new();
-    for name in USER_PROGRAMS.iter().chain(PACKAGED_PROGRAMS.iter()) {
-        let path = dir.join(name);
-        if !path.is_file() {
-            bail!(
-                "программа {name} не собралась: нет {}\n\
-                 Ожидались бинарники: {}",
-                path.display(),
-                USER_PROGRAMS.join(", ")
-            );
-        }
-        if USER_PROGRAMS.contains(name) {
-            built.push(path);
-        }
-    }
-    Ok(built)
+    flags
 }
 
 /// Путь к собранной программе, которая едет только внутри пакета.
@@ -839,6 +905,21 @@ pub fn check(arches: &[Arch]) -> Result<()> {
             .arg("-Zbuild-std=core,alloc,compiler_builtins")
             .arg("-Zbuild-std-features=compiler-builtins-mem");
         util::run(&mut cmd, &format!("cargo check (user-progs, {})", user_triple(arch)))?;
+
+        // The Linux driver host: a workspace of its own (`build_ldhost`).
+        let mut cmd = cargo();
+        cmd.arg("check")
+            .arg("--manifest-path")
+            .arg(ldhost_manifest())
+            .arg("--bin")
+            .arg("ldhost")
+            .arg("--target")
+            .arg(user_triple(arch))
+            .arg("--target-dir")
+            .arg(ldhost_target_dir())
+            .arg("-Zbuild-std=core,alloc,compiler_builtins")
+            .arg("-Zbuild-std-features=compiler-builtins-mem");
+        util::run(&mut cmd, &format!("cargo check (ldhost, {})", user_triple(arch)))?;
     }
 
     Ok(())

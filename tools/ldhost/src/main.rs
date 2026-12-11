@@ -29,6 +29,12 @@
 //! frames both ways) before the C code of Linux's `drivers/net/ethernet/intel/
 //! e1000` is built on top of the `linux-compat` headers (stage 3, see the
 //! document). When that driver replaces it, only `e1000.rs` goes away.
+//!
+//! # The runtime
+//!
+//! The entry, the panic, the system calls, the heap and the log come from
+//! [`ldhost_rt`] (`rt/`, GPL-2.0-only), not from `user_progs`/`user-abi`
+//! (GPL-3.0): no crate of FossAi under GPL-3.0 is linked into this binary.
 
 #![no_std]
 #![no_main]
@@ -37,12 +43,14 @@ mod e1000;
 
 use core::sync::atomic::{Ordering, fence};
 
-use user_abi::{
+use ldhost_rt::abi::{
     NETDEV_DRIVER_E1000, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_HEADER_BYTES, NETRING_LINK_AT, NETRING_MAC_AT,
     NETRING_MAGIC, NETRING_MAGIC_AT, NETRING_RX_HEAD_AT, NETRING_RX_TAIL_AT, NETRING_SLOT_BYTES, NETRING_SLOTS,
     NETRING_SPEED_AT, NETRING_TX_HEAD_AT, NETRING_TX_TAIL_AT,
 };
-use user_progs::{Args, Line, device_open, device_wait, dma_alloc, exit, netdev_register, println, sleep_ms, uptime_ms};
+use ldhost_rt::{Args, Line, device_open, device_wait, dma_alloc, exit, netdev_register, println, sleep_ms, uptime_ms};
+
+ldhost_rt::entry!(main);
 
 /// The ring that the kernel's network stack reads and writes (`NETRING_*`).
 pub struct Ring {
@@ -170,10 +178,8 @@ fn parse_id(text: &str) -> Option<(u16, u16)> {
     Some((u16::from_str_radix(vendor, 16).ok()?, u16::from_str_radix(device, 16).ok()?))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
-    // SAFETY: (argc, argv) come from the kernel as they are.
-    let args = unsafe { Args::new(argc, argv) };
+/// The host: `ldhost vvvv:dddd [place]` (entered from `ldhost_rt`).
+fn main(args: Args) -> ! {
     let Some((vendor, device)) = args.get(1).and_then(parse_id) else {
         println("usage: ldhost vvvv:dddd [place]");
         exit(2)
