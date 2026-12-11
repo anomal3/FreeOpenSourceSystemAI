@@ -1,88 +1,132 @@
 name: Сообщения в Rupor
 
-# Всё, что происходит в репозитории, пишется в канал Rupor через вебхук канала.
-# Адрес вебхука — секрет RUPOR_WEBHOOK_URL (репозиторий публичный, в файл его не писать).
-# Код репозитория не скачивается и не запускается: pull_request_target здесь безопасен
-# и нужен, чтобы сообщения о PR из форков тоже доходили.
+# В канал Rupor пишется только новое: новые релизы и новые версии приложений Craft
+# (а также упавшая сборка Craft). Адрес вебхука — секрет RUPOR_WEBHOOK_URL
+# (репозиторий публичный, в файл его не писать).
 
 on:
   release:
     types: [published]
-  push:
-    branches: [main]
-  issues:
-    types: [opened, closed, reopened]
-  pull_request_target:
-    types: [opened, closed, reopened]
   workflow_run:
     workflows: [craft]
     types: [completed]
+  # вручную: показать последний релиз и запомнить текущие версии Craft
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: notify-rupor-${{ github.event_name }}
+  cancel-in-progress: false
+
 jobs:
   notify:
     runs-on: ubuntu-latest
     steps:
+      # какие версии Craft уже объявлялись
+      - name: Прошлые версии Craft
+        if: github.event_name != 'release'
+        uses: actions/cache/restore@v4
+        with:
+          path: craft-seen.txt
+          key: craft-seen-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: craft-seen-
+
       - name: Отправить сообщение
         env:
           WEBHOOK_URL: ${{ secrets.RUPOR_WEBHOOK_URL }}
           GH_TOKEN: ${{ github.token }}
           REPO: ${{ github.repository }}
           EVENT: ${{ github.event_name }}
+          RESULT: ${{ github.event.workflow_run.conclusion }}
+          RUN_URL: ${{ github.event.workflow_run.html_url }}
         run: |
           set -euo pipefail
           if [ -z "$WEBHOOK_URL" ]; then echo "::error::нет секрета RUPOR_WEBHOOK_URL"; exit 1; fi
-          DATA="$GITHUB_EVENT_PATH"
-          # проверка вручную: показать последний релиз
-          if [ "$EVENT" = "workflow_dispatch" ]; then
-            gh api "repos/$REPO/releases?per_page=1" --jq '{release: .[0]}' > "$RUNNER_TEMP/event.json"
-            DATA="$RUNNER_TEMP/event.json"
-          fi
 
-          cat > "$RUNNER_TEMP/msg.jq" <<'JQ'
-          def cut($n): if length > $n then .[0:$n] + "…" else . end;
-          def field($n; $v): {name: $n, value: $v, inline: true};
-          def msg($color; $title; $url; $desc; $fields):
-            { username: "GitHub",
-              embeds: [ { color: $color, title: ($title | cut(250)), url: $url,
-                          description: ($desc // "" | cut(3500)), fields: $fields,
-                          footerText: $repo, timestamp: (now | todate) } ] };
+          send() {
+            curl -sS --fail-with-body --retry 3 -X POST "$WEBHOOK_URL" \
+              -H "Content-Type: application/json" --data-binary @"$1"
+            echo
+          }
 
-          if $event == "release" or $event == "workflow_dispatch" then
-            .release as $r
-            | msg("#9b59b6"; (if $r.prerelease then "Предрелиз: " else "Новый релиз: " end) + ($r.name // $r.tag_name);
-                  $r.html_url; $r.body; [field("Тег"; $r.tag_name), field("Автор"; $r.author.login)])
-          elif $event == "push" then
-            if (.commits | length) == 0 then empty else
-              msg("#2da44e"; "Новые коммиты в \(.ref | sub("refs/heads/"; "")): \(.commits | length)";
-                  .compare;
-                  ([.commits[-10:][] | "• " + (.message | split("\n")[0]) + " (" + .id[0:7] + ")"] | join("\n"));
-                  [field("Автор"; .pusher.name)])
-            end
-          elif $event == "issues" then
-            msg((if .action == "closed" then "#8250df" else "#d29922" end);
-                "Задача #\(.issue.number) " + ({opened: "открыта", closed: "закрыта", reopened: "открыта снова"}[.action]) + ": " + .issue.title;
-                .issue.html_url; (if .action == "opened" then .issue.body else "" end); [field("Кто"; .sender.login)])
-          elif $event == "pull_request_target" then
-            .pull_request as $p
-            | msg("#0969da";
-                "PR #\($p.number) " + (if .action == "closed" then (if $p.merged then "влит" else "закрыт без слияния" end)
-                                       elif .action == "opened" then "открыт" else "открыт снова" end) + ": " + $p.title;
-                $p.html_url; (if .action == "opened" then $p.body else "" end); [field("Кто"; .sender.login)])
-          elif $event == "workflow_run" then
-            .workflow_run as $w
-            | if $w.conclusion == "success" then
-                msg("#2da44e"; "Ночная сборка Craft прошла"; $w.html_url; "Пакеты в выпуске craft-packages обновлены."; [])
-              elif $w.conclusion == "failure" or $w.conclusion == "timed_out" then
-                msg("#da3633"; "Сборка Craft упала"; $w.html_url; "Пакеты в выпуске остались прежними."; [])
-              else empty end
-          else empty end
+          cat > "$RUNNER_TEMP/release.jq" <<'JQ'
+          # описание релиза: только русская часть (если есть), без разметки заголовков, коротко
+          def tidy:
+            (. // "") | gsub("\r"; "")
+            | if test("(^|\n)## Русский") then split("## Русский")[1] else . end
+            | sub("^\\s*# [^\n]*\n"; "")
+            | gsub("(^|\n)#{1,6} +(?<h>[^\n]+)\n*"; "\n\n**\(.h)**\n")
+            | gsub("\\[(?<t>[^\\]]+)\\]\\([^)]+\\)"; "\(.t)")
+            | gsub("\n{3,}"; "\n\n")
+            | sub("^\\s+"; "") | sub("\\s+$"; "")
+            | split("\n")
+            | reduce .[] as $l ({text: "", full: false};
+                if .full then .
+                elif (.text | length) + ($l | length) > 900 then .full = true
+                else .text += (if .text == "" then "" else "\n" end) + $l end)
+            | if .full then .text + "\n…\nПолное описание — по ссылке в заголовке." else .text end;
+          .release as $r
+          | select($r.tag_name != "craft-packages")
+          | (if $r.prerelease then "Вышел предрелиз" else "Вышел новый релиз" end) as $what
+          | ($r.name // $r.tag_name) as $name
+          | { username: "GitHub",
+              content: "\($what): \($name)",
+              embeds: [ { color: "#9b59b6", title: $name, url: $r.html_url, description: ($r.body | tidy),
+                          fields: [ {name: "Версия", value: $r.tag_name, inline: true} ],
+                          footerText: $repo, timestamp: (now | todate) } ] }
           JQ
 
-          jq -c --arg event "$EVENT" --arg repo "$REPO" -f "$RUNNER_TEMP/msg.jq" "$DATA" > "$RUNNER_TEMP/body.json"
-          if [ ! -s "$RUNNER_TEMP/body.json" ]; then echo "Писать нечего"; exit 0; fi
-          curl -sS --fail-with-body --retry 3 -X POST "$WEBHOOK_URL" \
-            -H "Content-Type: application/json" --data-binary @"$RUNNER_TEMP/body.json"
+          # ---- релиз ----
+          if [ "$EVENT" != "workflow_run" ]; then
+            DATA="$GITHUB_EVENT_PATH"
+            if [ "$EVENT" = "workflow_dispatch" ]; then
+              gh api "repos/$REPO/releases?per_page=1" --jq '{release: .[0]}' > "$RUNNER_TEMP/event.json"
+              DATA="$RUNNER_TEMP/event.json"
+            fi
+            jq -c --arg repo "$REPO" -f "$RUNNER_TEMP/release.jq" "$DATA" > "$RUNNER_TEMP/body.json"
+            if [ -s "$RUNNER_TEMP/body.json" ]; then send "$RUNNER_TEMP/body.json"; fi
+            if [ "$EVENT" = "release" ]; then exit 0; fi
+          fi
+
+          # ---- Craft ----
+          if [ "$EVENT" = "workflow_run" ] && { [ "$RESULT" = "failure" ] || [ "$RESULT" = "timed_out" ]; }; then
+            jq -nc --arg repo "$REPO" --arg url "$RUN_URL" '{ username: "GitHub", content: "Сборка Craft упала",
+              embeds: [ { color: "#da3633", title: "Сборка Craft упала", url: $url,
+                          description: "Пакеты в выпуске остались прежними.", footerText: $repo, timestamp: (now | todate) } ] }' \
+              > "$RUNNER_TEMP/body.json"
+            send "$RUNNER_TEMP/body.json"
+            exit 0
+          fi
+          if [ "$EVENT" = "workflow_run" ] && [ "$RESULT" != "success" ]; then exit 0; fi
+
+          # строки вида «mailcraft 0.14.0» из имён пакетов выпуска
+          gh api "repos/$REPO/releases/tags/craft-packages" --jq '.assets[].name' \
+            | sed -nE 's/^[^-]+-([a-z0-9]+)-([0-9][0-9.]*)\.fpk$/\1 \2/p' | LC_ALL=C sort -u > now.txt
+          if [ -f craft-seen.txt ] && [ "$EVENT" = "workflow_run" ]; then
+            LC_ALL=C comm -23 now.txt craft-seen.txt > new.txt
+            if [ -s new.txt ]; then
+              jq -Rsc --arg repo "$REPO" --arg url "https://github.com/$REPO/releases/tag/craft-packages" '
+                {gridcraft: "GridCraft", wordcraft: "WordCraft", pdfcraft: "PdfCraft", mailcraft: "MailCraft"} as $names
+                | [ split("\n")[] | select(. != "") | split(" ") | "\($names[.[0]] // .[0]) \(.[1])" ] as $list
+                | { username: "GitHub",
+                    content: "Новое в Craft: \($list | join(", "))",
+                    embeds: [ { color: "#2da44e", title: "Новые версии приложений Craft", url: $url,
+                                description: (($list | map("• " + .) | join("\n")) + "\n\nОбновление в системе: craftupd."),
+                                footerText: $repo, timestamp: (now | todate) } ] }' new.txt > "$RUNNER_TEMP/body.json"
+              send "$RUNNER_TEMP/body.json"
+            else
+              echo "Новых версий Craft нет"
+            fi
+          fi
+          touch craft-seen.txt
+          LC_ALL=C sort -u now.txt craft-seen.txt -o craft-seen.txt
+          cat craft-seen.txt
+
+      - name: Запомнить версии Craft
+        if: github.event_name != 'release'
+        uses: actions/cache/save@v4
+        with:
+          path: craft-seen.txt
+          key: craft-seen-${{ github.run_id }}-${{ github.run_attempt }}
