@@ -72,7 +72,7 @@ pub static FOLDERS: [Folder; 4] = [
 /// обхода: первые четыре строки («Терминал», «Параметры», «О системе»,
 /// «Файлы») стоят на своих местах с фазы С3 — на них считают нажатия
 /// сценарии стенда.
-pub static ENTRIES: [Entry; 27] = [
+pub static ENTRIES: [Entry; 28] = [
     Entry {
         key: "terminal",
         caption: "Терминал",
@@ -244,6 +244,18 @@ pub static ENTRIES: [Entry; 27] = [
         launch: Launch::Program("archiver", ""),
         needs: "/bin/7zz",
         group: "/bin/archiver",
+    },
+    // «Подключение к удалённому рабочему столу» (03.12): RDP-клиент, mstsc.
+    Entry {
+        key: "mstsc",
+        caption: "Подключение к удалённому рабочему столу",
+        about: "RDP: Windows 10/11 и Server, xrdp, другой FossAi",
+        folder: "folder:utils",
+        art: "",
+        icon: Icon::Computer,
+        launch: Launch::Program("mstsc", ""),
+        needs: "",
+        group: "/bin/mstsc",
     },
     // «Администрирование» (П3, 20.11) — первой строкой папки: центр, из
     // которого открывается всё остальное (ещё кнопка у питания и Win+X).

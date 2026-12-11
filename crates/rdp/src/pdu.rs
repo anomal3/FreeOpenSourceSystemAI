@@ -225,6 +225,9 @@ pub struct ClientData {
     pub selected_protocol: u32,
     /// Static virtual channels the client wants, in order (`cliprdr`, `rdpsnd`...).
     pub channels: Vec<String>,
+    /// Their CHANNEL_DEF options, same order (`CHANNEL_OPTION_SHOW_PROTOCOL`
+    /// asks the channel header flag of the same name on what we send).
+    pub channel_options: Vec<u32>,
     /// Monitors (left, top, right, bottom inclusive, primary flag).
     pub monitors: Vec<(i32, i32, i32, i32, bool)>,
 }
@@ -298,9 +301,10 @@ fn parse_client_blocks(mut data: &[u8]) -> Option<ClientData> {
                 let count = r.u32()?;
                 for _ in 0..count.min(31) {
                     let name = r.take(8)?;
-                    r.u32()?;
+                    let options = r.u32()?;
                     let end = name.iter().position(|&b| b == 0).unwrap_or(8);
                     client.channels.push(String::from_utf8_lossy(&name[..end]).into_owned());
+                    client.channel_options.push(options);
                 }
             }
             0xC005 => {
@@ -609,6 +613,16 @@ pub fn demand_active(width: u16, height: u16) -> Vec<u8> {
     let mut body = Out::default();
     body.u32(SHARE_ID).u16(4).u16((caps.len() + 4) as u16).bytes(b"RDP\0").u16(count).u16(0).bytes(&caps).u32(0);
     share_control(PDUTYPE_DEMANDACTIVE, &body.0)
+}
+
+/// Deactivate All (MS-RDPBCGR 2.2.3.1): the start of a
+/// deactivation-reactivation sequence (a new desktop size follows in a new
+/// Demand Active).
+#[must_use]
+pub fn deactivate_all() -> Vec<u8> {
+    let mut body = Out::default();
+    body.u32(SHARE_ID).u16(1).u8(0);
+    share_control(PDUTYPE_DEACTIVATEALL, &body.0)
 }
 
 /// What the client's Confirm Active says (the parts we use).

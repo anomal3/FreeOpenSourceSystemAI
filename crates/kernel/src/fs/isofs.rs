@@ -15,6 +15,9 @@
 //! volume shows it as `NAME.FPK` with the original size, and `read_at` inflates
 //! the chunks that are asked for (a cache of a few chunks per open container),
 //! so `live_packages` and `pkg` see an ordinary package.
+//!
+//! Ventoy (11.12): the ISO may also be a file on a partition of the stick
+//! (exFAT, FAT32); [`IsoFs::mount_file`] reads it through that file system.
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -49,10 +52,80 @@ impl IsoFs {
         Ok(Self { reader: Reader::open(device)?, open: Arc::new(Mutex::new(Vec::new())) })
     }
 
+    /// Mount the ISO 9660 volume inside a file of another volume (11.12,
+    /// Ventoy: the stick carries an exFAT partition with `FossAi_*.iso`
+    /// files, the kernel never sees the virtual CD the firmware was shown).
+    /// The file is read as a device of 2048-byte sectors (a loop device).
+    pub fn mount_file(file: Box<dyn Node>) -> Result<Self, disk::Error> {
+        let size = file.metadata().size;
+        // The system area (32 KiB) and the primary volume descriptor at least.
+        if size < 32 * 1024 + u64::from(FILE_SECTOR) {
+            return Err(disk::Error::TooSmall);
+        }
+        Self::mount(Shared::new(Box::new(FileDisk { file, sectors: size / FILE_SECTOR as u64 })))
+    }
+
     /// The application id of the volume (`FOSSAI LIVE 1234`).
     #[must_use]
     pub fn application(&self) -> &str {
         self.reader.application()
+    }
+
+    /// Whether the volume has the `FREEOS` directory of a FossAi medium.
+    #[must_use]
+    pub fn has_freeos(&self) -> bool {
+        let mut reader = self.reader.clone();
+        reader.lookup("FREEOS").is_ok_and(|entry| entry.dir)
+    }
+}
+
+/// Sector of a file-backed volume ([`IsoFs::mount_file`]): the CD sector.
+const FILE_SECTOR: u32 = 2048;
+
+/// A file of a mounted volume as a read-only block device (a loop device).
+struct FileDisk {
+    file: Box<dyn Node>,
+    sectors: u64,
+}
+
+impl disk::BlockDevice for FileDisk {
+    fn sector_size(&self) -> u32 {
+        FILE_SECTOR
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.sectors
+    }
+
+    fn is_read_only(&self) -> bool {
+        true
+    }
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> disk::Result<()> {
+        let sector = FILE_SECTOR as usize;
+        if buf.len() % sector != 0 {
+            return Err(disk::Error::Unaligned);
+        }
+        if lba + (buf.len() / sector) as u64 > self.sectors {
+            return Err(disk::Error::OutOfRange);
+        }
+        let start = lba * u64::from(FILE_SECTOR);
+        let mut done = 0;
+        while done < buf.len() {
+            match self.file.read_at(start + done as u64, &mut buf[done..]) {
+                Ok(0) | Err(_) => return Err(disk::Error::Io),
+                Ok(got) => done += got,
+            }
+        }
+        Ok(())
+    }
+
+    fn write(&mut self, _lba: u64, _buf: &[u8]) -> disk::Result<()> {
+        Err(disk::Error::ReadOnly)
+    }
+
+    fn flush(&mut self) -> disk::Result<()> {
+        Ok(())
     }
 }
 

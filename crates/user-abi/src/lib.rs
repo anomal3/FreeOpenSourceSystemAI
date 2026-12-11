@@ -1864,6 +1864,24 @@ pub const WIN_CURSOR_NOT_ALLOWED: usize = 4;
 pub const WIN_CURSOR_RESIZE_EW: usize = 5;
 /// Растяжка по вертикали.
 pub const WIN_CURSOR_RESIZE_NS: usize = 6;
+/// No pointer over the window (03.12: the remote computer hid its cursor).
+pub const WIN_CURSOR_HIDDEN: usize = 7;
+/// The program's own image (03.12: the remote computer's cursor): the third
+/// argument is the address of a [`CursorImage`]. Images bigger than 128 points
+/// are cut.
+pub const WIN_CURSOR_IMAGE: usize = 8;
+
+/// A cursor image for [`WIN_CURSOR_IMAGE`]: `width * height` pixels
+/// `0xAARRGGBB`, alpha premultiplied, rows top-down, at `pixels`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CursorImage {
+    pub pixels: u64,
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: i32,
+    pub hot_y: i32,
+}
 
 /// Часовой пояс системы (09.11.2026): `() -> смещение от UTC в минутах`
 /// (Москва — `180`). Тот же, что у часов панели («Параметры → Дата и время»);
@@ -2410,6 +2428,23 @@ pub const CAP_REMOTE_GRAB: usize = 10;
 pub const CAP_REMOTE_STOP: usize = 11;
 pub const CAP_REMOTE_CURSOR: usize = 12;
 pub const CAP_REMOTE_STATE: usize = 13;
+/// [`SYS_SCREENCAP`] (11.12, `/bin/rdpd`, root only): `a1` = [`RemoteScreen`]
+/// — the desktop moves onto virtual monitors of the client's size for the
+/// session (panel, windows and wallpaper laid out anew, like a Windows
+/// session at the size of `mstsc`); the physical monitors keep their mode and
+/// show «Удалённый сеанс». `count` 0 — back to the physical monitors. The
+/// desktop does it at its next tick: wait until [`CAP_INFO`] shows the sizes.
+pub const CAP_REMOTE_SCREEN: usize = 14;
+
+/// Argument of [`CAP_REMOTE_SCREEN`]: `x, y, w, h` of each virtual monitor
+/// on the session desktop (from 0,0), primary first.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RemoteScreen {
+    pub count: u32,
+    pub reserved: u32,
+    pub outputs: [[i32; 4]; 8],
+}
 
 /// [`CapSpec::flags`]: draw the pointer into the frames.
 pub const CAP_POINTER: u32 = 1;
@@ -2527,6 +2562,21 @@ pub const WIN_STYLE_FULLSCREEN: u32 = 8;
 /// (on the desktop, the taskbar, another window) or the focus going to
 /// another window closes it ([`WIN_CLOSE`]), as a menu does.
 pub const WIN_STYLE_TRANSIENT: u32 = 16;
+
+/// [`SYS_WINSTYLE`] (03.12, «Подключение к удалённому рабочему столу»): every
+/// key comes as its code — [`WIN_RAWKEY`] with the evdev number, `x` 1 for a
+/// press and 0 for a release — instead of characters. The remote computer
+/// does the layout: what it needs is the key, not what our layout makes of it.
+pub const WIN_STYLE_RAW_KEYS: u32 = 32;
+
+/// [`SYS_WINSTYLE`] (03.12): while the window is fullscreen and focused, the
+/// desktop's own shortcuts (Win, Alt+Tab, Alt+F4, Win+R…) go to it as raw keys
+/// too — as mstsc takes them in full screen. Needs [`WIN_STYLE_RAW_KEYS`].
+pub const WIN_STYLE_GRAB_KEYS: u32 = 64;
+
+/// [`WinEvent::kind`] (03.12): a key as its evdev code, for windows with
+/// [`WIN_STYLE_RAW_KEYS`]: `code` — the code, `x` — 1 pressed, 0 released.
+pub const WIN_RAWKEY: u32 = 0x100;
 
 /// Ответ [`SYS_THREAD_INFO`].
 ///

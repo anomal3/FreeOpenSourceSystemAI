@@ -75,8 +75,23 @@ pub struct Outcome {
 }
 
 /// Run the client once: `user`/`password` against `127.0.0.1:port` of the
-/// host, `actions` one per line. `size` — the client's screen.
-pub fn run(port: u16, user: &str, password: &str, actions: &str, prefix: &str, index: usize, timeout: Duration) -> Result<Outcome> {
+/// host, `actions` one per line. `size` — the client's screen (and the
+/// session's, 11.12); `args` — more switches of `xfreerdp3`; `tick` is
+/// called with the time since the start while the client runs (a shot of
+/// the guest during the session).
+#[allow(clippy::too_many_arguments)]
+pub fn run(
+    port: u16,
+    user: &str,
+    password: &str,
+    actions: &str,
+    size: (u32, u32),
+    args: &[&str],
+    prefix: &str,
+    index: usize,
+    timeout: Duration,
+    mut tick: impl FnMut(Duration),
+) -> Result<Outcome> {
     let docker = docker();
     let image = ensure_image(&docker)?;
     let out = paths::test_dir().join(format!("{prefix}-rdp-{index}"));
@@ -87,7 +102,8 @@ pub fn run(port: u16, user: &str, password: &str, actions: &str, prefix: &str, i
     let mut child = Command::new(&docker)
         .args(["run", "--rm", "-v"])
         .arg(format!("{}:/out", out.display()))
-        .args([image.as_str(), "host.docker.internal", &port.to_string(), user, password, "1600", "1000"])
+        .args([image.as_str(), "host.docker.internal", &port.to_string(), user, password, &size.0.to_string(), &size.1.to_string()])
+        .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
@@ -103,6 +119,7 @@ pub fn run(port: u16, user: &str, password: &str, actions: &str, prefix: &str, i
             let _ = child.kill();
             bail!("клиент RDP не уложился в {} с", timeout.as_secs());
         }
+        tick(started.elapsed());
         std::thread::sleep(Duration::from_millis(200));
     }
     let mut log = std::fs::read_to_string(out.join("client.log")).unwrap_or_default();

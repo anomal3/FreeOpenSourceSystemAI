@@ -30,6 +30,10 @@ pub enum Backend {
     Virtio(usize),
     /// Видеокарта NVIDIA через GSP-RM: идентификатор выхода (`displayId`).
     Nvidia(u32),
+    /// 11.12: a virtual monitor of a remote desktop session (`rdpd`), its
+    /// number: a picture in memory nobody scans out; the session sees it
+    /// through the capture. Never in the registry — only on the desktop.
+    Remote(usize),
 }
 
 /// Один выход: монитор, его режимы и место на столе.
@@ -339,6 +343,7 @@ pub fn set_output_mode(backend: Backend, w: u32, h: u32, refresh_mhz: u32) -> Re
                 .ok_or(super::DisplayError::Refused("the NVIDIA output is not lit"))
         }
         Backend::Firmware => Err(super::DisplayError::NoDriver("the firmware picture has one fixed mode")),
+        Backend::Remote(_) => Err(super::DisplayError::Refused("a remote session screen has no display")),
     }
 }
 

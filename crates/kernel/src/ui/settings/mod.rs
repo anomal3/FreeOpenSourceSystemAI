@@ -482,8 +482,16 @@ enum Deed {
     Timezone(i32),
     /// «Аппаратные часы»: местное время (`true`) или UTC (24.11).
     RtcLocal(bool),
+    /// «Получить IP-адрес автоматически» / «Использовать следующий IP-адрес»
+    /// (11.12: выбор в форме; применяет «Применить», как ОК в Windows).
     NetDhcp,
     NetStatic,
+    /// «Получить адрес DNS-сервера автоматически» / «Использовать следующие
+    /// адреса DNS-серверов».
+    NetDnsAuto,
+    NetDnsManual,
+    /// «Диагностика» (11.12): DHCP заново и причина словами.
+    NetDiag,
     /// A switch of «Параметры общего доступа»: registry key and the new state.
     Share(&'static str, bool),
     /// «Удалённый рабочий стол» (29.11): включить, NLA.
@@ -568,11 +576,12 @@ enum LookDeed {
     Depth(u32),
 }
 
-/// Какое из двух полей раздела «Сеть» правится.
+/// Какое поле правится.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Field {
-    Address,
-    Gateway,
+    /// Адрес IPv4 «Параметров IPv4» (11.12): четыре ячейки 0–255, как в
+    /// Windows — `IP_*` ниже: адрес, маска, шлюз, два DNS-сервера.
+    Ip(usize),
     /// Пароль выбранной сети Wi-Fi (03.11) — любые знаки, показ точками.
     WifiPassword,
     /// «Параметры входа» (29.11, `signin`): текущий пароль, новый ПИН или
@@ -596,14 +605,33 @@ impl Field {
     }
 }
 
+/// Поля «Параметров IPv4» по номерам (`Field::Ip`).
+const IP_ADDRESS: usize = 0;
+const IP_MASK: usize = 1;
+const IP_GATEWAY: usize = 2;
+const IP_DNS1: usize = 3;
+const IP_DNS2: usize = 4;
+
+/// Подписи полей «Параметров IPv4», как в окне Windows.
+const IP_LABELS: [&str; 5] = ["IP-адрес", "Маска подсети", "Основной шлюз", "Предпочитаемый DNS-сервер", "Альтернативный DNS-сервер"];
+
 /// Поля ввода раздела «Сеть».
-///
-/// Ввод ограничен цифрами, точкой и косой: эти клавиши на обеих раскладках
-/// стоят на одном месте, и адрес из них набирается всегда.
 #[derive(Clone)]
 struct NetDraft {
-    address: String,
-    gateway: String,
+    /// «Свойства: IP версии 4» (11.12): «Получить IP-адрес автоматически»
+    /// и «… адрес DNS-сервера автоматически»; поля — адрес, маска, шлюз,
+    /// предпочитаемый и альтернативный DNS.
+    auto_ip: bool,
+    auto_dns: bool,
+    ip: [mini_ui::ipfield::IpField; 5],
+    /// Форму правили: состояние адаптера её больше не перезаписывает (до
+    /// «Применить» или ухода со страницы).
+    ip_touched: bool,
+    /// Пустая строка для `text_mut` полей адреса (они не строки).
+    scratch: String,
+    /// С какого состояния адаптера форма загружена ([`NetDraft::ip_mark`]):
+    /// такт окна перечитывает её (и реестр) только когда оно сменилось.
+    ip_seen: Option<[u32; 7]>,
     /// В каком поле каретка. `None` — ни в каком.
     editing: Option<Field>,
     /// Выбранная сеть Wi-Fi и набираемый к ней пароль.
@@ -627,16 +655,13 @@ struct NetDraft {
 impl NetDraft {
     /// Начальное содержимое — то, что у машины сейчас.
     fn current() -> Self {
-        let (address, gateway) = match crate::net::status() {
-            Some(status) if !status.address.is_unspecified() => (
-                format!("{}/{}", status.address, status.netmask.prefix().unwrap_or(24)),
-                if status.gateway.is_unspecified() { String::new() } else { format!("{}", status.gateway) },
-            ),
-            _ => (String::new(), String::new()),
-        };
-        Self {
-            address,
-            gateway,
+        let mut draft = Self {
+            auto_ip: true,
+            auto_dns: true,
+            ip: Default::default(),
+            ip_touched: false,
+            scratch: String::new(),
+            ip_seen: None,
             editing: None,
             wifi_ssid: None,
             wifi_password: String::new(),
@@ -649,13 +674,55 @@ impl NetDraft {
             sign_repeat: String::new(),
             sign_hint: String::new(),
             host: String::new(),
-        }
+        };
+        draft.load_ip();
+        draft
+    }
+
+    /// «Параметры IPv4» — из адаптера: что действует сейчас, а для полей,
+    /// которые при DHCP пусты, — что набирали руками в прошлый раз.
+    fn load_ip(&mut self) {
+        use mini_ui::ipfield::IpField;
+        let Some(now) = crate::net::adapter::snapshot() else {
+            return;
+        };
+        self.ip_seen = Some(Self::ip_mark(&now));
+        let saved = crate::net::adapter::load(now.mac);
+        let pick = |live: crate::net::ipv4::Ipv4, kept: crate::net::ipv4::Ipv4| {
+            let value = if live.is_unspecified() { kept } else { live };
+            if value.is_unspecified() { IpField::new() } else { IpField::from_octets(value.to_bytes()) }
+        };
+        self.auto_ip = now.dhcp;
+        self.auto_dns = !now.dns_manual;
+        let none = crate::net::ipv4::Ipv4::UNSPECIFIED;
+        self.ip = [
+            pick(now.address, saved.address),
+            pick(now.netmask, saved.netmask),
+            pick(now.gateway, saved.gateway),
+            if self.auto_dns { pick(none, saved.dns1) } else { pick(now.dns1, saved.dns1) },
+            if self.auto_dns { pick(none, saved.dns2) } else { pick(now.dns2, saved.dns2) },
+        ];
+        self.ip_touched = false;
+    }
+
+    /// Что из состояния адаптера показывает форма.
+    fn ip_mark(now: &crate::net::adapter::Snapshot) -> [u32; 7] {
+        [now.address.0, now.netmask.0, now.gateway.0, now.dns1.0, now.dns2.0, u32::from(now.dhcp), u32::from(now.dns_manual)]
+    }
+
+    /// Адаптер сменил адрес или режим с последней загрузки формы.
+    fn ip_stale(&self) -> bool {
+        crate::net::adapter::snapshot().is_some_and(|now| self.ip_seen != Some(Self::ip_mark(&now)))
+    }
+
+    /// Поле адреса доступно (при «автоматически» — серое).
+    fn ip_enabled(&self, index: usize) -> bool {
+        if index <= IP_GATEWAY { !self.auto_ip } else { !self.auto_dns }
     }
 
     fn text(&self, field: Field) -> &str {
         match field {
-            Field::Address => &self.address,
-            Field::Gateway => &self.gateway,
+            Field::Ip(_) => "",
             Field::WifiPassword => &self.wifi_password,
             Field::SignCurrent => &self.sign_current,
             Field::SignNew => &self.sign_new,
@@ -667,8 +734,7 @@ impl NetDraft {
 
     fn text_mut(&mut self, field: Field) -> &mut String {
         match field {
-            Field::Address => &mut self.address,
-            Field::Gateway => &mut self.gateway,
+            Field::Ip(_) => &mut self.scratch,
             Field::WifiPassword => &mut self.wifi_password,
             Field::SignCurrent => &mut self.sign_current,
             Field::SignNew => &mut self.sign_new,
@@ -678,9 +744,6 @@ impl NetDraft {
         }
     }
 }
-
-/// Наибольшая длина того, что можно набрать в поле адреса.
-const FIELD_LIMIT: usize = 36;
 
 /// Наибольшая длина запроса поиска.
 const SEARCH_LIMIT: usize = 32;
@@ -775,6 +838,8 @@ pub struct SettingsView {
     bar_view: Cell<Option<(Rect, u32)>>,
     /// Для какой раскладки полосы в журнал уже записан бегунок.
     bar_logged: Cell<Option<(Rect, u32)>>,
+    /// Where «Применить» of «Сеть» was last told to the log (11.12).
+    apply_logged: Cell<Option<(i32, i32)>>,
     /// Пакет, поставленный из этого окна (28.11): его строка в «Установлено»
     /// получает фокус, когда в список заходят снова, - а не первая по
     /// алфавиту (чужой пакет под «Удалить»).
@@ -818,6 +883,7 @@ impl SettingsView {
             bar_scroll: mini_ui::kit::Scroll::new(),
             bar_view: Cell::new(None),
             bar_logged: Cell::new(None),
+            apply_logged: Cell::new(None),
             fresh_package: None,
         };
         view.refresh();
@@ -878,6 +944,11 @@ impl SettingsView {
         self.net.editing = None;
         // A sign-in form (29.11) does not follow to another page.
         self.net.sign = None;
+        // «Параметры IPv4» (11.12) — заново из адаптера: брошенная правка
+        // не переживает уход со страницы.
+        if section == Section::Network {
+            self.net.load_ip();
+        }
         self.refresh();
     }
 
@@ -988,8 +1059,12 @@ impl SettingsView {
         if let Some(field) = self.net.editing.filter(|field| field.sign()) {
             return self.type_sign(field, code, ch);
         }
-        if let Some(field) = self.net.editing {
-            if self.type_into(field, code) {
+        if let Some(Field::Ip(index)) = self.net.editing {
+            if self.type_ip(index, code, ctrl) {
+                // Tab к следующему полю: окно едет за ним.
+                if code == KeyCode::Tab {
+                    self.follow_focus();
+                }
                 return true;
             }
         }
@@ -999,6 +1074,23 @@ impl SettingsView {
         let used = self.key(code, ch);
         if used {
             self.follow_focus();
+            // «Сеть» (11.12): куда встал фокус — для сценариев стенда.
+            if self.page == Section::Network && !self.on_sections {
+                if let Some(deed) = self.deeds().into_iter().nth(self.action) {
+                    let name = match deed {
+                        Deed::NetDhcp => String::from("NetDhcp"),
+                        Deed::NetStatic => String::from("NetStatic"),
+                        Deed::NetDnsAuto => String::from("NetDnsAuto"),
+                        Deed::NetDnsManual => String::from("NetDnsManual"),
+                        Deed::NetDiag => String::from("NetDiag"),
+                        Deed::NetApply => String::from("NetApply"),
+                        Deed::NetEdit(Field::Ip(index)) => format!("NetEdit(Ip({index}))"),
+                        Deed::Open(section) => format!("Open({section:?})"),
+                        _ => String::from("other"),
+                    };
+                    kprintln!("  settings    : focus {name}");
+                }
+            }
         }
         used
     }
@@ -1032,6 +1124,15 @@ impl SettingsView {
         // «Отправить отчёт сейчас» (06.12): the answer of bugreport appears
         // in a file; look at it once a second while the page is open.
         if self.page == Section::Privacy && crate::panicdump::bug_ui_reload() {
+            return true;
+        }
+        // «Сеть» (11.12): связь, адрес и счётчики меняются сами — раз в
+        // секунду; нетронутая форма «Параметров IPv4» идёт за адаптером
+        // (аренда пришла позже, чем открыли окно).
+        if self.page == Section::Network && crate::net::is_present() {
+            if !self.net.ip_touched && self.net.editing.is_none() && self.net.ip_stale() {
+                self.net.load_ip();
+            }
             return true;
         }
         match self.displays.tick(crate::time::uptime_ms()) {
@@ -1266,47 +1367,118 @@ impl SettingsView {
         true
     }
 
-    /// Набрать знак в поле адреса. `true` — клавиша использована полем.
-    fn type_into(&mut self, field: Field, code: KeyCode) -> bool {
+    /// Клавиша в поле адреса IPv4 (11.12, `mini_ui::ipfield`): цифры,
+    /// точка (запятая, пробел) — к следующей ячейке, Backspace, Delete,
+    /// стрелки, Home/End, Ctrl+A/C/V; Tab — к следующему полю. Буквы поле
+    /// съедает. `true` — клавиша использована.
+    fn type_ip(&mut self, index: usize, code: KeyCode, ctrl: bool) -> bool {
         let digit = match code {
-            KeyCode::Digit0 => Some('0'),
-            KeyCode::Digit1 => Some('1'),
-            KeyCode::Digit2 => Some('2'),
-            KeyCode::Digit3 => Some('3'),
-            KeyCode::Digit4 => Some('4'),
-            KeyCode::Digit5 => Some('5'),
-            KeyCode::Digit6 => Some('6'),
-            KeyCode::Digit7 => Some('7'),
-            KeyCode::Digit8 => Some('8'),
-            KeyCode::Digit9 => Some('9'),
-            KeyCode::Period => Some('.'),
-            KeyCode::Slash => Some('/'),
+            KeyCode::Digit0 | KeyCode::Keypad0 => Some(0),
+            KeyCode::Digit1 | KeyCode::Keypad1 => Some(1),
+            KeyCode::Digit2 | KeyCode::Keypad2 => Some(2),
+            KeyCode::Digit3 | KeyCode::Keypad3 => Some(3),
+            KeyCode::Digit4 | KeyCode::Keypad4 => Some(4),
+            KeyCode::Digit5 | KeyCode::Keypad5 => Some(5),
+            KeyCode::Digit6 | KeyCode::Keypad6 => Some(6),
+            KeyCode::Digit7 | KeyCode::Keypad7 => Some(7),
+            KeyCode::Digit8 | KeyCode::Keypad8 => Some(8),
+            KeyCode::Digit9 | KeyCode::Keypad9 => Some(9),
             _ => None,
         };
-        if let Some(ch) = digit {
-            let text = self.net.text_mut(field);
-            if text.len() < FIELD_LIMIT {
-                text.push(ch);
+        let Some(field) = self.net.ip.get_mut(index) else {
+            return false;
+        };
+        let changed = match code {
+            _ if ctrl && code == KeyCode::A => {
+                field.select_all();
+                false
             }
-            self.report = None;
-            return true;
-        }
-        match code {
-            KeyCode::Backspace => {
-                self.net.text_mut(field).pop();
-                self.report = None;
-                true
+            _ if ctrl && code == KeyCode::C => {
+                let text = field.text();
+                if !text.is_empty() {
+                    super::clipboard::set_text(text);
+                }
+                false
+            }
+            _ if ctrl && code == KeyCode::V => field.paste(&super::clipboard::text()),
+            _ if ctrl => return false,
+            _ if digit.is_some() => field.digit(digit.unwrap_or(0)),
+            // Точка — на обеих раскладках: «.» латиницы, «ю» и «.» русской
+            // (Slash), запятая, пробел и точка цифрового блока.
+            KeyCode::Period | KeyCode::Comma | KeyCode::Slash | KeyCode::Space | KeyCode::KeypadPeriod => {
+                field.dot();
+                false
+            }
+            KeyCode::Backspace => field.backspace(),
+            KeyCode::Delete => field.delete(),
+            KeyCode::Left => {
+                field.left();
+                false
+            }
+            KeyCode::Right => {
+                field.right();
+                false
+            }
+            KeyCode::Home => {
+                field.home();
+                false
+            }
+            KeyCode::End => {
+                field.end();
+                false
+            }
+            KeyCode::Tab => {
+                // К следующему доступному полю; за последним — к пунктам.
+                let next = (index + 1..5).find(|&n| self.net.ip_enabled(n));
+                self.net.editing = next.map(Field::Ip);
+                if let Some(n) = next {
+                    self.net.ip[n].enter();
+                    if let Some(at) = self.deeds().iter().position(|deed| *deed == Deed::NetEdit(Field::Ip(n))) {
+                        self.action = at;
+                    }
+                }
+                return true;
             }
             // Enter из поля — «поле готово», а не «применить»: адрес меняется
             // под тем, кто сидит по сети, и лишний Enter не должен обрывать ему
             // соединение.
             KeyCode::Enter | KeyCode::Escape => {
                 self.net.editing = None;
-                true
+                return true;
             }
-            // Буквы полю не нужны и в поиск из поля не уходят.
-            _ => crate::input::keymap::latin(code).is_some(),
+            // Вверх-вниз — к другим пунктам страницы.
+            KeyCode::Up | KeyCode::Down => {
+                self.net.editing = None;
+                return false;
+            }
+            // Буквы адресу не нужны и в поиск из поля не уходят.
+            _ => return crate::input::keymap::latin(code).is_some(),
+        };
+        let warning = self.net.ip[index].take_warning();
+        if changed {
+            self.net.ip_touched = true;
+            kprintln!("  settings    : ip field {index} = '{}'", self.net.ip[index].text());
+            // Маска, которую предлагает Windows, когда адрес набран целиком.
+            if index == IP_ADDRESS && self.net.ip[IP_MASK].is_empty() {
+                if let Some([a, ..]) = self.net.ip[IP_ADDRESS].value() {
+                    let mask = match a {
+                        0..=127 => [255, 0, 0, 0],
+                        128..=191 => [255, 255, 0, 0],
+                        _ => [255, 255, 255, 0],
+                    };
+                    self.net.ip[IP_MASK] = mini_ui::ipfield::IpField::from_octets(mask);
+                }
+            }
         }
+        self.report = match warning {
+            Some(why) => {
+                kprintln!("  settings    : ip field {index}: {why}");
+                Some(Report::bad(why))
+            }
+            None if changed => None,
+            None => self.report.take(),
+        };
+        true
     }
 
     /// Набрать пароль Wi-Fi: любой печатный знак (пароль WPA2 — от 8 до 63
@@ -1416,57 +1588,104 @@ impl SettingsView {
                     self.slide_dock(hit.rect, x);
                     return true;
                 }
+                // Поле адреса (11.12): каретка — в ячейку под указателем.
+                if let Deed::NetEdit(Field::Ip(index)) = deed {
+                    self.perform(deed);
+                    if self.net.editing == Some(Field::Ip(index)) {
+                        self.net.ip[index].click(ctx, Role::Mono, pages::ip_inner(ctx, hit.rect), x);
+                    }
+                    return true;
+                }
                 self.perform(deed);
                 true
             }
         }
     }
 
-    /// Применить набранный адрес и записать его — в таком порядке: адрес с
-    /// опечаткой отказывает сразу, а не после перезагрузки.
+    /// «Применить» «Параметров IPv4» (11.12), как ОК окна Windows: проверка,
+    /// затем `netcfg`-команды ядра — адрес, маршрут и DNS меняются сразу и
+    /// запоминаются для этой карты (`net::adapter`, реестр); «автоматически»
+    /// снова запускает DHCP.
     fn apply_network(&mut self) {
         use crate::net::ipv4::Ipv4;
-        use crate::net::persist::{Mode, Settings};
-
-        let address = self.net.address.trim().to_string();
-        let Some((host, bits)) = address.split_once('/') else {
-            self.report = Some(Report::bad(String::from("адрес пишется с длиной префикса: 10.0.2.15/24")));
-            return;
-        };
-        let (Some(host), Ok(bits)) = (Ipv4::parse(host), bits.parse::<u32>()) else {
-            self.report = Some(Report::bad(format!("это не адрес: {address}")));
-            return;
-        };
-        let Some(netmask) = Ipv4::from_prefix(bits) else {
-            self.report = Some(Report::bad(format!("префикс — от 0 до 32 бит, а не {bits}")));
-            return;
-        };
-        let gateway_text = self.net.gateway.trim().to_string();
-        let gateway = if gateway_text.is_empty() {
-            Ipv4::UNSPECIFIED
-        } else {
-            match Ipv4::parse(&gateway_text) {
-                Some(gateway) => gateway,
-                None => {
-                    self.report = Some(Report::bad(format!("это не шлюз: {gateway_text}")));
-                    return;
-                }
-            }
-        };
-        if let Err(err) = crate::net::configure(host, netmask, gateway) {
-            self.report = Some(Report::bad(format!("адрес не принят: {err}")));
+        if let Err(why) = self.check_ip() {
+            kprintln!("  settings    : ipv4 refused: {why}");
+            self.report = Some(Report::bad(why));
             return;
         }
-        let dns = crate::net::dns_server().unwrap_or(Ipv4::UNSPECIFIED);
-        let settings = Settings { mode: Mode::Static, address: host, netmask, gateway, dns };
-        self.net.editing = None;
-        self.report = Some(match crate::net::persist::store(&settings) {
-            Ok(()) => {
-                kprintln!("  settings    : address {host}/{bits} static, saved");
-                Report::ok(format!("адрес {host}/{bits} применён и запомнен"))
+        let draft = &self.net;
+        let ip = |index: usize| draft.ip[index].value().map_or(Ipv4::UNSPECIFIED, Ipv4::from_bytes);
+        let word = |index: usize| draft.ip[index].value().map_or_else(|| String::from("-"), |v| format!("{}", Ipv4::from_bytes(v)));
+        let dns_line = if draft.auto_dns { String::from("dns auto") } else { format!("dns {} {}", word(IP_DNS1), word(IP_DNS2)) };
+        let ip_line = if draft.auto_ip {
+            String::from("ipv4 dhcp")
+        } else {
+            format!("ipv4 static {} {} {}", word(IP_ADDRESS), word(IP_MASK), word(IP_GATEWAY))
+        };
+        let now = crate::net::adapter::snapshot();
+        let (was_dhcp, was_auto_dns) = now.as_ref().map_or((true, true), |now| (now.dhcp, !now.dns_manual));
+        // Порядок, как у «Сетевых подключений»: DNS вручную — пока адрес ещё
+        // по DHCP нельзя снять, а «DNS автоматически» — только при DHCP.
+        let steps = if draft.auto_ip { [ip_line, dns_line] } else { [dns_line, ip_line] };
+        let (host, mask, gateway) = (ip(IP_ADDRESS), ip(IP_MASK), ip(IP_GATEWAY));
+        let auto_ip = draft.auto_ip;
+        for step in &steps {
+            if (step == "ipv4 dhcp" && was_dhcp) || (step == "dns auto" && was_auto_dns && was_dhcp) {
+                continue;
             }
-            Err(err) => Report::bad(format!("{host}/{bits} применён, но не записан: {err}")),
+            let answer = crate::net::adapter::command(step);
+            if let Some(why) = answer.iter().find_map(|line| line.strip_prefix("error ")) {
+                kprintln!("  settings    : netcfg {step}: error {why}");
+                self.report = Some(Report::bad(String::from(why)));
+                return;
+            }
+            kprintln!("  settings    : netcfg {step}: ok");
+        }
+        self.net.editing = None;
+        self.net.load_ip();
+        self.report = Some(if auto_ip {
+            kprintln!("  settings    : ipv4 by DHCP, applied");
+            Report::ok(String::from("адрес получается автоматически (DHCP) — запрос отправлен"))
+        } else {
+            let bits = mask.prefix().unwrap_or(0);
+            kprintln!("  settings    : address {host}/{bits} static, saved");
+            Report::ok(format!("адрес {host}/{bits}, шлюз {} применён и запомнен", if gateway.is_unspecified() { String::from("нет") } else { format!("{gateway}") }))
         });
+    }
+
+    /// Проверить форму до команд, словами окна Windows.
+    fn check_ip(&self) -> Result<(), String> {
+        use crate::net::ipv4::Ipv4;
+        let draft = &self.net;
+        if !draft.auto_ip {
+            let Some(address) = draft.ip[IP_ADDRESS].value() else {
+                return Err(String::from("введите IP-адрес полностью: четыре числа от 0 до 255"));
+            };
+            let Some(mask) = draft.ip[IP_MASK].value() else {
+                return Err(String::from("укажите маску подсети, например 255.255.255.0"));
+            };
+            if Ipv4::from_bytes(mask).prefix().is_none_or(|bits| bits == 0) {
+                return Err(format!("маска подсети {} недопустима: единицы слева подряд, например 255.255.255.0", draft.ip[IP_MASK].text()));
+            }
+            let gateway = if draft.ip[IP_GATEWAY].is_empty() {
+                Ipv4::UNSPECIFIED
+            } else {
+                match draft.ip[IP_GATEWAY].value() {
+                    Some(gateway) => Ipv4::from_bytes(gateway),
+                    None => return Err(String::from("основной шлюз введён не полностью (или оставьте поле пустым)")),
+                }
+            };
+            crate::net::adapter::check_static(Ipv4::from_bytes(address), Ipv4::from_bytes(mask), gateway)?;
+        }
+        if !draft.auto_dns {
+            if draft.ip[IP_DNS1].value().is_none() {
+                return Err(String::from("укажите предпочитаемый DNS-сервер: четыре числа от 0 до 255"));
+            }
+            if !draft.ip[IP_DNS2].is_empty() && draft.ip[IP_DNS2].value().is_none() {
+                return Err(String::from("альтернативный DNS-сервер введён не полностью (или оставьте поле пустым)"));
+            }
+        }
+        Ok(())
     }
 
     /// Поставить клавиатурный фокус на пункт (если он есть на странице).
@@ -1886,21 +2105,57 @@ impl SettingsView {
                 self.report = Some(Report::ok(String::from("Wi-Fi выключен")));
             }
             Deed::NetDhcp => {
-                self.report = Some(match crate::net::persist::forget() {
-                    Ok(true) => {
-                        kprintln!("  settings    : address back to DHCP");
-                        Report::ok(String::from("адрес снова получается по DHCP"))
-                    }
-                    Ok(false) => Report::ok(String::from("адрес и так получается по DHCP")),
-                    Err(err) => Report::bad(format!("не записано: {err}")),
-                });
+                self.net.auto_ip = true;
+                self.net.ip_touched = true;
+                self.net.editing = None;
+                kprintln!("  settings    : ipv4 form auto_ip=true auto_dns={}", self.net.auto_dns);
+                self.report = Some(Report::ok(String::from("выбрано «автоматически» — нажмите «Применить»")));
             }
             Deed::NetStatic => {
-                self.net = NetDraft::current();
-                self.net.editing = Some(Field::Address);
+                self.net.auto_ip = false;
+                // Адрес вручную — и DNS вручную, как в Windows: раздать его
+                // больше некому.
+                self.net.auto_dns = false;
+                self.net.ip_touched = true;
+                self.net.editing = Some(Field::Ip(IP_ADDRESS));
+                self.net.ip[IP_ADDRESS].enter();
+                kprintln!("  settings    : ipv4 form auto_ip=false auto_dns=false");
                 self.report = None;
             }
+            Deed::NetDnsAuto => {
+                if self.net.auto_ip {
+                    self.net.auto_dns = true;
+                    self.net.ip_touched = true;
+                    if matches!(self.net.editing, Some(Field::Ip(n)) if n >= IP_DNS1) {
+                        self.net.editing = None;
+                    }
+                    kprintln!("  settings    : ipv4 form auto_ip=true auto_dns=true");
+                } else {
+                    self.report = Some(Report::bad(String::from("при IP-адресе вручную DNS-серверы тоже задаются вручную")));
+                }
+            }
+            Deed::NetDnsManual => {
+                self.net.auto_dns = false;
+                self.net.ip_touched = true;
+                self.net.editing = Some(Field::Ip(IP_DNS1));
+                self.net.ip[IP_DNS1].enter();
+                kprintln!("  settings    : ipv4 form auto_ip={} auto_dns=false", self.net.auto_ip);
+                self.report = None;
+            }
+            Deed::NetDiag => {
+                let (fine, why) = crate::net::adapter::diagnose_and_renew();
+                kprintln!("  settings    : diagnostics: {}: {why}", if fine { "ok" } else { "problem" });
+                self.report = Some(if fine { Report::ok(why) } else { Report::bad(why) });
+            }
             Deed::NetEdit(field) => {
+                if let Field::Ip(index) = field {
+                    if !self.net.ip_enabled(index) {
+                        return;
+                    }
+                    if self.net.editing != Some(field) {
+                        self.net.ip[index].enter();
+                    }
+                }
                 self.net.editing = Some(field);
                 self.report = None;
             }
@@ -2103,7 +2358,18 @@ impl SettingsView {
     /// Нарисовать окно целиком.
     pub fn draw(&self, surface: &mut Surface, area: Rect, ctx: Ctx) {
         self.seen.set(Some(Seen { area, ctx }));
-        self.run(ctx, area, Some(surface));
+        let layout = self.run(ctx, area, Some(surface));
+        // «Применить» «Сети» (11.12) — для сценариев стенда: где кнопка, в
+        // точках содержимого окна; пишется, когда она сдвинулась.
+        if self.page == Section::Network {
+            if let Some(hit) = layout.hits.iter().find(|hit| matches!(hit.spot, Spot::Deed(Deed::NetApply))) {
+                let at = (hit.rect.x + hit.rect.w as i32 / 2 - area.x, hit.rect.y + hit.rect.h as i32 / 2 - area.y);
+                if self.apply_logged.get() != Some(at) {
+                    self.apply_logged.set(Some(at));
+                    kprintln!("  settings    : network apply at {},{}", at.0, at.1);
+                }
+            }
+        }
     }
 
     // ── Один проход ──────────────────────────────────────────────────────────

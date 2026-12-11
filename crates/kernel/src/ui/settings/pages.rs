@@ -476,47 +476,118 @@ impl SettingsView {
                 }
             }
         }
-        let Some(status) = crate::net::status() else {
+        if crate::net::status().is_none() {
             if wifi != crate::wifi::State::Absent {
                 return;
             }
             let y = row(pass, x, y, w, Some(Fi::Globe), "Сетевая карта", "Драйверы: Intel, Realtek, Atheros/Killer, virtio-net", Ctl::Value("не найдена"), None);
             pass.note(x, y + ctx.px(4) as i32, w, "Адрес задавать нечему: раздел оживёт вместе с драйвером для вашей карты.");
             return;
-        };
-        y = pass.group(x, y, w, "Сейчас");
-        let mac = format!("{}", crate::net::eth::Display(status.mac));
-        y = row(pass, x, y, w, Some(Fi::Globe), "Аппаратный адрес", "", Ctl::Mono(&mac), None);
-        let address = if status.address.is_unspecified() {
-            String::from("пока нет")
-        } else {
-            format!("{}/{}", status.address, status.netmask.prefix().unwrap_or(0))
-        };
-        y = row(pass, x, y, w, Some(Fi::Info), "Адрес", "", Ctl::Mono(&address), None);
-        let gateway = if status.gateway.is_unspecified() { String::from("нет") } else { format!("{}", status.gateway) };
-        y = row(pass, x, y, w, Some(Fi::ArrowRight), "Шлюз", "", Ctl::Mono(&gateway), None);
-        let dns = if status.dns.is_unspecified() { String::from("нет") } else { format!("{}", status.dns) };
-        y = row(pass, x, y, w, Some(Fi::Search), "Сервер имён", "", Ctl::Mono(&dns), None);
-
-        y = pass.group(x, y, w, "Откуда адрес");
-        let is_static = matches!(
-            crate::net::persist::load().map(|settings| settings.mode),
-            Some(crate::net::persist::Mode::Static)
-        );
-        y = row(pass, x, y, w, None, "Получать автоматически (DHCP)", "", Ctl::Radio(!is_static), Some(Deed::NetDhcp));
-        y = row(pass, x, y, w, None, "Постоянный адрес", "Выбор запоминается на разделе состояния", Ctl::Radio(is_static), Some(Deed::NetStatic));
-
-        y = pass.group(x, y, w, "Постоянный адрес");
-        for (field, label, note) in [
-            (Field::Address, "Адрес и префикс", "Например 10.0.2.15/24. Цифры, точка и косая."),
-            (Field::Gateway, "Шлюз", "Пусто — шлюза нет."),
-        ] {
-            y = self.field_row(pass, x, y, w, field, label, note);
         }
+        let Some(now) = crate::net::adapter::snapshot() else {
+            return;
+        };
+        // «Свойства: IP версии 4 (TCP/IPv4)» (11.12) — те же переключатели
+        // и поля из четырёх ячеек; применяет «Применить» внизу окна. Первым,
+        // как «Назначение IP» в «Ethernet» Windows 11; состояние — под ним.
+        y = pass.group(x, y, w, "Параметры IPv4");
+        let draft = &self.net;
+        y = row(pass, x, y, w, None, "Получить IP-адрес автоматически", "Адрес, маску и шлюз раздаёт сервер DHCP", Ctl::Radio(draft.auto_ip), Some(Deed::NetDhcp));
+        y = row(pass, x, y, w, None, "Использовать следующий IP-адрес", "", Ctl::Radio(!draft.auto_ip), Some(Deed::NetStatic));
+        for index in [super::IP_ADDRESS, super::IP_MASK, super::IP_GATEWAY] {
+            y = self.ip_row(pass, x, y, w, index);
+        }
+        let dns_auto_deed = draft.auto_ip.then_some(Deed::NetDnsAuto);
+        let dns_note = if draft.auto_ip { "" } else { "При адресе вручную — только вручную" };
+        y = row(pass, x, y, w, None, "Получить адрес DNS-сервера автоматически", dns_note, Ctl::Radio(draft.auto_dns), dns_auto_deed);
+        y = row(pass, x, y, w, None, "Использовать следующие адреса DNS-серверов", "", Ctl::Radio(!draft.auto_dns), Some(Deed::NetDnsManual));
+        for index in [super::IP_DNS1, super::IP_DNS2] {
+            y = self.ip_row(pass, x, y, w, index);
+        }
+
+        // «Состояние» (11.12), как окно состояния адаптера Windows: связь,
+        // адрес и откуда он, счётчики, и словами — что не так.
+        y = pass.group(x, y, w, "Состояние");
+        let link = match (now.enabled, now.link) {
+            (false, _) => String::from("отключён"),
+            (true, Some((true, mbps))) if mbps >= 1000 => format!("есть · {} Гбит/с", mbps / 1000),
+            (true, Some((true, mbps))) if mbps > 0 => format!("есть · {mbps} Мбит/с"),
+            (true, Some((true, _))) => String::from("есть"),
+            (true, Some((false, _))) => String::from(if now.kind == "wireless" { "нет подключения" } else { "кабель не подключён" }),
+            (true, None) => String::from("нет данных у драйвера"),
+        };
+        y = row(pass, x, y, w, Some(Fi::NetworkWired), "Подключение", now.device, Ctl::Value(&link), None);
+        let mac = format!("{}", crate::net::eth::Display(now.mac));
+        y = row(pass, x, y, w, Some(Fi::Globe), "Аппаратный адрес", "", Ctl::Mono(&mac), None);
+        let shown = |value: crate::net::ipv4::Ipv4| if value.is_unspecified() || !now.enabled { String::from("нет") } else { format!("{value}") };
+        let address = if now.address.is_unspecified() || !now.enabled {
+            String::from(if now.dhcp { "ещё не получен" } else { "нет" })
+        } else {
+            format!("{}/{}", now.address, now.netmask.prefix().unwrap_or(0))
+        };
+        let origin = if !now.dhcp {
+            String::from("Задан вручную")
+        } else {
+            now.dhcp_server.map_or_else(|| String::from("По DHCP: ждёт ответа сервера"), |server| format!("Получен по DHCP от {server}"))
+        };
+        y = row(pass, x, y, w, Some(Fi::Info), "Адрес IPv4", &origin, Ctl::Mono(&address), None);
+        let gateway = shown(now.gateway);
+        y = row(pass, x, y, w, Some(Fi::ArrowRight), "Основной шлюз", "", Ctl::Mono(&gateway), None);
+        let dns = match (shown(now.dns1), now.dns2.is_unspecified()) {
+            (first, true) => first,
+            (first, false) => format!("{first}, {}", now.dns2),
+        };
+        let dns_from = if now.dns_manual { "Заданы вручную" } else { "Автоматически" };
+        y = row(pass, x, y, w, Some(Fi::Search), "DNS-серверы", dns_from, Ctl::Mono(&dns), None);
+        let sent = format!("{} пакетов · {}", now.tx_frames, bytes_text(now.tx_bytes));
+        y = row(pass, x, y, w, Some(Fi::ArrowUp), "Отправлено", "", Ctl::Value(&sent), None);
+        let received = format!("{} пакетов · {}", now.rx_frames, bytes_text(now.rx_bytes));
+        y = row(pass, x, y, w, Some(Fi::Download), "Принято", "", Ctl::Value(&received), None);
+        let (fine, why) = crate::net::adapter::diagnose();
+        let title = if fine { "Сеть работает" } else { "Что не так" };
+        y = row(pass, x, y, w, Some(if fine { Fi::Check } else { Fi::Warning }), title, &why, Ctl::Button("Диагностика", Weight::Normal), Some(Deed::NetDiag));
+
         // The classic window, per adapter (25.11, `/bin/ncpa`, «ncpa.cpl»):
         // last on the page, so the keyboard order above stays as it was.
         y = pass.group(x, y, w, "Дополнительно");
         row(pass, x, y, w, Some(Fi::NetworkWired), "Настройка параметров адаптера", "Сетевые подключения: IP и DNS вручную, отключение, состояние", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/ncpa")));
+    }
+
+    /// Строка с полем адреса IPv4 справа (11.12): четыре ячейки 0–255,
+    /// точки нарисованы ([`mini_ui::ipfield`]). При «автоматически» — серая
+    /// и не нажимается.
+    fn ip_row(&self, pass: &mut Pass, x: i32, y: i32, w: u32, index: usize) -> i32 {
+        let ctx = pass.ctx;
+        let p = ctx.palette;
+        let h = ctx.px(50);
+        let rect = Rect::new(x, y, w, h);
+        let fw = ctx.px(220).min(w / 2);
+        let slot = Rect::new(rect.right() - ctx.px(18) as i32 - fw as i32, rect.y + (h as i32 - ctx.px(32) as i32) / 2, fw, ctx.px(32));
+        let enabled = self.net.ip_enabled(index);
+        let field = Field::Ip(index);
+        let focused = if enabled { pass.deed_in(slot, rect, Deed::NetEdit(field)) } else { false };
+        let next = y + (h + ctx.px(4)) as i32;
+        if !kit::hero_card(pass, rect) {
+            return next;
+        }
+        let tx = rect.x + ctx.px(36) as i32;
+        let room = (slot.x - tx - ctx.px(12) as i32).max(0) as u32;
+        let label = format!("{}:", super::IP_LABELS[index]);
+        pass.text(Role::Body, tx, paint::baseline(ctx, Role::Body, rect), room, &label, if enabled { p.ink } else { p.ink5 });
+        let editing = self.net.editing == Some(field);
+        pass.on(|s| {
+            if enabled {
+                paint::sunk(ctx, s, slot, ctx.px(theme::R_TAB));
+            } else {
+                draw::rounded_stroke(s, slot, ctx.px(theme::R_TAB), p.line3.color, p.line3.alpha);
+            }
+            if editing || focused {
+                draw::rounded_stroke(s, slot, ctx.px(theme::R_TAB), if editing { p.acc } else { p.ink4 }, 255);
+            }
+            let ink = if enabled { p.ink } else { p.ink5 };
+            self.net.ip[index].draw(ctx, s, ip_inner(ctx, slot), Role::Mono, editing, ink, if enabled { p.ink3 } else { p.ink5 }, p.acc);
+        });
+        next
     }
 
     /// Строка с полем ввода справа.
@@ -2209,4 +2280,27 @@ fn depth_rows(pass: &mut Pass, x: i32, y: i32, w: u32) {
         y = row(pass, x, y, w, None, look::depth_title(bits), "", Ctl::Radio(current == bits), Some(Deed::Look(LookDeed::Depth(bits))));
     }
     pass.note(x, y + ctx.px(4) as i32, w, "Меняется сразу. Кадр собирается в 32 битах и сводится к выбранной палитре при выводе на экран.");
+}
+
+/// Где внутри рамки поля адреса лежат ячейки (11.12): и для рисования, и для
+/// щелчка.
+pub(super) fn ip_inner(ctx: mini_ui::paint::Ctx, slot: Rect) -> Rect {
+    Rect::new(slot.x + ctx.px(8) as i32, slot.y, slot.w.saturating_sub(ctx.px(16)), slot.h)
+}
+
+/// «12,3 МБ» — байты счётчиков «Сети».
+fn bytes_text(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["КБ", "МБ", "ГБ", "ТБ"];
+    if bytes < 1024 {
+        return format!("{bytes} байт");
+    }
+    // Десятые без плавающей точки: ядро её не трогает.
+    let mut unit = 0;
+    let mut scale: u64 = 1024;
+    while bytes / scale >= 1024 && unit + 1 < UNITS.len() {
+        scale *= 1024;
+        unit += 1;
+    }
+    let tenths = bytes.saturating_mul(10) / scale;
+    format!("{},{} {}", tenths / 10, tenths % 10, UNITS[unit])
 }

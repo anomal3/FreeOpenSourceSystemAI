@@ -3021,6 +3021,12 @@ pub fn cursor_window(slot: u32, shape: crate::ui::pointer::Shape) -> Result<(), 
     crate::ui::cursor_window(sched::current().as_u32(), slot, shape).map_err(WindowError::Desktop)
 }
 
+/// The program's own cursor image over its window `slot` (03.12), `None` —
+/// no pointer there.
+pub fn cursor_image_window(slot: u32, image: Option<crate::ui::pointer::CustomCursor>) -> Result<(), WindowError> {
+    crate::ui::cursor_image_window(sched::current().as_u32(), slot, image).map_err(WindowError::Desktop)
+}
+
 /// Переставить всплывающее окно `slot` текущей программы (фаза 62e).
 pub fn place_window(slot: u32, anchor: (i32, i32)) -> Result<(), WindowError> {
     crate::ui::place_window(sched::current().as_u32(), slot, anchor).map_err(WindowError::Desktop)

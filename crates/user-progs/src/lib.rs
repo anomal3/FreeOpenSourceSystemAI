@@ -2113,6 +2113,31 @@ fn registry_call(action: usize, input: &[u8]) -> Result<alloc::vec::Vec<u8>, i64
     }
 }
 
+/// Play PCM (03.12, the RDP client's sound): S16 LE stereo at
+/// `user_abi::SOUND_RATE`; waits for room in the card's queue. Bytes taken,
+/// or an error (`ERR_UNSUPPORTED` — no sound card).
+pub fn sound_write(pcm: &[u8]) -> i64 {
+    // SAFETY: the slice lives in the program's memory, its length is its own.
+    unsafe { syscall(user_abi::SYS_SOUND, user_abi::SOUND_WRITE, pcm.as_ptr() as usize, pcm.len()) }
+}
+
+/// Pointer over the window `window` (03.12): a `WIN_CURSOR_*` shape; with
+/// `WIN_CURSOR_IMAGE` — the program's own `image` (the RDP client shows the
+/// remote computer's cursor).
+pub fn window_cursor(window: i64, shape: usize, image: Option<&user_abi::CursorImage>) -> i64 {
+    let arg = image.map_or(0, |image| core::ptr::from_ref(image) as usize);
+    // SAFETY: the structure and the pixels it names live in the program's
+    // memory; the kernel checks both before reading.
+    unsafe { syscall(user_abi::SYS_WINCURSOR, window as usize, shape, arg) }
+}
+
+/// The system's time zone in minutes east of UTC (Moscow: 180), 03.12.
+#[must_use]
+pub fn tz_offset_minutes() -> i32 {
+    // SAFETY: no arguments, nothing read or written.
+    unsafe { syscall(user_abi::SYS_TZINFO, 0, 0, 0) as i32 }
+}
+
 /// Value of `key`: the person's, else the system's, else built in.
 #[must_use]
 pub fn reg_get(key: &str) -> Option<alloc::string::String> {

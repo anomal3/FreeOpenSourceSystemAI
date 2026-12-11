@@ -9,6 +9,8 @@
 
 pub const CTRL: usize = 0x00000;
 pub const STATUS: usize = 0x00008;
+/// SPT+: NVM size and the SMBus address/frequency straps.
+pub const STRAP: usize = 0x0000C;
 pub const EECD: usize = 0x00010;
 pub const FEXTNVM6: usize = 0x00010;
 pub const EERD: usize = 0x00014;
@@ -30,7 +32,12 @@ pub const LTRV: usize = 0x000F8;
 pub const RCTL: usize = 0x00100;
 pub const TCTL: usize = 0x00400;
 pub const TIPG: usize = 0x00410;
+pub const LEDCTL: usize = 0x00E00;
 pub const EXTCNF_CTRL: usize = 0x00F00;
+pub const EXTCNF_SIZE: usize = 0x00F08;
+/// PHY control in the MAC (`E1000_PHY_CTRL`, "POEMB"): LPLU and gigabit
+/// disable as the firmware wants them in D0 and in Sx.
+pub const PHY_CTRL: usize = 0x00F10;
 pub const PCIEANACFG: usize = 0x00F18;
 pub const IOSFPC: usize = 0x00F28;
 pub const PBA: usize = 0x01000;
@@ -64,6 +71,7 @@ pub const MTA_WORDS: usize = 128;
 pub const RAL0: usize = 0x05400;
 pub const RAH0: usize = 0x05404;
 pub const VMOLR0: usize = 0x05AD0;
+pub const WUC: usize = 0x05800;
 pub const GCR: usize = 0x05B00;
 pub const H2ME: usize = 0x05B50;
 pub const SWSM: usize = 0x05B50;
@@ -87,8 +95,30 @@ pub const IVAR0: usize = 0x01700;
 pub const IVAR_MISC: usize = 0x01740;
 pub const PHY_POWER_MGMT: usize = 0x00E14;
 
-/// Everything the driver touches lies below this (`FFLT_DBG` is the last).
+// Statistics (clear on read).
+pub const CRCERRS: usize = 0x04000;
+pub const ALGNERRC: usize = 0x04004;
+pub const SYMERRS: usize = 0x04008;
+pub const RXERRC: usize = 0x0400C;
+pub const MPC: usize = 0x04010;
+pub const COLC: usize = 0x04028;
+pub const XONRXC: usize = 0x04048;
+pub const XOFFRXC: usize = 0x04050;
+pub const XOFFTXC: usize = 0x04054;
+pub const GPRC: usize = 0x04074;
+pub const BPRC: usize = 0x04078;
+pub const GPTC: usize = 0x04080;
+pub const RNBC: usize = 0x040A0;
+pub const RUC: usize = 0x040A4;
+pub const ROC: usize = 0x040AC;
+pub const TPR: usize = 0x040D0;
+pub const TPT: usize = 0x040D4;
+
+/// Everything the driver touches lies below this (`FFLT_DBG` is the last),
+/// except the SPT+ flash registers at `nvm::FLASH_BASE`.
 pub const WINDOW: usize = 0x8000;
+/// SPT+: the window including the flash registers.
+pub const WINDOW_FLASH: usize = 0x10000;
 
 // CTRL
 pub const CTRL_FD: u32 = 1 << 0;
@@ -213,6 +243,8 @@ pub const GCR_NO_SNOOP_ALL: u32 = 0x3F;
 // EXTCNF_CTRL
 /// The software flag (ICH/PCH) — the same bit is "MDIO software ownership"
 /// on 82573/82574/82583.
+pub const EXTCNF_CTRL_LCD_WRITE_ENABLE: u32 = 1 << 0;
+pub const EXTCNF_CTRL_OEM_WRITE_ENABLE: u32 = 1 << 3;
 pub const EXTCNF_CTRL_SWFLAG: u32 = 1 << 5;
 pub const EXTCNF_CTRL_GATE_PHY_CFG: u32 = 1 << 7;
 
@@ -244,6 +276,10 @@ pub const fn swfw_phy_mask(function: u32) -> u32 {
 }
 
 // FEXTNVM*
+/// `FEXTNVM`: software must load the PHY configuration (mobile boards).
+pub const FEXTNVM_SW_CONFIG_ICH8M: u32 = 1 << 27;
+pub const FEXTNVM4_BEACON_DURATION_MASK: u32 = 0x7;
+pub const FEXTNVM4_BEACON_DURATION_8USEC: u32 = 0x7;
 pub const FEXTNVM3_PHY_CFG_COUNTER_MASK: u32 = 0x0C00_0000;
 pub const FEXTNVM3_PHY_CFG_COUNTER_50MSEC: u32 = 0x0800_0000;
 pub const FEXTNVM6_REQ_PLL_CLK: u32 = 1 << 8;
@@ -253,6 +289,22 @@ pub const FEXTNVM7_DISABLE_SMB_PERST: u32 = 1 << 5;
 pub const FEXTNVM9_IOSFSB_CLKGATE_DIS: u32 = 1 << 11;
 pub const FEXTNVM9_IOSFSB_CLKREQ_DIS: u32 = 1 << 12;
 pub const FEXTNVM11_DISABLE_MULR_FIX: u32 = 1 << 13;
+
+// PHY_CTRL
+pub const PHY_CTRL_D0A_LPLU: u32 = 1 << 1;
+pub const PHY_CTRL_NOND0A_LPLU: u32 = 1 << 2;
+pub const PHY_CTRL_NOND0A_GBE_DISABLE: u32 = 1 << 3;
+pub const PHY_CTRL_GBE_DISABLE: u32 = 1 << 6;
+
+// STRAP
+pub const STRAP_SMBUS_ADDRESS_MASK: u32 = 0x00FE_0000;
+pub const STRAP_SMBUS_ADDRESS_SHIFT: u32 = 17;
+pub const STRAP_SMT_FREQ_MASK: u32 = 0x0000_3000;
+pub const STRAP_SMT_FREQ_SHIFT: u32 = 12;
+
+/// Packet buffer allocation of the chipset MACs from 82577 on, KiB of
+/// receive buffer (`e1000_pch*_info.pba`).
+pub const PBA_PCH: u32 = 26;
 
 pub const PBECCSTS_ECC_ENABLE: u32 = 1 << 16;
 pub const PBA_ECC_CORR_EN: u32 = 1 << 0;
@@ -312,6 +364,8 @@ pub const PCI_LTR_CAP_LPT: usize = 0xA8;
 /// before a reset.
 pub const PCICFG_DESC_RING_STATUS: usize = 0xE4;
 pub const FLUSH_DESC_REQUIRED: u16 = 0x100;
+/// `RXDCTL` granularity: descriptors, not cache lines.
+pub const RXDCTL_THRESH_UNIT_DESC: u32 = 1 << 24;
 
 #[cfg(test)]
 mod tests {

@@ -51,6 +51,8 @@ pub mod glyphicon;
 /// Картинки FIMG — значки программ из пакетов.
 pub mod image;
 pub mod iconset;
+/// Поле адреса IPv4 из четырёх ячеек 0–255, как в Windows (11.12).
+pub mod ipfield;
 pub mod iconset_data;
 /// Общий набор элементов программ с окнами: панели, вкладки, таблица, меню
 /// (фаза С8).

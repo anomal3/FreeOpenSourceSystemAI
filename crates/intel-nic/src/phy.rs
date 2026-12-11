@@ -123,6 +123,81 @@ pub const ULP_CONFIG1_CLEAR: u16 = ULP_CONFIG1_IND
 /// I219 (SPT+): the receive pointer gap of the PHY's MAC interface.
 pub const I219_PTR_GAP: PhyReg = phy_reg(776, 20);
 
+/// OEM bits: low power link up and gigabit disable as the PHY applies them.
+pub const HV_OEM_BITS: PhyReg = phy_reg(768, 25);
+pub const HV_OEM_BITS_LPLU: u16 = 0x0004;
+pub const HV_OEM_BITS_GBE_DIS: u16 = 0x0040;
+pub const HV_OEM_BITS_RESTART_AN: u16 = 0x0400;
+/// SMBus address of the PHY (for the ME and Sx).
+pub const HV_SMB_ADDR: PhyReg = phy_reg(768, 26);
+pub const HV_SMB_ADDR_MASK: u16 = 0x007F;
+pub const HV_SMB_ADDR_PEC_EN: u16 = 0x0200;
+pub const HV_SMB_ADDR_VALID: u16 = 0x0080;
+pub const HV_SMB_ADDR_FREQ_MASK: u16 = 0x1100;
+pub const HV_SMB_ADDR_FREQ_LOW_SHIFT: u32 = 8;
+pub const HV_SMB_ADDR_FREQ_HIGH_SHIFT: u32 = 12;
+pub const HV_LED_CONFIG: PhyReg = phy_reg(768, 30);
+/// Port general configuration; bit 4 — wake-up is handled by the PHY for
+/// the host ("host wakeup"), left set by an OS that went to Sx with WoL.
+pub const BM_PORT_GEN_CFG: PhyReg = phy_reg(769, 17);
+pub const BM_WUC_HOST_WU_BIT: u16 = 1 << 4;
+/// Kumeran clock request in K1 at gigabit (LPT+).
+pub const HV_PM_CTRL_K1_CLK_REQ: u16 = 0x0200;
+/// I217+: PLL clock gate timer.
+pub const I217_PLL_CLOCK_GATE: PhyReg = phy_reg(772, 28);
+pub const I217_PLL_CLOCK_GATE_MASK: u16 = 0x07FF;
+/// EMI (extended management interface) address/data pair on page 0.
+pub const EMI_ADDR: PhyReg = phy_reg(0, 16);
+pub const EMI_DATA: PhyReg = phy_reg(0, 17);
+/// EMI register: receive configuration of I217+.
+pub const I217_RX_CONFIG: u16 = 0xB20C;
+pub const I82579_RX_CONFIG: u16 = 0x3412;
+
+/// `e1000_oem_bits_config_ich8lan(hw, true)`: the OEM bits for D0 from the
+/// MAC's `PHY_CTRL`, with auto-negotiation restarted when the PHY may be
+/// reset. Returns the new register value.
+#[must_use]
+pub const fn oem_bits_d0(oem: u16, phy_ctrl: u32, restart: bool) -> u16 {
+    let mut v = oem & !(HV_OEM_BITS_GBE_DIS | HV_OEM_BITS_LPLU);
+    if phy_ctrl & regs::PHY_CTRL_GBE_DISABLE != 0 {
+        v |= HV_OEM_BITS_GBE_DIS;
+    }
+    if phy_ctrl & regs::PHY_CTRL_D0A_LPLU != 0 {
+        v |= HV_OEM_BITS_LPLU;
+    }
+    if restart {
+        v |= HV_OEM_BITS_RESTART_AN;
+    }
+    v
+}
+
+/// `e1000_write_smbus_addr` for the I217-type PHYs (I217, I218, I219).
+#[must_use]
+pub const fn smbus_addr(current: u16, strap: u32) -> u16 {
+    let freq = (strap & regs::STRAP_SMT_FREQ_MASK) >> regs::STRAP_SMT_FREQ_SHIFT;
+    let addr = ((strap & regs::STRAP_SMBUS_ADDRESS_MASK) >> regs::STRAP_SMBUS_ADDRESS_SHIFT) as u16;
+    let mut v = (current & !HV_SMB_ADDR_MASK) | addr | HV_SMB_ADDR_PEC_EN | HV_SMB_ADDR_VALID;
+    if freq != 0 {
+        let f = (freq - 1) as u16;
+        v &= !HV_SMB_ADDR_FREQ_MASK;
+        v |= (f & 1) << HV_SMB_ADDR_FREQ_LOW_SHIFT;
+        v |= (f & 2) << (HV_SMB_ADDR_FREQ_HIGH_SHIFT - 1);
+    }
+    v
+}
+
+/// `I217_PLL_CLOCK_GATE` at link up (LPT+): `0x3E8` at 10/100, `0xFA` at gigabit.
+#[must_use]
+pub const fn pll_clock_gate(current: u16, mbps: u32) -> u16 {
+    (current & !I217_PLL_CLOCK_GATE_MASK) | if mbps == 1000 { 0xFA } else { 0x3E8 }
+}
+
+/// The `I217_RX_CONFIG` EMI value at link up: 0 at 10 half, else 1.
+#[must_use]
+pub const fn rx_config_emi(mbps: u32, full_duplex: bool) -> u16 {
+    if mbps == 10 && !full_duplex { 0 } else { 1 }
+}
+
 /// How a chipset PHY register is reached over MDIC.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HvAccess {
@@ -321,6 +396,27 @@ mod tests {
         assert!(spt.contains(&Op::Mac { reg: regs::FEXTNVM6, clear: regs::FEXTNVM6_K1_OFF_ENABLE, set: 0 }));
         assert!(spt.contains(&Op::Kmrn { offset: 7, clear: 2, set: 0 }));
         assert!(k1_off(Mac::I211).is_empty());
+    }
+
+    #[test]
+    fn oem_bits_and_smbus() {
+        // Windows left LPLU and gigabit-disable (its Sx values) in the PHY;
+        // D0 wants neither.
+        assert_eq!(oem_bits_d0(0x0044, 0, true), HV_OEM_BITS_RESTART_AN);
+        assert_eq!(oem_bits_d0(0, regs::PHY_CTRL_GBE_DISABLE | regs::PHY_CTRL_D0A_LPLU, false), 0x0044);
+        // Sx-only bits in PHY_CTRL do not reach the D0 value.
+        assert_eq!(oem_bits_d0(0, regs::PHY_CTRL_NOND0A_GBE_DISABLE | regs::PHY_CTRL_NOND0A_LPLU, false), 0);
+        // SMBus address 0x64 from the straps (bits 23:17), frequency 0: kept.
+        let strap = 0x64 << 17;
+        assert_eq!(smbus_addr(0x1100, strap), 0x1100 | 0x64 | 0x0280);
+        // Frequency 3 -> 2: high bit at 12.
+        assert_eq!(smbus_addr(0, strap | (3 << 12)), 0x64 | 0x0280 | 0x1000);
+        assert_eq!(pll_clock_gate(0xF800, 1000), 0xF8FA);
+        assert_eq!(pll_clock_gate(0xFFFF, 100), 0xFBE8);
+        assert_eq!(rx_config_emi(10, false), 0);
+        assert_eq!(rx_config_emi(1000, true), 1);
+        assert_eq!(hv_access(BM_PORT_GEN_CFG), Some(HvAccess { page_select: Some(769 << 5), addr: 1, reg: 17 }));
+        assert_eq!(hv_access(EMI_ADDR), Some(HvAccess { page_select: Some(0), addr: 2, reg: 16 }));
     }
 
     #[test]

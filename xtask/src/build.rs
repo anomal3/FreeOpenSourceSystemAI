@@ -361,7 +361,7 @@ fn user_triple(arch: Arch) -> &'static str {
 }
 
 /// Имена пользовательских программ. Они же — имена файлов в `/bin`.
-pub const USER_PROGRAMS: [&str; 70] = [
+pub const USER_PROGRAMS: [&str; 71] = [
     "hello", "crash", "peek", "perms", "count", "spin", "forever", "nap", "save", "wc", "ls",
     "ask", "vec", "mc", "pkg", "init", "svclog", "svcbad", "dhcp", "echod", "echoc", "sockfd", "sshd",
     "cat", "sysupdate", "fetch", "memtest", "filemap", "posix", "winshow", "sysmon", "files",
@@ -391,6 +391,8 @@ pub const USER_PROGRAMS: [&str; 70] = [
     "miccheck",
     // Remote desktop service: RDP for mstsc/FreeRDP (29.11).
     "rdpd",
+    // «Подключение к удалённому рабочему столу» — RDP client (03.12).
+    "mstsc",
     // Error reports and the hardware profile to the bug tracker (29.11).
     "bugreport",
 ];
@@ -876,7 +878,10 @@ pub fn check(arches: &[Arch]) -> Result<()> {
     // * `tls` — векторами из RFC 8448 (расписание ключей целиком) и живым
     //   рукопожатием с `rustls`. Последнее — единственное, что отличает
     //   «клиент работает» от «две наши половины согласны друг с другом».
-    for package in ["x509", "tls"] {
+    // `rdp-client` (03.12): the RDP client end to end against our own server
+    // (`rdp::server`) in one process, its TLS against rustls with an RSA
+    // certificate like Windows', the bitmap codecs against hand-made vectors.
+    for package in ["x509", "tls", "rdp-client"] {
         let mut cmd = cargo();
         cmd.arg("test").arg("--package").arg(package);
         util::run(&mut cmd, &format!("cargo test ({package})"))?;

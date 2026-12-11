@@ -476,6 +476,130 @@ fn rename(name: &str) -> Outcome {
 }
 
 // ---------------------------------------------------------------------------
+// Why there is no network (11.12)
+// ---------------------------------------------------------------------------
+
+/// What the adapter's own numbers say about the connection — the first line
+/// of «Диагностика» and «Параметры › Сеть» (11.12, Roman's P52: the cable is
+/// in, no address, and nothing on the screen said why). `(fine, words)`.
+#[must_use]
+pub fn diagnose() -> (bool, String) {
+    let guard = INTERFACE.lock();
+    let Some(iface) = guard.as_ref().filter(|iface| iface.device.name() != LOOPBACK_NAME) else {
+        return (false, String::from("Сетевого адаптера нет: ни одной карты, которую знает ядро"));
+    };
+    let stats = iface.device.stats();
+    let counters = iface.counters;
+    if !iface.cfg.enabled {
+        return (false, String::from("Адаптер отключён — включите его"));
+    }
+    if let Some((false, _)) = iface.device.link() {
+        return (false, String::from("Нет связи (линка): кабель не подключён или не работает порт коммутатора"));
+    }
+    if iface.address.is_unspecified() {
+        if !iface.cfg.dhcp {
+            return (false, String::from("Адрес IPv4 не задан"));
+        }
+        if counters.dhcp_out == 0 {
+            return (false, String::from("Служба DHCP ещё не отправила запрос"));
+        }
+        if stats.tx_frames == 0 {
+            return (false, format!("Запросы DHCP ({}) карта не отправила: ни одного кадра не ушло — драйвер", counters.dhcp_out));
+        }
+        if stats.rx_frames == 0 {
+            return (false, format!(
+                "Карта не приняла ни одного кадра: запросов DHCP отправлено {}, кадров ушло {} — приём не работает (драйвер или линк)",
+                counters.dhcp_out, stats.tx_frames
+            ));
+        }
+        if counters.dhcp_in == 0 {
+            return (false, format!(
+                "Сервер DHCP не отвечает: запросов {}, ответов нет (кадров принято {}); проверьте сеть или задайте адрес вручную",
+                counters.dhcp_out, stats.rx_frames
+            ));
+        }
+        return (false, format!("Сервер DHCP ответил ({} раз), но адрес ещё не принят — подождите", counters.dhcp_in));
+    }
+    let prefix = iface.netmask.prefix().unwrap_or(0);
+    let how = if iface.cfg.dhcp {
+        iface.cfg.lease.map_or_else(|| String::from("по DHCP"), |lease| format!("по DHCP от {}", lease.server))
+    } else {
+        String::from("задан вручную")
+    };
+    if iface.gateway.is_unspecified() {
+        return (false, format!("Адрес {}/{prefix} ({how}), но основного шлюза нет: доступна только своя подсеть", iface.address));
+    }
+    if iface.dns.is_unspecified() && iface.cfg.dns2.is_unspecified() {
+        return (false, format!("Адрес {}/{prefix} ({how}), шлюз {}, но DNS-сервер не задан: имена сайтов не найдутся", iface.address, iface.gateway));
+    }
+    (true, format!("Подключено: {}/{prefix} ({how}), шлюз {}", iface.address, iface.gateway))
+}
+
+/// The adapter as «Параметры › Сеть» shows it (11.12): one look under the
+/// interface lock, no settings store (the page redraws every second).
+#[derive(Clone)]
+pub struct Snapshot {
+    pub device: &'static str,
+    pub kind: &'static str,
+    pub mac: [u8; 6],
+    pub enabled: bool,
+    /// `Some((up, mbps))` — the driver knows the link; `None` — it does not say.
+    pub link: Option<(bool, u32)>,
+    pub dhcp: bool,
+    pub dns_manual: bool,
+    pub address: Ipv4,
+    pub netmask: Ipv4,
+    pub gateway: Ipv4,
+    pub dns1: Ipv4,
+    pub dns2: Ipv4,
+    /// The DHCP server of the lease in force.
+    pub dhcp_server: Option<Ipv4>,
+    pub rx_frames: u64,
+    pub rx_bytes: u64,
+    pub tx_frames: u64,
+    pub tx_bytes: u64,
+}
+
+/// See [`Snapshot`]. `None` — no network card.
+#[must_use]
+pub fn snapshot() -> Option<Snapshot> {
+    let guard = INTERFACE.lock();
+    let iface = guard.as_ref().filter(|iface| iface.device.name() != LOOPBACK_NAME)?;
+    let (_, kind, device) = describe(iface.device.name());
+    let stats = iface.device.stats();
+    Some(Snapshot {
+        device,
+        kind,
+        mac: iface.mac,
+        enabled: iface.cfg.enabled,
+        link: iface.device.link(),
+        dhcp: iface.cfg.dhcp,
+        dns_manual: iface.cfg.dns_manual,
+        address: iface.address,
+        netmask: iface.netmask,
+        gateway: iface.gateway,
+        dns1: iface.dns,
+        dns2: iface.cfg.dns2,
+        dhcp_server: iface.cfg.lease.filter(|_| iface.cfg.dhcp).map(|lease| lease.server),
+        rx_frames: stats.rx_frames,
+        rx_bytes: stats.rx_bytes,
+        tx_frames: stats.tx_frames,
+        tx_bytes: stats.tx_bytes,
+    })
+}
+
+/// «Диагностика» of «Параметры › Сеть»: ask DHCP again (when it is DHCP)
+/// and say what is wrong now.
+pub fn diagnose_and_renew() -> (bool, String) {
+    let dhcp = INTERFACE.lock().as_ref().is_some_and(|iface| iface.cfg.dhcp && iface.cfg.enabled);
+    if dhcp {
+        RENEW.fetch_add(1, Ordering::Relaxed);
+        kprintln!("  network     : DHCP renew asked (Параметры › Диагностика)");
+    }
+    diagnose()
+}
+
+// ---------------------------------------------------------------------------
 // The shell command
 // ---------------------------------------------------------------------------
 
@@ -563,8 +687,14 @@ fn show(out: &mut Vec<String>) {
     out.push(format!("tx_bytes {}", stats.tx_bytes));
     out.push(format!("rx_frames {}", stats.rx_frames));
     out.push(format!("tx_frames {}", stats.tx_frames));
+    out.push(format!("dhcp_sent {}", iface.counters.dhcp_out));
+    out.push(format!("dhcp_replies {}", iface.counters.dhcp_in));
     let mac = iface.mac;
     drop(guard);
+    // What is wrong, in words (11.12): «Диагностика» shows it first.
+    let (fine, reason) = diagnose();
+    out.push(format!("health {}", if fine { "ok" } else { "problem" }));
+    out.push(format!("reason {reason}"));
     // What was typed by hand last time — the window offers it again.
     let saved = load(mac);
     out.push(format!("saved_address {}", ip(saved.address)));

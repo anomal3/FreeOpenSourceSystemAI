@@ -23,27 +23,42 @@
 //!    SMBus, clear `I218_ULP_CONFIG1` and commit, reset the PHY;
 //! 2. PHY reachable? If not, force SMBus in the MAC, then toggle `LANPHYPC`
 //!    (unless the ME blocks PHY resets) and unforce SMBus;
-//! 3. MAC reset **without** the PHY reset bit: Linux resets both, then loads
-//!    the PHY configuration from the NVM by software when the board asks for
-//!    it; we do not read the NVM, so the PHY keeps the configuration the
-//!    firmware gave it (Linux takes the same path whenever the ME blocks
-//!    the PHY reset);
-//! 4. K1 (the Kumeran idle state) off for good — `intel_nic::phy::k1_off`;
-//! 5. on every link change: inter-packet gap, the I219 pointer gap, LTR.
+//! 3. (11.12) PHY reset when the ME allows it; SPT+: the descriptor ring
+//!    flush the card may ask for (`e1000_flush_desc_rings`);
+//! 4. MAC reset **with** the PHY reset bit as Linux, then the PHY
+//!    configuration by software (`post_phy_reset`: host wake-up off, the NVM
+//!    extended configuration, OEM bits). The NVM is read on SPT+ (I219)
+//!    through the flash registers at BAR0 + `0xE000`; where it cannot be
+//!    read and the board needs it, MAC only (the behaviour before 11.12,
+//!    also what Linux does when the ME blocks PHY resets). `nic reset mac`
+//!    in the shell restarts the card the old way;
+//! 5. K1 (the Kumeran idle state) off for good on 82577/82579 —
+//!    `intel_nic::phy::k1_off`; LPT+ keep it as Linux does;
+//! 6. on every link change: inter-packet gap, the EMI receive
+//!    configuration, PLL clock gate, the I219 pointer gap, beacon duration,
+//!    LTR.
+//!
+//! # Diagnostics
+//!
+//! Every bring-up step goes to the kernel log (`intel-nic` lines prefixed
+//! with the driver name) and is kept for the shell command `nic`, with the
+//! card's statistics registers and the count of DHCP replies seen; the
+//! counters also go to the log 5, 15, 60 and 300 s after the start and
+//! after every link up.
 //!
 //! # What is not done
 //!
 //! Fibre/SerDes/SGMII ports, ICH8, 80003ES2LAN and I354 (named in the device
-//! list, not driven); NVM/flash reads; jumbo frames, checksum/VLAN/TSO
-//! offloads, RSS (one queue); Wake-on-LAN and suspend; EEE tuning; the
-//! descriptor ring flush of `e1000_flush_desc_rings` (needed only when the
-//! card was running with rings — we come after firmware, which stopped it).
+//! list, not driven); NVM/flash reads before SPT; jumbo frames, checksum/VLAN/TSO
+//! offloads, RSS (one queue); Wake-on-LAN and suspend; EEE tuning; flow
+//! control thresholds.
 
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use intel_nic::desc::{self, Format, Rx};
 use intel_nic::ids::{self, Driver, Mac, Model};
 use intel_nic::link::{self, LinkState};
+use intel_nic::nvm;
 use intel_nic::phy::{self, Mdic, Op, PhyReg};
 use intel_nic::regs::*;
 
@@ -74,6 +89,153 @@ static OVERFLOWS: AtomicU32 = AtomicU32::new(0);
 static LINK_EVENTS: AtomicU32 = AtomicU32::new(0);
 /// Index + 1 of the running card's model in `intel_nic::ids::MODELS`.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+
+// ---------------------------------------------------------------------------
+// Diagnostics (11.12, ThinkPad P52 I219-LM without DHCP): what the bring-up
+// saw, kept for the shell command `nic`, and the card's own counters.
+// ---------------------------------------------------------------------------
+
+/// Register window of the running card for `report` (zero — none).
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Bring-up lines (the same as in the kernel log), newest bring-up only.
+static DIAG: crate::sync::SpinLock<Vec<String>> = crate::sync::SpinLock::new(Vec::new());
+/// `nic reset`: 1 — the Linux order (MAC and PHY reset), 2 — MAC only.
+static RESET_REQUEST: AtomicU32 = AtomicU32::new(0);
+/// Frames from UDP port 67 to 68 (DHCP offers/acks) and ARP frames received.
+static DHCP_REPLIES: AtomicU64 = AtomicU64::new(0);
+static ARP_IN: AtomicU64 = AtomicU64::new(0);
+/// The statistics registers clear on read: summed here once a second.
+const HW_COUNTERS: [(usize, &str); 15] = [
+    (TPR, "total rx"),
+    (GPRC, "good rx"),
+    (BPRC, "bcast rx"),
+    (TPT, "total tx"),
+    (GPTC, "good tx"),
+    (CRCERRS, "crc err"),
+    (ALGNERRC, "align err"),
+    (SYMERRS, "symbol err"),
+    (RXERRC, "rx err"),
+    (MPC, "missed"),
+    (RNBC, "no buffer"),
+    (RUC, "undersize"),
+    (ROC, "oversize"),
+    (COLC, "collisions"),
+    (XOFFRXC, "xoff rx"),
+];
+static HW_TOTALS: [AtomicU64; 15] = [const { AtomicU64::new(0) }; 15];
+
+/// A bring-up line: into the kernel log (and `\FREEOS\LOG.TXT` of the live
+/// stick) and into what `nic` shows.
+fn diag(line: String) {
+    kprintln!("{line}");
+    let mut lines = DIAG.lock();
+    if lines.len() < 80 {
+        lines.push(line);
+    }
+}
+
+macro_rules! note {
+    ($($arg:tt)*) => {
+        diag(alloc::format!($($arg)*))
+    };
+}
+
+/// How the card is reset.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Mode {
+    /// As Linux `e1000e`: the chipset PHY is reset together with the MAC and
+    /// configured by software from the NVM afterwards.
+    Linux,
+    /// The MAC only; the PHY keeps what the firmware left (the behaviour
+    /// before 11.12).
+    MacOnly,
+}
+
+/// Shell `nic`: the card as the driver sees it now.
+#[must_use]
+pub fn report() -> Vec<String> {
+    let mut out = Vec::new();
+    let base = BASE.load(Ordering::Relaxed);
+    if base == 0 {
+        out.push(String::from("  intel-nic : no e1000e/igb card running"));
+        return out;
+    }
+    let r = Regs(base);
+    let status = r.r32(STATUS);
+    let state = link::link_state(status);
+    out.push(alloc::format!(
+        "  link {}  STATUS {status:#010x} CTRL {:#010x} CTRL_EXT {:#010x}",
+        describe(state),
+        r.r32(CTRL),
+        r.r32(CTRL_EXT)
+    ));
+    out.push(alloc::format!(
+        "  RCTL {:#010x} TCTL {:#010x} RDH {} RDT {} TDH {} TDT {}  FWSM {:#010x} H2ME {:#010x}",
+        r.r32(RCTL),
+        r.r32(TCTL),
+        r.r32(RDH),
+        r.r32(RDT),
+        r.r32(TDH),
+        r.r32(TDT),
+        r.r32(FWSM),
+        r.r32(H2ME)
+    ));
+    out.push(alloc::format!(
+        "  interrupts {}, rx overflows {}, link events {}, DHCP replies {}, ARP in {}",
+        INTERRUPTS.load(Ordering::Relaxed),
+        OVERFLOWS.load(Ordering::Relaxed),
+        LINK_EVENTS.load(Ordering::Relaxed),
+        DHCP_REPLIES.load(Ordering::Relaxed),
+        ARP_IN.load(Ordering::Relaxed)
+    ));
+    out.push(String::from("  card counters (since start):"));
+    let mut line = String::new();
+    for (i, (_, name)) in HW_COUNTERS.iter().enumerate() {
+        line.push_str(&alloc::format!("  {name} {}", HW_TOTALS[i].load(Ordering::Relaxed)));
+        if i % 5 == 4 {
+            out.push(core::mem::take(&mut line));
+        }
+    }
+    if !line.is_empty() {
+        out.push(line);
+    }
+    out.push(String::from("  bring-up:"));
+    out.extend(DIAG.lock().iter().cloned());
+    out
+}
+
+/// Shell `nic reset [mac]`: ask the network task to bring the card up again.
+pub fn request_reset(mac_only: bool) -> bool {
+    if BASE.load(Ordering::Relaxed) == 0 {
+        return false;
+    }
+    RESET_REQUEST.store(if mac_only { 2 } else { 1 }, Ordering::Relaxed);
+    super::on_interrupt();
+    true
+}
+
+/// Count DHCP replies and ARP among received frames.
+fn classify(frame: &[u8]) {
+    if frame.len() < 14 {
+        return;
+    }
+    match u16::from_be_bytes([frame[12], frame[13]]) {
+        0x0806 => {
+            ARP_IN.fetch_add(1, Ordering::Relaxed);
+        }
+        0x0800 if frame.len() >= 34 && frame[23] == 17 => {
+            let ihl = usize::from(frame[14] & 0x0F) * 4;
+            let udp = 14 + ihl;
+            if frame.len() >= udp + 4
+                && u16::from_be_bytes([frame[udp], frame[udp + 1]]) == 67
+                && u16::from_be_bytes([frame[udp + 2], frame[udp + 3]]) == 68
+            {
+                DHCP_REPLIES.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        _ => {}
+    }
+}
 
 /// Interrupt from the card: read `ICR` (reading clears the causes; on a
 /// shared INTx line zero means "not ours") and wake the network task.
@@ -177,6 +339,120 @@ fn delay_us(us: u64) {
 
 fn delay_ms(ms: u64) {
     delay_us(ms * 1000);
+}
+
+// ---------------------------------------------------------------------------
+// NVM (SPT+: the GbE region of the SPI flash through BAR0 + 0xE000)
+// ---------------------------------------------------------------------------
+
+/// The NVM of an I219 (`e1000_read_nvm_spt`): 32-bit flash reads of the
+/// valid bank.
+#[derive(Clone, Copy)]
+struct Nvm {
+    r: Regs,
+    /// First word of the valid bank.
+    bank_base: u32,
+}
+
+impl Nvm {
+    fn f16(self, at: usize) -> u16 {
+        // SAFETY: the window includes the flash registers (`WINDOW_FLASH`).
+        unsafe { ((self.r.0 + nvm::FLASH_BASE + at) as *const u16).read_volatile() }
+    }
+    fn f32(self, at: usize) -> u32 {
+        self.r.r32(nvm::FLASH_BASE + at)
+    }
+    fn w32f(self, at: usize, v: u32) {
+        self.r.w32(nvm::FLASH_BASE + at, v);
+    }
+
+    /// `e1000_flash_cycle_init_ich8lan`.
+    fn cycle_init(self) -> Result<(), &'static str> {
+        let status = self.f16(nvm::HSFSTS);
+        if status & nvm::HSFSTS_FLDESVALID == 0 {
+            return Err("flash descriptor not valid");
+        }
+        // Errors are write-one-to-clear.
+        let status = status | nvm::HSFSTS_FLCERR | nvm::HSFSTS_DAEL;
+        self.w32f(nvm::HSFSTS, u32::from(status));
+        if status & nvm::HSFSTS_FLCINPROG != 0
+            && !self.r.wait(10_000, |r| Self { r, ..self }.f16(nvm::HSFSTS) & nvm::HSFSTS_FLCINPROG == 0)
+        {
+            return Err("flash controller busy");
+        }
+        self.w32f(nvm::HSFSTS, u32::from(status | nvm::HSFSTS_FLCDONE));
+        Ok(())
+    }
+
+    /// `e1000_read_flash_data32_ich8lan`: four bytes at `byte` of the flash
+    /// linear address space.
+    fn read32(self, byte: u32) -> Result<u32, &'static str> {
+        let mut err = "flash read cycle failed";
+        for _ in 0..=nvm::CYCLE_REPEAT {
+            delay_us(1);
+            self.cycle_init()?;
+            let ctrl = nvm::read_ctrl((self.f32(nvm::HSFSTS) >> 16) as u16);
+            self.w32f(nvm::HSFSTS, u32::from(ctrl) << 16);
+            self.w32f(nvm::FADDR, byte & nvm::LINEAR_ADDR_MASK);
+            let go = ((self.f32(nvm::HSFSTS) >> 16) as u16) | nvm::HSFCTL_FLCGO;
+            self.w32f(nvm::HSFSTS, u32::from(go) << 16);
+            let done = self.r.wait(100_000, |r| Self { r, ..self }.f16(nvm::HSFSTS) & nvm::HSFSTS_FLCDONE != 0);
+            let status = self.f16(nvm::HSFSTS);
+            if done && status & nvm::HSFSTS_FLCERR == 0 {
+                return Ok(self.f32(nvm::FDATA0));
+            }
+            if status & nvm::HSFSTS_FLCERR == 0 {
+                err = "flash read cycle timed out";
+                break;
+            }
+        }
+        Err(err)
+    }
+
+    /// `e1000_read_flash_dword_ich8lan`: the dword at word `word`.
+    fn dword(self, word: u32) -> Result<u32, &'static str> {
+        self.read32(word << 1)
+    }
+
+    /// Open the NVM: SPT+ only; finds the valid bank.
+    fn open(r: Regs, mac: Mac, flash_mapped: bool) -> Result<Self, &'static str> {
+        if !mac.at_least(Mac::Spt) {
+            return Err("not read on this chipset (before Sunrise Point)");
+        }
+        if !flash_mapped {
+            return Err("flash registers outside the mapped BAR0");
+        }
+        let probe = Self { r, bank_base: 0 };
+        let bank_words = nvm::bank_words(r.r32(STRAP));
+        if nvm::bank_valid(probe.dword(nvm::SIG_WORD)?) {
+            return Ok(probe);
+        }
+        if nvm::bank_valid(probe.dword(nvm::SIG_WORD + bank_words)?) {
+            return Ok(Self { r, bank_base: bank_words });
+        }
+        Err("no valid NVM bank (signature)")
+    }
+
+    fn word(self, w: u16) -> Result<u16, &'static str> {
+        let at = self.bank_base + u32::from(w);
+        let dword = self.dword(at & !1)?;
+        Ok(if at & 1 == 0 { dword as u16 } else { (dword >> 16) as u16 })
+    }
+
+    /// Words `0..0x40` and whether they sum to `0xBABA`.
+    fn checksum(self) -> Result<bool, &'static str> {
+        let mut words = [0u16; nvm::CHECKSUM_WORDS as usize];
+        for pair in 0..(nvm::CHECKSUM_WORDS as u32 / 2) {
+            let d = self.dword(self.bank_base + pair * 2)?;
+            words[pair as usize * 2] = d as u16;
+            words[pair as usize * 2 + 1] = (d >> 16) as u16;
+        }
+        Ok(nvm::checksum_ok(&words))
+    }
+
+    fn mac(self) -> Result<[u8; 6], &'static str> {
+        Ok(nvm::mac_from_words([self.word(0)?, self.word(1)?, self.word(2)?]))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -408,11 +684,22 @@ pub struct IntelGbe {
     link_checked_ns: u64,
     mac: [u8; 6],
     stats: Stats,
+    /// The management engine firmware is active (`FWSM.FW_VALID`).
+    me: bool,
+    /// The SPT+ flash registers are inside the mapped window.
+    flash_mapped: bool,
+    /// When the card was (re)started, for the counter reports at 5/15/60 s.
+    started_ns: u64,
+    reports_done: u8,
+    counters_at_ns: u64,
 }
 
 // SAFETY: as `e1000`/`r8169`: only its own DMA buffers and register window,
 // used under the interface lock.
 unsafe impl Send for IntelGbe {}
+
+/// Seconds after the start when the counters go to the log.
+const REPORT_AT_S: [u64; 4] = [5, 15, 60, 300];
 
 impl IntelGbe {
     /// Find a driven card and start it.
@@ -426,20 +713,26 @@ impl IntelGbe {
         let tag = model.driver().name();
         let mac_type = model.mac;
         let bar = device.memory_bar(0).ok_or(IntelError::BadBar)?;
-        if device.memory_bar_size(0).is_some_and(|size| (size as usize) < WINDOW) {
+        let bar_size = device.memory_bar_size(0);
+        if bar_size.is_some_and(|size| (size as usize) < WINDOW) {
             return Err(IntelError::BadBar);
         }
+        // SPT+: the NVM is read through the flash registers at 0xE000 of BAR0
+        // (128 KiB on every I219).
+        let flash_mapped = mac_type.at_least(Mac::Spt) && bar_size.is_some_and(|size| size as usize >= WINDOW_FLASH);
         // SAFETY: the card does not know any ring address yet.
         unsafe { device.enable_bus_master() };
         // SAFETY: contract of the function.
-        let r = unsafe { map_window(bar, WINDOW) }?;
+        let r = unsafe { map_window(bar, if flash_mapped { WINDOW_FLASH } else { WINDOW }) }?;
         let status = r.r32(STATUS);
         if status == u32::MAX {
             return Err(IntelError::Dead);
         }
+        DIAG.lock().clear();
         let function = (status & STATUS_FUNC_MASK) >> STATUS_FUNC_SHIFT;
-        let me = mac_type.ich() && r.r32(FWSM) & FWSM_FW_VALID != 0;
-        kprintln!(
+        let fwsm = r.r32(FWSM);
+        let me = mac_type.ich() && fwsm & FWSM_FW_VALID != 0;
+        note!(
             "  {tag:<12}: {} at {} 8086:{:04x} ({} MAC{}), function {function}",
             model.chip,
             device.address,
@@ -453,45 +746,24 @@ impl IntelGbe {
                 ", no management engine firmware"
             },
         );
-
-        // Interrupts closed and cleared until `enable_interrupts`.
-        r.w32(IMC, u32::MAX);
-        if mac_type.driver() == Driver::Igb {
-            r.w32(EIMC, u32::MAX);
-        }
-        let _ = r.r32(ICR);
-
-        let mut phy = Phy { r, mac: mac_type, function, addr: 1 };
-        if mac_type.pch() {
-            pch_phy_init(phy, model, tag, me);
-        }
-        if matches!(mac_type, Mac::M82571 | Mac::M82572 | Mac::M82573 | Mac::M82574 | Mac::M82583) {
-            // Linux turns ASPM L0s/L1 off on these (`FLAG2_DISABLE_ASPM_*`).
-            // SAFETY: configuration space of this card.
-            unsafe { pcie_aspm_off(&device) };
-        }
-        if mac_type.at_least(Mac::Spt) {
-            r.modify(FEXTNVM11, 0, FEXTNVM11_DISABLE_MULR_FIX);
-            if device.config32(PCICFG_DESC_RING_STATUS) as u16 & FLUSH_DESC_REQUIRED != 0 {
-                kprintln!("  {tag:<12}: the card asks for a descriptor ring flush before reset (left to the reset)");
-            }
+        if mac_type.ich() {
+            note!(
+                "  {tag:<12}: at entry STATUS {status:#010x} CTRL {:#010x} CTRL_EXT {:#010x} FWSM {fwsm:#010x} H2ME {:#010x}",
+                r.r32(CTRL),
+                r.r32(CTRL_EXT),
+                r.r32(H2ME),
+            );
+            note!(
+                "  {tag:<12}: at entry EXTCNF_CTRL {:#010x} PHY_CTRL {:#010x} FEXTNVM {:#010x} TDLEN {} RCTL {:#010x}",
+                r.r32(EXTCNF_CTRL),
+                r.r32(PHY_CTRL),
+                r.r32(FEXTNVM),
+                r.r32(TDLEN),
+                r.r32(RCTL),
+            );
         }
 
-        if mac_type.driver() == Driver::Igb {
-            reset_igb(r, mac_type)?;
-        } else {
-            reset_e1000e(phy, me)?;
-        }
-        phy.run(intel_nic::init::after_reset(mac_type));
-        // Tell the firmware a driver owns the card now.
-        if mac_type == Mac::M82573 {
-            r.modify(SWSM, 0, SWSM_DRV_LOAD);
-        } else {
-            r.modify(CTRL_EXT, 0, CTRL_EXT_DRV_LOAD);
-        }
-        setup_link(&mut phy, tag);
-
-        let mac = read_mac(r, model, function, tag);
+        // Rings first: a hung I219 is flushed through our own transmit ring.
         let rx_ring = dma::alloc(RX_RING * desc::DESC_SIZE).map_err(IntelError::NoMemory)?;
         let tx_ring = dma::alloc(TX_RING * desc::DESC_SIZE).map_err(IntelError::NoMemory)?;
         let (rx_pool, rx_count) = match dma::alloc(RX_RING * BUFFER) {
@@ -499,14 +771,12 @@ impl IntelGbe {
             Err(_) => (dma::alloc(RX_RING_SMALL * BUFFER).map_err(IntelError::NoMemory)?, RX_RING_SMALL),
         };
         let tx_pool = dma::alloc(TX_RING * BUFFER).map_err(IntelError::NoMemory)?;
-        rx_ring.zero();
-        tx_ring.zero();
 
         let format = if mac_type.driver() == Driver::Igb { Format::Advanced } else { Format::Legacy };
         let mut card = Self {
             regs: r,
             model,
-            phy,
+            phy: Phy { r, mac: mac_type, function, addr: 1 },
             format,
             device,
             rx_ring,
@@ -520,39 +790,276 @@ impl IntelGbe {
             overflow_told: 0,
             link: link::link_state(0),
             link_checked_ns: 0,
-            mac,
+            mac: [0; 6],
             stats: Stats::default(),
+            me,
+            flash_mapped,
+            started_ns: 0,
+            reports_done: 0,
+            counters_at_ns: 0,
         };
-        for index in 0..card.rx_count {
-            card.give_rx(index);
-        }
-        core::sync::atomic::fence(Ordering::SeqCst);
-        if format == Format::Advanced {
-            card.start_igb();
-        } else {
-            card.start_e1000e();
-        }
+        card.bring_up(Mode::Linux)?;
+        card.mac = read_mac(r, model, function, tag, card.nvm());
+        card.start_rings();
         RUNNING.store(ids::MODELS.iter().position(|m| m.device == model.device).map_or(0, |i| i + 1), Ordering::Relaxed);
 
         // SAFETY: the window is mapped, the card is running.
         card.interrupts = unsafe { card.enable_interrupts() };
-        if !card.interrupts && mac_type.at_least(Mac::Spt) {
+        card.after_start();
+        BASE.store(r.0, Ordering::Relaxed);
+        Ok(card)
+    }
+
+    /// The NVM, where it can be read (SPT+), with the reason when not.
+    fn nvm(&self) -> Result<Nvm, &'static str> {
+        Nvm::open(self.regs, self.model.mac, self.flash_mapped)
+    }
+
+    /// Everything up to the rings: out of ULP/SMBus, descriptor flush,
+    /// reset, post-reset bits, "driver loaded", the link.
+    fn bring_up(&mut self, mode: Mode) -> Result<(), IntelError> {
+        let r = self.regs;
+        let model = self.model;
+        let mac_type = model.mac;
+        let tag = model.driver().name();
+        let me = self.me;
+        note!("  {tag:<12}: bring-up, {} order", if mode == Mode::Linux { "Linux (MAC+PHY reset)" } else { "MAC-only reset" });
+
+        // Interrupts closed and cleared until `enable_interrupts`.
+        r.w32(IMC, u32::MAX);
+        if mac_type.driver() == Driver::Igb {
+            r.w32(EIMC, u32::MAX);
+        }
+        let _ = r.r32(ICR);
+
+        let nvm = self.nvm();
+        if mac_type.at_least(Mac::Spt) {
+            match nvm {
+                Ok(n) => match n.checksum() {
+                    Ok(ok) => note!(
+                        "  {tag:<12}: NVM bank {} readable, checksum {}",
+                        u32::from(n.bank_base != 0),
+                        if ok { "ok" } else { "WRONG (not 0xBABA)" }
+                    ),
+                    Err(err) => note!("  {tag:<12}: NVM checksum not read: {err}"),
+                },
+                Err(err) => note!("  {tag:<12}: NVM not readable: {err}"),
+            }
+        }
+
+        let phy = self.phy;
+        if mac_type.pch() {
+            pch_phy_init(phy, model, tag, me, mode);
+        }
+        if matches!(mac_type, Mac::M82571 | Mac::M82572 | Mac::M82573 | Mac::M82574 | Mac::M82583) {
+            // Linux turns ASPM L0s/L1 off on these (`FLAG2_DISABLE_ASPM_*`).
+            // SAFETY: configuration space of this card.
+            unsafe { pcie_aspm_off(&self.device) };
+        }
+        if mac_type.at_least(Mac::Spt) {
+            self.flush_desc_rings();
+        }
+        if mac_type.pch() {
+            // `e1000e_reset`: receive packet buffer 26 KiB.
+            r.w32(PBA, PBA_PCH);
+        }
+
+        if mac_type.driver() == Driver::Igb {
+            reset_igb(r, mac_type)?;
+        } else {
+            reset_e1000e(phy, me, mode, nvm.ok(), tag)?;
+        }
+        phy.run(intel_nic::init::after_reset(mac_type));
+        // Tell the firmware a driver owns the card now.
+        if mac_type == Mac::M82573 {
+            r.modify(SWSM, 0, SWSM_DRV_LOAD);
+        } else {
+            r.modify(CTRL_EXT, 0, CTRL_EXT_DRV_LOAD);
+        }
+        if mac_type.driver() == Driver::E1000e {
+            // Wake-up control off: no APM/PME left by the previous OS.
+            r.w32(WUC, 0);
+        }
+        setup_link(&mut self.phy, tag, mode);
+        Ok(())
+    }
+
+    /// `e1000_flush_desc_rings` (SPT+): a card whose rings were running when
+    /// the firmware or the previous OS let go asks for a flush before reset
+    /// (PCI config `0xE4` bit 8); a reset without it leaves the DMA engine in
+    /// a hang that only a PCI reset clears — the card looks alive and
+    /// passes no frame.
+    fn flush_desc_rings(&self) {
+        let r = self.regs;
+        let tag = self.driver_name();
+        r.modify(FEXTNVM11, 0, FEXTNVM11_DISABLE_MULR_FIX);
+        let hang = self.device.config32(PCICFG_DESC_RING_STATUS) as u16;
+        let tdlen = r.r32(TDLEN);
+        if hang & FLUSH_DESC_REQUIRED == 0 || tdlen == 0 {
+            return;
+        }
+        note!("  {tag:<12}: the card asks for a descriptor ring flush (TDLEN {tdlen}); flushing transmit");
+        // Transmit: one 512-byte dummy frame through our own ring (the
+        // firmware's ring memory is not ours to write).
+        self.tx_ring.zero();
+        let tx = self.tx_ring.phys().as_u64();
+        r.w32(TDBAL, tx as u32);
+        r.w32(TDBAH, (tx >> 32) as u32);
+        r.w32(TDLEN, (TX_RING * desc::DESC_SIZE) as u32);
+        r.w32(TDH, 0);
+        r.w32(TDT, 0);
+        r.modify(TCTL, 0, TCTL_EN);
+        let d = Self::desc(&self.tx_ring, 0);
+        // SAFETY: descriptor 0 of our ring; the card reads it after the tail moves.
+        unsafe {
+            d.write_volatile(self.tx_pool.phys().as_u64());
+            d.add(1).write_volatile(u64::from(desc::TXD_CMD_IFCS | 512));
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        r.w32(TDT, 1);
+        delay_us(250);
+        if self.device.config32(PCICFG_DESC_RING_STATUS) as u16 & FLUSH_DESC_REQUIRED != 0 {
+            note!("  {tag:<12}: still asks for a flush; flushing receive");
+            let rctl = r.r32(RCTL);
+            r.w32(RCTL, rctl & !RCTL_EN);
+            r.flush();
+            delay_us(150);
+            let rxdctl = (r.r32(RXDCTL) & 0xFFFF_C000) | 0x1F | (1 << 8) | RXDCTL_THRESH_UNIT_DESC;
+            r.w32(RXDCTL, rxdctl);
+            r.w32(RCTL, rctl | RCTL_EN);
+            r.flush();
+            delay_us(150);
+            r.w32(RCTL, rctl & !RCTL_EN);
+        }
+        note!(
+            "  {tag:<12}: flush done, ring status {:#06x}",
+            self.device.config32(PCICFG_DESC_RING_STATUS) as u16
+        );
+    }
+
+    /// Rings zeroed, buffers given, queues started.
+    fn start_rings(&mut self) {
+        self.rx_ring.zero();
+        self.tx_ring.zero();
+        self.rx_next = 0;
+        self.tx_next = 0;
+        for index in 0..self.rx_count {
+            self.give_rx(index);
+        }
+        core::sync::atomic::fence(Ordering::SeqCst);
+        write_rar0(self.regs, self.mac);
+        if self.format == Format::Advanced {
+            self.start_igb();
+        } else {
+            self.start_e1000e();
+        }
+    }
+
+    /// After the queues run: polling clocks, the first link state, the log line.
+    fn after_start(&mut self) {
+        let r = self.regs;
+        let mac_type = self.model.mac;
+        let tag = self.driver_name();
+        if !self.interrupts && mac_type.at_least(Mac::Spt) {
             // Legacy interrupts and polling on SPT+ (Linux, `int_mode == 0`):
             // keep the side clock and the IOSF sideband clock running.
             r.modify(FEXTNVM7, 0, FEXTNVM7_SIDE_CLK_UNGATE);
             r.modify(FEXTNVM9, 0, FEXTNVM9_IOSFSB_CLKGATE_DIS | FEXTNVM9_IOSFSB_CLKREQ_DIS);
         }
         let now = link::link_state(r.r32(STATUS));
-        card.link = now;
-        card.link_changed(now);
-        kprintln!(
+        self.link = now;
+        self.link_changed(now);
+        self.started_ns = crate::time::uptime_ns();
+        self.reports_done = 0;
+        note!(
             "  {tag:<12}: started, address {}, link {}, {} receive descriptors{}",
-            super::eth::Display(mac),
+            super::eth::Display(self.mac),
             describe(now),
-            card.rx_count,
-            if mac_type.pch() { ", K1 off" } else { "" }
+            self.rx_count,
+            if mac_type.pch() && !mac_type.at_least(Mac::Lpt) { ", K1 off" } else { "" }
         );
-        Ok(card)
+    }
+
+    /// `nic reset`: the whole bring-up again on the running card.
+    fn restart(&mut self, mode: Mode) {
+        let tag = self.driver_name();
+        DIAG.lock().clear();
+        note!("  {tag:<12}: restart requested from the shell");
+        let r = self.regs;
+        r.w32(IMC, u32::MAX);
+        r.w32(RCTL, 0);
+        r.w32(TCTL, TCTL_PSP);
+        r.flush();
+        delay_ms(10);
+        if let Err(err) = self.bring_up(mode) {
+            note!("  {tag:<12}: restart failed: {err}");
+            return;
+        }
+        self.start_rings();
+        if self.interrupts {
+            let _ = r.r32(ICR);
+            if self.model.mac == Mac::M82574 && MSIX.load(Ordering::Relaxed) {
+                r.w32(IVAR_82574, link::IVAR_82574_ONE_VECTOR);
+                r.w32(IMS, CAUSES | ICR_RXQ0 | ICR_OTHER);
+            } else if self.format == Format::Advanced && MSIX.load(Ordering::Relaxed) {
+                r.w32(GPIE, GPIE_MSIX_MODE | GPIE_PBA | GPIE_NSICR);
+                r.w32(IVAR0, link::igb_ivar0(0));
+                r.w32(IVAR_MISC, link::igb_ivar_misc(0));
+                r.w32(EIAC, 1);
+                r.w32(EIAM, 0);
+                r.w32(EIMS, 1);
+                r.w32(IMS, ICR_LSC);
+            } else {
+                r.w32(IMS, CAUSES);
+            }
+        }
+        self.after_start();
+    }
+
+    /// Once a second: sum the clear-on-read statistics; at 5/15/60/300 s
+    /// after the start put them into the log.
+    fn sample_counters(&mut self, now_ns: u64) {
+        if now_ns.saturating_sub(self.counters_at_ns) < 1_000_000_000 {
+            return;
+        }
+        self.counters_at_ns = now_ns;
+        let r = self.regs;
+        for (i, (reg, _)) in HW_COUNTERS.iter().enumerate() {
+            let v = r.r32(*reg);
+            if v != u32::MAX {
+                HW_TOTALS[i].fetch_add(u64::from(v), Ordering::Relaxed);
+            }
+        }
+        let since = now_ns.saturating_sub(self.started_ns) / 1_000_000_000;
+        if let Some(&at) = REPORT_AT_S.get(usize::from(self.reports_done)) {
+            if since >= at {
+                self.reports_done += 1;
+                let t = |name: &str| {
+                    HW_COUNTERS.iter().position(|(_, n)| *n == name).map_or(0, |i| HW_TOTALS[i].load(Ordering::Relaxed))
+                };
+                kprintln!(
+                    "  {:<12}: after {at} s: link {}, card rx {} (good {}, bcast {}) tx {} (good {}), crc {} rx-err {} missed {} no-buf {}; driver rx {} tx {} dropped {}/{}; DHCP replies {}, ARP in {}, interrupts {}",
+                    self.driver_name(),
+                    describe(link::link_state(r.r32(STATUS))),
+                    t("total rx"),
+                    t("good rx"),
+                    t("bcast rx"),
+                    t("total tx"),
+                    t("good tx"),
+                    t("crc err"),
+                    t("rx err"),
+                    t("missed"),
+                    t("no buffer"),
+                    self.stats.rx_frames,
+                    self.stats.tx_frames,
+                    self.stats.rx_dropped,
+                    self.stats.tx_dropped,
+                    DHCP_REPLIES.load(Ordering::Relaxed),
+                    ARP_IN.load(Ordering::Relaxed),
+                    INTERRUPTS.load(Ordering::Relaxed),
+                );
+            }
+        }
     }
 
     #[must_use]
@@ -787,11 +1294,35 @@ impl IntelGbe {
         if let Some(ipgt) = link::ipgt(mac, now) {
             r.modify(TIPG, TIPG_IPGT_MASK, ipgt);
         }
-        if mac.at_least(Mac::Spt) && now.up && self.phy.acquire() {
-            if let Some(gap) = self.phy.hv_read(phy::I219_PTR_GAP).and_then(|v| phy::i219_ptr_gap(now.mbps, v)) {
-                let _ = self.phy.hv_write(phy::I219_PTR_GAP, gap);
+        if mac.at_least(Mac::Lpt) && now.up && self.phy.acquire() {
+            // `e1000_check_for_copper_link_ich8lan`, LPT+: EMI receive
+            // configuration, PLL clock gate timer, K1 clock request at
+            // gigabit; SPT+: the pointer gap.
+            let p = self.phy;
+            let emi = p.hv_write(phy::EMI_ADDR, phy::I217_RX_CONFIG).and_then(|()| {
+                p.hv_write(phy::EMI_DATA, phy::rx_config_emi(now.mbps, now.full_duplex))
+            });
+            if let Some(v) = p.hv_read(phy::I217_PLL_CLOCK_GATE) {
+                let _ = p.hv_write(phy::I217_PLL_CLOCK_GATE, phy::pll_clock_gate(v, now.mbps));
             }
-            self.phy.release();
+            if now.mbps == 1000 {
+                if let Some(v) = p.hv_read(phy::HV_PM_CTRL) {
+                    let _ = p.hv_write(phy::HV_PM_CTRL, v | phy::HV_PM_CTRL_K1_CLK_REQ);
+                }
+            }
+            if mac.at_least(Mac::Spt) {
+                if let Some(gap) = p.hv_read(phy::I219_PTR_GAP).and_then(|v| phy::i219_ptr_gap(now.mbps, v)) {
+                    let _ = p.hv_write(phy::I219_PTR_GAP, gap);
+                }
+            }
+            p.release();
+            if emi.is_none() {
+                note!("  {:<12}: link-up PHY fix-ups: the PHY did not answer over MDIC", self.driver_name());
+            }
+        }
+        if mac.at_least(Mac::Lpt) {
+            // "I217 packet loss": beacon duration 8 µs.
+            r.modify(FEXTNVM4, FEXTNVM4_BEACON_DURATION_MASK, FEXTNVM4_BEACON_DURATION_8USEC);
         }
         if mac.at_least(Mac::Lpt) {
             let caps = self.device.config32(PCI_LTR_CAP_LPT);
@@ -819,6 +1350,12 @@ impl IntelGbe {
             );
         }
         let now_ns = crate::time::uptime_ns();
+        match RESET_REQUEST.swap(0, Ordering::Relaxed) {
+            1 => self.restart(Mode::Linux),
+            2 => self.restart(Mode::MacOnly),
+            _ => {}
+        }
+        self.sample_counters(now_ns);
         let event = LINK_EVENTS.swap(0, Ordering::Relaxed) != 0;
         if event || now_ns.saturating_sub(self.link_checked_ns) >= 500_000_000 {
             self.link_checked_ns = now_ns;
@@ -826,8 +1363,13 @@ impl IntelGbe {
             let same = now.up == self.link.up && (!now.up || (now.mbps, now.full_duplex) == (self.link.mbps, self.link.full_duplex));
             if !same {
                 self.link = now;
-                kprintln!("  {tag:<12}: link {}", describe(now));
+                note!("  {tag:<12}: link {} (STATUS {:#010x})", describe(now), self.regs.r32(STATUS));
                 self.link_changed(now);
+                if now.up {
+                    // Counters again 5/15/60 s after the link came up.
+                    self.started_ns = now_ns;
+                    self.reports_done = 0;
+                }
             }
         }
     }
@@ -902,6 +1444,7 @@ impl Card for IntelGbe {
                     let buffer = self.rx_pool.as_ptr::<u8>().add(index * BUFFER);
                     core::ptr::copy_nonoverlapping(buffer, frame.as_mut_ptr(), length);
                 }
+                classify(&frame[..length]);
                 self.stats.rx_frames += 1;
                 self.stats.rx_bytes += length as u64;
                 Some(length)
@@ -987,7 +1530,14 @@ fn reset_blocked(r: Regs) -> bool {
 }
 
 /// Reset of the e1000e MACs (`e1000_reset_hw_ich8lan` / `_82571`).
-fn reset_e1000e(phy: Phy, me: bool) -> Result<(), IntelError> {
+///
+/// Chipset parts from 82577 on, [`Mode::Linux`]: the PHY is reset together
+/// with the MAC ("full-chip reset requires MAC and PHY reset at the same
+/// time to make sure the interface between MAC and the external PHY is
+/// reset") unless the ME blocks it, then configured by software
+/// ([`post_phy_reset`]). Where that configuration lives in an NVM we cannot
+/// read, the PHY is not reset (the behaviour before 11.12).
+fn reset_e1000e(phy: Phy, me: bool, mode: Mode, nvm: Option<Nvm>, tag: &str) -> Result<(), IntelError> {
     let r = phy.r;
     let mac = phy.mac;
     disable_pcie_master(r);
@@ -996,13 +1546,24 @@ fn reset_e1000e(phy: Phy, me: bool) -> Result<(), IntelError> {
     r.w32(TCTL, TCTL_PSP);
     r.flush();
     delay_ms(10);
+    let mut phy_reset = false;
     if mac.ich() {
-        // MAC only (see the module comment): the PHY keeps what the firmware
-        // configured. The software flag is held across the reset, which
-        // clears it.
+        if mac.pch() && mode == Mode::Linux {
+            let needs_nvm = r.r32(FEXTNVM) & FEXTNVM_SW_CONFIG_ICH8M != 0
+                && nvm::lcd_region(r.r32(EXTCNF_CTRL), r.r32(EXTCNF_SIZE)).is_some();
+            if reset_blocked(r) {
+                note!("  {tag:<12}: reset: the management engine blocks the PHY reset; MAC only");
+            } else if needs_nvm && nvm.is_none() {
+                note!("  {tag:<12}: reset: the PHY configuration is in an NVM we cannot read; MAC only");
+            } else {
+                phy_reset = true;
+            }
+        }
         let _ = me;
+        // The software flag is held across the reset, which clears it.
         let owned = phy.acquire();
-        r.w32(CTRL, r.r32(CTRL) | CTRL_RST);
+        let ctrl = r.r32(CTRL) | CTRL_RST | if phy_reset { CTRL_PHY_RST } else { 0 };
+        r.w32(CTRL, ctrl);
         // No flush here: reading too soon hangs the hardware (Linux).
         delay_ms(20);
         if owned && r.r32(EXTCNF_CTRL) & EXTCNF_CTRL_SWFLAG != 0 {
@@ -1024,12 +1585,95 @@ fn reset_e1000e(phy: Phy, me: bool) -> Result<(), IntelError> {
         // 82571/2/3/4: the PHY configuration from the NVM runs after AUTO_RD.
         delay_ms(25);
     }
+    if phy_reset {
+        post_phy_reset(phy, nvm, tag);
+    }
     r.w32(IMC, u32::MAX);
     let _ = r.r32(ICR);
     if mac.ich() {
         r.modify(KABGTXD, 0, KABGTXD_BGSQLBIAS);
     }
+    if mac.pch() {
+        note!(
+            "  {tag:<12}: reset done ({}), STATUS {:#010x} CTRL_EXT {:#010x} FWSM {:#010x}",
+            if phy_reset { "MAC and PHY" } else { "MAC only" },
+            r.r32(STATUS),
+            r.r32(CTRL_EXT),
+            r.r32(FWSM)
+        );
+    }
     Ok(())
+}
+
+/// `e1000_post_phy_reset_ich8lan` for the chipset PHYs: host wake-up off,
+/// the NVM extended configuration (`e1000_sw_lcd_config_ich8lan`: SMBus
+/// address, LED configuration, the register list), the D0 OEM bits.
+fn post_phy_reset(phy: Phy, nvm: Option<Nvm>, tag: &str) {
+    let r = phy.r;
+    delay_ms(10);
+    if !phy.acquire() {
+        note!("  {tag:<12}: after the PHY reset: the software flag stays with the firmware");
+        return;
+    }
+    match phy.hv_read(phy::BM_PORT_GEN_CFG) {
+        Some(v) => {
+            if v & phy::BM_WUC_HOST_WU_BIT != 0 {
+                note!("  {tag:<12}: PHY host wake-up bit was set (WoL left by the previous OS); cleared");
+            }
+            let _ = phy.hv_write(phy::BM_PORT_GEN_CFG, v & !phy::BM_WUC_HOST_WU_BIT);
+        }
+        None => note!("  {tag:<12}: after the PHY reset the PHY does not answer over MDIC"),
+    }
+    let sw_config = r.r32(FEXTNVM) & FEXTNVM_SW_CONFIG_ICH8M != 0;
+    let extcnf = r.r32(EXTCNF_CTRL);
+    if sw_config {
+        if let Some((base, size)) = nvm::lcd_region(extcnf, r.r32(EXTCNF_SIZE)) {
+            // HW configures the SMBus address and LEDs only when the NVM says
+            // so; from 82579 on software does.
+            if let Some(v) = phy.hv_read(phy::HV_SMB_ADDR) {
+                let _ = phy.hv_write(phy::HV_SMB_ADDR, phy::smbus_addr(v, r.r32(STRAP)));
+            }
+            let _ = phy.hv_write(phy::HV_LED_CONFIG, r.r32(LEDCTL) as u16);
+            let (mut written, mut skipped, mut failed) = (0u32, 0u32, 0u32);
+            let mut read_error = None;
+            let mut pairs = Vec::with_capacity(usize::from(size));
+            if let Some(n) = nvm {
+                for i in 0..size {
+                    match (n.word(base + i * 2), n.word(base + i * 2 + 1)) {
+                        (Ok(data), Ok(addr)) => pairs.push((data, addr)),
+                        (Err(err), _) | (_, Err(err)) => {
+                            read_error = Some(err);
+                            break;
+                        }
+                    }
+                }
+            }
+            for entry in nvm::lcd_entries(pairs) {
+                if let nvm::LcdEntry::Write { page, reg, data } = entry {
+                    let target = phy::phy_reg(page, reg);
+                    if phy::hv_access(target).is_none() {
+                        skipped += 1;
+                    } else if phy.hv_write(target, data).is_some() {
+                        written += 1;
+                    } else {
+                        failed += 1;
+                    }
+                }
+            }
+            note!(
+                "  {tag:<12}: PHY configuration from NVM: {size} entries at word {base:#x}, {written} written, {skipped} skipped (debug/wake-up pages), {failed} failed{}",
+                read_error.map_or(String::new(), |e| alloc::format!(", NVM read error: {e}"))
+            );
+        }
+        // `e1000_oem_bits_config_ich8lan(hw, true)`.
+        let phy_ctrl = r.r32(PHY_CTRL);
+        if let Some(oem) = phy.hv_read(phy::HV_OEM_BITS) {
+            let new = phy::oem_bits_d0(oem, phy_ctrl, true);
+            let _ = phy.hv_write(phy::HV_OEM_BITS, new);
+            note!("  {tag:<12}: OEM bits {oem:#06x} -> {new:#06x} (PHY_CTRL {phy_ctrl:#010x})");
+        }
+    }
+    phy.release();
 }
 
 /// Reset of igb (`igb_reset_hw_82575` / `_82580`).
@@ -1074,9 +1718,14 @@ fn toggle_lanphypc(r: Regs, mac: Mac) {
     }
 }
 
-/// Pulse the PHY reset (`e1000e_phy_hw_reset_generic`) and wait for its
-/// configuration.
-fn phy_hw_reset(r: Regs, mac: Mac) {
+/// Pulse the PHY reset (`e1000e_phy_hw_reset_generic`, software flag held)
+/// and wait for its configuration. `false` — the ME blocks PHY resets.
+fn phy_hw_reset(phy: Phy) -> bool {
+    let r = phy.r;
+    if reset_blocked(r) {
+        return false;
+    }
+    let owned = phy.acquire();
     let ctrl = r.r32(CTRL);
     r.w32(CTRL, ctrl | CTRL_PHY_RST);
     r.flush();
@@ -1084,31 +1733,56 @@ fn phy_hw_reset(r: Regs, mac: Mac) {
     r.w32(CTRL, ctrl);
     r.flush();
     delay_us(150);
-    config_done(r, mac);
+    if owned {
+        phy.release();
+    }
+    config_done(r, phy.mac);
+    true
 }
 
-/// PHY reachable over MDIC; on LPT+ without ME also unforce SMBus.
+/// PHY reachable over MDIC; on LPT+ without ME also unforce SMBus
+/// (`e1000_phy_is_accessible_pchlan`).
 fn pch_accessible(phy: Phy, me: bool) -> bool {
     let reachable = (0..2).any(|_| phy.id().is_some());
-    if reachable && phy.mac.at_least(Mac::Lpt) && !me {
+    if reachable && phy.mac.at_least(Mac::Lpt) && !(me || phy.r.r32(FWSM) & FWSM_FW_VALID != 0) {
         phy.run(phy::UNFORCE_SMBUS);
     }
     reachable
 }
 
-/// Steps 1–2 of the module comment: out of ULP, out of SMBus mode.
-fn pch_phy_init(phy: Phy, model: &Model, tag: &str, me: bool) {
+/// `e1000_init_phy_workarounds_pchlan`: out of ULP, out of SMBus mode, a
+/// PHY reset.
+fn pch_phy_init(phy: Phy, model: &Model, tag: &str, me: bool, mode: Mode) {
     let r = phy.r;
     let mac = phy.mac;
+    // Gate automatic PHY configuration by hardware (82579 and later).
+    if mode == Mode::Linux && mac.at_least(Mac::Pch2) {
+        r.modify(EXTCNF_CTRL, 0, EXTCNF_CTRL_GATE_PHY_CFG);
+    }
     if ids::ulp_capable(model) {
+        let fwsm = r.r32(FWSM);
+        note!(
+            "  {tag:<12}: ULP before: FWSM.ULP_CFG_DONE {}, H2ME.ULP {}, CTRL_EXT.FORCE_SMBUS {}, FEXTNVM7 {:#010x}",
+            u32::from(fwsm & FWSM_ULP_CFG_DONE != 0),
+            u32::from(r.r32(H2ME) & H2ME_ULP != 0),
+            u32::from(r.r32(CTRL_EXT) & CTRL_EXT_FORCE_SMBUS != 0),
+            r.r32(FEXTNVM7)
+        );
         if me {
+            // `e1000_disable_ulp_lpt_lp(force)` with the ME: ask it.
             r.modify(H2ME, H2ME_ULP, H2ME_ENFORCE_SETTINGS);
+            let start = crate::time::uptime_ns();
             let done = r.wait(2_500_000, |r| r.r32(FWSM) & FWSM_ULP_CFG_DONE == 0);
             r.modify(H2ME, H2ME_ENFORCE_SETTINGS, 0);
-            if !done {
-                kprintln!("  {tag:<12}: the management engine did not take the PHY out of ULP in 2.5 s");
+            let ms = crate::time::uptime_ns().saturating_sub(start) / 1_000_000;
+            if done {
+                note!("  {tag:<12}: ULP: the management engine took the PHY out of ULP in {ms} ms");
+            } else {
+                note!("  {tag:<12}: ULP: the management engine did not clear ULP_CFG_DONE in 2.5 s");
             }
         } else if phy.acquire() {
+            // Without the ME: toggle LANPHYPC, unforce SMBus, clear and
+            // commit the ULP configuration, then reset the PHY.
             toggle_lanphypc(r, mac);
             let mut reachable = phy.hv_read(phy::CV_SMB_CTRL).is_some();
             if !reachable {
@@ -1117,49 +1791,78 @@ fn pch_phy_init(phy: Phy, model: &Model, tag: &str, me: bool) {
                 delay_ms(50);
                 reachable = phy.hv_read(phy::CV_SMB_CTRL).is_some();
             }
+            let before = if reachable { phy.hv_read(phy::I218_ULP_CONFIG1) } else { None };
             let cleared = reachable && phy.run(phy::ULP_EXIT);
+            let after = if reachable { phy.hv_read(phy::I218_ULP_CONFIG1) } else { None };
             phy.release();
-            if reachable {
-                phy_hw_reset(r, mac);
-                delay_ms(50);
-            }
-            if !cleared {
-                kprintln!("  {tag:<12}: ULP exit: the PHY did not answer over MDIC");
-            }
+            // Linux resets the PHY after a forced ULP exit whether or not the
+            // PHY answered.
+            let reset = phy_hw_reset(phy);
+            delay_ms(50);
+            let hex = |v: Option<u16>| v.map_or(String::from("unread"), |v| alloc::format!("{v:#06x}"));
+            note!(
+                "  {tag:<12}: ULP exit without ME: PHY {}, ULP_CONFIG1 {} -> {}, {}",
+                if cleared { "answered, configuration cleared" } else { "did NOT answer over MDIC" },
+                hex(before),
+                hex(after),
+                if reset { "PHY reset" } else { "PHY reset blocked" }
+            );
+        } else {
+            note!("  {tag:<12}: ULP: the software flag stays with the firmware; ULP not touched");
         }
     }
     if !phy.acquire() {
-        kprintln!("  {tag:<12}: the software flag stays with the firmware; PHY not checked");
+        note!("  {tag:<12}: the software flag stays with the firmware; PHY not checked");
         return;
     }
+    let mut how = "at once";
     let mut reachable = pch_accessible(phy, me);
     if !reachable && mac.at_least(Mac::Lpt) {
         r.modify(CTRL_EXT, 0, CTRL_EXT_FORCE_SMBUS);
         delay_ms(50);
         reachable = pch_accessible(phy, me);
+        how = "with the MAC forced to SMBus";
     }
     if !reachable && !(mac == Mac::Pch && me) {
         if reset_blocked(r) {
-            kprintln!("  {tag:<12}: the PHY does not answer and the management engine blocks the LANPHYPC toggle");
+            note!("  {tag:<12}: the PHY does not answer and the management engine blocks the LANPHYPC toggle");
         } else {
             toggle_lanphypc(r, mac);
             reachable = pch_accessible(phy, me);
+            how = "after the LANPHYPC toggle";
             if !reachable && mac.at_least(Mac::Lpt) {
                 r.modify(CTRL_EXT, CTRL_EXT_FORCE_SMBUS, 0);
                 reachable = pch_accessible(phy, me);
+                how = "after the LANPHYPC toggle, SMBus unforced";
             }
         }
     }
+    let id = if reachable { phy.id() } else { None };
+    let ulp = if reachable && ids::ulp_capable(model) { phy.hv_read(phy::I218_ULP_CONFIG1) } else { None };
     phy.release();
-    if !reachable {
-        kprintln!("  {tag:<12}: the PHY does not answer over MDIC (SMBus mode?); the link may stay down");
+    if reachable {
+        note!(
+            "  {tag:<12}: PHY answers over MDIC {how}: id {}, ULP_CONFIG1 {}, CTRL_EXT.FORCE_SMBUS {}",
+            id.map_or(String::from("?"), |(a, b)| alloc::format!("{a:04x}:{b:04x}")),
+            ulp.map_or(String::from("-"), |v| alloc::format!("{v:#06x}")),
+            u32::from(r.r32(CTRL_EXT) & CTRL_EXT_FORCE_SMBUS != 0)
+        );
+        // Reset the PHY before any access to it (Linux, when not blocked).
+        if mode == Mode::Linux && !phy_hw_reset(phy) {
+            note!("  {tag:<12}: the management engine blocks the PHY reset");
+        }
+    } else {
+        note!("  {tag:<12}: the PHY does not answer over MDIC (SMBus mode?); the link may stay down");
     }
 }
 
-/// Link up by auto-negotiation: SLU, no forced speed; on the chipset parts
-/// Kumeran timeouts and K1 off; on igb "go link disconnect" off; the PHY
-/// powered up and negotiating (written only when something is wrong).
-fn setup_link(phy: &mut Phy, tag: &str) {
+/// Link up by auto-negotiation: SLU, no forced speed; on ICH9/10 and
+/// 82577/82579 Kumeran timeouts and K1 off (LPT+ keep K1 as Linux does,
+/// `e1000_setup_copper_link_pch_lpt`); on LPT+ CRS on transmit and
+/// downshift (`e1000_copper_link_setup_82577`); on igb "go link disconnect"
+/// off; the PHY powered up and negotiating (written only when something is
+/// wrong).
+fn setup_link(phy: &mut Phy, tag: &str, mode: Mode) {
     let r = phy.r;
     let mac = phy.mac;
     r.modify(CTRL, CTRL_FRCSPD | CTRL_FRCDPX, CTRL_SLU);
@@ -1167,19 +1870,27 @@ fn setup_link(phy: &mut Phy, tag: &str) {
         r.modify(PHY_POWER_MGMT, PM_GO_LINKD, 0);
     }
     if !phy.acquire() {
-        kprintln!("  {tag:<12}: the PHY is held by the firmware; left as it is");
+        note!("  {tag:<12}: the PHY is held by the firmware; left as it is");
         return;
     }
-    if mac.ich() {
+    let lpt = mac.at_least(Mac::Lpt);
+    if mac.ich() && !lpt {
         phy.kmrn_write(KMRN_TIMEOUTS, 0xFFFF);
         let inband = phy.kmrn_read(KMRN_INBAND_PARAM);
         phy.kmrn_write(KMRN_INBAND_PARAM, inband | 0x3F);
+    }
+    if lpt {
+        // I82577_CFG_REG: assert CRS on transmit, auto downshift.
+        let cfg = phy::phy_reg(0, 22);
+        if let Some(v) = phy.hv_read(cfg) {
+            let _ = phy.hv_write(cfg, v | (1 << 15) | (3 << 10));
+        }
     }
     if !mac.pch() {
         // Which address the PHY answers on: 1 on most, 2 on the 82567 (BM).
         phy.addr = [1u8, 2].into_iter().find(|&addr| (Phy { addr, ..*phy }).id().is_some()).unwrap_or(1);
     }
-    let k1 = phy::k1_off(mac);
+    let k1 = if lpt && mode == Mode::Linux { &[][..] } else { phy::k1_off(mac) };
     if !k1.is_empty() {
         phy.run(k1);
         // `e1000_configure_k1_ich8lan`: the MAC must see the new K1 setting —
@@ -1215,29 +1926,47 @@ fn setup_link(phy: &mut Phy, tag: &str) {
             if let Some(v) = restart {
                 let _ = phy.write(phy::MII_BMCR, v);
             }
-            kprintln!(
-                "  {tag:<12}: PHY {id1:04x}:{id2:04x}{}, BMCR {bmcr:#06x} BMSR {bmsr:#06x}{}",
+            let k1 = if mac.pch() { phy.hv_read(phy::HV_PM_CTRL).map(|v| v & phy::HV_PM_CTRL_K1_ENABLE != 0) } else { None };
+            let oem = if mac.pch() { phy.hv_read(phy::HV_OEM_BITS) } else { None };
+            note!(
+                "  {tag:<12}: PHY {id1:04x}:{id2:04x}{}, BMCR {bmcr:#06x} BMSR {bmsr:#06x} ADV {adv:#06x} 1000CTL {ctrl1000:#06x}{}{}{}",
                 if mac.pch() { String::new() } else { alloc::format!(" at address {}", phy.addr) },
+                k1.map_or(String::new(), |on| alloc::format!(", K1 {}", if on { "on" } else { "off" })),
+                oem.map_or(String::new(), |v| alloc::format!(", OEM bits {v:#06x}{}{}", if v & phy::HV_OEM_BITS_LPLU != 0 { " (LPLU)" } else { "" }, if v & phy::HV_OEM_BITS_GBE_DIS != 0 { " (gigabit disabled)" } else { "" })),
                 if restart.is_some() { ", auto-negotiation restarted" } else { "" }
             );
         }
-        _ => kprintln!("  {tag:<12}: the PHY did not answer over MDIC; the link is left to the hardware"),
+        _ => note!("  {tag:<12}: the PHY did not answer over MDIC; the link is left to the hardware"),
     }
     phy.release();
 }
 
 /// The factory address: the receive address register the card loads from
-/// its NVM at reset, else the NVM itself through `EERD` (not on the
-/// chipset parts, whose NVM is the SPI flash), else a local one.
-fn read_mac(r: Regs, model: &Model, function: u32, tag: &str) -> [u8; 6] {
+/// its NVM at reset, else the NVM itself — through `EERD` on the standalone
+/// parts, through the flash registers on SPT+ — else a local one.
+fn read_mac(r: Regs, model: &Model, function: u32, tag: &str, nvm: Result<Nvm, &'static str>) -> [u8; 6] {
     let valid = |m: &[u8; 6]| *m != [0; 6] && *m != [0xFF; 6] && m[0] & 1 == 0;
     let (low, high) = (r.r32(RAL0), r.r32(RAH0));
     let mut mac = [0u8; 6];
     mac[..4].copy_from_slice(&low.to_le_bytes());
     mac[4..].copy_from_slice(&(high as u16).to_le_bytes());
+    let from_nvm = if model.mac.at_least(Mac::Spt) { Some(nvm.and_then(Nvm::mac)) } else { None };
     if high & RAH_AV != 0 && valid(&mac) {
-        write_rar0(r, mac);
+        let nvm_note = match from_nvm {
+            Some(Ok(n)) if n == mac => String::from(", same in NVM"),
+            Some(Ok(n)) => alloc::format!(", NVM says {}", super::eth::Display(n)),
+            Some(Err(e)) => alloc::format!(", NVM: {e}"),
+            None => String::new(),
+        };
+        note!("  {tag:<12}: address {} from RAR0 (loaded by the card){nvm_note}", super::eth::Display(mac));
         return mac;
+    }
+    note!("  {tag:<12}: RAR0 holds no valid address (RAL {low:#010x} RAH {high:#010x})");
+    if let Some(Ok(n)) = from_nvm {
+        if valid(&n) {
+            note!("  {tag:<12}: address {} from the NVM", super::eth::Display(n));
+            return n;
+        }
     }
     if !model.mac.ich() {
         let mut ok = true;
@@ -1256,17 +1985,15 @@ fn read_mac(r: Regs, model: &Model, function: u32, tag: &str) -> [u8; 6] {
             mac[5] ^= 1;
         }
         if ok && valid(&mac) {
-            write_rar0(r, mac);
+            note!("  {tag:<12}: address {} from the EEPROM", super::eth::Display(mac));
             return mac;
         }
     }
     let seed = crate::time::uptime_ns().to_le_bytes();
     let mac = [0x02, 0x80, seed[0], seed[1], seed[2], seed[3]];
-    kprintln!("  {tag:<12}: no factory address, using a local one");
-    write_rar0(r, mac);
+    note!("  {tag:<12}: no factory address, using a local one {}", super::eth::Display(mac));
     mac
 }
-
 /// Receive address 0 = our address; the multicast table cleared (every
 /// group is taken by `RCTL.MPE`).
 fn write_rar0(r: Regs, mac: [u8; 6]) {
@@ -1321,6 +2048,7 @@ fn describe(state: LinkState) -> alloc::string::String {
 }
 
 use alloc::string::String;
+use alloc::vec::Vec;
 
 /// Does the kernel run this card (device list).
 #[must_use]

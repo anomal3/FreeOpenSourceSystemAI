@@ -1895,6 +1895,23 @@ fn run_builtin(line: &str) -> bool {
             }
         }
         "ip" => ip(argument),
+        // Intel e1000e/igb card diagnostics (11.12, I219 on the ThinkPad P52):
+        // link, registers, card counters, what the bring-up saw.
+        "nic" => match argument.trim() {
+            "" => {
+                for line in crate::net::intel_gbe::report() {
+                    sprintln!("{line}");
+                }
+            }
+            "reset" | "reset mac" => {
+                if crate::net::intel_gbe::request_reset(argument.trim() == "reset mac") {
+                    sprintln!("  restart requested; look at `nic` in a few seconds");
+                } else {
+                    sprintln!("  no e1000e/igb card running");
+                }
+            }
+            _ => sprintln!("  usage: nic [reset [mac]]"),
+        },
         // Wi-Fi (03.12): status, scan, list, connect, forget, auto, on/off.
         "wifi" => {
             for line in crate::wifi::command(argument) {
@@ -2609,6 +2626,7 @@ fn help() {
     sprintln!("  kill <task>   stop a running program by its task number");
     sprintln!("  clear         clear the window");
     sprintln!("  ip [a/b [gw]] show the interface, or give it an address");
+    sprintln!("  nic [reset [mac]]  Intel card: link, counters, bring-up; restart it");
     sprintln!("  ping <addr>   send an echo request and wait for the answer");
     sprintln!("  arp           addresses learned from the wire");
     sprintln!("  resolve <n>   ask the name server for an address");

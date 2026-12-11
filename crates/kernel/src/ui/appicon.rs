@@ -97,6 +97,8 @@ pub fn tool_art(program: &str) -> Option<Art> {
         "photos" => "doc-image",
         // «Сетевые подключения» (25.11): the network icon of the theme.
         "ncpa" => "network",
+        // «Подключение к удалённому рабочему столу» (03.12): a computer.
+        "mstsc" => "sysinfo",
         _ => return None,
     };
     let (icon, tone) = match program {

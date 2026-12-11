@@ -198,7 +198,7 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         // 24.11: smallest and largest size of the window (WM SDK).
         user_abi::SYS_WINLIMITS => winlimits(a0 as i64, a1, a2),
         // 09.11.2026: форма указателя над окном (браузер: ссылки, поля).
-        user_abi::SYS_WINCURSOR => wincursor(a0 as i64, a1),
+        user_abi::SYS_WINCURSOR => wincursor(a0 as i64, a1, a2),
         // 09.11.2026: часовой пояс для программ (JavaScript `Date`).
         user_abi::SYS_TZINFO => i64::from(crate::time::offset_minutes()),
         // 09.11.2026: отказы процессора — сигналом и родной программе.
@@ -2457,7 +2457,7 @@ fn winopen(ptr: usize, flags: usize) -> i64 {
     if flags == 0 {
         return open_spec(ptr, None);
     }
-    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT;
+    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS;
     if flags & !(known as usize) != 0 {
         return ERR_UNSUPPORTED;
     }
@@ -3035,11 +3035,26 @@ fn native_sigaction(sig: usize, handler: usize, restorer: usize) -> i64 {
 }
 
 /// `wincursor(id, форма) -> 0` (09.11.2026).
-fn wincursor(id: i64, shape: usize) -> i64 {
+fn wincursor(id: i64, shape: usize, arg: usize) -> i64 {
     let slot = match own_window(id) {
         Ok(slot) => slot,
         Err(err) => return err,
     };
+    // 03.12 (RDP client): no pointer, or the program's own image.
+    if shape == user_abi::WIN_CURSOR_HIDDEN || shape == user_abi::WIN_CURSOR_IMAGE {
+        let image = if shape == user_abi::WIN_CURSOR_IMAGE {
+            match cursor_image(arg) {
+                Ok(image) => Some(image),
+                Err(err) => return err,
+            }
+        } else {
+            None
+        };
+        return match super::cursor_image_window(slot, image) {
+            Ok(()) => 0,
+            Err(err) => window_errno(err),
+        };
+    }
     let shape = match shape {
         user_abi::WIN_CURSOR_ARROW => crate::ui::pointer::Shape::Arrow,
         user_abi::WIN_CURSOR_TEXT => crate::ui::pointer::Shape::Text,
@@ -3056,6 +3071,44 @@ fn wincursor(id: i64, shape: usize) -> i64 {
     }
 }
 
+/// Read a [`user_abi::CursorImage`] of the program (03.12), cut to the
+/// desktop's largest cursor.
+fn cursor_image(arg: usize) -> Result<crate::ui::pointer::CustomCursor, i64> {
+    static KEYS: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1 << 30);
+    let size = core::mem::size_of::<user_abi::CursorImage>();
+    if !space::user_can(arg, size, PageFlags::READ) {
+        return Err(ERR_BAD_ADDRESS);
+    }
+    // SAFETY: the range is checked against the program's page tables; the
+    // structure is copied out once.
+    let spec = unsafe { core::ptr::read_unaligned(arg as *const user_abi::CursorImage) };
+    if spec.width == 0 || spec.height == 0 || spec.width > 512 || spec.height > 512 {
+        return Err(ERR_LIMIT);
+    }
+    let count = spec.width as usize * spec.height as usize;
+    let at = spec.pixels as usize;
+    if at % 4 != 0 || !space::user_can(at, count * 4, PageFlags::READ) {
+        return Err(ERR_BAD_ADDRESS);
+    }
+    // SAFETY: checked above (aligned, readable, `count` pixels); only read
+    // inside this call.
+    let source = unsafe { core::slice::from_raw_parts(at as *const u32, count) };
+    let max = crate::ui::pointer::CUSTOM_MAX;
+    let (w, h) = (spec.width.min(max), spec.height.min(max));
+    let mut pixels = alloc::vec::Vec::with_capacity((w * h) as usize);
+    for row in 0..h as usize {
+        let start = row * spec.width as usize;
+        pixels.extend_from_slice(&source[start..start + w as usize]);
+    }
+    Ok(crate::ui::pointer::CustomCursor {
+        pixels: alloc::sync::Arc::new(pixels),
+        width: w,
+        height: h,
+        hot: (spec.hot_x.clamp(0, w as i32 - 1), spec.hot_y.clamp(0, h as i32 - 1)),
+        key: KEYS.fetch_add(1, core::sync::atomic::Ordering::Relaxed),
+    })
+}
+
 /// `winstyle(id, флаги) -> 0` (фаза 62b).
 fn winstyle(id: i64, flags: usize) -> i64 {
     let slot = match own_window(id) {
@@ -3065,7 +3118,7 @@ fn winstyle(id: i64, flags: usize) -> i64 {
     // Незнакомый флаг — отказ целиком, а не выполненная знакомая часть:
     // программа, попросившая больше, чем ядро умеет, должна узнать об этом
     // сразу, а не по окну, которое ведёт себя не так, как она рассчитывала.
-    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT;
+    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS;
     if flags & !(known as usize) != 0 {
         return ERR_UNSUPPORTED;
     }

@@ -1,0 +1,33 @@
+[package]
+name = "rdp-client"
+description = "Remote Desktop Protocol client side (MS-RDPBCGR): TLS 1.2/1.3 client, CredSSP v6 with SPNEGO/NTLMv2, X.224/MCS/GCC, capabilities, fast-path output (interleaved RLE, planar), pointer, input, cliprdr, rdpsnd. No I/O inside."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+# MD4/MD5/HMAC-MD5/RC4 for NTLM, the DER reader and writer for CredSSP and
+# SPNEGO: the server side of the system has them, and one copy of NTLM
+# arithmetic for both directions is one place to get it wrong.
+rdp = { path = "../rdp" }
+# HMAC-SHA256 and HKDF-Expand-Label: the key schedule of our TLS 1.3 client.
+tls = { path = "../tls" }
+# RSA (PKCS#1 v1.5 and PSS) and ECDSA verification of the server's handshake
+# signature: Windows signs with the RSA key of its self-signed certificate.
+x509 = { path = "../x509" }
+sha2 = { version = "0.10", default-features = false }
+# SHA-1 only for the certificate thumbprint mstsc shows.
+sha1 = { version = "0.10", default-features = false }
+x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa", "ecdh"] }
+chacha20poly1305 = { version = "0.10", default-features = false }
+# Schannel of Windows 10 speaks TLS 1.2 with AES-GCM only.
+aes-gcm = { version = "0.10", default-features = false, features = ["aes"] }
+
+[dev-dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "ring", "tls12"] }
+
+[lints]
+workspace = true

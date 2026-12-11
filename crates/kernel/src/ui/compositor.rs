@@ -63,6 +63,9 @@ use super::window::{App, Hit, Window};
 use crate::input::KeyCode;
 use user_abi::WinEvent;
 
+/// The desktop of a remote session on virtual monitors (11.12, `rdpd`).
+mod remote;
+
 /// Сколько прямоугольников изменений композитор согласен помнить.
 ///
 /// Двенадцать, а не восемь, как было до появления стола: перетаскивание окна
@@ -452,6 +455,9 @@ pub struct Compositor {
     /// G3: last tablet position (absolute pointing devices: QEMU, VirtualBox)
     /// - relative motion while the pointer is locked is counted from it.
     tablet_last: Option<(i32, i32)>,
+    /// 11.12: a remote desktop session runs on virtual monitors of the
+    /// client's size; the physical ones wait here (see `remote.rs`).
+    remote: Option<remote::RemoteScreen>,
 }
 
 /// G3: a pointer constraint of a program window.
@@ -645,6 +651,7 @@ impl Compositor {
             client_cursors: Vec::new(),
             constraint: None,
             tablet_last: None,
+            remote: None,
         };
         compositor.panel = Panel::new(compositor.primary, scale);
         compositor.build_side_panels();
@@ -2227,7 +2234,9 @@ impl Compositor {
     fn move_pointer_at(&mut self, x_fraction: u16, y_fraction: u16) -> (i32, i32) {
         // Планшет показывает точку на основном мониторе: устройство одно, и
         // его поле ложится на тот экран, где панель.
-        let p = self.primary;
+        // 11.12: a remote session's client points over its whole desktop
+        // (all of its monitors), the fractions are of that.
+        let p = if self.remote.is_some() { self.union } else { self.primary };
         let (from_x, from_y) = self.pointer.position();
         let before = self.pointer.rect();
 
@@ -2266,7 +2275,9 @@ impl Compositor {
         // Мониторов несколько — стрелку рисует стол: курсор адаптера живёт на
         // одном выходе (у virtio-gpu — на нулевом), а полоса стола одна на
         // все мониторы и стрелку в ней покажет каждый, через который она идёт.
-        if theme::is_mobile() || self.outputs.len() > 1 {
+        // 11.12: on a remote session's screen nobody shows the adapter's
+        // cursor - the pointer goes to the client separately.
+        if theme::is_mobile() || self.outputs.len() > 1 || self.remote.is_some() {
             return false;
         }
         let (x, y) = self.pointer.position();

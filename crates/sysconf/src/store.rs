@@ -170,6 +170,12 @@ pub const BUILTIN: &[(&str, &str)] = &[
     // `sysconf::filetypes::ARCHIVES`; `.iso` остаётся «Образом диска».
     ("apps/archiver/caption", "Архиватор 7-Zip"),
     ("apps/archiver/icon", "doc-archive"),
+    // «Подключение к удалённому рабочему столу» (`/bin/mstsc`, 03.12): `.rdp`
+    // files open a connection, as in Windows.
+    ("apps/mstsc/caption", "Подключение к удалённому рабочему столу"),
+    ("apps/mstsc/icon", "network"),
+    ("filetypes/.rdp/default", "/bin/mstsc"),
+    ("filetypes/.rdp/openwith/mstsc", "/bin/mstsc"),
     ("filetypes/.7z/default", ARCHIVER),
     ("filetypes/.7z/openwith/archiver", ARCHIVER),
     ("filetypes/.zip/default", ARCHIVER),

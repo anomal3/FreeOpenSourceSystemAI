@@ -381,8 +381,11 @@ fn find_file(name: &str) -> Option<(Vec<u8>, String)> {
         .or_else(|| from_stick(name))
 }
 
-/// Sticks the live system mounts (as the AMD firmware path).
-const STICKS: [&str; 4] = ["/usb", "/usb1", "/usb2", "/usb3"];
+/// Sticks the live system mounts (as the AMD firmware path). 11.12: and their
+/// ISO 9660 trees - the single release ISO keeps `IWLWIFI.FPK` there (as
+/// `IWLWIFI.FZC`), not on the ESP; on a Ventoy stick it is the tree of the
+/// ISO file (`usb::storage`).
+const STICKS: [&str; 8] = ["/usb", "/usb1", "/usb2", "/usb3", "/iso-usb", "/iso-usb1", "/iso-usb2", "/iso-usb3"];
 
 /// The live system has no `/opt/wifi-iwlwifi` (the package is too big for
 /// its RAM disk): take `firmware/<name>` straight out of the package on the

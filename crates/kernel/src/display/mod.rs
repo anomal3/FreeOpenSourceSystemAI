@@ -170,6 +170,9 @@ pub fn flush_output(backend: outputs::Backend, primary: bool, x: i32, y: i32, w:
                 crate::console::overlay_redraw(y, h);
             }
         }
+        // 11.12: the remote session's screen is plain memory; the session
+        // takes it through the capture mirror.
+        outputs::Backend::Remote(_) => {}
     }
 }
 
@@ -215,6 +218,7 @@ pub fn flip_unsupported(backend: outputs::Backend) -> Option<&'static str> {
     match backend {
         outputs::Backend::Firmware => Some("the display is the firmware frame buffer (no page flip)"),
         outputs::Backend::Virtio(_) | outputs::Backend::Nvidia(_) => None,
+        outputs::Backend::Remote(_) => Some("the output is a remote session screen in memory"),
     }
 }
 
@@ -228,7 +232,7 @@ pub fn flip(backend: outputs::Backend, phys: Option<u64>, pitch: u32) -> Result<
     match backend {
         outputs::Backend::Nvidia(id) => nvidia_disp::scanout(id, phys, pitch),
         outputs::Backend::Virtio(scanout) => crate::virtio::gpu::flip_scanout(scanout, phys).map_err(|why| FlipError::Refused(why.into())),
-        outputs::Backend::Firmware => match phys {
+        outputs::Backend::Firmware | outputs::Backend::Remote(_) => match phys {
             None => Ok(()),
             Some(_) => Err(FlipError::Refused("the firmware frame buffer cannot flip".into())),
         },
@@ -276,7 +280,7 @@ pub fn flip_cursor(backend: outputs::Backend, image: Option<&[u32]>, at: (i32, i
         },
         // virtio-gpu has one host cursor, already used by the desktop when
         // there is one monitor (`hw_cursor`); with more the desktop draws.
-        outputs::Backend::Virtio(_) | outputs::Backend::Firmware => Some(false),
+        outputs::Backend::Virtio(_) | outputs::Backend::Firmware | outputs::Backend::Remote(_) => Some(false),
     }
 }
 

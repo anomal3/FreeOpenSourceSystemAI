@@ -743,6 +743,7 @@ fn refresh_outputs(now: u64) {
                         ("DP", table.names.iter().filter(|(_, n)| n.starts_with("DP-")).count() + 1)
                     }
                     crate::display::outputs::Backend::Firmware => ("FB", 1),
+                    crate::display::outputs::Backend::Remote(n) => ("RDP", n + 1),
                 };
                 let mut name = alloc::format!("{prefix}-{number}");
                 while table.names.iter().any(|(_, n)| *n == name) {

@@ -187,6 +187,11 @@ pub struct Counters {
     /// Соединения, оборванные молчанием собеседника.
     pub tcp_timeouts: u64,
     pub tcp_resets: u64,
+    /// Запросы DHCP, ушедшие на порт 67, и ответы сервера (с 67 на 68) —
+    /// 11.12, «Диагностика»: по ним видно, молчит сервер или карта не
+    /// принимает вовсе.
+    pub dhcp_out: u64,
+    pub dhcp_in: u64,
 }
 
 /// Пришедший эхо-ответ: кто ответил и когда.
@@ -1210,6 +1215,9 @@ pub fn socket_send(owner: TaskId, index: usize, data: &[u8]) -> Result<usize, Ne
     );
     send_ipv4(iface, destination, ipv4::PROTOCOL_UDP, &message[..len])?;
     iface.counters.udp_out += 1;
+    if remote_port == 67 {
+        iface.counters.dhcp_out += 1;
+    }
     // Столбец «Сеть» диспетчера — уже без замка интерфейса: планировщик
     // берёт свой.
     drop(guard);
@@ -1884,6 +1892,9 @@ fn handle_udp(iface: &mut Interface, source: Ipv4, destination: Ipv4, payload: &
         return;
     };
     iface.counters.udp_in += 1;
+    if datagram.source_port == 67 && datagram.destination_port == 68 {
+        iface.counters.dhcp_in += 1;
+    }
 
     if !iface.sockets.deliver(
         datagram.destination_port,

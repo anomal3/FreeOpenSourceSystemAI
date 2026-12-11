@@ -638,7 +638,7 @@ pub fn syscall(action: usize, a1: usize, a2: usize) -> i64 {
             Some(recorder) => cursor_at(recorder.session, a1),
             None => ERR_NOT_FOUND,
         },
-        user_abi::CAP_REMOTE_START..=user_abi::CAP_REMOTE_STATE => remote(action, a1, a2),
+        user_abi::CAP_REMOTE_START..=user_abi::CAP_REMOTE_SCREEN => remote(action, a1, a2),
         _ => ERR_UNSUPPORTED,
     }
 }
@@ -695,6 +695,22 @@ fn remote(action: usize, a1: usize, a2: usize) -> i64 {
             Some(remote) => cursor_at(remote.session, a1),
             None => ERR_NOT_FOUND,
         },
+        // 11.12: the session's own screen of the client's size.
+        user_abi::CAP_REMOTE_SCREEN => {
+            let screen = match read_in::<user_abi::RemoteScreen>(a1) {
+                Ok(screen) => screen,
+                Err(err) => return err,
+            };
+            if screen.count as usize > screen.outputs.len() {
+                return user_abi::ERR_LIMIT;
+            }
+            let rects: Vec<Rect> = screen.outputs[..screen.count as usize]
+                .iter()
+                .map(|&[x, y, w, h]| Rect::new(x, y, w.max(0) as u32, h.max(0) as u32))
+                .collect();
+            super::request_remote_screen((!rects.is_empty()).then_some(rects));
+            0
+        }
         _ => {
             if a2 > 256 || (a2 > 0 && !space::user_can(a1, a2, PageFlags::READ)) {
                 return ERR_BAD_ADDRESS;
@@ -716,10 +732,24 @@ fn end_remote() {
     }
 }
 
+/// Desktop ticks a session screen has been up without the capture.
+static SCREEN_ORPHAN_TICKS: AtomicU32 = AtomicU32::new(0);
+
 /// The desktop tick part of the remote capture: forget a dead `rdpd`, tell
 /// the person at the machine that the screen is shown remotely.
 fn remote_tick(desktop: &mut Compositor) {
     let remote = *REMOTE.lock();
+    // 11.12: a session screen without a capture for 10 s (`rdpd` gone
+    // between the switch and its capture) - the monitors back.
+    if remote.is_none() && desktop.remote_screen() {
+        if SCREEN_ORPHAN_TICKS.fetch_add(1, Ordering::Relaxed) + 1 >= 20 {
+            SCREEN_ORPHAN_TICKS.store(0, Ordering::Relaxed);
+            crate::kprintln!("  capture     : a remote session screen without its capture, monitors back");
+            super::request_remote_screen(None);
+        }
+    } else {
+        SCREEN_ORPHAN_TICKS.store(0, Ordering::Relaxed);
+    }
     if let Some(remote) = remote {
         let stale = SESSIONS
             .lock()
@@ -729,6 +759,10 @@ fn remote_tick(desktop: &mut Compositor) {
         if stale {
             crate::kprintln!("  capture     : the remote desktop stopped grabbing, capture ended");
             end_remote();
+            // 11.12: `rdpd` died with the session's screen up - the monitors back.
+            if desktop.remote_screen() {
+                super::request_remote_screen(None);
+            }
         }
     }
     let note = REMOTE_NOTE.lock().take();

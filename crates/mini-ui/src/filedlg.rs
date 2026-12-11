@@ -378,6 +378,17 @@ fn clip_set(text: &str) -> bool {
     set(text)
 }
 
+/// Текст буфера обмена системы (11.12: и для [`crate::ipfield`]); `None` —
+/// буфер не подключён.
+pub(crate) fn clipboard_text() -> Option<String> {
+    clip_get()
+}
+
+/// Положить текст в буфер обмена системы.
+pub(crate) fn set_clipboard_text(text: &str) -> bool {
+    clip_set(text)
+}
+
 fn now_ms() -> u64 {
     let raw = NOW_MS.load(core::sync::atomic::Ordering::Relaxed);
     // SAFETY: как у `clip_get`.

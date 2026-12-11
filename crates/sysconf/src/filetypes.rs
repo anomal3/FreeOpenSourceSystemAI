@@ -133,6 +133,7 @@ pub fn kind_of(name: &str, directory: bool) -> Kind {
         | "lzh" | "wim" | "cpio" | "rpm" | "z" => ("doc-archive", "Архив"),
         "rs" | "c" | "h" | "cpp" | "py" | "js" | "lua" | "cs" | "sh" | "html" | "css" | "json" | "toml" | "yaml" | "yml"
         | "xml" => ("doc-code", "Исходный код"),
+        "rdp" => ("doc-executable", "Подключение к удалённому рабочему столу"),
         "exe" | "dll" | "elf" => ("doc-executable", "Приложение"),
         "fpk" => ("doc-fpk", "Пакет FossAi"),
         "img" | "iso" | "vdi" => ("doc-disk-image", "Образ диска"),

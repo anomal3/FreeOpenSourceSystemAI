@@ -2515,8 +2515,9 @@ pub fn tick() {
     sounds::tick();
     let status = status_now();
     framegap::phase_end();
-    let request = MODE_REQUEST.swap(0, core::sync::atomic::Ordering::Relaxed);
+    let mut request = MODE_REQUEST.swap(0, core::sync::atomic::Ordering::Relaxed);
     let mut layout = LAYOUT_REQUEST.lock().take();
+    let mut remote_screen = REMOTE_SCREEN_REQUEST.lock().take();
     // Настройки живой флешки вернулись после запуска стола (21.11).
     let restored = PREFS_RESTORED.swap(false, Ordering::AcqRel);
     if restored {
@@ -2527,6 +2528,25 @@ pub fn tick() {
         crate::slot::health_desktop_tick();
         if restored {
             apply_restored(desktop, &status);
+        }
+        // 11.12: the screen of a remote session (`rdpd`) comes or goes.
+        if let Some(wanted) = remote_screen.take() {
+            if !run_remote_screen(desktop, wanted.clone(), &status) {
+                // No memory for the monitors' desktop this moment: next tick.
+                REMOTE_SCREEN_REQUEST.lock().get_or_insert(wanted);
+            }
+            desktop.present();
+        }
+        // While a session runs on its own screen, changes of the physical
+        // monitors wait for its end (they would take the desktop from it).
+        if desktop.remote_screen() {
+            if request != 0 {
+                let _ = MODE_REQUEST.compare_exchange(0, request, Ordering::Relaxed, Ordering::Relaxed);
+                request = 0;
+            }
+            if let Some(plan) = layout.take() {
+                LAYOUT_REQUEST.lock().get_or_insert(plan);
+            }
         }
         if request != 0 {
             change_mode(desktop, ((request >> 32) as u32, request as u32), &status);
@@ -2699,6 +2719,9 @@ pub fn tick() {
         }
         if request != 0 {
             let _ = MODE_REQUEST.compare_exchange(0, request, Ordering::Relaxed, Ordering::Relaxed);
+        }
+        if let Some(wanted) = remote_screen.take() {
+            REMOTE_SCREEN_REQUEST.lock().get_or_insert(wanted);
         }
     }
     // «Завершить программу» — вне замка стола: снятие задачи берёт свои.
@@ -2924,6 +2947,20 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         }
         META_ARMED.store(false, Ordering::Relaxed);
         return None;
+    }
+
+    // 03.12: a fullscreen window that grabbed the keyboard (the RDP client,
+    // `WIN_STYLE_GRAB_KEYS`) gets every key of the person — Win, Alt+Tab,
+    // Alt+F4 and the layout switch too, as mstsc in full screen; the remote
+    // computer acts on them. The serial line stays the shell's.
+    if !event.mods.contains(Modifiers::SERIAL) {
+        if let Some(app @ App::Program(..)) = desktop.focused_app() {
+            if let Some(window) = desktop.find(app).filter(|window| window.grab_keys && window.raw_keys && window.fullscreen) {
+                window.push_event(WinEvent { kind: WIN_RAWKEY, code: event.code.evdev(), x: i32::from(event.pressed), y: 0 });
+                META_ARMED.store(false, Ordering::Relaxed);
+                return None;
+            }
+        }
     }
 
     // Alt+Shift — раскладка, и раньше всего остального: сочетание из двух
@@ -5778,6 +5815,57 @@ pub fn apply_layout(plan: Vec<LayoutEntry>) {
     LAYOUT_REQUEST.lock().replace(Some(plan));
 }
 
+/// 11.12: the screen of a remote desktop session asked by `rdpd`
+/// (`CAP_REMOTE_SCREEN`): `Some(Some(monitors))` — the desktop onto virtual
+/// monitors at these places (primary first), `Some(None)` — back to the
+/// physical ones. Run by [`tick`], as a layout.
+static REMOTE_SCREEN_REQUEST: SpinLock<Option<Option<Vec<Rect>>>> = SpinLock::new(None);
+
+/// Ask the desktop for a remote session's screen (see [`REMOTE_SCREEN_REQUEST`]).
+pub fn request_remote_screen(monitors: Option<Vec<Rect>>) {
+    REMOTE_SCREEN_REQUEST.lock().replace(monitors);
+}
+
+/// Carry out a [`request_remote_screen`]; `false` — not possible this
+/// moment (no memory for the desktop of the physical monitors), ask again.
+fn run_remote_screen(desktop: &mut Compositor, wanted: Option<Vec<Rect>>, status: &Status) -> bool {
+    match wanted {
+        Some(rects) => {
+            let format = if mini_ui::format_code() == mini_ui::PIXEL_RGB { boot_info::PixelFormat::Rgb } else { boot_info::PixelFormat::Bgr };
+            let who = capture::remote_client().unwrap_or_default();
+            match desktop.enter_remote(&rects, format, &who, status) {
+                Ok(()) => {
+                    apply_scale(desktop, status);
+                    remember_sizes(desktop);
+                    let (w, h) = desktop.desktop_size();
+                    kprintln!(
+                        "  desktop     : remote session screen {w}x{h}, {} monitor(s), panel {} px, ui scale {}",
+                        rects.len(),
+                        desktop.primary_rect().bottom() - desktop.work_bottom(),
+                        desktop.scale()
+                    );
+                }
+                Err(why) => kprintln!("  desktop     : remote session screen refused: {why}"),
+            }
+            true
+        }
+        None => {
+            if !desktop.remote_screen() {
+                return true;
+            }
+            if !desktop.leave_remote(status) {
+                kprintln!("  desktop     : no memory to bring the monitors back yet, trying again");
+                return false;
+            }
+            apply_scale(desktop, status);
+            remember_sizes(desktop);
+            let (w, h) = desktop.desktop_size();
+            kprintln!("  desktop     : remote session screen closed, the monitors back: desktop {w}x{h}, ui scale {}", desktop.scale());
+            true
+        }
+    }
+}
+
 /// Исполнить заказ раскладки.
 fn run_layout(desktop: &mut Compositor, plan: Option<Vec<LayoutEntry>>, status: &Status) -> Result<(), String> {
     use crate::display::outputs::{self, Backend};
@@ -8311,6 +8399,15 @@ fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32) -> Re
         if dialog {
             kprintln!("  desktop     : '{}' is a dialog", name_of(desktop, app));
         }
+        // 03.12 (RDP client): keys as codes; the desktop's shortcuts to the
+        // window while it is fullscreen. Raw keys stay once asked (Wayland
+        // windows get them from the kernel, not from this call).
+        if let Some(window) = desktop.find(app) {
+            if flags & user_abi::WIN_STYLE_RAW_KEYS != 0 {
+                window.raw_keys = true;
+            }
+            window.grab_keys = flags & user_abi::WIN_STYLE_GRAB_KEYS != 0;
+        }
         let transient = flags & user_abi::WIN_STYLE_TRANSIENT != 0;
         let became = desktop.find(app).is_some_and(|window| !core::mem::replace(&mut window.transient, transient) && transient);
         if became {
@@ -8465,9 +8562,27 @@ pub fn cursor_window(task: u32, slot: u32, shape: pointer::Shape) -> Result<(), 
             return Err(WindowError::NoWindow);
         };
         window.set_program_cursor(shape);
+        // 03.12: a shape of ours replaces the program's own image.
+        desktop.set_client_image(app, None, false);
         if desktop.hovered() == Some(app) && desktop.dragging().is_none() && !desktop.resizing() && !desktop.menu_open() && !desktop.context_open() {
             desktop.set_pointer_shape(shape);
         }
+        Ok(())
+    })
+    .unwrap_or_else(|| Err(unavailable()))
+}
+
+/// A native program's own cursor image over its window (03.12, the RDP
+/// client shows the remote computer's cursor), `None` — no pointer there.
+pub fn cursor_image_window(task: u32, slot: u32, image: Option<pointer::CustomCursor>) -> Result<(), WindowError> {
+    let app = App::Program(task, slot);
+    with_desktop(|desktop| {
+        if desktop.find(app).is_none() {
+            return Err(WindowError::NoWindow);
+        }
+        let hidden = image.is_none();
+        desktop.set_client_image(app, image, hidden);
+        desktop.present();
         Ok(())
     })
     .unwrap_or_else(|| Err(unavailable()))

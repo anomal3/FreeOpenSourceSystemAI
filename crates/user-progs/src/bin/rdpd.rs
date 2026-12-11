@@ -35,12 +35,20 @@
 //!
 //! # Экран
 //!
-//! Сеанс показывает основной монитор (multimon — в ROADMAP), 32 бита; кадр
-//! берётся при изменении, сравнивается с прошлым тайлами 64×64, изменённые
-//! уходят bitmap update в planar RLE. Локальный экран остаётся как есть
-//! («тень», как у TeamViewer/VNC): у FossAi один стол, а не сеансы Windows, —
-//! вместо блокировки человек за машиной видит уведомление «К компьютеру
-//! подключились», а сеанс одновременно один.
+//! 11.12: сеанс — размера клиента, как у Windows. Стол переезжает на
+//! виртуальные мониторы размера окна `mstsc` (Client Core Data, при
+//! нескольких мониторах клиента — Monitor Data: каждому свой виртуальный
+//! монитор) — панель, окна и обои раскладываются под них
+//! (`SYS_SCREENCAP CAP_REMOTE_SCREEN`); физические мониторы режима не
+//! меняют и показывают «Удалённый сеанс». Окно `mstsc` растянули —
+//! клиент шлёт новый размер по Display Control (`drdynvc`), служба отвечает
+//! deactivation-reactivation с новым размером, стол перестраивается снова.
+//! Сеанс кончился — мониторы возвращаются как были. `follow=0` в
+//! `/etc/rdp.cfg` — по-старому: «тень» основного монитора его размера.
+//!
+//! 32 бита; кадр берётся при изменении, сравнивается с прошлым тайлами
+//! 64×64, изменённые уходят bitmap update в planar RLE. Сеанс одновременно
+//! один; человек за машиной видит уведомление «К компьютеру подключились».
 
 #![no_std]
 #![no_main]
@@ -53,9 +61,10 @@ use alloc::vec::Vec;
 
 use rdp::bitmap::Rect;
 use rdp::cert::HostKey;
+use rdp::dynvc::Monitor;
 use rdp::pdu::Input;
 use rdp::server::{Closed, Event, Host, Server};
-use user_abi::{CAP_CURSOR_IMAGE, CAP_CURSOR_IN_FRAME, CAP_CURSOR_VISIBLE, CAP_INFO, CapCursor, CapInfo, CapSpec};
+use user_abi::{CAP_CURSOR_IMAGE, CAP_CURSOR_IN_FRAME, CAP_CURSOR_VISIBLE, CAP_INFO, CapCursor, CapInfo, CapSpec, RemoteScreen};
 use user_progs::{
     ERR_AGAIN, accept, bind, close, close_socket, create, error, heap_size, listen, mmap, munmap, open, read,
     recv, remove, send, sleep_ms, stream, stream_state, time_now, uptime_ms, write,
@@ -68,8 +77,17 @@ const HOST_KEY_PATH: &str = "/etc/rdp_host_key";
 const TILE: usize = 64;
 /// Smallest pause between two frames (about 30 per second).
 const FRAME_MS: u64 = 33;
-/// A client that says nothing during the handshake is dropped.
-const HANDSHAKE_TIMEOUT_MS: u64 = 30_000;
+/// A client that says nothing during the handshake this long is dropped
+/// (11.12: counted from its last bytes, not from the connection — a person
+/// reading the certificate question in `mstsc` is not a stuck client).
+const HANDSHAKE_TIMEOUT_MS: u64 = 60_000;
+/// Limits of the session desktop (the kernel's as well, `compositor/remote.rs`).
+const MIN_W: u32 = 640;
+const MIN_H: u32 = 480;
+const MAX_SIDE: u32 = 8192;
+const MAX_POINTS: u64 = 3840 * 2160 * 2;
+/// How long the desktop may take to move onto the session's screen.
+const SCREEN_WAIT_MS: u64 = 8_000;
 
 fn log(text: &str) {
     error("rdpd: ");
@@ -86,6 +104,9 @@ struct Config {
     /// `trace=1`: every PDU of the handshake into the log (hex head) — what a
     /// client sent before it stopped.
     trace: bool,
+    /// 11.12: the session gets its own screen of the client's size
+    /// (`follow=0` — the primary monitor is shown as it is).
+    follow: bool,
 }
 
 /// Read a small file into a stack buffer (no heap: the service sleeps with
@@ -109,7 +130,7 @@ fn read_small<'a>(path: &str, buffer: &'a mut [u8]) -> Option<&'a [u8]> {
 
 fn read_config() -> Config {
     let mut buffer = [0u8; 2048];
-    let mut config = Config { enabled: false, port: DEFAULT_PORT, nla: true, trace: false };
+    let mut config = Config { enabled: false, port: DEFAULT_PORT, nla: true, trace: false, follow: true };
     let Some(text) = read_small(CONFIG, &mut buffer) else { return config };
     for line in text.split(|&b| b == b'\n') {
         let line = trim(line);
@@ -121,6 +142,8 @@ fn read_config() -> Config {
             config.nla = value != b"0";
         } else if let Some(value) = line.strip_prefix(b"trace=") {
             config.trace = value == b"1" || value == b"yes" || value == b"on";
+        } else if let Some(value) = line.strip_prefix(b"follow=") {
+            config.follow = !(value == b"0" || value == b"no" || value == b"off");
         }
     }
     config
@@ -392,7 +415,9 @@ pub extern "C" fn _start() -> ! {
         if !heap_ready {
             // Two frames of the screen and the encoder: try big first, take
             // what the machine gives (before the first allocation).
-            for mib in [96usize, 64, 48, 32] {
+            // 11.12: a session of the client's size (two 2560x1440 monitors
+            // are 7.4 Mpx, two frames of them 59 MiB) — bigger first.
+            for mib in [128usize, 96, 64, 48, 32] {
                 let bytes = mib * 1024 * 1024;
                 let base = mmap(bytes, 0);
                 if base >= 0 {
@@ -466,16 +491,111 @@ fn alive(client: i64) -> bool {
     stream_state(client).is_some_and(|state| state.reset == 0 && state.peer_closed == 0)
 }
 
-/// The primary monitor: `(x, y, w, h)` and whether pixels are RGB (red low).
-fn primary_monitor() -> Option<(i32, i32, u32, u32, bool)> {
+/// The desktop's monitors now ([`CAP_INFO`]).
+fn screen_info() -> Option<CapInfo> {
     let mut info = CapInfo::default();
     // SAFETY: `info` lives in our memory, the kernel writes one CapInfo.
     let r = unsafe { user_progs::screencap(CAP_INFO, core::ptr::from_mut(&mut info) as usize, 0) };
-    if r < 0 || info.count == 0 {
-        return None;
+    (r >= 0 && info.count > 0).then_some(info)
+}
+
+/// The primary monitor: `(x, y, w, h)` and whether pixels are RGB (red low).
+/// 11.12: the desktop may be busy with another task this moment
+/// (`ERR_AGAIN`) — asked again for two seconds before giving up; the first
+/// connection used to end with «no desktop to show yet».
+fn primary_monitor() -> Option<(i32, i32, u32, u32, bool)> {
+    let until = uptime_ms() + 2_000;
+    loop {
+        if let Some(info) = screen_info() {
+            let [x, y, w, h] = info.outputs[0];
+            return Some((x, y, w as u32, h as u32, info.format == user_abi::PIXEL_RGB));
+        }
+        if uptime_ms() > until {
+            return None;
+        }
+        sleep_ms(50);
     }
-    let [x, y, w, h] = info.outputs[0];
-    Some((x, y, w as u32, h as u32, info.format == user_abi::PIXEL_RGB))
+}
+
+/// The session desktop the client asks in its Core Data (one monitor) or
+/// Monitor Data (several), fitted to what the desktop takes: monitors in
+/// session coordinates, primary first, and the size of all. Monitors that
+/// do not fit leave the primary alone; a primary too big is made smaller.
+fn client_layout(client: &rdp::pdu::ClientData) -> Option<(Vec<Monitor>, u16, u16)> {
+    let monitors: Vec<Monitor> = if client.monitors.len() > 1 {
+        client
+            .monitors
+            .iter()
+            .map(|&(left, top, right, bottom, primary)| Monitor {
+                left,
+                top,
+                width: (right - left + 1).max(0) as u32,
+                height: (bottom - top + 1).max(0) as u32,
+                primary,
+            })
+            .collect()
+    } else {
+        alloc::vec![Monitor { left: 0, top: 0, width: u32::from(client.width), height: u32::from(client.height), primary: true }]
+    };
+    fit_layout(&monitors)
+}
+
+/// See [`client_layout`]; also for the layouts of Display Control.
+fn fit_layout(monitors: &[Monitor]) -> Option<(Vec<Monitor>, u16, u16)> {
+    let (desk, w, h) = rdp::dynvc::desktop_of(monitors)?;
+    // Two frames of the session in our heap, and some room for the rest.
+    let budget = (user_progs::heap_capacity().saturating_sub(24 << 20) / 8) as u64;
+    let max_points = MAX_POINTS.min(budget);
+    let points: u64 = desk.iter().map(|m| u64::from(m.width) * u64::from(m.height)).sum();
+    let fits = |m: &Monitor| (MIN_W..=MAX_SIDE).contains(&m.width) && (MIN_H..=MAX_SIDE).contains(&m.height);
+    if desk.len() <= 8 && w <= MAX_SIDE && h <= MAX_SIDE && points <= max_points && desk.iter().all(fits) {
+        return Some((desk, w as u16, h as u16));
+    }
+    // The primary alone, within the limits (its side ratio kept when it
+    // has to shrink).
+    let p = desk[0];
+    let (mut pw, mut ph) = (p.width.clamp(MIN_W, MAX_SIDE), p.height.clamp(MIN_H, MAX_SIDE));
+    while u64::from(pw) * u64::from(ph) > max_points && pw > MIN_W && ph > MIN_H {
+        pw = (pw * 7 / 8).max(MIN_W);
+        ph = (ph * 7 / 8).max(MIN_H);
+    }
+    pw &= !1;
+    log(&format!("the client's {}x{} on {} monitor(s) is more than the desktop takes: {pw}x{ph}", w, h, desk.len()));
+    Some((alloc::vec![Monitor { left: 0, top: 0, width: pw, height: ph, primary: true }], pw as u16, ph as u16))
+}
+
+/// Ask the desktop for the session's screen and wait until it is there.
+fn apply_screen(layout: &[Monitor]) -> bool {
+    let mut screen = RemoteScreen { count: layout.len().min(8) as u32, ..RemoteScreen::default() };
+    for (slot, m) in screen.outputs.iter_mut().zip(layout) {
+        *slot = [m.left, m.top, m.width as i32, m.height as i32];
+    }
+    // SAFETY: `screen` lives in our memory.
+    let r = unsafe { user_progs::screencap(user_abi::CAP_REMOTE_SCREEN, core::ptr::from_ref(&screen) as usize, 0) };
+    if r < 0 {
+        log(&format!("the desktop refuses a session screen ({r})"));
+        return false;
+    }
+    let until = uptime_ms() + SCREEN_WAIT_MS;
+    loop {
+        if let Some(info) = screen_info() {
+            if info.count == screen.count && info.outputs[..layout.len()] == screen.outputs[..layout.len()] {
+                return true;
+            }
+        }
+        if uptime_ms() > until {
+            log("the desktop did not move onto the session screen (see «desktop : remote session screen» in the log)");
+            return false;
+        }
+        sleep_ms(50);
+    }
+}
+
+/// The physical monitors back (nothing happens when the desktop is on them).
+fn restore_screen() {
+    let screen = RemoteScreen::default();
+    // SAFETY: `screen` lives in our memory.
+    unsafe { user_progs::screencap(user_abi::CAP_REMOTE_SCREEN, core::ptr::from_ref(&screen) as usize, 0) };
 }
 
 struct Pointer {
@@ -495,11 +615,18 @@ fn serve(client: i64, listener: i64, config: Config) {
         log("no desktop to show yet");
         return;
     };
-    let (w, h) = (mw as usize, mh as usize);
+    let (mut w, mut h) = (mw as usize, mh as usize);
     let mut service = Service { machine, nla: config.nla };
     let mut server = Server::new(key, mw as u16, mh as u16);
     server.trace = config.trace;
+    // 11.12: the session on its own screen of the client's size.
+    let mut follow = config.follow;
+    server.display_control = follow;
+    let mut layout: Vec<Monitor> = Vec::new();
+    let mut screen_on = false;
+    let mut first_active = true;
     let started = uptime_ms();
+    let mut last_bytes = started;
     let mut buffer = alloc::vec![0u8; 64 * 1024];
     let mut frame: Vec<u32> = Vec::new();
     let mut previous: Vec<u32> = Vec::new();
@@ -528,12 +655,14 @@ fn serve(client: i64, listener: i64, config: Config) {
         // Bytes from the client.
         let got = recv(client, &mut buffer);
         if got > 0 {
+            last_bytes = uptime_ms();
             server.feed(&buffer[..got as usize], &mut service);
         } else if (got < 0 && got != ERR_AGAIN) || !alive(client) {
             log("the client closed the connection");
             break;
         }
-        if !server.is_active() && server.closed().is_none() && uptime_ms() - started > HANDSHAKE_TIMEOUT_MS {
+        let stuck = uptime_ms() - last_bytes > HANDSHAKE_TIMEOUT_MS || (first_active && uptime_ms() - started > 3 * HANDSHAKE_TIMEOUT_MS);
+        if !server.is_active() && server.closed().is_none() && stuck {
             log(&format!("handshake took too long (stuck at {}; trace=1 in {CONFIG} logs every PDU)", server.stage()));
             break;
         }
@@ -559,8 +688,78 @@ fn serve(client: i64, listener: i64, config: Config) {
                     }
                     log(&format!("'{name}' logged on ({})", if nla { "NLA" } else { "TLS, password" }));
                 }
+                Event::Connected => {
+                    // `mstsc` of this very computer (it names itself as the
+                    // machine does): its window is on the desktop it shows,
+                    // a screen of its size would show itself — as it is.
+                    if follow && server.client().client_name.eq_ignore_ascii_case(&service.machine) {
+                        log("the client is this computer itself: the session shows the monitor as it is");
+                        follow = false;
+                        server.display_control = false;
+                    }
+                    if follow {
+                        let asked = (server.client().width, server.client().height, server.client().monitors.len());
+                        if let Some((monitors, sw, sh)) = client_layout(server.client()) {
+                            server.set_size(sw, sh);
+                            log(&format!(
+                                "the client's desktop is {}x{} ({} monitor(s) in Monitor Data): session screen {sw}x{sh} on {} monitor(s)",
+                                asked.0,
+                                asked.1,
+                                asked.2,
+                                monitors.len()
+                            ));
+                            layout = monitors;
+                        }
+                    }
+                }
+                Event::DisplayLayout(monitors) => {
+                    if !follow || !server.is_active() {
+                        continue;
+                    }
+                    let Some((monitors, sw, sh)) = fit_layout(&monitors) else { continue };
+                    if monitors == layout && (sw, sh) == server.size() {
+                        log(&format!("Display Control: {sw}x{sh} is the size already"));
+                        continue;
+                    }
+                    log(&format!("Display Control: the session screen becomes {sw}x{sh} on {} monitor(s)", monitors.len()));
+                    layout = monitors;
+                    server.resize(sw, sh);
+                }
                 Event::Active { width, height } => {
-                    let spec = CapSpec { x: mx, y: my, w: mw, h: mh, flags: 0, fps: 30 };
+                    let note = format!("{} ({})", server.user(), server.client().client_name);
+                    if first_active {
+                        // SAFETY: the text lives in our memory.
+                        unsafe { user_progs::screencap(user_abi::CAP_REMOTE_STATE, note.as_ptr() as usize, note.len()) };
+                    }
+                    // The session's own screen (11.12): the desktop moves
+                    // onto it before the first frame; failing that, the
+                    // primary monitor as it is.
+                    if follow && !layout.is_empty() {
+                        if apply_screen(&layout) {
+                            screen_on = true;
+                        } else {
+                            follow = false;
+                            if screen_on {
+                                restore_screen();
+                                screen_on = false;
+                            }
+                            if (width, height) != (mw as u16, mh as u16) {
+                                log(&format!("the session falls back to the monitor itself, {mw}x{mh}"));
+                                server.resize(mw as u16, mh as u16);
+                                continue;
+                            }
+                        }
+                    }
+                    let spec = if follow && screen_on {
+                        CapSpec { x: 0, y: 0, w: u32::from(width), h: u32::from(height), flags: 0, fps: 30 }
+                    } else {
+                        CapSpec { x: mx, y: my, w: mw, h: mh, flags: 0, fps: 30 }
+                    };
+                    if capturing {
+                        // SAFETY: no arguments to read.
+                        unsafe { user_progs::screencap(user_abi::CAP_REMOTE_STOP, 0, 0) };
+                        capturing = false;
+                    }
                     // SAFETY: `spec` lives in our memory.
                     let r = unsafe { user_progs::screencap(user_abi::CAP_REMOTE_START, core::ptr::from_ref(&spec) as usize, 0) };
                     if r < 0 {
@@ -569,6 +768,9 @@ fn serve(client: i64, listener: i64, config: Config) {
                         continue;
                     }
                     capturing = true;
+                    (w, h) = (spec.w as usize, spec.h as usize);
+                    frame.clear();
+                    previous.clear();
                     if frame.try_reserve_exact(w * h).is_err() || previous.try_reserve_exact(w * h).is_err() {
                         log("no memory for the frames");
                         server.disconnect(0x0000_0006);
@@ -577,9 +779,15 @@ fn serve(client: i64, listener: i64, config: Config) {
                     frame.resize(w * h, 0);
                     previous.resize(w * h, 0);
                     full = true;
-                    let note = format!("{} ({})", server.user(), server.client().client_name);
-                    // SAFETY: the text lives in our memory.
-                    unsafe { user_progs::screencap(user_abi::CAP_REMOTE_STATE, note.as_ptr() as usize, note.len()) };
+                    have_seq = 0;
+                    // A reactivation empties the client's pointer cache.
+                    pointer = Pointer { serial: 0, visible: true, in_frame: false, image: core::mem::take(&mut pointer.image) };
+                    sent_slots.clear();
+                    if !first_active {
+                        log(&format!("session screen now {width}x{height}"));
+                        continue;
+                    }
+                    first_active = false;
                     log(&format!("session for '{}' from '{}', {width}x{height}", server.user(), server.client().client_name));
                     if server.client().channels.iter().any(|c| c == "cliprdr") {
                         for message in clipboard.start() {
@@ -730,6 +938,11 @@ fn serve(client: i64, listener: i64, config: Config) {
             user_progs::screencap(user_abi::CAP_REMOTE_STOP, 0, 0);
             user_progs::screencap(user_abi::CAP_REMOTE_STATE, 0, 0);
         }
+    }
+    if screen_on {
+        // The physical monitors back, as they were (11.12).
+        restore_screen();
+        log("session screen closed, the desktop goes back to the monitors");
     }
 }
 

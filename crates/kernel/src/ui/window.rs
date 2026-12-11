@@ -433,6 +433,9 @@ pub struct Window {
     /// Окну нужны коды клавиш, а не символы (окна сервера Wayland, фаза 71i):
     /// каждое нажатие и отпускание — [`super::WIN_RAWKEY`] с кодом evdev.
     pub raw_keys: bool,
+    /// The desktop's shortcuts go to this window as raw keys while it is
+    /// fullscreen and focused (03.12, `user_abi::WIN_STYLE_GRAB_KEYS`).
+    pub grab_keys: bool,
     /// Без заголовка и рамки стола: рамку рисует сама программа (окна сервера
     /// Wayland — Chromium рисует вкладки, «свернуть», «развернуть» и
     /// «закрыть» сам, фаза 71i). В отличие от всплывающего, у такого окна
@@ -836,6 +839,7 @@ impl Window {
             anchor: (0, 0),
             damage: Rect::EMPTY,
             raw_keys: false,
+            grab_keys: false,
             frameless: false,
             close_asked: 0,
             hung: false,

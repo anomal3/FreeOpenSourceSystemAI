@@ -846,6 +846,19 @@ fn execute(
     } else {
         String::new()
     };
+    // `{ventoy}` — a Ventoy stick (11.12): exFAT with the release ISO of the
+    // run (the CD of the scenario) as a file, plus foreign and old ISOs.
+    let ventoy_arg = if scenario.extra.iter().any(|s| s.contains("{ventoy}")) {
+        let iso = drives
+            .iter()
+            .find_map(|drive| if let Drive::Cdrom(path) = drive { Some(path.clone()) } else { None })
+            .ok_or_else(|| anyhow::anyhow!("{{ventoy}} needs the release ISO as the CD of the scenario"))?;
+        let image = paths::test_dir().join(format!("{prefix}-ventoy.img"));
+        stick::build_ventoy(&image, &iso)?;
+        crate::util::qemu_path(&image)?
+    } else {
+        String::new()
+    };
     // `{air}` — the virtual Wi-Fi air (03.12): test access points on the
     // host side of a UDP tunnel, the guest's air card on the other.
     let (_air, air_arg) = if scenario.extra.iter().any(|s| s.contains("{air}")) {
@@ -855,7 +868,7 @@ fn execute(
         (None, String::new())
     };
     extra.extend(scenario.extra.iter().map(|s| {
-        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{air}", &air_arg)
+        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{ventoy}", &ventoy_arg).replace("{air}", &air_arg)
     }));
     // Лишние аргументы QEMU для всех сценариев разом, например `-accel whpx`:
     // гостевой код тогда исполняет настоящий процессор, а не эмулятор. Нужно
@@ -1738,8 +1751,29 @@ fn play(
                     bail!("шаг {index}: сценарий не пробрасывает порт, стучаться некуда");
                 };
                 say!("  [{at:>6} мс] шаг {index}: xfreerdp3 на 127.0.0.1:{port} как '{}'", run.user);
-                let outcome = rdpclient::run(port, run.user, run.password, run.actions, prefix, index, patience(run.timeout_ms))
-                    .with_context(|| format!("шаг {index}"))?;
+                // 11.12: the guest's own screen during the session.
+                let (shot_ms, shot_name) = run.guest_shot;
+                let mut guest_png = None;
+                let mut shot_error = None;
+                let outcome = rdpclient::run(port, run.user, run.password, run.actions, run.size, run.args, prefix, index, patience(run.timeout_ms), |since| {
+                    if shot_name.is_empty() || guest_png.is_some() || shot_error.is_some() || since < Duration::from_millis(shot_ms) {
+                        return;
+                    }
+                    let ppm = paths::test_dir().join(format!("{prefix}-{shot_name}.ppm"));
+                    let png = paths::shot_png(&ppm);
+                    match hmp.screendump(&ppm).and_then(|_| shot::ppm_to_png(&ppm, &png)) {
+                        Ok(_) => guest_png = Some(png),
+                        Err(err) => shot_error = Some(err),
+                    }
+                })
+                .with_context(|| format!("шаг {index}"))?;
+                if let Some(err) = shot_error {
+                    return Err(err).with_context(|| format!("шаг {index}: снимок гостя '{shot_name}'"));
+                }
+                if let Some(png) = guest_png {
+                    say!("             снимок гостя во время сеанса -> {}", png.display());
+                    shots.push(png);
+                }
                 for line in outcome.log.lines().filter(|line| line.contains("ERROR") || line.contains("gdi_init_ex") || line.contains("LOGON")) {
                     say!("             {}", line.trim());
                 }

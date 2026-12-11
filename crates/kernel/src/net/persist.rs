@@ -22,9 +22,6 @@
 //! умолчанию; у машины, где написано `mode=dhcp`, он работает потому, что так
 //! решили. Разница видна в журнале, и она отвечает на вопрос «кто это включил».
 
-use alloc::format;
-use alloc::string::String;
-
 use crate::config;
 use crate::net::ipv4::Ipv4;
 
@@ -129,34 +126,9 @@ pub fn load() -> Option<Settings> {
     })
 }
 
-/// A static address from «Параметры»: applied at once (DHCP stands down) and
-/// kept in the settings store; a DNS server given is kept as set by hand.
-pub fn store(settings: &Settings) -> Result<(), String> {
-    let gateway = if settings.gateway.is_unspecified() { String::from("-") } else { format!("{}", settings.gateway) };
-    let line = format!("ipv4 static {} {} {gateway}", settings.address, settings.netmask);
-    let answer = super::adapter::command(&line);
-    if let Some(why) = answer.iter().find_map(|line| line.strip_prefix("error ")) {
-        return Err(String::from(why));
-    }
-    if !settings.dns.is_unspecified() {
-        let answer = super::adapter::command(&format!("dns {}", settings.dns));
-        if let Some(why) = answer.iter().find_map(|line| line.strip_prefix("error ")) {
-            return Err(String::from(why));
-        }
-    }
-    Ok(())
-}
-
-/// Back to DHCP — at once. `Ok(false)` — it was DHCP already.
-pub fn forget() -> Result<bool, String> {
-    let was_static = load().is_some_and(|settings| settings.mode == Mode::Static);
-    let answer = super::adapter::command("ipv4 dhcp");
-    if let Some(why) = answer.iter().find_map(|line| line.strip_prefix("error ")) {
-        return Err(String::from(why));
-    }
-    let _ = super::adapter::command("dns auto");
-    Ok(was_static)
-}
+// «Параметры › Сеть» (11.12) changes the adapter through
+// `super::adapter::command` (`ipv4 …`, `dns …`) like «Сетевые подключения»:
+// the old `store` / `forget` here are gone with the free-text address field.
 
 /// Применить постоянные настройки, если они есть (25.11: per card, from the
 /// settings store — [`super::adapter::adopt`]).

@@ -51,6 +51,13 @@ pub enum Event {
     Suppress(bool),
     /// Data on a static virtual channel (`cliprdr`, `rdpsnd`...).
     Channel { name: String, data: Vec<u8> },
+    /// 11.12: the client's Core and Monitor Data are known
+    /// ([`Server::client`]); the service may pick the session size now
+    /// ([`Server::set_size`]), before the Demand Active.
+    Connected,
+    /// 11.12: Display Control: the client's window (monitors) changed size;
+    /// the service answers with [`Server::resize`] when it takes the size.
+    DisplayLayout(Vec<crate::dynvc::Monitor>),
 }
 
 /// Why the connection ended.
@@ -110,7 +117,36 @@ pub struct Server {
     pub trace: bool,
     /// Largest fast-path bitmap update PDU.
     pub max_update: usize,
+    /// 11.12: open Display Control over `drdynvc` once the session is up
+    /// (the service follows the client's window size).
+    pub display_control: bool,
+    dyn_state: DynState,
+    /// Display Control is open: its channel id.
+    disp_channel: Option<u32>,
+    /// A dynamic channel message coming in pieces: `(id, total, bytes)`.
+    dyn_parts: Option<(u32, usize, Vec<u8>)>,
 }
+
+/// Where the dynamic channels are.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DynState {
+    /// Nothing sent yet.
+    Idle,
+    /// Capabilities asked.
+    Caps,
+    /// Display Control asked for.
+    Creating,
+    Open,
+    /// The client has no `drdynvc` or refused.
+    Off,
+}
+
+/// Id of the Display Control dynamic channel.
+const DISP_ID: u32 = 1;
+
+/// CHANNEL_OPTION_SHOW_PROTOCOL / CHANNEL_FLAG_SHOW_PROTOCOL.
+const OPTION_SHOW_PROTOCOL: u32 = 0x0020_0000;
+const FLAG_SHOW_PROTOCOL: u32 = 0x10;
 
 /// `len: first bytes in hex` for the trace.
 fn hex_head(data: &[u8], limit: usize) -> String {
@@ -152,7 +188,47 @@ impl Server {
             vc_parts: Vec::new(),
             trace: false,
             max_update: pdu::FP_MAX - 64,
+            display_control: false,
+            dyn_state: DynState::Idle,
+            disp_channel: None,
+            dyn_parts: None,
         }
+    }
+
+    /// The session size, chosen by the service at [`Event::Connected`]
+    /// (the client's size). Too late once the Demand Active went out (then
+    /// [`Self::resize`]).
+    pub fn set_size(&mut self, width: u16, height: u16) -> bool {
+        if matches!(self.state, State::ConfirmActive | State::Finalize | State::Active | State::Done) || width == 0 || height == 0 {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        true
+    }
+
+    /// A new desktop size during the session (11.12, MS-RDPBCGR 1.3.1.3
+    /// deactivation-reactivation): Deactivate All and a Demand Active at
+    /// the new size; the client confirms, finalizes again, and
+    /// [`Event::Active`] comes with the new size. `false` — not active now.
+    pub fn resize(&mut self, width: u16, height: u16) -> bool {
+        if self.state != State::Active || width == 0 || height == 0 {
+            return false;
+        }
+        self.width = width;
+        self.height = height;
+        self.send_io(&pdu::deactivate_all());
+        let demand = pdu::demand_active(width, height);
+        self.send_io(&demand);
+        self.state = State::ConfirmActive;
+        self.log(format!("deactivation-reactivation: the desktop is {width}x{height} now"));
+        true
+    }
+
+    /// Display Control is open (the client sends its window's layout).
+    #[must_use]
+    pub fn display_control_open(&self) -> bool {
+        self.dyn_state == DynState::Open
     }
 
     #[must_use]
@@ -421,6 +497,7 @@ impl Server {
                 self.client = client;
                 self.send(&pdu::x224_data(&response));
                 self.state = State::Domain;
+                self.events.push(Event::Connected);
             }
             _ => match pdu::parse_mcs(payload) {
                 Some(Mcs::ErectDomain) => {}
@@ -471,7 +548,111 @@ impl Server {
         if flags & 2 != 0 {
             let mut data = core::mem::take(buffer);
             data.truncate(total as usize);
-            self.events.push(Event::Channel { name, data });
+            if name == "drdynvc" {
+                self.dynvc_message(&data);
+            } else {
+                self.events.push(Event::Channel { name, data });
+            }
+        }
+    }
+
+    /// Open the dynamic channels once the session is up (Display Control).
+    fn start_dynvc(&mut self) {
+        if self.dyn_state != DynState::Idle || !self.display_control {
+            return;
+        }
+        if !self.client.channels.iter().any(|c| c == "drdynvc") {
+            self.dyn_state = DynState::Off;
+            self.log(String::from("Display Control: the client has no drdynvc channel; the session keeps its size"));
+            return;
+        }
+        self.dyn_state = DynState::Caps;
+        self.send_channel("drdynvc", &crate::dynvc::caps_request());
+    }
+
+    /// A whole message of `drdynvc`.
+    fn dynvc_message(&mut self, message: &[u8]) {
+        use crate::dynvc::{self, Pdu};
+        let Some(pdu) = dynvc::parse(message) else {
+            self.log(String::from("drdynvc: a message that does not parse"));
+            return;
+        };
+        match pdu {
+            Pdu::Caps { version } => {
+                if self.dyn_state == DynState::Caps {
+                    self.log(format!("drdynvc: client version {version}; opening {}", dynvc::DISPLAY_CONTROL));
+                    self.dyn_state = DynState::Creating;
+                    self.send_channel("drdynvc", &dynvc::create_request(DISP_ID, dynvc::DISPLAY_CONTROL));
+                }
+            }
+            Pdu::Created { id, status } => {
+                if id != DISP_ID {
+                    return;
+                }
+                if status < 0 {
+                    self.dyn_state = DynState::Off;
+                    self.log(format!("Display Control refused by the client ({:#x})", status as u32));
+                    return;
+                }
+                self.dyn_state = DynState::Open;
+                self.disp_channel = Some(id);
+                // Up to 16 monitors of up to 8192x8192 points each.
+                let caps = dynvc::disp_caps(16, 8192, 8192);
+                self.send_channel("drdynvc", &dynvc::data(id, &caps));
+                self.log(String::from("Display Control open: the session follows the client's window size"));
+            }
+            Pdu::DataFirst { id, total, data } => {
+                if total as usize > 64 * 1024 {
+                    return;
+                }
+                self.dyn_parts = Some((id, total as usize, data.to_vec()));
+                self.dyn_complete();
+            }
+            Pdu::Data { id, data } => {
+                if let Some((part_id, _, bytes)) = self.dyn_parts.as_mut() {
+                    if *part_id == id {
+                        bytes.extend_from_slice(data);
+                        self.dyn_complete();
+                        return;
+                    }
+                }
+                let data = data.to_vec();
+                self.dyn_data(id, &data);
+            }
+            Pdu::Close { id } => {
+                if self.disp_channel == Some(id) {
+                    self.disp_channel = None;
+                    self.dyn_state = DynState::Off;
+                    self.send_channel("drdynvc", &dynvc::close(id));
+                    self.log(String::from("Display Control closed by the client"));
+                }
+            }
+            Pdu::Other(cmd) => self.log(format!("drdynvc: command {cmd} ignored")),
+        }
+    }
+
+    /// A message in pieces is whole: handle it.
+    fn dyn_complete(&mut self) {
+        let whole = self.dyn_parts.as_ref().is_some_and(|(_, total, bytes)| bytes.len() >= *total);
+        if whole {
+            if let Some((id, total, mut bytes)) = self.dyn_parts.take() {
+                bytes.truncate(total);
+                self.dyn_data(id, &bytes);
+            }
+        }
+    }
+
+    fn dyn_data(&mut self, id: u32, data: &[u8]) {
+        if self.disp_channel != Some(id) {
+            return;
+        }
+        match crate::dynvc::parse_monitor_layout(data) {
+            Some(monitors) => {
+                let list: Vec<String> = monitors.iter().map(|m| format!("{}x{} at {},{}{}", m.width, m.height, m.left, m.top, if m.primary { " primary" } else { "" })).collect();
+                self.log(format!("Display Control: the client asks {}", list.join(", ")));
+                self.events.push(Event::DisplayLayout(monitors));
+            }
+            None => self.log(format!("Display Control: {} bytes that are no monitor layout", data.len())),
         }
     }
 
@@ -543,6 +724,7 @@ impl Server {
                     let (width, height) = (self.width, self.height);
                     self.log(format!("session active, {width}x{height}"));
                     self.events.push(Event::Active { width, height });
+                    self.start_dynvc();
                 }
             }
             pdu::PDUTYPE2_INPUT => {
@@ -704,8 +886,9 @@ impl Server {
     pub fn send_channel(&mut self, name: &str, data: &[u8]) {
         let Some(index) = self.client.channels.iter().position(|c| c == name) else { return };
         let channel = pdu::FIRST_VC + index as u16;
+        let show = self.client.channel_options.get(index).is_some_and(|o| o & OPTION_SHOW_PROTOCOL != 0);
         for (i, chunk) in data.chunks(1600).enumerate() {
-            let mut flags = 0u32;
+            let mut flags = if show { FLAG_SHOW_PROTOCOL } else { 0 };
             if i == 0 {
                 flags |= 1;
             }

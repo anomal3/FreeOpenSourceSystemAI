@@ -40,12 +40,13 @@ use alloc::vec::Vec;
 use mini_ui::filedlg::Line;
 use mini_ui::glyphicon::Icon;
 use mini_ui::iconset::{self, Fi};
+use mini_ui::ipfield::IpField;
 use mini_ui::kit::{self, Entry};
 use mini_ui::paint::{self, Ctx, Weight};
 use mini_ui::typeface::Role;
 use mini_ui::{Color, Rect, Surface, draw, theme};
 use user_progs::app::{self, App, SizeLimits, Spec};
-use user_abi::{WIN_KEY_DOWN, WIN_KEY_F1, WIN_KEY_LEFT, WIN_KEY_MENU, WIN_KEY_RIGHT, WIN_KEY_UP, WIN_MOD_ALT, WIN_MOD_CTRL, WIN_MOD_SHIFT};
+use user_abi::{WIN_KEY_DOWN, WIN_KEY_F1, WIN_KEY_LEFT, WIN_KEY_MENU, WIN_KEY_RIGHT, WIN_KEY_UP, WIN_MOD_ALT, WIN_MOD_SHIFT};
 use user_progs::{Args, SysInfo, devices, kernel_command, monotonic_ms, println};
 
 const SPEC: Spec = Spec { name: "ncpa", title: "Network Connections", period_ms: 1_000 };
@@ -261,24 +262,6 @@ fn long_date(unix: i64) -> String {
     format!("{} {month} {} г. {:02}:{:02}:{:02}", local.day, local.year, local.hour, local.minute, local.second)
 }
 
-/// Is the text an IPv4 address (four numbers 0–255).
-fn ipv4_ok(text: &str) -> bool {
-    let parts: Vec<&str> = text.split('.').collect();
-    parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.parse::<u16>().is_ok_and(|n| n <= 255))
-}
-
-fn ipv4_value(text: &str) -> u32 {
-    text.split('.').fold(0u32, |acc, p| (acc << 8) | p.parse::<u32>().unwrap_or(0))
-}
-
-fn mask_ok(text: &str) -> bool {
-    if !ipv4_ok(text) {
-        return false;
-    }
-    let value = ipv4_value(text);
-    value != 0 && value.leading_ones() + value.trailing_zeros() == 32
-}
-
 /// The mask Windows proposes for an address (by its class).
 fn class_mask(address: &str) -> &'static str {
     match address.split('.').next().and_then(|first| first.parse::<u32>().ok()) {
@@ -296,8 +279,9 @@ fn class_mask(address: &str) -> &'static str {
 struct Ipv4Form {
     auto_ip: bool,
     auto_dns: bool,
-    /// address, mask, gateway, dns1, dns2.
-    fields: [Line; 5],
+    /// address, mask, gateway, dns1, dns2 — four cells 0–255 each (11.12,
+    /// `mini_ui::ipfield`: no «583.123.743.875», dots drawn).
+    fields: [IpField; 5],
     focus: usize,
     error: Option<String>,
 }
@@ -306,7 +290,7 @@ impl Ipv4Form {
     fn of(info: &Info) -> Self {
         let pick = |live: &str, saved: &str| {
             let value = info.ip(live).or_else(|| info.ip(saved)).unwrap_or("");
-            Line::new(value)
+            IpField::from_text(value)
         };
         let auto_ip = info.dhcp();
         let auto_dns = info.get("dns") != "manual";
@@ -316,8 +300,8 @@ impl Ipv4Form {
             pick("address", "saved_address"),
             pick("netmask", "saved_netmask"),
             pick("gateway", "saved_gateway"),
-            if auto_dns { Line::new(info.ip("saved_dns1").unwrap_or("")) } else { pick("dns1", "saved_dns1") },
-            if auto_dns { Line::new(info.ip("saved_dns2").unwrap_or("")) } else { pick("dns2", "saved_dns2") },
+            if auto_dns { IpField::from_text(info.ip("saved_dns1").unwrap_or("")) } else { pick("dns1", "saved_dns1") },
+            if auto_dns { IpField::from_text(info.ip("saved_dns2").unwrap_or("")) } else { pick("dns2", "saved_dns2") },
         ];
         Self { auto_ip, auto_dns, fields, focus: 0, error: None }
     }
@@ -328,30 +312,47 @@ impl Ipv4Form {
 
     /// Check what is typed; `Err` — the Windows-like message.
     fn check(&self) -> Result<(), String> {
-        let text = |i: usize| self.fields[i].text.trim();
+        let f = &self.fields;
         if !self.auto_ip {
-            if !ipv4_ok(text(0)) {
-                return Err(format!("«{}» — не IP-адрес. Введите четыре числа от 0 до 255 через точку.", text(0)));
+            let Some(address) = f[0].value() else {
+                return Err(String::from("Введите IP-адрес полностью: четыре числа от 0 до 255."));
+            };
+            if address[0] == 0 || address[0] == 127 || address[0] >= 224 {
+                return Err(format!(
+                    "Адрес {} не годится: первое число — от 1 до 223, кроме 127. Укажите значение от 1 до 223 для первого поля.",
+                    f[0].text()
+                ));
             }
-            if !mask_ok(text(1)) {
-                return Err(String::from("Маска подсети недопустима: единицы слева подряд, например 255.255.255.0."));
+            let Some(mask) = f[1].value() else {
+                return Err(String::from("Укажите маску подсети, например 255.255.255.0."));
+            };
+            let m = u32::from_be_bytes(mask);
+            if m == 0 || m.leading_ones() + m.trailing_zeros() != 32 {
+                return Err(format!("Маска подсети {} недопустима: единицы слева подряд, например 255.255.255.0.", f[1].text()));
             }
-            if !text(2).is_empty() {
-                if !ipv4_ok(text(2)) {
-                    return Err(format!("«{}» — не адрес основного шлюза.", text(2)));
-                }
-                let (a, m, g) = (ipv4_value(text(0)), ipv4_value(text(1)), ipv4_value(text(2)));
+            let a = u32::from_be_bytes(address);
+            if m != u32::MAX && m != 0xFFFF_FFFE && (a & !m == 0 || a | m == u32::MAX) {
+                return Err(format!("{} — адрес сети или широковещательный адрес, а не компьютера. Измените IP-адрес или маску.", f[0].text()));
+            }
+            if !f[2].is_empty() {
+                let Some(gateway) = f[2].value() else {
+                    return Err(String::from("Основной шлюз введён не полностью: четыре числа от 0 до 255 (или оставьте поле пустым)."));
+                };
+                let g = u32::from_be_bytes(gateway);
                 if a & m != g & m {
-                    return Err(String::from("Основной шлюз не в той же подсети, что IP-адрес и маска."));
+                    return Err(String::from("Основной шлюз не в той же подсети, что IP-адрес и маска. Компьютер до него не достанет."));
+                }
+                if g == a {
+                    return Err(String::from("Основной шлюз совпадает с IP-адресом компьютера."));
                 }
             }
         }
         if !self.auto_dns {
-            if !ipv4_ok(text(3)) {
-                return Err(String::from("Укажите предпочитаемый DNS-сервер: четыре числа от 0 до 255 через точку."));
+            if f[3].value().is_none() {
+                return Err(String::from("Укажите предпочитаемый DNS-сервер: четыре числа от 0 до 255."));
             }
-            if !text(4).is_empty() && !ipv4_ok(text(4)) {
-                return Err(format!("«{}» — не адрес альтернативного DNS-сервера.", text(4)));
+            if !f[4].is_empty() && f[4].value().is_none() {
+                return Err(String::from("Альтернативный DNS-сервер введён не полностью (или оставьте поле пустым)."));
             }
         }
         Ok(())
@@ -379,7 +380,7 @@ impl Dialog {
     /// Size in layout points.
     fn size(&self) -> (u32, u32) {
         match self {
-            Dialog::Status => (380, 452),
+            Dialog::Status => (380, 476),
             Dialog::Details => (400, 476),
             Dialog::Props { .. } => (430, 520),
             Dialog::Ipv4(_) => (450, 520),
@@ -816,7 +817,7 @@ impl Ncpa {
             }
             return false;
         }
-        let t = |i: usize| String::from(form.fields[i].text.trim());
+        let t = |i: usize| form.fields[i].text();
         let ip_line = if form.auto_ip {
             String::from("ipv4 dhcp")
         } else {
@@ -893,6 +894,18 @@ impl Ncpa {
                 }
             }
             1 => {
+                // The adapter's own numbers (11.12): frames both ways and the
+                // DHCP exchange — where it breaks on a machine without network.
+                lines.push((
+                    format!(
+                        "Кадров отправлено {}, принято {}; запросов DHCP {}, ответов {}",
+                        info.num("tx_frames"),
+                        info.num("rx_frames"),
+                        info.num("dhcp_sent"),
+                        info.num("dhcp_replies")
+                    ),
+                    true,
+                ));
                 if info.cable_out() {
                     lines.push((String::from("Сетевой кабель не подключён: проверьте кабель и порт коммутатора"), false));
                     done = true;
@@ -921,7 +934,10 @@ impl Ncpa {
                     // Still waiting for the lease.
                     next = 3;
                 } else {
-                    lines.push((String::from("Адрес IPv4 не получен: сервер DHCP не ответил"), false));
+                    // Why, from the kernel's numbers (`netcfg` `reason`).
+                    let reason = info.get("reason");
+                    let why = if reason.is_empty() { "сервер DHCP не ответил" } else { reason };
+                    lines.push((format!("Адрес IPv4 не получен: {why}"), false));
                     done = true;
                 }
             }
@@ -1055,8 +1071,7 @@ impl Ncpa {
                 } else if let Some(n) = l.fields.iter().position(|r| r.contains(x, y)) {
                     if form.field_enabled(n) {
                         form.focus = n;
-                        let inner = field_inner(ctx, l.fields[n]);
-                        form.fields[n].click(ctx.face(Role::Body), inner.w, x - inner.x);
+                        form.fields[n].click(ctx, Role::Body, field_inner(ctx, l.fields[n]), x);
                     }
                 } else if l.ok.contains(x, y) {
                     if self.apply_ipv4() {
@@ -1097,11 +1112,13 @@ impl Ncpa {
                             form.auto_ip = false;
                             form.auto_dns = false;
                             form.focus = 0;
+                            form.fields[0].enter();
                         }
                         Some('b') if form.auto_ip => form.auto_dns = true,
                         Some('e') => {
                             form.auto_dns = false;
                             form.focus = 3;
+                            form.fields[3].enter();
                         }
                         _ => return false,
                     }
@@ -1123,22 +1140,30 @@ impl Ncpa {
                                 break;
                             }
                         }
+                        form.fields[form.focus].enter();
                     }
                     _ => {
                         let focus = form.focus;
                         if !form.field_enabled(focus) {
                             return false;
                         }
-                        // Digits and dots only, as in the address control.
-                        if mods & WIN_MOD_CTRL == 0 && code < 0x100 && !(code as u8 as char).is_ascii_digit() && code != '.' as u32 && code >= 0x20 && code != 0x7F {
-                            return true;
+                        // The address control (11.12): four cells 0–255,
+                        // digits only, dots drawn; a number over 255 becomes
+                        // 255 with the Windows warning.
+                        let Some(changed) = form.fields[focus].key(code, mods, latin) else {
+                            return false;
+                        };
+                        // The mask Windows proposes once the address is whole.
+                        if changed && focus == 0 && form.fields[1].is_empty() && form.fields[0].is_complete() {
+                            form.fields[1] = IpField::from_text(class_mask(&form.fields[0].text()));
                         }
-                        let changed = form.fields[focus].key(code, mods, latin).unwrap_or(false);
-                        // The mask Windows proposes on leaving the address.
-                        if changed && focus == 0 && form.fields[1].text.is_empty() && ipv4_ok(form.fields[0].text.trim()) {
-                            form.fields[1] = Line::new(class_mask(form.fields[0].text.trim()));
+                        form.error = form.fields[focus].take_warning();
+                        if let Some(why) = &form.error {
+                            println(&format!("ncpa: ipv4 field {focus}: {why}"));
                         }
-                        form.error = None;
+                        if changed {
+                            println(&format!("ncpa: ipv4 field {focus} = '{}'", form.fields[focus].text()));
+                        }
                     }
                 }
                 true
@@ -1207,7 +1232,7 @@ fn status_layout(ctx: Ctx, body: Rect) -> StatusLayout {
     let rows_y = body.y + px(30) as i32;
     let details = Rect::new(body.x + px(12) as i32, rows_y + px(5 * 24 + 6) as i32, px(110), px(30));
     let activity_y = details.bottom() + px(16) as i32;
-    let row_y = activity_y + px(116) as i32;
+    let row_y = activity_y + px(140) as i32;
     let props = Rect::new(body.x, row_y, px(108), px(30));
     let toggle = Rect::new(props.right() + px(8) as i32, row_y, px(108), px(30));
     let diag = Rect::new(toggle.right() + px(8) as i32, row_y, px(108), px(30));
@@ -1390,6 +1415,17 @@ fn text_field(ctx: Ctx, s: &mut Surface, rect: Rect, line: &Line, focused: bool,
         let shown = if line.text.is_empty() { "   .     .     ." } else { line.text.as_str() };
         paint::text_clipped(ctx.on(fill), s, Role::Body, inner.x, paint::baseline(ctx, Role::Body, inner), inner.w, shown, p.ink5);
     }
+}
+
+/// The address control (11.12): frame as [`text_field`], four cells inside.
+fn ip_field(ctx: Ctx, s: &mut Surface, rect: Rect, field: &IpField, focused: bool, enabled: bool, bg: Color) {
+    let p = ctx.palette;
+    let fill = if enabled { p.sunk.over(bg) } else { bg };
+    draw::rounded(s, rect, ctx.px(4), fill, 255);
+    let edge = if focused { p.acc } else { p.line3.color };
+    draw::rounded_stroke(s, rect, ctx.px(4), edge, if focused { 255 } else { p.line3.alpha.saturating_add(50) });
+    let ink = if enabled { p.ink } else { p.ink5 };
+    field.draw(ctx.on(fill), s, field_inner(ctx, rect), Role::Body, focused, ink, if enabled { p.ink3 } else { p.ink5 }, p.acc);
 }
 
 /// `label ……… value` row.
@@ -1798,6 +1834,13 @@ impl Ncpa {
                 paint::text_right(inner, s, Role::Body, mid - ctx.px(14) as i32, by, &group_digits(info.num("tx_bytes")), p.ink);
                 draw::vline(s, mid, by - ctx.px(2) as i32, ctx.px(18), p.line3.color, p.line3.alpha);
                 paint::text(inner, s, Role::Body, mid + ctx.px(14) as i32, by, &group_digits(info.num("rx_bytes")), p.ink);
+                // Frames too (11.12): «sent 40, received 0» tells a deaf
+                // receiver from a silent network.
+                let fy = by + ctx.px(22) as i32;
+                paint::text(inner, s, Role::Body, body.x + ctx.px(12) as i32, fy, "Пакетов:", p.ink2);
+                paint::text_right(inner, s, Role::Body, mid - ctx.px(14) as i32, fy, &group_digits(info.num("tx_frames")), p.ink);
+                draw::vline(s, mid, fy - ctx.px(2) as i32, ctx.px(18), p.line3.color, p.line3.alpha);
+                paint::text(inner, s, Role::Body, mid + ctx.px(14) as i32, fy, &group_digits(info.num("rx_frames")), p.ink);
                 shield_button(inner, s, l.props, "Свойства", true, bg);
                 shield_button(inner, s, l.toggle, if info.enabled() { "Отключить" } else { "Включить" }, true, bg);
                 button(inner, s, l.diag, Weight::Normal, "Диагностика", true, bg);
@@ -1912,7 +1955,7 @@ impl Ncpa {
                 for (n, (rect, label)) in l.fields.iter().zip(labels.iter()).enumerate() {
                     let enabled = form.field_enabled(n);
                     paint::text(inner, s, Role::Body, body.x + ctx.px(26) as i32, paint::baseline(inner, Role::Body, *rect), label, if enabled { p.ink2 } else { p.ink5 });
-                    text_field(inner, s, *rect, &form.fields[n], enabled && form.focus == n, enabled, bg);
+                    ip_field(inner, s, *rect, &form.fields[n], enabled && form.focus == n, enabled, bg);
                 }
                 if let Some(error) = &form.error {
                     let mut y = l.error_y;

@@ -153,7 +153,9 @@ fn bring_up(handle: StorageHandle) {
             );
             event(super::events::Change::Mounted, kind, path, label);
             live_packages(path);
-            mount_iso(&device, point, handle);
+            if !mount_iso(&device, point, handle) {
+                mount_iso_file(path, point, handle);
+            }
             return;
         }
     }
@@ -185,6 +187,106 @@ fn mount_iso(device: &Shared, point: usize, handle: StorageHandle) -> bool {
     MOUNTED.lock()[point] = Some(handle);
     live_packages(path);
     true
+}
+
+/// Ventoy (11.12, ThinkPad P52: «в Live нет вообще ничего»): Ventoy shows the
+/// firmware our ISO as a virtual CD, the loader reads the kernel and initrd
+/// through it, but after `ExitBootServices` that CD is gone. The kernel's own
+/// xHCI sees the stick as it is - an exFAT partition `Ventoy` with
+/// `FossAi_*.iso` files (and the small `VTOYEFI` partition, never reached:
+/// the first volume that opens wins). So, in the live system, when the stick
+/// has no ISO 9660 volume of its own: look for `*.iso` files in the root of
+/// the mounted volume and in its first-level directories, open each as an
+/// ISO 9660 volume through the file system, and mount the FossAi one (with a
+/// `FREEOS` directory) at the ISO point of the stick, as a dd-written ISO
+/// would be. Several FossAi ISOs: the one of the running build
+/// (`FOSSAI RELEASE <build>`), otherwise the newest.
+fn mount_iso_file(mount: &str, point: usize, handle: StorageHandle) -> bool {
+    if !crate::fs::ramvol::live() {
+        return false;
+    }
+    let files = iso_files(mount);
+    if files.is_empty() {
+        return false;
+    }
+    let running = crate::BUILD.load(core::sync::atomic::Ordering::Relaxed);
+    let mut best: Option<((bool, u32), String, crate::fs::IsoFs)> = None;
+    for file in files {
+        let node = match crate::fs::resolve_as(vfs::perm::Credentials::ROOT, &file, vfs::perm::Access::NONE) {
+            Some(Ok(node)) => node,
+            _ => continue,
+        };
+        let iso = match crate::fs::IsoFs::mount_file(node) {
+            Ok(iso) => iso,
+            Err(err) => {
+                kprintln!("  usb-storage : {file}: no ISO 9660 volume ({err:?})");
+                continue;
+            }
+        };
+        let application = String::from(iso.application());
+        if !application.starts_with("FOSSAI") || !iso.has_freeos() {
+            kprintln!("  usb-storage : {file}: '{application}', not a FossAi medium");
+            continue;
+        }
+        let build = application.rsplit(' ').next().and_then(|n| n.parse::<u32>().ok()).unwrap_or(0);
+        let key = (running != 0 && build == running, build);
+        kprintln!("  usb-storage : {file}: FossAi medium '{application}'");
+        if best.as_ref().is_none_or(|(have, _, _)| key > *have) {
+            best = Some((key, file, iso));
+        }
+    }
+    let Some(((same, _), file, iso)) = best else {
+        return false;
+    };
+    let path = ISO_POINTS[point];
+    let which = if same { "the running build" } else { "not the running build: the newest" };
+    kprintln!(
+        "  usb-storage : ISO 9660 volume '{}' in the file {file} ({which}) mounted read-only at {path}",
+        iso.application()
+    );
+    crate::fs::mount_volume_at(path, Arc::new(iso));
+    MOUNTED.lock()[point] = Some(handle);
+    live_packages(path);
+    true
+}
+
+/// `*.iso` files in the root of a volume and in its first-level directories
+/// (Ventoy finds images anywhere; people keep them at the top or in `ISO\`).
+fn iso_files(mount: &str) -> Vec<String> {
+    /// Directories looked into, at most.
+    const DIRS: usize = 64;
+    let is_iso = |name: &str| name.len() > 4 && name.is_char_boundary(name.len() - 4) && name[name.len() - 4..].eq_ignore_ascii_case(".iso");
+    let mut found = Vec::new();
+    let Some(Ok(root)) = crate::fs::list(mount) else {
+        return found;
+    };
+    let mut dirs = 0;
+    for entry in &root {
+        if entry.kind == vfs::NodeKind::File && is_iso(&entry.name) {
+            found.push(alloc::format!("{mount}/{}", entry.name));
+        }
+    }
+    for entry in &root {
+        if entry.kind != vfs::NodeKind::Directory
+            || entry.name.starts_with('.')
+            || entry.name.starts_with('$')
+            || entry.name.eq_ignore_ascii_case("System Volume Information")
+        {
+            continue;
+        }
+        dirs += 1;
+        if dirs > DIRS {
+            break;
+        }
+        let dir = alloc::format!("{mount}/{}", entry.name);
+        let Some(Ok(items)) = crate::fs::list(&dir) else { continue };
+        for item in items {
+            if item.kind == vfs::NodeKind::File && is_iso(&item.name) {
+                found.push(alloc::format!("{dir}/{}", item.name));
+            }
+        }
+    }
+    found
 }
 
 /// Пакеты живой флешки (16.11, Роман: «браузер обсос в образ … на живом

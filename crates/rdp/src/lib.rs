@@ -17,6 +17,7 @@
 //!       └ Client Info, licensing ("valid client"), capabilities  [server]
 //!       └ fast-path output: bitmaps, pointer                    [bitmap, server]
 //!       └ fast-path and slow-path input                          [server]
+//!       └ drdynvc: Display Control (session size follows mstsc)  [dynvc]
 //! ```
 //!
 //! No I/O and no system calls: the service feeds bytes in and takes bytes
@@ -45,6 +46,7 @@ pub mod cliprdr;
 pub mod credssp;
 pub mod crypto;
 pub mod der;
+pub mod dynvc;
 pub mod ntlm;
 pub mod pdu;
 pub mod rdpsnd;
