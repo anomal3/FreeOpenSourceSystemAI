@@ -402,7 +402,9 @@ pub const USER_PROGRAMS: [&str; 70] = [
 /// программой, которая и так лежит на диске. Собираются они вместе со всеми
 /// (`cargo build --bins` строит их в любом случае), а вот в initrd и на
 /// установочный носитель не попадают.
-pub const PACKAGED_PROGRAMS: [&str; 3] = ["greet", "edudrv", "ath12kfw"];
+// `ldhost` (11.12): the Linux driver host, `tools/ldhost` (GPL-2.0-only) - in the
+// package `ldhost-1.0.fpk` ([`crate::package::ldhost_driver`]), not in `/bin`.
+pub const PACKAGED_PROGRAMS: [&str; 4] = ["greet", "edudrv", "ath12kfw", "ldhost"];
 
 /// Собрать программы, исполняющиеся вне ядра.
 ///

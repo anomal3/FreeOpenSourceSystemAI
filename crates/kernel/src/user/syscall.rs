@@ -267,6 +267,9 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         user_abi::SYS_DEVICE_MAP => device_map(a0, a1),
         user_abi::SYS_DEVICE_WAIT => device_wait(a0, a1 as u64),
         user_abi::SYS_DMA_ALLOC => dma_alloc(a0, a1),
+        // 11.12.2026: the Linux driver host (`ldhost`).
+        user_abi::SYS_DEVICE_CONFIG => device_config(a0, a1, a2),
+        user_abi::SYS_NETDEV => netdev(a0, a1, a2),
         _ => ERR_NO_SYSCALL,
     }
 }
@@ -2738,6 +2741,54 @@ fn driver_error(err: super::driver::DriverError) -> i64 {
         DriverError::NoInterrupts => user_abi::ERR_UNSUPPORTED,
         DriverError::BadHandle => user_abi::ERR_BAD_FD,
         DriverError::NoMemory => user_abi::ERR_NO_SPACE,
+        DriverError::Invalid => user_abi::ERR_UNSUPPORTED,
+        DriverError::Refused => user_abi::ERR_PERMISSION,
+    }
+}
+
+/// `device_config(номер, смещение | ширина | запись, значение)`: см.
+/// [`user_abi::SYS_DEVICE_CONFIG`].
+fn device_config(handle: usize, arg: usize, value: usize) -> i64 {
+    if !super::allow(Rights::DEVICES) {
+        return user_abi::ERR_PERMISSION;
+    }
+    match super::with_current(|program| program.device_config(handle, arg, value as u32)) {
+        Some(Ok(word)) => i64::from(word),
+        Some(Err(err)) => driver_error(err),
+        None => user_abi::ERR_NO_PROGRAM,
+    }
+}
+
+/// `netdev(действие, номер устройства, физический адрес кольца)`: см.
+/// [`user_abi::SYS_NETDEV`]. Только root.
+fn netdev(op: usize, handle: usize, ring_phys: usize) -> i64 {
+    if !super::allow(Rights::DEVICES) || super::credentials().uid != 0 {
+        return user_abi::ERR_PERMISSION;
+    }
+    match op {
+        user_abi::NETDEV_REGISTER => match super::with_current(|program| program.netdev_register(handle, ring_phys as u64)) {
+            Some(Ok(name)) => {
+                crate::kprintln!("  ldhost      : {name} is a network interface now (ring of the program)");
+                // The card is named by the driver now - the census moved.
+                crate::devices::changed();
+                0
+            }
+            Some(Err(err)) => driver_error(err),
+            None => user_abi::ERR_NO_PROGRAM,
+        },
+        user_abi::NETDEV_UNREGISTER => match super::with_current(|program| program.netdev_slot(handle)) {
+            Some(Some(slot)) => {
+                crate::net::ldhost::detach(slot);
+                0
+            }
+            Some(None) => user_abi::ERR_BAD_FD,
+            None => user_abi::ERR_NO_PROGRAM,
+        },
+        user_abi::NETDEV_DOORBELL => {
+            crate::net::ldhost::doorbell();
+            0
+        }
+        _ => user_abi::ERR_UNSUPPORTED,
     }
 }
 

@@ -1120,6 +1120,29 @@ impl SettingsView {
     fn key(&mut self, code: KeyCode, ch: Option<char>) -> bool {
         // Набранная буква — в поиск, как в «Параметрах» Windows: начать
         // печатать можно сразу, не целясь в поле.
+        // В списке найденных .fpk буква прыгает к первому файлу на неё, как
+        // в «Проводнике» (11.12; сценарий `pkg` выбирает так `hello`, не
+        // считая строк: набор файлов в /media от прогона к прогону разный).
+        if let (Some(ch), Programs::Choose(_)) = (ch, &self.programs) {
+            if ch.is_alphanumeric() && self.search.is_empty() {
+                let wanted = ch.to_lowercase().next().unwrap_or(ch);
+                let hit = self.deeds().iter().position(|deed| match deed {
+                    Deed::Install(path) => path
+                        .rsplit('/')
+                        .next()
+                        .and_then(|name| name.chars().next())
+                        .is_some_and(|first| first.to_lowercase().next() == Some(wanted)),
+                    _ => false,
+                });
+                kprintln!("  settings    : jump to '{wanted}' -> {hit:?}");
+                if let Some(index) = hit {
+                    self.on_sections = false;
+                    self.action = index;
+                    self.report = None;
+                    return true;
+                }
+            }
+        }
         if let Some(ch) = ch {
             let printable = !ch.is_control() && (ch.is_alphanumeric() || ch == ' ' || ch == '-' || ch == '+');
             let keys = matches!(code, KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Escape);

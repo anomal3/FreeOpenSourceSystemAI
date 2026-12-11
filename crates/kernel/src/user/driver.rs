@@ -117,6 +117,15 @@ fn line_fire(slot: usize) {
     }
 }
 
+/// The doorbell of a place: wake the program that sleeps in `SYS_DEVICE_WAIT`
+/// as an interrupt of its device would (the kernel puts a frame into the
+/// program's network ring, `net::ldhost`).
+pub(crate) fn kick(slot: usize) {
+    if slot < SLOTS {
+        fire(slot);
+    }
+}
+
 /// Прерывание места `slot`: отметить и разбудить. Снимать признак у
 /// устройства — дело драйвера: ядро не знает его регистров. У MSI это и не
 /// нужно — сообщение не уровень, и повторяться само оно не будет.
@@ -148,6 +157,10 @@ pub enum DriverError {
     NoInterrupts,
     BadHandle,
     NoMemory,
+    /// The arguments do not fit the call (width, offset, a wrong ring).
+    Invalid,
+    /// The kernel keeps this for itself (a BAR, the expansion ROM).
+    Refused,
 }
 
 impl Program {
@@ -253,6 +266,86 @@ impl Program {
             Err(err) => kprintln!("  driver      : no interrupts for this device ({err:?})"),
         }
         Ok(handle)
+    }
+
+    /// Read or write the PCI configuration space of the held device `handle`
+    /// (`SYS_DEVICE_CONFIG`, see the contract in `user_abi`).
+    pub fn device_config(&self, handle: usize, arg: usize, value: u32) -> Result<u32, DriverError> {
+        let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
+        let offset = arg & 0xFFFF;
+        let width = (arg >> user_abi::DEVICE_CONFIG_WIDTH_SHIFT) & 0xFF;
+        if !matches!(width, 1 | 2 | 4) || offset % width != 0 || offset + width > 256 {
+            return Err(DriverError::Invalid);
+        }
+        let aligned = offset & !3;
+        let shift = (offset & 3) * 8;
+        let mask: u32 = if width == 4 { u32::MAX } else { (1u32 << (width * 8)) - 1 };
+        let word = held.device.config32(aligned);
+        if arg & user_abi::DEVICE_CONFIG_WRITE == 0 {
+            return Ok((word >> shift) & mask);
+        }
+        // The windows were given out by the kernel and stay where they are.
+        let end = offset + width;
+        if (offset < 0x28 && end > 0x10) || (offset < 0x34 && end > 0x30) {
+            return Err(DriverError::Refused);
+        }
+        let mut next = (word & !(mask << shift)) | ((value & mask) << shift);
+        if aligned == 0x04 {
+            // `Status` (the upper half) clears by writing ones: only the bits
+            // the program aimed at it go out, never the ones read back.
+            let status = ((value & mask) << shift) & 0xFFFF_0000;
+            next = (next & 0xFFFF) | status;
+        }
+        // SAFETY: the device is the program's own (held); `Command` is the
+        // register a driver owns, the BARs and the ROM were refused above.
+        unsafe { held.device.write_config32(aligned, next) };
+        Ok(value & mask)
+    }
+
+    /// Make the held device `handle` a network interface of the system: the
+    /// ring is the buffer whose physical address is `ring_phys`
+    /// (`SYS_NETDEV`).
+    pub fn netdev_register(&mut self, handle: usize, ring_phys: u64) -> Result<&'static str, DriverError> {
+        use user_abi::{
+            NETDEV_DRIVER_E1000, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT,
+        };
+        let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
+        let (slot, address) = (held.slot, held.device.address);
+        let buffer = self.dma.iter().find(|buffer| buffer.phys().as_u64() == ring_phys).ok_or(DriverError::NotFound)?;
+        if buffer.len() < NETRING_BYTES {
+            return Err(DriverError::Invalid);
+        }
+        let base = buffer.virt().as_usize();
+        // SAFETY: the buffer is the caller's own, mapped for the kernel, and
+        // at least `NETRING_BYTES` long (checked above).
+        let (magic, driver, mac) = unsafe {
+            let mut mac = [0u8; 6];
+            for (at, byte) in mac.iter_mut().enumerate() {
+                *byte = ((base + NETRING_MAC_AT + at) as *const u8).read_volatile();
+            }
+            (
+                ((base + NETRING_MAGIC_AT) as *const u32).read_volatile(),
+                ((base + NETRING_DRIVER_AT) as *const u32).read_volatile(),
+                mac,
+            )
+        };
+        if magic != NETRING_MAGIC || mac == [0; 6] || mac[0] & 1 != 0 {
+            return Err(DriverError::Invalid);
+        }
+        let name = match driver {
+            NETDEV_DRIVER_E1000 => "e1000 (linux)",
+            _ => return Err(DriverError::Invalid),
+        };
+        if !crate::net::ldhost::attach(base, slot, mac, name) {
+            return Err(DriverError::Taken);
+        }
+        crate::devices::reclaim(address, name);
+        Ok(name)
+    }
+
+    /// The place of the held device `handle` (for `NETDEV_UNREGISTER`).
+    pub fn netdev_slot(&self, handle: usize) -> Option<usize> {
+        self.devices.get(handle).and_then(Option::as_ref).map(|held| held.slot)
     }
 
     /// Отобразить BAR `bar` устройства `handle`; вернуть адрес.
@@ -372,6 +465,9 @@ impl Program {
     pub fn release_devices(&mut self) -> bool {
         let mut released = 0usize;
         for held in self.devices.iter_mut().filter_map(Option::take) {
+            // The program's network interface goes first: its ring is about to
+            // be given back, and the stack must not touch it any more.
+            crate::net::ldhost::detach(held.slot);
             // SAFETY: устройство принадлежало программе, и она кончилась.
             unsafe { held.device.quiesce() };
             // Линия гаснет со стороны устройства (`quiesce` ставит `Interrupt

@@ -53,6 +53,8 @@ pub static ORIGINS: &[(&str, &str)] = &[
     ("ath12k", LINUX_PORT),  // crates/ath12k: MHI/QMI/WMI/HTC re-typed from Linux ath12k
     ("ath9k", LINUX_PORT),   // crates/ath9k-hw: "transcribed from Linux ath9k"
     ("iwlwifi", LINUX_PORT), // crates/iwlwifi: Linux iwlwifi/iwlmvm
+    // --- the Linux driver host (11.12): a driver of Linux runs in a program ----
+    ("e1000 (linux)", LINUX_LAYER), // tools/ldhost: the 8254x in the host (stage 2 stand-in)
     // --- ours: written for this kernel ---------------------------------------
     ("e1000", NATIVE), // Intel 8254x, QEMU's card; from the datasheet
     ("ahci", NATIVE),
@@ -133,6 +135,13 @@ mod tests {
         assert_eq!(origin_of(bcm_nic::ids::DRIVER), LINUX_PORT);
         assert_eq!(origin_of(yukon_nic::ids::DRIVER), LINUX_PORT);
         assert_eq!(origin_of(aq_nic::ids::DRIVER), LINUX_PORT);
+    }
+
+    #[test]
+    fn the_driver_host_is_the_linux_layer() {
+        assert_eq!(origin_of("e1000 (linux)"), LINUX_LAYER);
+        assert!(is_linux(origin_of("e1000 (linux)")));
+        assert_eq!(origin_of("e1000"), NATIVE);
     }
 
     #[test]

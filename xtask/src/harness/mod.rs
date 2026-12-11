@@ -3872,6 +3872,13 @@ fn prepare_drives(
                 let bytes = std::fs::read(&path).with_context(|| format!("sdk-dotnet: нет пакета {}: dotnet new fossai-winforms -n SdkDemo, dotnet build -c Release в build/sdk-test", path.display()))?;
                 crate::package::place_media_file(&disk, "sdkdemo.fpk", &bytes)?;
             }
+            // ldhost-e1000 (11.12): the Linux driver host as a package on the
+            // medium, as the installer would have put it (it does not know this
+            // package yet - `crates/installer` was not touched).
+            if scenario.name == "ldhost-e1000" {
+                let bytes = crate::package::ldhost_driver(arch, built.release)?;
+                crate::package::place_media_file(&disk, "ldhost-1.0.fpk", &bytes)?;
+            }
             // Обновление кладётся в образ **до** запуска — так же, как человек
             // положил бы его туда с флешки. Почему не через установочный
             // носитель, сказано в заголовке `crate::diskfile`.

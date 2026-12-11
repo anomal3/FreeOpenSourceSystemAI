@@ -886,8 +886,31 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
             "opt/edu/bin",
             "opt/edu",
             "var/lib/pkg/edu.pkg",
+            // `ldhost-e1000` leaves the host package behind (11.12).
+            "opt/ldhost/bin/ldhost",
+            "opt/ldhost/bin",
+            "opt/ldhost/share/licenses/ldhost/LICENSE",
+            "opt/ldhost/share/licenses/ldhost",
+            "opt/ldhost/share/licenses",
+            "opt/ldhost/share",
+            "opt/ldhost",
+            "var/lib/pkg/ldhost.pkg",
             // Память службы `drvd` (03.12): «удалено человеком» и «в
             // репозитории нет» прошлого прогона не решают за этот.
+            "var/lib/drvd/declined",
+            "var/lib/drvd/negative",
+        ],
+        // The Linux driver host (11.12): `drvd` installs the package from
+        // `/media`, the next run installs it again.
+        "ldhost-e1000" => &[
+            "opt/ldhost/bin/ldhost",
+            "opt/ldhost/bin",
+            "opt/ldhost/share/licenses/ldhost/LICENSE",
+            "opt/ldhost/share/licenses/ldhost",
+            "opt/ldhost/share/licenses",
+            "opt/ldhost/share",
+            "opt/ldhost",
+            "var/lib/pkg/ldhost.pkg",
             "var/lib/drvd/declined",
             "var/lib/drvd/negative",
         ],
@@ -20906,10 +20929,10 @@ pub const ALL: &[Scenario] = &[
             // веха «драйверы»), `extra`, `freedoom` (фаза 68d, на носителе
             // установленной системы), `hello`. Ставим `hello` — `extra`
             // требует его и не встал бы.
-            Step::Repeat("down", 5),
-            // На x86-64 в списке первым ещё `debian-12` (корень программ
-            // Linux, фаза 71b): там до `hello` на строку дальше.
-            Step::RepeatOn(Arch::X86_64, "down", 1),
+            // Набор файлов в /media от прогона к прогону разный (craftupd,
+            // debian-12, gridcraft...), поэтому строки не считаем: буква `h`
+            // ставит фокус на первый файл на неё (11.12).
+            Step::Key("h"),
             Step::Key("ret"),
             // Пакет с носителя «Параметры» ставят по имени — так `pkg` сам
             // тянет его зависимости (24.10).
@@ -22616,6 +22639,89 @@ pub const ALL: &[Scenario] = &[
     // `driver-edu` его снял. Значит, `drvd` обязан дойти до третьего источника,
     // до сети. На свежем диске (одиночный прогон после `install`) он нашёл бы
     // пакет на `/media`, и первое ожидание сценария сказало бы об этом прямо.
+    Scenario {
+        name: "ldhost-e1000",
+        about: "Драйвер-хост Linux (11.12, этап 2): e1000 QEMU с настройкой «предпочитать слой» (строка SMBIOS fossai.linux-layer=8086:100e) ядро не берёт, drvd ставит с /media пакет ldhost и запускает его; процесс сам читает конфигурацию PCI, отображает BAR0, берёт DMA, читает адрес из EEPROM, получает прерывание и регистрирует интерфейс `e1000 (linux)`; DHCP, ping, 576044 байта по HTTP, перепись показывает origin linux-layer; убитый ldhost поднимается снова, а система живёт. Интернет не нужен: файл отдаёт сайт на хосте.",
+        // Installed system: the package goes to `/opt` on the state partition.
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        // The card comes from `extra`: the only network device of the machine.
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        // The SMBIOS OEM string `fossai.linux-layer=8086:100e` is the setting
+        // `net::ldhost::reserved` looks for: the kernel leaves such an e1000 to
+        // the driver host.
+        extra: &[
+            "-netdev",
+            "user,id=inet",
+            "-device",
+            "e1000,netdev=inet",
+            "-smbios",
+            "type=11,value=fossai.linux-layer=8086:100e",
+        ],
+        steps: &[
+            // Nobody installs anything by hand: the kernel has no driver for
+            // this card (the marker), `drvd` finds the package on `/media`.
+            Step::Await("drvd: 8086:100e is driven by /media/ldhost-1.0.fpk; installing it", BOOT),
+            Step::Await("pkg: installed ldhost 1.0", 60_000),
+            Step::AwaitAny("pkg: ldhost drives 8086:100e", 30_000),
+            Step::AwaitAny("pkg: ldhost may use devices", 30_000),
+            Step::Await("drvd: started /opt/ldhost/bin/ldhost for 8086:100e", 30_000),
+            Step::Await("given to", 30_000),
+            // The process reads the configuration space by itself...
+            Step::Await("ldhost: PCI 8086:100e subsystem 1af4:1100", 30_000),
+            // ...and the card's own EEPROM (QEMU: 52:54:00:12:34:56).
+            Step::Await("ldhost: e1000 EEPROM address 52:54:00:12:34:56", 30_000),
+            Step::Await("ldhost: e1000 link is up", 30_000),
+            // The kernel's own lines come before the program's: anywhere.
+            Step::AwaitAny("network     : e1000 (linux), hardware address 52:54:00:12:34:56", 30_000),
+            Step::AwaitAny("ldhost: e1000 (linux) is a network interface of the system", 30_000),
+            Step::AwaitAny(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::AwaitAny("ldhost: e1000 interrupt arrived, causes 0x", 30_000),
+            Step::AwaitAny("ldhost: e1000 first frame from the wire", 30_000),
+            Step::AwaitAny("ldhost: e1000 first frame to the wire", 30_000),
+            Step::Wait(2_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Line("ip"),
+            Step::Await("  link     e1000 (linux) ", 15_000),
+            // 576044 bytes over HTTP: the rx ring of the host wraps many times.
+            Step::Line("run /bin/fetch http://10.0.2.2:{site}/tone.wav -"),
+            Step::Await("fetch: 576044 bytes in", 120_000),
+            // The census: the driver of the card is `e1000 (linux)`, and its
+            // origin is the Linux layer.
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("devmgr: origin ", 30_000),
+            Step::Await("e1000 (linux) linux-layer", 30_000),
+            Step::Wait(2_000),
+            // The host dies: the system lives, `drvd` starts it again, the
+            // interface is replaced and carries traffic again.
+            Step::Line("kill ldhost"),
+            Step::Await("the interface of place", 30_000),
+            Step::Await("drvd: /opt/ldhost/bin/ldhost for 8086:100e stopped", 30_000),
+            Step::Await("network     : e1000 (linux) replaces the previous USB adapter", 60_000),
+            Step::Wait(2_000),
+            Step::Line("ping 10.0.2.2 2"),
+            Step::Await("reply from 10.0.2.2, seq 2", 30_000),
+            Step::Absent("drvd: pkg refused"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
     Scenario {
         name: "driver-net",
         about: "Драйвер устройства, которого ядро не знает, скачивается из репозитория: подписанный каталог, пакет, установка, запуск.",

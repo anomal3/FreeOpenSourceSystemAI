@@ -86,3 +86,9 @@ workspace = true
 # Раскрутка стека здесь не отключается отдельно: у таргетов `*-unknown-none`
 # стратегия паники — abort по самой спецификации таргета. Обработчик паники в
 # программе свой и заканчивается системным вызовом.
+
+# The Linux driver host lives in tools/ldhost under a licence of its own (GPL-2.0-only,
+# see tools/ldhost/README.md); it is built with the other programs, and only here.
+[[bin]]
+name = "ldhost"
+path = "../../tools/ldhost/src/main.rs"

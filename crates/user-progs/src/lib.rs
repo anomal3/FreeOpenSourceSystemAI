@@ -544,6 +544,36 @@ pub fn dma_alloc(len: usize, phys: &mut u64) -> i64 {
     unsafe { syscall(user_abi::SYS_DMA_ALLOC, len, core::ptr::from_mut(phys) as usize, 0) }
 }
 
+/// Read `width` (1, 2 or 4) bytes of the PCI configuration space of the held
+/// device `handle` at `offset`. See [`user_abi::SYS_DEVICE_CONFIG`].
+pub fn device_config_read(handle: usize, offset: usize, width: usize) -> i64 {
+    let arg = offset | (width << user_abi::DEVICE_CONFIG_WIDTH_SHIFT);
+    // SAFETY: the arguments are numbers.
+    unsafe { syscall(user_abi::SYS_DEVICE_CONFIG, handle, arg, 0) }
+}
+
+/// Write `width` bytes of the PCI configuration space of the held device.
+pub fn device_config_write(handle: usize, offset: usize, width: usize, value: u32) -> i64 {
+    let arg = offset | (width << user_abi::DEVICE_CONFIG_WIDTH_SHIFT) | user_abi::DEVICE_CONFIG_WRITE;
+    // SAFETY: the arguments are numbers.
+    unsafe { syscall(user_abi::SYS_DEVICE_CONFIG, handle, arg, value as usize) }
+}
+
+/// "Frames are in the network ring": wake the kernel's network task now.
+/// See [`user_abi::NETDEV_DOORBELL`].
+pub fn netdev_doorbell() -> i64 {
+    // SAFETY: the arguments are numbers.
+    unsafe { syscall(user_abi::SYS_NETDEV, user_abi::NETDEV_DOORBELL, 0, 0) }
+}
+
+/// Make the held device `handle` a network interface of the system; `ring` is
+/// the physical address `dma_alloc` gave for the ring. See
+/// [`user_abi::SYS_NETDEV`].
+pub fn netdev_register(handle: usize, ring_phys: u64) -> i64 {
+    // SAFETY: the arguments are numbers.
+    unsafe { syscall(user_abi::SYS_NETDEV, user_abi::NETDEV_REGISTER, handle, ring_phys as usize) }
+}
+
 /// Попросить задачу остановиться. См. [`user_abi::SYS_KILL`].
 pub fn kill(id: u32) -> i64 {
     // SAFETY: аргумент — число.

@@ -109,6 +109,18 @@ pub fn unclaim(address: pci::Address) {
     }
 }
 
+/// The program that holds a device says what it made of it (`e1000 (linux)`):
+/// the census names the claim by this word, and `devnames::origin` looks it up.
+pub fn reclaim(address: pci::Address, driver: &'static str) {
+    for slot in CLAIMS.lock().iter_mut() {
+        if let Some((known, name)) = slot.as_mut() {
+            if *known == address {
+                *name = driver;
+            }
+        }
+    }
+}
+
 /// Кто занял устройство, если занял.
 pub fn claimed_by(address: pci::Address) -> Option<&'static str> {
     claimed(address)
@@ -185,7 +197,9 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
         (pci::VENDOR_VIRTIO, pci::DEVICE_VIRTIO_NET_LEGACY | pci::DEVICE_VIRTIO_NET_MODERN, ..) => {
             Some("virtio-net")
         }
-        (vendor, model, ..) if crate::net::e1000::supports(vendor, model) => Some("e1000"),
+        (vendor, model, ..) if crate::net::e1000::supports(vendor, model) && !crate::net::ldhost::reserved(device) => {
+            Some("e1000")
+        }
         (vendor, model, ..) if crate::net::intel_gbe::supports(vendor, model) => crate::net::intel_gbe::driver_for(vendor, model),
         (vendor, model, ..) if crate::net::r8169::supports(vendor, model) => crate::net::r8169::driver_for(vendor, model),
         (vendor, model, ..) if crate::net::iwlwifi::supports(vendor, model) => Some("iwlwifi"),

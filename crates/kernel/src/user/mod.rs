@@ -63,7 +63,7 @@
 //! первой записи в память, а не после.
 
 /// Драйвер — программа: устройство, отданное ей ядром (Д1).
-mod driver;
+pub(crate) mod driver;
 pub mod elf;
 pub mod files;
 pub mod pipe;

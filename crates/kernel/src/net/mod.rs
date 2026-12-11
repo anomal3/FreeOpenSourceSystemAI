@@ -38,6 +38,7 @@ pub mod dns;
 pub mod e1000;
 pub mod igc;
 pub mod intel_gbe;
+pub mod ldhost;
 pub mod iwlwifi;
 pub mod sky2;
 pub mod atlantic;
@@ -705,7 +706,8 @@ pub fn attach_usb(card: alloc::boxed::Box<dyn Card>) {
             iface.netmask = Ipv4::UNSPECIFIED;
             PRESENT.store(true, core::sync::atomic::Ordering::Release);
         }
-        Some(iface) if iface.device.name().starts_with("usb-") => {
+        // A restarted driver host (11.12) takes the place of its own dead interface.
+        Some(iface) if iface.device.name().starts_with("usb-") || iface.device.name().ends_with("(linux)") => {
             crate::kprintln!(
                 "  network     : {} replaces the previous USB adapter, hardware address {}",
                 card.name(),

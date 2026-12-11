@@ -2106,17 +2106,22 @@ pub const DEVICE_CONFIG_WIDTH_SHIFT: usize = 16;
 /// rings the program's doorbell after every tx frame: it wakes
 /// [`SYS_DEVICE_WAIT`] as an interrupt would, so the program sleeps on one
 /// call for the card's interrupt and for the kernel's frames both. The kernel
-/// polls the rx ring on its network task's timer (5 ms).
+/// takes the rx ring when the program rings [`NETDEV_DOORBELL`] after it
+/// published frames (and, as a safety net, on the network task's own timer).
 pub const SYS_NETDEV: usize = 106;
 /// [`SYS_NETDEV`]: register the interface.
 pub const NETDEV_REGISTER: usize = 1;
 /// [`SYS_NETDEV`]: take the interface away (the program also loses it by
 /// ending).
 pub const NETDEV_UNREGISTER: usize = 2;
+/// [`SYS_NETDEV`]: "frames are in the rx ring" - wakes the kernel's network
+/// task at once (without it the task would look at the ring on its own timer).
+/// No other argument; the answer is zero.
+pub const NETDEV_DOORBELL: usize = 3;
 /// First word of the ring's header: `LDN1`.
 pub const NETRING_MAGIC: u32 = 0x314E_444C;
 /// Slots in each direction.
-pub const NETRING_SLOTS: usize = 16;
+pub const NETRING_SLOTS: usize = 32;
 /// Bytes of one slot: `u16` length, two spare bytes, the frame.
 pub const NETRING_SLOT_BYTES: usize = 2048;
 /// The header takes one page.
@@ -2548,7 +2553,7 @@ pub const DEVICE_OPEN_INDEX_MASK: usize = 0xFFFF;
 
 /// Сколько памяти для DMA получает одна программа. Берётся она из окна ядра,
 /// общего со встроенными драйверами, поэтому помалу.
-pub const MAX_DMA_BYTES: usize = 256 * 1024;
+pub const MAX_DMA_BYTES: usize = 512 * 1024;
 
 /// [`SYS_FUTEX_WAIT`]: по адресу лежало не то, чего ждали, — спать не о чем.
 ///

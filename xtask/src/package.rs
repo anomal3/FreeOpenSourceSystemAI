@@ -543,6 +543,34 @@ pub fn edu_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+/// The Linux driver host as a driver package (11.12, `docs/LINUX_DRIVER_HOST.md`):
+/// the program `ldhost` of `tools/ldhost` with its licence (GPL-2.0-only, a
+/// directory of its own), signed with the working key like every package that
+/// asks for `devices`. It names the cards the host carries a driver for
+/// (`drives`); `drvd` starts it for such a card **only if the kernel has no
+/// driver of its own for it**.
+///
+/// Not in the catalogue of the repository and not in the samples of the medium:
+/// the e1000 inside is the stage 2 proof of the layer, and a real machine with
+/// the card drives it natively. The scenario `ldhost-e1000` puts the file into
+/// `/media` of its disk (`harness::mod`).
+pub fn ldhost_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
+    let host = build::packaged_program(arch, release, "ldhost")?;
+    let host_bytes = fs::read(&host).with_context(|| format!("не удалось прочитать {}", host.display()))?;
+    let license_path = paths::workspace_root().join("tools/ldhost/LICENSE");
+    let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
+    let mut package = Builder::new(Kind::Package, "ldhost", "1.0");
+    package.field("summary", "The Linux driver host: drivers that come from Linux run in a program, outside the kernel (GPL-2.0-only)");
+    package.field("permissions", "devices");
+    package.field("drives", "8086:100e");
+    package.field("driver", "bin/ldhost");
+    package.file(&Entry { path: String::from("bin/ldhost"), mode: 0o755, uid: 0, gid: 0, data: host_bytes });
+    package.file(&Entry { path: String::from("share/licenses/ldhost/LICENSE"), mode: 0o644, uid: 0, gid: 0, data: license });
+    let mut bytes = package.finish();
+    crate::keys::sign(&mut bytes, &crate::keys::release()?);
+    Ok(bytes)
+}
+
 /// Пакеты-драйверы, которые уезжают в каталог драйверов репозитория (Д4).
 pub fn drivers(arch: Arch, release: bool) -> Result<Vec<Vec<u8>>> {
     let mut out = vec![edu_driver(arch, release)?];

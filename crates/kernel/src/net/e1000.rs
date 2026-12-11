@@ -295,7 +295,10 @@ impl E1000 {
         // SAFETY: контракт функции.
         unsafe {
             pci::for_each(root, |device| {
-                if device.vendor == VENDOR_INTEL && SUPPORTED.contains(&device.device) {
+                if device.vendor == VENDOR_INTEL
+                    && SUPPORTED.contains(&device.device)
+                    && !super::ldhost::reserved(device)
+                {
                     found = Some(*device);
                     return false;
                 }

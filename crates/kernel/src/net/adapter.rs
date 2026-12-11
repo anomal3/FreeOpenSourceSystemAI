@@ -483,6 +483,8 @@ fn rename(name: &str) -> Outcome {
 fn describe(driver: &str) -> (&'static str, &'static str, &'static str) {
     match driver {
         "e1000" => ("Ethernet", "wired", "Intel(R) PRO/1000 Gigabit Ethernet"),
+        // A Linux driver in the driver host (11.12): the same card, another driver.
+        "e1000 (linux)" => ("Ethernet", "wired", "Intel(R) PRO/1000 Gigabit Ethernet (драйвер Linux)"),
         name if super::intel_gbe::product(name).is_some() => {
             ("Ethernet", "wired", super::intel_gbe::product(name).unwrap_or("Intel(R) Ethernet Connection"))
         }
