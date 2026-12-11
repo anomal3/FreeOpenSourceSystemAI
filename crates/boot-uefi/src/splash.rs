@@ -50,6 +50,16 @@ fn state() -> Option<&'static mut State> {
     unsafe { (*STATE.0.get()).as_mut() }
 }
 
+static VERBOSE_LIVE: AtomicBool = AtomicBool::new(false);
+/// Last 10 % step printed by [`reading`] in the verbose live start.
+static PRINTED: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Started by the start window for a verbose live start (11.12): no menu,
+/// the boot log of the kernel on the screen.
+pub fn verbose_live() -> bool {
+    VERBOSE_LIVE.load(Ordering::Relaxed)
+}
+
 /// Is the loader in the quiet start?
 pub fn quiet() -> bool {
     QUIET.load(Ordering::Relaxed)
@@ -64,6 +74,10 @@ pub fn init() {
         return;
     };
     let Some(options) = loaded.load_options_as_bytes() else { return };
+    if options.len() >= 8 && options[..8] == boot_info::LIVE_VERBOSE_TAG {
+        VERBOSE_LIVE.store(true, Ordering::Relaxed);
+        return;
+    }
     if options.len() < 16 || options[..8] != LIVE_SPLASH_TAG {
         return;
     }
@@ -256,6 +270,16 @@ pub fn progress(permille: u32) {
 /// Progress of reading: the kernel takes the first tenth of the bar, the
 /// initrd the rest.
 pub fn reading(initrd: bool, done: usize, total: usize) {
+    if verbose_live() && total != 0 {
+        // A line every 10 %: on a slow stick the person sees it is moving.
+        let percent = (done.min(total) as u64 * 100 / total as u64) as u32;
+        let step = percent / 10;
+        let key = if initrd { 100 + step } else { step };
+        if PRINTED.swap(key, Ordering::Relaxed) != key {
+            uefi::println!("  [live] reading {}: {percent}% ({} of {} MiB)", if initrd { "initrd" } else { "kernel" }, done >> 20, total >> 20);
+        }
+        return;
+    }
     if !quiet() || total == 0 {
         return;
     }

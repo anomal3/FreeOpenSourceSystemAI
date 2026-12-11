@@ -101,6 +101,10 @@ pub const BOOT_CONSOLE: u64 = 1 << 7;
 /// a little-endian `u64`.
 pub const LIVE_SPLASH_TAG: [u8; 8] = *b"FOSSAIUI";
 
+/// Load options of the live loader for a verbose start from the start window
+/// (11.12): no menu, the loader's log and the kernel's boot log on the screen.
+pub const LIVE_VERBOSE_TAG: [u8; 8] = *b"FOSSAIVB";
+
 /// The "Preparing FossAi" picture the start window hands to the live loader
 /// (8.12): the loader reads ~115 MiB from the stick before the kernel runs,
 /// and without this the screen showed the firmware console for that time.

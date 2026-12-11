@@ -394,12 +394,21 @@ fn preparing(display: &mut Display) -> Option<(boot_info::LiveSplash, Vec<u32>, 
     Some((splash, picture, full))
 }
 
+/// Live start with the text log instead of the splash (11.12, see `start_live`).
+const LIVE_VERBOSE: bool = true;
+
 /// Start the live loader from the ESP of this medium. Returns only when it did
 /// not take over (it could not be loaded, or it came back with an error).
 pub fn start_live(display: &mut Display) {
     display.set_cursor(None);
-    let prepared = preparing(display);
-    if prepared.is_none() {
+    // 11.12, Roman: on the P52 the splash stood with an empty bar and nothing
+    // said what happened. Until the hardware is understood the live start is
+    // verbose: no splash, the loader prints its log and the kernel its boot
+    // log on the screen (`boot_info::LIVE_VERBOSE_TAG` in the load options).
+    let prepared = if LIVE_VERBOSE { None } else { preparing(display) };
+    if LIVE_VERBOSE {
+        logln!("[choice] verbose live start: the loader and the kernel print their log on the screen");
+    } else if prepared.is_none() {
         logln!("[choice] no splash for the live loader (linear path or no memory)");
     }
     let image = boot::image_handle();
@@ -421,7 +430,14 @@ pub fn start_live(display: &mut Display) {
     };
     // The splash address goes in the load options: tag + little-endian u64.
     let mut options = [0u8; 16];
-    if let Some((splash, _, _)) = &prepared {
+    if LIVE_VERBOSE {
+        options[..8].copy_from_slice(&boot_info::LIVE_VERBOSE_TAG);
+        match boot::open_protocol_exclusive::<LoadedImage>(child) {
+            // SAFETY: `options` lives on this stack frame until `start_image`.
+            Ok(mut loaded) => unsafe { loaded.set_load_options(options.as_ptr(), 8) },
+            Err(err) => logln!("[choice] cannot set the loader's options: {err:?}"),
+        }
+    } else if let Some((splash, _, _)) = &prepared {
         options[..8].copy_from_slice(&boot_info::LIVE_SPLASH_TAG);
         options[8..].copy_from_slice(&(core::ptr::from_ref(splash) as u64).to_le_bytes());
         match boot::open_protocol_exclusive::<LoadedImage>(child) {

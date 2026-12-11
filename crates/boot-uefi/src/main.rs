@@ -127,8 +127,12 @@ fn main() -> Status {
     // до них доберётся.
     // The quiet start has no menu: the person has just chosen in the start
     // window, and a key still held from that choice must not open it.
-    let choice = if splash::quiet() { menu::Choice::default() } else { menu::choose() };
+    let choice = if splash::quiet() || splash::verbose_live() { menu::Choice::default() } else { menu::choose() };
     info.boot_flags = choice.flags | unattended_flag() | live_flag() | boot_cfg_flag() | console_flag();
+    if splash::verbose_live() {
+        println!("  [live] verbose start from the start window: the boot log follows on the screen");
+        info.boot_flags |= boot_info::BOOT_VERBOSE;
+    }
     if choice.keep_display {
         info.boot_flags |= boot_info::BOOT_FIRMWARE_DISPLAY;
     }
