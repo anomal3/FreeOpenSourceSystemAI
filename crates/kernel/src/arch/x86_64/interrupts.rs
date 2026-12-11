@@ -453,6 +453,9 @@ fn vector_name(vector: u8) -> &'static str {
 ///
 /// Единственный вызывающий — `isr_common` из [`global_asm!`] выше; из Rust эту
 /// функцию не зовёт никто, и ABI у неё `extern "C"` именно поэтому.
+/// How many #NM the kernel absorbed (see `dispatch`).
+static NM_SEEN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 extern "C" fn dispatch(frame: *mut TrapFrame) {
     // SAFETY: `isr_common` кладёт в RDI собственный RSP сразу после того, как
     // уложил на стек весь кадр в раскладке `TrapFrame`. Кадр живёт до `iretq`,
@@ -491,6 +494,28 @@ extern "C" fn dispatch(frame: *mut TrapFrame) {
         return;
     }
     let vector = (frame.vector & 0xFF) as u8;
+
+    // #NM (11.12, ThinkPad P52): the kernel never uses lazy FPU switching, so
+    // a #NM means CR0.TS/EM got set behind its back (the firmware). Print CR0
+    // and CR4 so the cause is on the screen, clear TS/EM and retry the
+    // instruction instead of halting.
+    if vector == 7 {
+        let (cr0, cr4): (u64, u64);
+        // SAFETY: ring 0; only the FPU bits of CR0 change.
+        unsafe {
+            core::arch::asm!("mov {}, cr0", out(reg) cr0, options(nomem, nostack));
+            core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack));
+            let fixed = (cr0 & !((1u64 << 2) | (1u64 << 3))) | 2;
+            core::arch::asm!("mov cr0, {}", in(reg) fixed, options(nomem, nostack));
+        }
+        let count = NM_SEEN.fetch_add(1, Ordering::Relaxed);
+        if count < 4 {
+            kprintln!("  fpu         : #NM at {:#x}: cr0 {cr0:#x} (TS {}, EM {}), cr4 {cr4:#x} - TS/EM cleared, retrying", frame.rip, (cr0 >> 3) & 1, (cr0 >> 2) & 1);
+        }
+        if cr0 & ((1 << 2) | (1 << 3)) != 0 || count < 16 {
+            return;
+        }
+    }
 
     // Системный вызов разбирается до всего остального: его номер лежит выше
     // границы внешних прерываний, и попав в ветку ниже, он был бы подтверждён
