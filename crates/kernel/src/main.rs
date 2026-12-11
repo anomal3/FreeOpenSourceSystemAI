@@ -178,6 +178,25 @@ pub fn version_text() -> alloc::string::String {
 #[cfg(target_arch = "x86_64")]
 #[unsafe(no_mangle)]
 pub extern "sysv64" fn kernel_main(boot_info: *const BootInfo) -> ! {
+    // 11.12, ThinkPad P52: the firmware hands over with CR0.TS (or EM) set,
+    // and the first SSE instruction of the kernel - long before
+    // `arch::fpu::init` - died with #NM at uptime 0. Clear them first thing,
+    // before any compiled code can touch an XMM register.
+    // SAFETY: ring 0, single CPU, only the FPU bits of CR0/CR4 change.
+    unsafe {
+        core::arch::asm!(
+            "mov {t}, cr0",
+            "and {t}, {clear}",
+            "or {t}, 2",
+            "mov cr0, {t}",
+            "mov {t}, cr4",
+            "or {t}, 0x600",
+            "mov cr4, {t}",
+            t = out(reg) _,
+            clear = in(reg) !((1u64 << 2) | (1u64 << 3)),
+            options(nostack)
+        );
+    }
     start(boot_info)
 }
 
