@@ -193,6 +193,11 @@ cargo xtask test                   # все сценарии, обе архит�
 
 ---
 
+## Обсуждения
+[В Рупоре](https://web.pynop.online/invite/F30F5CB8)
+
+---
+
 ## Лицензия
 
 GNU GPL v3 — см. [LICENSE](LICENSE).
