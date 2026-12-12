@@ -51,7 +51,14 @@ pub fn update(rects: &[Vec<u8>]) -> Vec<u8> {
 }
 
 fn rows(rect: Rect, frame: &[u32], stride: usize) -> impl Iterator<Item = &[u32]> {
-    (0..usize::from(rect.h)).rev().map(move |row| {
+    rows_in(rect, frame, stride, false)
+}
+
+/// Rows of `rect`, bottom-up (bitmap updates) or top-down (the planar codec
+/// of the graphics pipeline, 12.12).
+fn rows_in(rect: Rect, frame: &[u32], stride: usize, top_down: bool) -> impl Iterator<Item = &[u32]> {
+    let h = usize::from(rect.h);
+    (0..h).map(move |i| if top_down { i } else { h - 1 - i }).map(move |row| {
         let start = (usize::from(rect.y) + row) * stride + usize::from(rect.x);
         &frame[start..start + usize::from(rect.w)]
     })
@@ -71,6 +78,17 @@ fn uncompressed(rect: Rect, frame: &[u32], stride: usize) -> Vec<u8> {
 /// coded against the previous scanline and run-length encoded. Scanlines go
 /// bottom-up, as in every bitmap update.
 fn planar_rle(rect: Rect, frame: &[u32], stride: usize) -> Vec<u8> {
+    planar_rows(rect, frame, stride, false)
+}
+
+/// Planar for the graphics pipeline (`RDPGFX_CODECID_PLANAR`): the same
+/// stream with scanlines top-down (12.12).
+#[must_use]
+pub fn planar_top_down(rect: Rect, frame: &[u32], stride: usize) -> Vec<u8> {
+    planar_rows(rect, frame, stride, true)
+}
+
+fn planar_rows(rect: Rect, frame: &[u32], stride: usize, top_down: bool) -> Vec<u8> {
     let w = usize::from(rect.w);
     let mut out = Vec::with_capacity(w * usize::from(rect.h));
     out.push(0x10 | 0x20);
@@ -78,7 +96,7 @@ fn planar_rle(rect: Rect, frame: &[u32], stride: usize) -> Vec<u8> {
     let mut previous = vec![0u8; w];
     let mut delta = vec![0u8; w];
     for shift in [16u32, 8, 0] {
-        for (index, row) in rows(rect, frame, stride).enumerate() {
+        for (index, row) in rows_in(rect, frame, stride, top_down).enumerate() {
             for (dst, &pixel) in line.iter_mut().zip(row) {
                 *dst = (pixel >> shift) as u8;
             }

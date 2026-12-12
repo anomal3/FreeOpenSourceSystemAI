@@ -120,6 +120,32 @@ pub fn data(id: u32, payload: &[u8]) -> Vec<u8> {
     out.0
 }
 
+/// Largest DVC PDU (MS-RDPEDYC 2.2.3: one static channel chunk).
+pub const MAX_PDU: usize = 1600;
+
+/// A message of any size on channel `id` (12.12, the graphics pipeline):
+/// one Data PDU when it fits [`MAX_PDU`], else Data First (with the total
+/// length) and Data PDUs, each at most [`MAX_PDU`] bytes.
+#[must_use]
+pub fn data_pdus(id: u32, payload: &[u8]) -> Vec<Vec<u8>> {
+    let id_len = if id <= 0xFF { 1 } else if id <= 0xFFFF { 2 } else { 4 };
+    if 1 + id_len + payload.len() <= MAX_PDU {
+        return vec![data(id, payload)];
+    }
+    let mut out = Vec::new();
+    let first_room = MAX_PDU - 1 - id_len - 4;
+    let mut first = Out::default();
+    // Sp = 2: the total length in four bytes.
+    header(&mut first, CMD_DATA_FIRST, id);
+    first.0[0] |= 2 << 2;
+    first.u32(payload.len() as u32).bytes(&payload[..first_room]);
+    out.push(first.0);
+    for piece in payload[first_room..].chunks(MAX_PDU - 1 - id_len) {
+        out.push(data(id, piece));
+    }
+    out
+}
+
 /// Close Request of channel `id`.
 #[must_use]
 pub fn close(id: u32) -> Vec<u8> {
@@ -244,6 +270,16 @@ mod tests {
         assert_eq!(parse(&[0x30, 3, 9, 8]), Some(Pdu::Data { id: 3, data: &[9, 8] }));
         assert_eq!(parse(&[0x24, 3, 0x10, 0x00, 7]), Some(Pdu::DataFirst { id: 3, total: 16, data: &[7] }));
         assert_eq!(parse(&[0x40, 3]), Some(Pdu::Close { id: 3 }));
+        let big: Vec<u8> = (0..5000u32).map(|i| i as u8).collect();
+        let pdus = data_pdus(2, &big);
+        assert!(pdus.iter().all(|p| p.len() <= MAX_PDU));
+        let Some(Pdu::DataFirst { id: 2, total: 5000, data: first }) = parse(&pdus[0]) else { panic!() };
+        let mut joined = first.to_vec();
+        for p in &pdus[1..] {
+            let Some(Pdu::Data { id: 2, data }) = parse(p) else { panic!() };
+            joined.extend_from_slice(data);
+        }
+        assert_eq!(joined, big);
         let create = create_request(1, DISPLAY_CONTROL);
         assert_eq!(create[0], 0x10);
         assert_eq!(create[1], 1);

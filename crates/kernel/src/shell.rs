@@ -1847,6 +1847,23 @@ fn run_builtin(line: &str) -> bool {
         // оболочка вправе подменить; дескрипторов у команд оболочки нет, они
         // печатают напрямую. Обещать `>` для всех команд, сделав его для одной,
         // было бы хуже, чем не обещать вовсе.
+        // 12.12: `echo текст >> путь` — дописать строку в конец (второй
+        // ключ в `/etc/rdp.cfg`, вторая учётная запись в `/etc/passwd`).
+        "echo" if argument.contains(">>") => {
+            if let Some((text, path)) = argument.split_once(">>") {
+                if let Some(path) = human_path(path.trim()) {
+                    let mut all = match fs::read(&path, CAT_LIMIT) {
+                        Some(Ok((bytes, _))) => String::from_utf8_lossy(&bytes).trim_end_matches('\n').into(),
+                        _ => String::new(),
+                    };
+                    if !all.is_empty() {
+                        all.push('\n');
+                    }
+                    all.push_str(text.trim_end());
+                    save(&path, &all);
+                }
+            }
+        }
         "echo" => match argument.split_once('>') {
             // Переводится **только цель перенаправления**: текст слева от `>` —
             // это текст, и `echo C:\Windows` обязан напечатать то, что набрали.
@@ -2842,6 +2859,16 @@ fn ui_status(argument: &str) {
     // Фон экрана блокировки (24.11): `ui lockbg same|fossai|color RRGGBB|image PATH`.
     if let Some(words) = argument.trim().strip_prefix("lockbg") {
         ui::wallpaper::lock_command(words);
+        return;
+    }
+    // 12.12: `ui rdplock 0|1` — the switch «Блокировать этот компьютер во
+    // время удалённого сеанса» of Параметры (the same deed, `/etc/rdp.cfg`).
+    if let Some(words) = argument.trim().strip_prefix("rdplock") {
+        let on = !matches!(words.trim(), "0" | "off" | "no");
+        match ui::settings::remote::apply(ui::settings::remote::RemoteDeed::Lock(on)) {
+            Ok(what) => sprintln!("  ui rdplock: {what}"),
+            Err(why) => sprintln!("  ui rdplock: FAILED {why}"),
+        }
         return;
     }
     // Окно стола по просьбе программы (П3, 20.11): `ui open settings

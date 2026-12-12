@@ -134,7 +134,12 @@ const MOVE_STEP: i32 = 32;
 /// не засчитывался. Отсюда запас до 700 мс.
 const DOUBLE_CLICK_MS: u64 = 700;
 
-static DESKTOP: SpinLock<Option<Compositor>> = SpinLock::new(None);
+/// The desktop lives in the heap (12.12): [`with_desktop`] takes it out of the
+/// lock for the time of the action, and a `Compositor` by value (~21 KiB with
+/// the remote session) copied into the frame of every caller overflowed the
+/// 64 KiB stack of the `power` task on restart (`shut_down` -> `ending_note`).
+/// Boxed, only the pointer moves.
+static DESKTOP: SpinLock<Option<alloc::boxed::Box<Compositor>>> = SpinLock::new(None);
 
 /// Фреймбуфер, на котором стол рисует сейчас: от прошивки или от последней
 /// смены режима. Драйвер сверяет с ним, тот ли адаптер показывает картинку.
@@ -900,7 +905,7 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
         change_mode(&mut desktop, native, &status);
     }
 
-    *DESKTOP.lock() = Some(desktop);
+    *DESKTOP.lock() = Some(alloc::boxed::Box::new(desktop));
     GRAPHICS.store(true, core::sync::atomic::Ordering::Relaxed);
     true
 }
@@ -1009,7 +1014,7 @@ fn with_desktop<R>(action: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
     // terminal: its output goes to the kernel log, not into the first tab
     // of the terminal (29.11, `sched::detached`).
     crate::sched::set_detach_children(true);
-    let result = action(&mut desktop);
+    let result = action(&mut *desktop);
     crate::sched::set_detach_children(false);
     // Окно оболочки могли растянуть или развернуть — а всё, что двигает окна,
     // проходит здесь.
@@ -2537,6 +2542,8 @@ pub fn tick() {
             }
             desktop.present();
         }
+        // 12.12: the clock of the computer's lock screen during a session.
+        desktop.console_tick();
         // While a session runs on its own screen, changes of the physical
         // monitors wait for its end (they would take the desktop from it).
         if desktop.remote_screen() {
@@ -2874,6 +2881,15 @@ const INPUT_PAUSE_MS: u64 = 2;
 fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Option<KeyEvent> {
     // «Завершение работы» (24.11) takes no input.
     if desktop.ending() {
+        return None;
+    }
+    // 12.12: the computer's own keyboard while a locked remote session runs
+    // — the lock screen of its monitors, never the session.
+    if event.mods.contains(Modifiers::CONSOLE) {
+        if event.pressed {
+            let outcome = desktop.console_key(event.code, keymap::char_for(event));
+            console_outcome(desktop, outcome, status);
+        }
         return None;
     }
     // The key that ends the screensaver or wakes the dark screen (22.11) is
@@ -3643,6 +3659,12 @@ pub fn swallow_wake_touch() {
 fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
     // «Завершение работы» (24.11) takes no input.
     if desktop.ending() {
+        return;
+    }
+    // 12.12: the computer's own pointer while a locked remote session runs.
+    if event.console {
+        let outcome = desktop.console_pointer(event);
+        console_outcome(desktop, outcome, status);
         return;
     }
     // A program asked for (or took away) its drag ghost (27.11).
@@ -5824,6 +5846,30 @@ static REMOTE_SCREEN_REQUEST: SpinLock<Option<Option<Vec<Rect>>>> = SpinLock::ne
 /// Ask the desktop for a remote session's screen (see [`REMOTE_SCREEN_REQUEST`]).
 pub fn request_remote_screen(monitors: Option<Vec<Rect>>) {
     REMOTE_SCREEN_REQUEST.lock().replace(monitors);
+}
+
+/// 12.12: what the lock screen of a locked remote session answered. A
+/// sign-in takes the computer back: the capture ends at once, `rdpd` ends
+/// the session (`CAP_REMOTE_TAKEN`), the desktop returns to the monitors
+/// unlocked.
+fn console_outcome(desktop: &mut Compositor, outcome: lock::Outcome, status: &Status) {
+    match outcome {
+        lock::Outcome::Unlock => {
+            kprintln!("  desktop     : signed in at the computer during the remote session: the session is taken over and ends");
+            capture::take_over_remote();
+            desktop.drop_console();
+            if !run_remote_screen(desktop, None, status) {
+                request_remote_screen(None);
+            }
+            desktop.refresh_panel(status);
+            desktop.present();
+        }
+        lock::Outcome::Power => {
+            kprintln!("  desktop     : shutdown from the lock screen of the remote session");
+            crate::power::request(false, crate::power::Source::Desktop);
+        }
+        _ => {}
+    }
 }
 
 /// Carry out a [`request_remote_screen`]; `false` — not possible this

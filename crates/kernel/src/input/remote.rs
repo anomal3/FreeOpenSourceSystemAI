@@ -2,6 +2,8 @@
 //! pointer of an RDP client go into the same queues as those of a real
 //! keyboard and mouse ([`super::post`], [`super::post_pointer_at`]), so the
 //! desktop, the lock screen and the programs cannot tell them apart.
+//! 12.12: with the computer locked during the session the console's own
+//! devices are marked instead ([`super::set_console_held`]); these never are.
 //!
 //! RDP sends keys as scancodes of set 1 (the PC/AT keyboard with the `E0`
 //! prefix as a flag), the same set `arch/x86_64/i8042.rs` reads; the table is
@@ -22,6 +24,11 @@ pub fn syscall(action: usize, a1: usize, a2: usize) -> i64 {
     if crate::user::credentials().uid != 0 {
         return ERR_PERMISSION;
     }
+    // 12.12: the person at the computer signed in while the session was
+    // locked out of the console — the session's input goes nowhere now.
+    if crate::ui::capture::remote_taken() {
+        return ERR_PERMISSION;
+    }
     match action {
         user_abi::REMOTE_KEY => {
             let code = (a1 & 0xFF) as u8;
@@ -29,7 +36,7 @@ pub fn syscall(action: usize, a1: usize, a2: usize) -> i64 {
             let pressed = a1 & user_abi::REMOTE_KEY_RELEASED == 0;
             match if extended { extended_key(code) } else { plain_key(code) } {
                 Some(key) => {
-                    super::post(key, pressed);
+                    super::post_remote(key, pressed);
                     0
                 }
                 None => ERR_NOT_FOUND,
@@ -47,12 +54,12 @@ pub fn syscall(action: usize, a1: usize, a2: usize) -> i64 {
             };
             let shifted = super::modifiers().contains(Modifiers::SHIFT);
             if shift && !shifted {
-                super::post(KeyCode::LeftShift, true);
+                super::post_remote(KeyCode::LeftShift, true);
             }
-            super::post(code, true);
-            super::post(code, false);
+            super::post_remote(code, true);
+            super::post_remote(code, false);
             if shift && !shifted {
-                super::post(KeyCode::LeftShift, false);
+                super::post_remote(KeyCode::LeftShift, false);
             }
             0
         }
@@ -61,7 +68,7 @@ pub fn syscall(action: usize, a1: usize, a2: usize) -> i64 {
             let y = ((a1 >> 16) & 0xFFFF) as u16;
             let buttons = Buttons::from_bits((a2 & 0x7) as u8);
             let wheel = i32::from(((a2 >> 16) & 0xFFFF) as u16 as i16);
-            if super::post_pointer_at(x, y, wheel, buttons) { 0 } else { user_abi::ERR_AGAIN }
+            if super::post_pointer_at_remote(x, y, wheel, buttons) { 0 } else { user_abi::ERR_AGAIN }
         }
         user_abi::REMOTE_SYNC => {
             TOGGLES.store(a1 as u32, core::sync::atomic::Ordering::Relaxed);

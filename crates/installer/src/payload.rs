@@ -345,7 +345,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 89] = [
+const PROGRAMS: [(&CStr16, &str); 90] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -430,6 +430,8 @@ const PROGRAMS: [(&CStr16, &str); 89] = [
     (cstr16!("\\FREEOS\\BIN\\MICCHECK"), "miccheck"),
     // Remote desktop service, RDP (29.11).
     (cstr16!("\\FREEOS\\BIN\\RDPD"), "rdpd"),
+    // Animation for the remote desktop measurements (12.12, scenario rdp-perf).
+    (cstr16!("\\FREEOS\\BIN\\ANIM"), "anim"),
     // «Подключение к удалённому рабочему столу», RDP client (03.12, in main 11.12).
     (cstr16!("\\FREEOS\\BIN\\MSTSC"), "mstsc"),
     // Bug tracker client (29.11): `BUGREPT` on the medium, 8.3.

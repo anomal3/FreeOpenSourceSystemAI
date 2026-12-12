@@ -2435,6 +2435,38 @@ pub const CAP_REMOTE_STATE: usize = 13;
 /// show «Удалённый сеанс». `count` 0 — back to the physical monitors. The
 /// desktop does it at its next tick: wait until [`CAP_INFO`] shows the sizes.
 pub const CAP_REMOTE_SCREEN: usize = 14;
+/// 12.12: `a1` = [`RemoteDamage`]: the parts of the remote capture the desktop
+/// drew since the last call (capture coordinates), taken away by the call —
+/// asked **before** [`CAP_REMOTE_GRAB`], so the grabbed frame has them all.
+/// The answer is the number of rectangles; `full` 1 — too many to list, the
+/// whole capture changed (also the first call after the start).
+pub const CAP_REMOTE_DAMAGE: usize = 15;
+
+/// [`SYS_SCREENCAP`] (12.12, `/bin/rdpd`): 1 — the person at the computer
+/// signed in on the lock screen while the session ran with the computer
+/// locked (`lock=1` in `/etc/rdp.cfg`): the desktop is theirs again, the
+/// capture is over and the session's input goes nowhere; the service ends
+/// the session (error info «another user connected», as Windows). 0 — no.
+pub const CAP_REMOTE_TAKEN: usize = 16;
+
+/// Rectangles of [`RemoteDamage`].
+pub const REMOTE_DAMAGE_RECTS: usize = 32;
+
+/// Answer of [`CAP_REMOTE_DAMAGE`].
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct RemoteDamage {
+    pub count: u32,
+    pub full: u32,
+    /// `x, y, w, h` in the capture's coordinates.
+    pub rects: [[i32; 4]; REMOTE_DAMAGE_RECTS],
+}
+
+impl Default for RemoteDamage {
+    fn default() -> Self {
+        Self { count: 0, full: 0, rects: [[0; 4]; REMOTE_DAMAGE_RECTS] }
+    }
+}
 
 /// Argument of [`CAP_REMOTE_SCREEN`]: `x, y, w, h` of each virtual monitor
 /// on the session desktop (from 0,0), primary first.

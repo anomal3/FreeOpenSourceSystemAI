@@ -9,7 +9,10 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use alloc::boxed::Box;
+
 use crate::bitmap::{self, Rect};
+use crate::gfx;
 use crate::cert::HostKey;
 use crate::credssp::{self, CredSsp, Outcome};
 use crate::pdu::{self, ClientCaps, ClientData, Frame, Input, Mcs};
@@ -58,6 +61,47 @@ pub enum Event {
     /// 11.12: Display Control: the client's window (monitors) changed size;
     /// the service answers with [`Server::resize`] when it takes the size.
     DisplayLayout(Vec<crate::dynvc::Monitor>),
+    /// 12.12: the client has shown frame `frame_id` of the graphics pipeline
+    /// (Frame Acknowledge).
+    FrameAck { frame_id: u32 },
+}
+
+/// The codec of the graphics pipeline (12.12).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GfxCodec {
+    /// RemoteFX tiles (lossy, a few KB a tile), Wire To Surface 1.
+    RemoteFx,
+    /// The same tiles as RemoteFX Progressive «simple» tiles, Wire To
+    /// Surface 2 — what Windows sends `mstsc` of RDP 10.
+    Progressive,
+    /// Planar (lossless, the codec of the bitmap updates, top-down).
+    Planar,
+}
+
+impl GfxCodec {
+    #[must_use]
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::RemoteFx => "RemoteFX",
+            Self::Progressive => "RemoteFX progressive",
+            Self::Planar => "planar",
+        }
+    }
+}
+
+/// Where the graphics pipeline is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GfxState {
+    /// Not asked yet (before the dynamic channels).
+    Idle,
+    /// Channel asked for.
+    Creating,
+    /// Open; waiting for the client's capabilities.
+    Caps,
+    /// Frames go through it.
+    Ready,
+    /// Not used: not wanted, the client has none, refused or closed.
+    Off,
 }
 
 /// Why the connection ended.
@@ -125,6 +169,23 @@ pub struct Server {
     disp_channel: Option<u32>,
     /// A dynamic channel message coming in pieces: `(id, total, bytes)`.
     dyn_parts: Option<(u32, usize, Vec<u8>)>,
+    /// 12.12: draw through the graphics pipeline when the client has it.
+    pub gfx_wanted: bool,
+    pub gfx_codec: GfxCodec,
+    gfx_state: GfxState,
+    gfx_caps: Option<gfx::CapSet>,
+    /// The surface shown now.
+    gfx_surface: Option<u16>,
+    gfx_next_surface: u16,
+    /// Last frame sent and the newest the client acknowledged.
+    gfx_frame: u32,
+    gfx_acked: u32,
+    /// The client said it stops acknowledging frames.
+    gfx_suspended: bool,
+    /// Monitors of the session (left, top, width, height, primary) for
+    /// Reset Graphics; empty — one of the session's size.
+    monitors: Vec<(i32, i32, u32, u32, bool)>,
+    rfx: Option<Box<crate::rfx::Encoder>>,
 }
 
 /// Where the dynamic channels are.
@@ -143,6 +204,8 @@ enum DynState {
 
 /// Id of the Display Control dynamic channel.
 const DISP_ID: u32 = 1;
+/// Id of the graphics pipeline channel (12.12).
+const GFX_ID: u32 = 2;
 
 /// CHANNEL_OPTION_SHOW_PROTOCOL / CHANNEL_FLAG_SHOW_PROTOCOL.
 const OPTION_SHOW_PROTOCOL: u32 = 0x0020_0000;
@@ -192,6 +255,17 @@ impl Server {
             dyn_state: DynState::Idle,
             disp_channel: None,
             dyn_parts: None,
+            gfx_wanted: false,
+            gfx_codec: GfxCodec::RemoteFx,
+            gfx_state: GfxState::Idle,
+            gfx_caps: None,
+            gfx_surface: None,
+            gfx_next_surface: 0,
+            gfx_frame: 0,
+            gfx_acked: 0,
+            gfx_suspended: false,
+            monitors: Vec::new(),
+            rfx: None,
         }
     }
 
@@ -217,12 +291,142 @@ impl Server {
         }
         self.width = width;
         self.height = height;
+        if self.gfx_state == GfxState::Ready {
+            // 12.12: as Windows does with the graphics pipeline — Reset
+            // Graphics and a new surface, no reactivation.
+            self.gfx_new_surface();
+            self.log(format!("GFX: the desktop is {width}x{height} now (Reset Graphics, surface {})", self.gfx_surface.unwrap_or(0)));
+            self.events.push(Event::Active { width, height });
+            return true;
+        }
         self.send_io(&pdu::deactivate_all());
         let demand = pdu::demand_active(width, height);
         self.send_io(&demand);
         self.state = State::ConfirmActive;
         self.log(format!("deactivation-reactivation: the desktop is {width}x{height} now"));
         true
+    }
+
+    /// The session's monitors for the graphics pipeline (positions on the
+    /// session desktop); takes effect with the next surface.
+    pub fn set_monitors(&mut self, monitors: &[crate::dynvc::Monitor]) {
+        self.monitors = monitors.iter().map(|m| (m.left, m.top, m.width, m.height, m.primary)).collect();
+    }
+
+    /// Frames go through the graphics pipeline (12.12).
+    #[must_use]
+    pub fn gfx_ready(&self) -> bool {
+        self.gfx_state == GfxState::Ready
+    }
+
+    /// The graphics pipeline is being opened: the service waits with frames
+    /// (a bitmap update before it would be drawn and then painted over).
+    #[must_use]
+    pub fn gfx_pending(&self) -> bool {
+        self.state == State::Active && matches!(self.gfx_state, GfxState::Idle | GfxState::Creating | GfxState::Caps) && self.gfx_possible()
+    }
+
+    /// Frames sent and not acknowledged yet (0 when the client does not
+    /// acknowledge).
+    #[must_use]
+    pub fn gfx_in_flight(&self) -> u32 {
+        if self.gfx_state != GfxState::Ready || self.gfx_suspended { 0 } else { self.gfx_frame.wrapping_sub(self.gfx_acked) }
+    }
+
+    /// What the frames travel as now (for the log).
+    #[must_use]
+    pub fn codec_name(&self) -> &'static str {
+        if self.gfx_ready() { self.gfx_codec.name() } else if self.planar { "bitmap/planar" } else { "bitmap/raw" }
+    }
+
+    /// The client said it can (early capability flag) and the service wants.
+    fn gfx_possible(&self) -> bool {
+        self.gfx_wanted && self.client.early_flags & gfx::EARLY_SUPPORT_GFX != 0 && self.gfx_state != GfxState::Off
+    }
+
+    /// Server PDUs of the graphics pipeline, one segmented message.
+    fn send_gfx(&mut self, pdus: &[u8]) {
+        let message = gfx::segmented(pdus);
+        for piece in crate::dynvc::data_pdus(GFX_ID, &message) {
+            self.send_channel("drdynvc", &piece);
+        }
+    }
+
+    /// Reset Graphics at the session size and a fresh surface mapped onto it.
+    fn gfx_new_surface(&mut self) {
+        let mut pdus = Vec::new();
+        if let Some(old) = self.gfx_surface.take() {
+            pdus.extend_from_slice(&gfx::delete_surface(old));
+        }
+        let (w, h) = (self.width, self.height);
+        let monitors = if self.monitors.is_empty() { vec![(0, 0, u32::from(w), u32::from(h), true)] } else { self.monitors.clone() };
+        pdus.extend_from_slice(&gfx::reset_graphics(u32::from(w), u32::from(h), &monitors));
+        let id = self.gfx_next_surface;
+        self.gfx_next_surface = self.gfx_next_surface.wrapping_add(1);
+        pdus.extend_from_slice(&gfx::create_surface(id, w, h));
+        pdus.extend_from_slice(&gfx::map_surface_to_output(id, 0, 0));
+        self.gfx_surface = Some(id);
+        self.send_gfx(&pdus);
+    }
+
+    /// The graphics pipeline is not used (any more): bitmaps, the whole screen.
+    fn gfx_off(&mut self, why: String) {
+        let was = self.gfx_state;
+        self.gfx_state = GfxState::Off;
+        self.gfx_surface = None;
+        self.log(format!("GFX: off ({why}); frames go as bitmap updates"));
+        if was == GfxState::Ready || self.state == State::Active {
+            self.events.push(Event::Refresh);
+        }
+    }
+
+    /// A message of the client on the graphics channel.
+    fn gfx_message(&mut self, data: &[u8]) {
+        for pdu in gfx::parse_client(data) {
+            match pdu {
+                gfx::ClientPdu::CapsAdvertise(sets) => {
+                    let names: Vec<String> = sets.iter().map(|s| format!("{} ({:#x})", s.name(), s.flags())).collect();
+                    let Some(best) = gfx::choose(&sets).cloned() else {
+                        self.gfx_off(format!("no capability version we know: {}", names.join(", ")));
+                        continue;
+                    };
+                    self.send_gfx(&gfx::caps_confirm(&best));
+                    // RemoteFX Progressive came with 8.1; an 8.0 client or a
+                    // thin client (16 MB cache, «use RemoteFX») gets RemoteFX.
+                    if self.gfx_codec == GfxCodec::Progressive && (best.version == 0x0008_0004 || best.flags() & gfx::CAPS_THINCLIENT != 0) {
+                        self.gfx_codec = GfxCodec::RemoteFx;
+                    }
+                    self.log(format!(
+                        "GFX: client capabilities {}; confirmed {}, AVC {}; codec {}",
+                        names.join(", "),
+                        best.name(),
+                        if best.avc() { "possible" } else { "off" },
+                        self.gfx_codec.name()
+                    ));
+                    self.gfx_caps = Some(best);
+                    self.gfx_state = GfxState::Ready;
+                    self.gfx_frame = 0;
+                    self.gfx_acked = 0;
+                    self.gfx_new_surface();
+                    let (w, h) = (self.width, self.height);
+                    self.log(format!("GFX: ready, surface {} of {w}x{h}", self.gfx_surface.unwrap_or(0)));
+                    self.events.push(Event::Refresh);
+                }
+                gfx::ClientPdu::FrameAcknowledge { queue_depth, frame_id, .. } => {
+                    self.gfx_suspended = queue_depth == gfx::SUSPEND_FRAME_ACKNOWLEDGEMENT;
+                    if frame_id.wrapping_sub(self.gfx_acked) < 0x8000_0000 {
+                        self.gfx_acked = frame_id;
+                    }
+                    self.events.push(Event::FrameAck { frame_id });
+                }
+                gfx::ClientPdu::CacheImportOffer { entries } => {
+                    self.log(format!("GFX: cache import offer of {entries} entries; nothing imported"));
+                    self.send_gfx(&gfx::cache_import_reply());
+                }
+                gfx::ClientPdu::QoeFrameAcknowledge => {}
+                gfx::ClientPdu::Other(cmd) => self.log(format!("GFX: client PDU {cmd:#x} ignored")),
+            }
+        }
     }
 
     /// Display Control is open (the client sends its window's layout).
@@ -558,12 +762,23 @@ impl Server {
 
     /// Open the dynamic channels once the session is up (Display Control).
     fn start_dynvc(&mut self) {
-        if self.dyn_state != DynState::Idle || !self.display_control {
+        if self.dyn_state != DynState::Idle {
+            return;
+        }
+        if !self.gfx_possible() && self.gfx_state != GfxState::Off {
+            self.gfx_state = GfxState::Off;
+            let why = if self.gfx_wanted { "the client does not offer the graphics pipeline" } else { "turned off in the service" };
+            self.log(format!("GFX: not used ({why}); frames go as bitmap updates"));
+        }
+        if !self.display_control && !self.gfx_possible() {
             return;
         }
         if !self.client.channels.iter().any(|c| c == "drdynvc") {
             self.dyn_state = DynState::Off;
             self.log(String::from("Display Control: the client has no drdynvc channel; the session keeps its size"));
+            if self.gfx_possible() {
+                self.gfx_off(String::from("no drdynvc channel"));
+            }
             return;
         }
         self.dyn_state = DynState::Caps;
@@ -580,9 +795,27 @@ impl Server {
         match pdu {
             Pdu::Caps { version } => {
                 if self.dyn_state == DynState::Caps {
-                    self.log(format!("drdynvc: client version {version}; opening {}", dynvc::DISPLAY_CONTROL));
                     self.dyn_state = DynState::Creating;
-                    self.send_channel("drdynvc", &dynvc::create_request(DISP_ID, dynvc::DISPLAY_CONTROL));
+                    if self.display_control {
+                        self.log(format!("drdynvc: client version {version}; opening {}", dynvc::DISPLAY_CONTROL));
+                        self.send_channel("drdynvc", &dynvc::create_request(DISP_ID, dynvc::DISPLAY_CONTROL));
+                    }
+                    if self.gfx_possible() {
+                        self.log(format!("drdynvc: client version {version}; opening {}", gfx::CHANNEL));
+                        self.gfx_state = GfxState::Creating;
+                        self.send_channel("drdynvc", &dynvc::create_request(GFX_ID, gfx::CHANNEL));
+                    }
+                }
+            }
+            Pdu::Created { id: GFX_ID, status } => {
+                if self.gfx_state != GfxState::Creating {
+                    return;
+                }
+                if status < 0 {
+                    self.gfx_off(format!("the client refused the channel, {:#x}", status as u32));
+                } else {
+                    self.gfx_state = GfxState::Caps;
+                    self.log(String::from("GFX: channel open, waiting for the client's capabilities"));
                 }
             }
             Pdu::Created { id, status } => {
@@ -619,6 +852,12 @@ impl Server {
                 let data = data.to_vec();
                 self.dyn_data(id, &data);
             }
+            Pdu::Close { id: GFX_ID } => {
+                if !matches!(self.gfx_state, GfxState::Off | GfxState::Idle) {
+                    self.send_channel("drdynvc", &dynvc::close(GFX_ID));
+                    self.gfx_off(String::from("the client closed the channel"));
+                }
+            }
             Pdu::Close { id } => {
                 if self.disp_channel == Some(id) {
                     self.disp_channel = None;
@@ -643,6 +882,10 @@ impl Server {
     }
 
     fn dyn_data(&mut self, id: u32, data: &[u8]) {
+        if id == GFX_ID && matches!(self.gfx_state, GfxState::Caps | GfxState::Ready) {
+            self.gfx_message(data);
+            return;
+        }
         if self.disp_channel != Some(id) {
             return;
         }
@@ -788,6 +1031,120 @@ impl Server {
             queued += self.flush_batch(&batch);
         }
         queued
+    }
+
+    /// 12.12: the changed rectangles (64×64 tiles or smaller at the edges)
+    /// of `frame` (`stride` points per row) to the client — one frame of the
+    /// graphics pipeline when it is up (its id is the answer; the client
+    /// acknowledges it, [`Event::FrameAck`]), else bitmap updates.
+    pub fn send_frame(&mut self, rects: &[Rect], frame: &[u32], stride: usize, ms_of_day: u64) -> Option<u32> {
+        self.send_frame_as(rects, frame, stride, ms_of_day, None)
+    }
+
+    /// 12.12: the second pass over tiles that stopped changing after a lossy
+    /// frame: planar (exact) where it is small — text, the interface — and
+    /// RemoteFX with every band whole ([`crate::rfx::QUANT_FINE`]) where
+    /// planar would be big (photos, gradients). One frame; its id.
+    pub fn send_refine(&mut self, rects: &[Rect], frame: &[u32], stride: usize, ms_of_day: u64) -> Option<u32> {
+        /// Planar of a 64×64 tile up to this size goes as it is.
+        const PLANAR_MAX: usize = 6 * 1024;
+        let surface = self.gfx_surface.filter(|_| self.gfx_ready() && self.state == State::Active)?;
+        let (w, h) = (stride, frame.len() / stride.max(1));
+        self.gfx_frame = self.gfx_frame.wrapping_add(1);
+        let id = self.gfx_frame;
+        let mut pdus = gfx::start_frame(id, ms_of_day);
+        let mut fine = Vec::new();
+        for r in rects {
+            let data = bitmap::planar_top_down(*r, frame, stride);
+            if data.len() <= PLANAR_MAX {
+                pdus.extend_from_slice(&gfx::wire_to_surface_1(surface, gfx::CODEC_PLANAR, (r.x, r.y, r.x + r.w, r.y + r.h), &data));
+            } else {
+                fine.push(*r);
+            }
+            if pdus.len() > 512 * 1024 {
+                self.send_gfx(&pdus);
+                pdus.clear();
+            }
+        }
+        if !fine.is_empty() {
+            let mut encoder = self.rfx.take().unwrap_or_default();
+            let quant = core::mem::replace(&mut encoder.quant, crate::rfx::QUANT_FINE);
+            for chunk in fine.chunks(64) {
+                if self.gfx_codec == GfxCodec::RemoteFx {
+                    let message = encoder.message(chunk, frame, stride, w, h, id);
+                    pdus.extend_from_slice(&gfx::wire_to_surface_1(surface, gfx::CODEC_CAVIDEO, message.dest, &message.data));
+                } else {
+                    let stream = encoder.progressive(chunk, frame, stride, w, h, id);
+                    pdus.extend_from_slice(&gfx::wire_to_surface_2(surface, gfx::CODEC_CAPROGRESSIVE, 1, &stream));
+                }
+                if pdus.len() > 512 * 1024 {
+                    self.send_gfx(&pdus);
+                    pdus.clear();
+                }
+            }
+            encoder.quant = quant;
+            self.rfx = Some(encoder);
+        }
+        pdus.extend_from_slice(&gfx::end_frame(id));
+        self.send_gfx(&pdus);
+        Some(id)
+    }
+
+    /// [`Self::send_frame`] with another codec of the pipeline than
+    /// [`Self::gfx_codec`] (the lossless pass over RemoteFX tiles).
+    pub fn send_frame_as(&mut self, rects: &[Rect], frame: &[u32], stride: usize, ms_of_day: u64, codec: Option<GfxCodec>) -> Option<u32> {
+        if self.state != State::Active {
+            return None;
+        }
+        let Some(surface) = self.gfx_surface.filter(|_| self.gfx_ready()) else {
+            self.send_bitmaps(rects, frame, stride);
+            return None;
+        };
+        let (w, h) = (stride, frame.len() / stride.max(1));
+        self.gfx_frame = self.gfx_frame.wrapping_add(1);
+        let id = self.gfx_frame;
+        let mut pdus = gfx::start_frame(id, ms_of_day);
+        // Big frames go in several messages (each still one frame).
+        const FLUSH: usize = 512 * 1024;
+        match codec.unwrap_or(self.gfx_codec) {
+            GfxCodec::RemoteFx => {
+                let mut encoder = self.rfx.take().unwrap_or_default();
+                for chunk in rects.chunks(64) {
+                    let message = encoder.message(chunk, frame, stride, w, h, id);
+                    pdus.extend_from_slice(&gfx::wire_to_surface_1(surface, gfx::CODEC_CAVIDEO, message.dest, &message.data));
+                    if pdus.len() > FLUSH {
+                        self.send_gfx(&pdus);
+                        pdus.clear();
+                    }
+                }
+                self.rfx = Some(encoder);
+            }
+            GfxCodec::Progressive => {
+                let mut encoder = self.rfx.take().unwrap_or_default();
+                for chunk in rects.chunks(64) {
+                    let stream = encoder.progressive(chunk, frame, stride, w, h, id);
+                    pdus.extend_from_slice(&gfx::wire_to_surface_2(surface, gfx::CODEC_CAPROGRESSIVE, 1, &stream));
+                    if pdus.len() > FLUSH {
+                        self.send_gfx(&pdus);
+                        pdus.clear();
+                    }
+                }
+                self.rfx = Some(encoder);
+            }
+            GfxCodec::Planar => {
+                for r in rects {
+                    let data = bitmap::planar_top_down(*r, frame, stride);
+                    pdus.extend_from_slice(&gfx::wire_to_surface_1(surface, gfx::CODEC_PLANAR, (r.x, r.y, r.x + r.w, r.y + r.h), &data));
+                    if pdus.len() > FLUSH {
+                        self.send_gfx(&pdus);
+                        pdus.clear();
+                    }
+                }
+            }
+        }
+        pdus.extend_from_slice(&gfx::end_frame(id));
+        self.send_gfx(&pdus);
+        Some(id)
     }
 
     fn flush_batch(&mut self, batch: &[Vec<u8>]) -> usize {

@@ -14,14 +14,33 @@
 //! picture «Удалённый сеанс» (as the console of a Windows machine shows the
 //! lock while somebody works over RDP), and come back as they were when the
 //! session ends — one more [`Compositor::adopt_outputs`].
+//!
+//! 12.12 (Roman: «как в Windows»): with `lock=1` in `/etc/rdp.cfg` (the
+//! default, «Блокировать этот компьютер во время удалённого сеанса») the
+//! physical monitors show the lock screen of FossAi with «Компьютер
+//! используется удалённо: кто с какого компьютера» instead, and the
+//! computer's own keyboard, mouse and touchpad are held for it
+//! ([`crate::input::set_console_held`]): a key opens the sign-in card, the
+//! session never gets them. Signing in there takes the computer back — the
+//! capture ends at once, `rdpd` ends the session («другой пользователь
+//! подключился к этому компьютеру», `CAP_REMOTE_TAKEN`) and the desktop
+//! returns to the monitors unlocked. A session that ends on its own leaves
+//! the computer locked (the usual lock screen). A session that starts
+//! while the desktop is locked finds it unlocked: `rdpd` has checked the
+//! password already.
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use mini_ui::{Color, Rect, Screen, Surface};
+use mini_ui::paint::{self, Ctx};
+use mini_ui::typeface::Role;
+use mini_ui::{Color, Rect, Screen, Surface, draw};
 
 use super::{Compositor, MAX_OUTPUTS, OutputSlot, Status};
 use crate::display::outputs::Backend;
+use crate::input::{Buttons, KeyCode, PointerEvent};
+use crate::ui::lock::{Lock, Outcome};
+use crate::ui::pointer::Pointer;
 
 /// Largest side and area of the session desktop (two 2560x1440 or one 4K
 /// screen fit; more would take the kernel heap from everything else).
@@ -33,6 +52,38 @@ const MAX_POINTS: u64 = 3840 * 2160 * 2;
 pub struct RemoteScreen {
     physical: Vec<OutputSlot>,
     memory: Vec<Vec<u32>>,
+    /// 12.12: the lock screen of the physical monitors (`lock=1`).
+    console: Option<Console>,
+}
+
+/// The lock screen on the physical primary monitor while a locked session
+/// runs, with its own pointer.
+pub struct Console {
+    lock: Lock,
+    /// Wallpaper, lock screen and the line of who is connected — the
+    /// picture without the pointer (the pointer is drawn over copies).
+    picture: Surface,
+    /// «Компьютер используется удалённо: …».
+    caption: String,
+    /// The scale of the physical monitors (the desktop's is the session's).
+    scale: mini_ui::Scale,
+    pointer: Pointer,
+    /// Local keys and motions logged (the first few, for the harness).
+    logged: u32,
+}
+
+/// Does `/etc/rdp.cfg` ask to lock the computer during a session.
+fn lock_wanted() -> bool {
+    crate::ui::settings::remote::config().lock
+}
+
+/// «user (client)» of `rdpd` → «user с client».
+fn caption_of(who: &str) -> String {
+    let text = match who.strip_suffix(')').and_then(|rest| rest.rsplit_once(" (")) {
+        Some((user, client)) if !client.is_empty() => alloc::format!("{user} с {client}"),
+        _ => String::from(who),
+    };
+    if text.is_empty() { String::from("Компьютер используется удалённо") } else { alloc::format!("Компьютер используется удалённо: {text}") }
 }
 
 impl Compositor {
@@ -87,10 +138,12 @@ impl Compositor {
             slots.push(OutputSlot { screen, rect: *r, backend: Backend::Remote(i), primary: i == 0 });
         }
         self.leave_flips();
+        let console;
         let previous = match self.remote.take() {
             // A session that changes size: the physical ones stay parked.
             Some(remote) => {
-                let RemoteScreen { physical, memory: old } = remote;
+                let RemoteScreen { physical, memory: old, console: kept } = remote;
+                console = kept;
                 self.adopt_outputs(slots, layers, status);
                 // The old virtual screens are not used any more.
                 drop(old);
@@ -102,16 +155,35 @@ impl Compositor {
                     crate::display::cursor_visible(false, x, y);
                     self.hw_cursor = false;
                 }
+                // 12.12: the computer locked for the session (`lock=1`).
+                console = lock_wanted().then(|| self.new_console(who)).flatten();
                 for out in &self.outputs {
-                    paint_notice(&out.screen, who);
+                    if console.is_some() {
+                        out.screen.fill(out.screen.bounds(), Color::rgb(0, 0, 0));
+                    } else {
+                        paint_notice(&out.screen, who);
+                    }
                     crate::display::flush_output(out.backend, out.primary, 0, 0, out.rect.w, out.rect.h);
+                }
+                // `rdpd` checked the password: a desktop locked before (or
+                // after the last session) opens for the session.
+                if console.is_some() && self.lock.is_some() && !self.in_setup() {
+                    self.lock = None;
+                    super::super::wallpaper::lock_done();
+                    crate::kprintln!("  desktop     : unlocked for the remote session (rdpd checked the password)");
                 }
                 let physical = core::mem::take(&mut self.outputs);
                 self.adopt_outputs(slots, layers, status);
                 physical
             }
         };
-        self.remote = Some(RemoteScreen { physical: previous, memory });
+        let console_on = console.is_some();
+        self.remote = Some(RemoteScreen { physical: previous, memory, console });
+        if console_on {
+            crate::input::set_console_held(true);
+            crate::kprintln!("  desktop     : the computer is locked during the remote session (lock=1): its monitors show the lock screen, its keyboard and mouse go there");
+            self.paint_console(true);
+        }
         Ok(())
     }
 
@@ -129,11 +201,141 @@ impl Compositor {
             return false;
         };
         self.leave_flips();
-        let RemoteScreen { physical, memory } = remote;
+        let RemoteScreen { physical, memory, console } = remote;
         self.adopt_outputs(physical, layers, status);
         drop(memory);
+        // 12.12: the session ended without the person at the computer — the
+        // computer stays locked, as Windows leaves it.
+        if console.is_some() {
+            crate::input::set_console_held(false);
+            self.lock_screen();
+            crate::kprintln!("  desktop     : locked after the remote session (lock=1)");
+        }
         self.repaint_all();
         true
+    }
+
+    /// The person at the computer signed in: the console is theirs, the
+    /// monitors come back without the lock (the caller ends the session).
+    pub fn drop_console(&mut self) {
+        if let Some(remote) = self.remote.as_mut() {
+            remote.console = None;
+        }
+        crate::input::set_console_held(false);
+    }
+
+    /// A key of the computer's own keyboard during a locked session.
+    pub fn console_key(&mut self, code: KeyCode, ch: Option<char>) -> Outcome {
+        let Some(console) = self.remote.as_mut().and_then(|remote| remote.console.as_mut()) else {
+            return Outcome::Nothing;
+        };
+        if console.logged < 3 {
+            console.logged += 1;
+            crate::kprintln!("  console     : local key {} goes to the lock screen, not to the remote session", code.name());
+        }
+        let outcome = console.lock.key(code, ch);
+        if outcome == Outcome::Redraw {
+            self.paint_console(true);
+        }
+        outcome
+    }
+
+    /// The computer's own pointer during a locked session: it moves over the
+    /// physical primary monitor, a left press is a click of the lock screen.
+    pub fn console_pointer(&mut self, event: PointerEvent) -> Outcome {
+        let Some(console) = self.remote.as_mut().and_then(|remote| remote.console.as_mut()) else {
+            return Outcome::Nothing;
+        };
+        let bounds = console.picture.bounds();
+        let before = console.pointer.rect();
+        let shown = console.pointer.show();
+        let moved = match event.absolute {
+            Some((x, y)) => {
+                let px = (i64::from(x) * i64::from(bounds.w.saturating_sub(1)) / 65535) as i32;
+                let py = (i64::from(y) * i64::from(bounds.h.saturating_sub(1)) / 65535) as i32;
+                console.pointer.move_to(px, py, &[bounds])
+            }
+            None => console.pointer.move_by(event.dx, event.dy, &[bounds]),
+        };
+        if console.logged < 6 && (moved || event.changed.bits() != 0) {
+            console.logged += 1;
+            crate::kprintln!("  console     : local pointer goes to the lock screen, not to the remote session");
+        }
+        let mut outcome = Outcome::Nothing;
+        if event.pressed(Buttons::LEFT) {
+            let (x, y) = console.pointer.position();
+            outcome = console.lock.click(x, y);
+        }
+        if outcome == Outcome::Redraw {
+            self.paint_console(true);
+        } else if moved || shown {
+            self.paint_pointer(before);
+        }
+        outcome
+    }
+
+    /// The clock of the console's lock screen (and the countdown of a
+    /// delayed sign-in): repaint when it is stale. From the desktop tick.
+    pub fn console_tick(&mut self) {
+        let stale = self.remote.as_ref().and_then(|remote| remote.console.as_ref()).is_some_and(|console| {
+            console.lock.shown_clock != crate::time::clock_text().unwrap_or_default() || console.lock.ticking()
+        });
+        if stale {
+            self.paint_console(true);
+        }
+    }
+
+    /// A console for the physical monitors now on the screen (before they
+    /// are parked): the lock screen at their primary's size and scale.
+    fn new_console(&mut self, who: &str) -> Option<Console> {
+        let primary = self.outputs.iter().find(|out| out.primary).or_else(|| self.outputs.first())?;
+        let (w, h) = (primary.rect.w, primary.rect.h);
+        let picture = Surface::new(w, h, mini_ui::theme::palette().wall_top)?;
+        Some(Console {
+            lock: Lock::new(),
+            picture,
+            caption: caption_of(who),
+            scale: self.scale,
+            pointer: Pointer::new(Rect::new(0, 0, w, h)),
+            logged: 0,
+        })
+    }
+
+    /// Draw the console's lock screen anew (`whole`) and put it with the
+    /// pointer onto the physical primary monitor.
+    fn paint_console(&mut self, whole: bool) {
+        let Some(mut console) = self.remote.as_mut().and_then(|remote| remote.console.take()) else {
+            return;
+        };
+        if whole {
+            let full = console.picture.bounds();
+            if !super::super::wallpaper::paint_lock(&mut console.picture) {
+                self.draw_wall_on(&mut console.picture, full, full, 0);
+            }
+            console.lock.draw(&mut console.picture, console.scale);
+            paint_caption(&mut console.picture, &console.caption, console.scale);
+        }
+        if let Some(remote) = self.remote.as_mut() {
+            if let Some(out) = remote.physical.iter().find(|out| out.primary).or_else(|| remote.physical.first()) {
+                let full = console.picture.bounds();
+                out.screen.blit(&console.picture, (0, 0), full);
+                put_pointer(out, &console, console.pointer.rect());
+                crate::display::flush_output(out.backend, out.primary, 0, 0, out.rect.w, out.rect.h);
+            }
+            remote.console = Some(console);
+        }
+    }
+
+    /// The pointer moved: the patch it left and the one it is on now.
+    fn paint_pointer(&mut self, before: Rect) {
+        let Some(remote) = self.remote.as_mut() else { return };
+        let Some(console) = remote.console.as_ref() else { return };
+        let Some(out) = remote.physical.iter().find(|out| out.primary).or_else(|| remote.physical.first()) else { return };
+        for part in [before, console.pointer.rect()] {
+            if let Some(part) = put_pointer(out, console, part) {
+                crate::display::flush_output(out.backend, out.primary, part.x, part.y, part.w, part.h);
+            }
+        }
     }
 
     /// Outputs change their order and kind: no display keeps scanning a
@@ -155,6 +357,31 @@ impl Compositor {
         self.flip_touched = [None; MAX_OUTPUTS];
         self.flip_retry = false;
     }
+}
+
+/// The console's picture under `part` with the pointer over it, onto the
+/// monitor (not flushed); the part that was put.
+fn put_pointer(out: &OutputSlot, console: &Console, part: Rect) -> Option<Rect> {
+    let bounds = console.picture.bounds();
+    let part = part.intersect(&bounds);
+    if part.w == 0 || part.h == 0 {
+        return None;
+    }
+    let mut patch = Surface::new(part.w, part.h, Color::rgb(0, 0, 0))?;
+    patch.blit_from(&console.picture, (0, 0), part);
+    console.pointer.draw_at(&mut patch, -part.x, -part.y);
+    out.screen.blit(&patch, (part.x, part.y), patch.bounds());
+    Some(part)
+}
+
+/// «Компьютер используется удалённо: …» on a band above the bottom of the
+/// console's lock screen.
+fn paint_caption(s: &mut Surface, caption: &str, scale: mini_ui::Scale) {
+    let ctx = Ctx::scaled(scale);
+    let screen = s.bounds();
+    let band = Rect::new(0, screen.bottom() - ctx.px(132) as i32, screen.w, ctx.px(40));
+    draw::blend_rect(s, band, Color::rgb(0x04, 0x08, 0x14), 140);
+    paint::text_centered(ctx, s, Role::Body, band, caption, Color::rgb(0xFF, 0xFF, 0xFF));
 }
 
 /// The still picture of a physical monitor while the session runs.

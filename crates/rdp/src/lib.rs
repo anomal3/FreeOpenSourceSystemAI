@@ -18,6 +18,7 @@
 //!       └ fast-path output: bitmaps, pointer                    [bitmap, server]
 //!       └ fast-path and slow-path input                          [server]
 //!       └ drdynvc: Display Control (session size follows mstsc)  [dynvc]
+//!       └ drdynvc: graphics pipeline, RemoteFX / planar frames   [gfx, rfx]
 //! ```
 //!
 //! No I/O and no system calls: the service feeds bytes in and takes bytes
@@ -47,9 +48,11 @@ pub mod credssp;
 pub mod crypto;
 pub mod der;
 pub mod dynvc;
+pub mod gfx;
 pub mod ntlm;
 pub mod pdu;
 pub mod rdpsnd;
+pub mod rfx;
 pub mod server;
 pub mod tls13;
 

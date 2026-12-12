@@ -1755,7 +1755,22 @@ fn play(
                 let (shot_ms, shot_name) = run.guest_shot;
                 let mut guest_png = None;
                 let mut shot_error = None;
+                // 12.12: the person at the guest's own keyboard and mouse
+                // during the session (`guest_input`).
+                let mut guest_done = 0usize;
+                let mut guest_pngs = Vec::new();
+                let mut guest_error = None;
                 let outcome = rdpclient::run(port, run.user, run.password, run.actions, run.size, run.args, prefix, index, patience(run.timeout_ms), |since| {
+                    while guest_error.is_none() && guest_done < run.guest_input.len() && since >= Duration::from_millis(run.guest_input[guest_done].0) {
+                        let action = run.guest_input[guest_done].1;
+                        guest_done += 1;
+                        say!("             гость во время сеанса: {action}");
+                        match guest_action(hmp, action, prefix) {
+                            Ok(Some(png)) => guest_pngs.push(png),
+                            Ok(None) => {}
+                            Err(err) => guest_error = Some(err),
+                        }
+                    }
                     if shot_name.is_empty() || guest_png.is_some() || shot_error.is_some() || since < Duration::from_millis(shot_ms) {
                         return;
                     }
@@ -1769,6 +1784,16 @@ fn play(
                 .with_context(|| format!("шаг {index}"))?;
                 if let Some(err) = shot_error {
                     return Err(err).with_context(|| format!("шаг {index}: снимок гостя '{shot_name}'"));
+                }
+                if let Some(err) = guest_error {
+                    return Err(err).with_context(|| format!("шаг {index}: действие гостя во время сеанса"));
+                }
+                if guest_done < run.guest_input.len() {
+                    bail!("шаг {index}: сеанс кончился раньше действий гостя ({} из {})", guest_done, run.guest_input.len());
+                }
+                for png in guest_pngs {
+                    say!("             снимок гостя во время сеанса -> {}", png.display());
+                    shots.push(png);
                 }
                 if let Some(png) = guest_png {
                     say!("             снимок гостя во время сеанса -> {}", png.display());
@@ -3487,6 +3512,49 @@ fn tcp_echo(port: u16, payload: &[u8], timeout_ms: u64) -> Result<Vec<u8>> {
 /// посланное машине, у которой из указателей один планшет, не доходит ни до
 /// кого — гипервизор доставляет относительные события только тем устройствам,
 /// которые объявили, что понимают их.
+/// One action of the person at the guest during an RDP session (12.12,
+/// [`scenarios::RdpRun::guest_input`]): `key NAME` (QEMU names), `type
+/// TEXT`, `move DX DY`, `click`, `shot NAME` (the guest's own screen; the
+/// PNG is returned).
+fn guest_action(hmp: &mut monitor::Monitor, action: &str, prefix: &str) -> Result<Option<std::path::PathBuf>> {
+    let (verb, rest) = action.split_once(' ').unwrap_or((action, ""));
+    match verb {
+        "key" => {
+            hmp.sendkey(rest)?;
+            std::thread::sleep(KEY_DELAY);
+        }
+        "type" => {
+            for name in keys::spell(rest)? {
+                hmp.sendkey(&name)?;
+                std::thread::sleep(KEY_DELAY);
+            }
+        }
+        "move" => {
+            let mut parts = rest.split_whitespace().map(str::parse::<i32>);
+            let (Some(Ok(dx)), Some(Ok(dy))) = (parts.next(), parts.next()) else {
+                bail!("move: {rest:?}");
+            };
+            hmp.mouse_move(dx, dy)?;
+            std::thread::sleep(KEY_DELAY);
+        }
+        "click" => {
+            hmp.mouse_button(1)?;
+            std::thread::sleep(POINTER_DELAY);
+            hmp.mouse_button(0)?;
+            std::thread::sleep(KEY_DELAY);
+        }
+        "shot" => {
+            let ppm = paths::test_dir().join(format!("{prefix}-{rest}.ppm"));
+            let png = paths::shot_png(&ppm);
+            hmp.screendump(&ppm)?;
+            shot::ppm_to_png(&ppm, &png)?;
+            return Ok(Some(png));
+        }
+        _ => bail!("неизвестное действие гостя {action:?}"),
+    }
+    Ok(None)
+}
+
 fn move_pointer(
     qmp: Option<&mut qmp::Qmp>,
     hmp: &mut monitor::Monitor,

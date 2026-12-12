@@ -410,6 +410,11 @@ impl Modifiers {
     /// of [`ascii`], 25.11) and not from a keyboard. The desktop lets serial
     /// keys reach the shell even when no window shows it.
     pub const SERIAL: Self = Self(1 << 6);
+    /// Not a modifier either (12.12): a key of the keyboard at the computer
+    /// while a remote session holds the desktop and the computer is locked
+    /// ([`set_console_held`]). The desktop gives it to the lock screen of
+    /// the physical monitors, never to the session.
+    pub const CONSOLE: Self = Self(1 << 7);
 
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
@@ -507,6 +512,8 @@ struct Queue {
     /// Сколько событий потеряно — очередь была полна либо занята.
     dropped: u64,
     mods: Modifiers,
+    /// Modifiers of the computer's own keyboard while the console is held.
+    console_mods: Modifiers,
 }
 
 impl Queue {
@@ -518,7 +525,18 @@ impl Queue {
             posted: 0,
             dropped: 0,
             mods: Modifiers::NONE,
+            console_mods: Modifiers::NONE,
         }
+    }
+
+    /// [`Self::apply`] for a key of the computer's own keyboard while the
+    /// console is held (12.12): its own modifier state, so that the person
+    /// at the computer pressing Shift does not shift the session's keys.
+    fn apply_console(&mut self, code: KeyCode, pressed: bool) -> Modifiers {
+        core::mem::swap(&mut self.mods, &mut self.console_mods);
+        let mods = self.apply(code, pressed);
+        core::mem::swap(&mut self.mods, &mut self.console_mods);
+        mods.union(Modifiers::CONSOLE)
     }
 
     /// Обновить состояние модификаторов по событию.
@@ -630,6 +648,34 @@ fn announce() {
 /// модуля и на однопроцессорность, а цена ошибки — вечное зависание в
 /// обработчике прерывания. Потерянная клавиша дешевле, и она хотя бы посчитана.
 pub fn post(code: KeyCode, pressed: bool) {
+    post_from(code, pressed, console_held());
+}
+
+/// [`post`] for a key of a remote desktop client (12.12, `input::remote`):
+/// never the console's, whatever the console is doing.
+pub(crate) fn post_remote(code: KeyCode, pressed: bool) {
+    post_from(code, pressed, false);
+}
+
+/// 12.12: a remote session holds the desktop and the computer is locked
+/// («Блокировать этот компьютер во время удалённого сеанса»): the keys and
+/// the pointer of the computer's own devices are marked
+/// ([`Modifiers::CONSOLE`], [`PointerEvent::console`]) and go to the lock
+/// screen of the physical monitors instead of the session.
+static CONSOLE_HELD: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Hold or free the console (the desktop does it, `ui::compositor::remote`).
+pub fn set_console_held(held: bool) {
+    CONSOLE_HELD.store(held, Ordering::Relaxed);
+}
+
+/// Is the console held by a locked remote session.
+#[must_use]
+pub fn console_held() -> bool {
+    CONSOLE_HELD.load(Ordering::Relaxed)
+}
+
+fn post_from(code: KeyCode, pressed: bool, console: bool) {
     // Pause — аварийный дамп планировщика в журнал (11.11), с любой
     // клавиатуры: печатает тик, поэтому работает и когда задачи голодают.
     if code == KeyCode::Pause && pressed {
@@ -645,7 +691,7 @@ pub fn post(code: KeyCode, pressed: bool) {
         return;
     };
     queue.posted += 1;
-    let mods = queue.apply(code, pressed);
+    let mods = if console { queue.apply_console(code, pressed) } else { queue.apply(code, pressed) };
     if !queue.push(KeyEvent { code, pressed, mods }) {
         // Очередь полна: теряется **новое** событие, а не самое старое.
         // Выбор не произвольный — при переполнении важнее сохранить начало
@@ -813,6 +859,10 @@ pub struct PointerEvent {
     /// нагрузкой (1080p в VirtualBox, 24.10) два быстрых щелчка разбирались с
     /// разницей больше порога и двойным не засчитывались.
     pub at_ms: u64,
+    /// 12.12: from the computer's own mouse or touchpad while the console is
+    /// held by a locked remote session ([`set_console_held`]) — for the lock
+    /// screen of the physical monitors, not for the session.
+    pub console: bool,
 }
 
 impl PointerEvent {
@@ -824,6 +874,7 @@ impl PointerEvent {
         buttons: Buttons::NONE,
         changed: Buttons::NONE,
         at_ms: 0,
+        console: false,
     };
 
     /// Нажата ли эта кнопка именно этим событием.
@@ -854,6 +905,8 @@ struct PointerQueue {
     posted: u64,
     dropped: u64,
     buttons: Buttons,
+    /// Buttons of the computer's own pointer while the console is held.
+    console_buttons: Buttons,
 }
 
 impl PointerQueue {
@@ -865,6 +918,7 @@ impl PointerQueue {
             posted: 0,
             dropped: 0,
             buttons: Buttons::NONE,
+            console_buttons: Buttons::NONE,
         }
     }
 }
@@ -883,6 +937,7 @@ pub fn post_pointer(dx: i32, dy: i32, wheel: i32, buttons: Buttons) {
         // очередь — только она помнит их прошлое состояние.
         changed: Buttons::NONE,
         at_ms: 0,
+        console: console_held(),
     });
 }
 
@@ -895,6 +950,16 @@ pub fn post_pointer(dx: i32, dy: i32, wheel: i32, buttons: Buttons) {
 /// приходило уже не нажатием, а протяжкой от прошлой точки. Узнав о потере,
 /// драйвер повторит событие следующим опросом.
 pub fn post_pointer_at(x: u16, y: u16, wheel: i32, buttons: Buttons) -> bool {
+    post_pointer_at_from(x, y, wheel, buttons, console_held())
+}
+
+/// [`post_pointer_at`] for the pointer of a remote desktop client (12.12):
+/// never the console's.
+pub(crate) fn post_pointer_at_remote(x: u16, y: u16, wheel: i32, buttons: Buttons) -> bool {
+    post_pointer_at_from(x, y, wheel, buttons, false)
+}
+
+fn post_pointer_at_from(x: u16, y: u16, wheel: i32, buttons: Buttons, console: bool) -> bool {
     enqueue_pointer(PointerEvent {
         dx: 0,
         dy: 0,
@@ -903,6 +968,7 @@ pub fn post_pointer_at(x: u16, y: u16, wheel: i32, buttons: Buttons) -> bool {
         buttons,
         changed: Buttons::NONE,
         at_ms: 0,
+        console,
     })
 }
 
@@ -923,13 +989,19 @@ fn enqueue_pointer(event: PointerEvent) -> bool {
         return false;
     };
     queue.posted += 1;
-    let changed = queue.buttons.difference(event.buttons);
-    queue.buttons = event.buttons;
+    // 12.12: the console's buttons apart from the session's.
+    let held = if event.console { &mut queue.console_buttons } else { &mut queue.buttons };
+    let changed = held.difference(event.buttons);
+    *held = event.buttons;
 
     if queue.len == POINTER_CAPACITY {
         // Кнопки терять нельзя, движение — можно сложить.
         let tail = (queue.head + queue.len - 1) % POINTER_CAPACITY;
         let last = &mut queue.events[tail];
+        if last.console != event.console {
+            queue.dropped += 1;
+            return true;
+        }
         last.dx += event.dx;
         last.dy += event.dy;
         last.wheel += event.wheel;
@@ -979,7 +1051,7 @@ pub fn next_pointer_merged() -> Option<PointerEvent> {
     queue.len -= 1;
     while event.changed.0 == 0 && queue.len > 0 {
         let next = queue.events[queue.head];
-        if next.changed.0 != 0 || next.buttons.0 != event.buttons.0 {
+        if next.changed.0 != 0 || next.buttons.0 != event.buttons.0 || next.console != event.console {
             break;
         }
         queue.head = (queue.head + 1) % POINTER_CAPACITY;

@@ -150,6 +150,57 @@ struct Session {
     /// grabs that never got a still frame ([`GRAB_TRIES`]).
     redone: u64,
     torn: u64,
+    /// 12.12: what the desktop drew into the mirror since the remote desktop
+    /// asked last (`CAP_REMOTE_DAMAGE`), in the session's coordinates;
+    /// `None` — nobody asks (the recorder, OBS).
+    damage: Option<Damage>,
+}
+
+/// Changed parts of a session for `rdpd` (12.12): a few rectangles, merged
+/// when they overlap or the list is full; `full` — everything.
+struct Damage {
+    rects: Vec<Rect>,
+    full: bool,
+}
+
+impl Damage {
+    fn new() -> Option<Self> {
+        let mut rects = Vec::new();
+        rects.try_reserve_exact(user_abi::REMOTE_DAMAGE_RECTS).ok()?;
+        Some(Self { rects, full: true })
+    }
+
+    /// Add `part` (no allocation: the list never grows past its capacity —
+    /// this runs under the sessions' spin lock).
+    fn add(&mut self, part: Rect) {
+        if self.full || part.is_empty() {
+            return;
+        }
+        let area = |r: &Rect| u64::from(r.w) * u64::from(r.h);
+        // Into a rectangle it overlaps or touches when the union wastes
+        // little; else a new entry; a full list takes it into the entry that
+        // grows least.
+        let mut best: Option<(usize, u64)> = None;
+        for (i, r) in self.rects.iter().enumerate() {
+            let union = r.union(&part);
+            let waste = area(&union).saturating_sub(area(r) + area(&part));
+            let touches = part.x <= r.right() && r.x <= part.right() && part.y <= r.bottom() && r.y <= part.bottom();
+            if touches && waste <= 64 * 64 {
+                self.rects[i] = union;
+                return;
+            }
+            if best.is_none_or(|(_, w)| waste < w) {
+                best = Some((i, waste));
+            }
+        }
+        if self.rects.len() < self.rects.capacity() {
+            self.rects.push(part);
+        } else if let Some((i, _)) = best {
+            self.rects[i] = self.rects[i].union(&part);
+        } else {
+            self.full = true;
+        }
+    }
 }
 
 impl Session {
@@ -339,6 +390,9 @@ fn copy_into(id: u32, rect: Rect, part: Rect, src: &Surface, sx: i32, sy: i32) {
         }
         if row + rows >= clip.h {
             session.seq += 1;
+            if let Some(damage) = session.damage.as_mut() {
+                damage.add(clip.translate(-rect.x, -rect.y));
+            }
         }
         // Under the lock, with the band: a grab between two bands sees it.
         MIRROR_GEN.fetch_add(2, Ordering::AcqRel);
@@ -499,6 +553,7 @@ pub fn open_session(spec: &CapSpec) -> Result<u32, i64> {
                 direct: None,
                 redone: 0,
                 torn: 0,
+                damage: None,
             });
             let count = sessions.len();
             drop(sessions);
@@ -638,7 +693,9 @@ pub fn syscall(action: usize, a1: usize, a2: usize) -> i64 {
             Some(recorder) => cursor_at(recorder.session, a1),
             None => ERR_NOT_FOUND,
         },
-        user_abi::CAP_REMOTE_START..=user_abi::CAP_REMOTE_SCREEN => remote(action, a1, a2),
+        // 12.12: did the person at the computer take it back (`lock=1`).
+        user_abi::CAP_REMOTE_TAKEN => i64::from(remote_taken()),
+        user_abi::CAP_REMOTE_START..=user_abi::CAP_REMOTE_DAMAGE => remote(action, a1, a2),
         _ => ERR_UNSUPPORTED,
     }
 }
@@ -660,6 +717,26 @@ pub fn remote_client() -> Option<String> {
     REMOTE_WHO.lock().clone()
 }
 
+/// 12.12: the person at the computer signed in on the lock screen of a
+/// locked remote session (`lock=1`): the session is over for the desktop —
+/// no capture, no input, no session screen — until `rdpd` announces the
+/// next session (`CAP_REMOTE_STATE` with a name).
+static REMOTE_TAKEN: AtomicBool = AtomicBool::new(false);
+
+/// Was the remote session taken over at the computer.
+#[must_use]
+pub fn remote_taken() -> bool {
+    REMOTE_TAKEN.load(Ordering::Relaxed)
+}
+
+/// The console signed in during a locked session: end the capture at once
+/// (not a frame of the person's desktop leaves) and tell `rdpd`
+/// ([`user_abi::CAP_REMOTE_TAKEN`]).
+pub(super) fn take_over_remote() {
+    REMOTE_TAKEN.store(true, Ordering::Relaxed);
+    end_remote();
+}
+
 
 fn remote(action: usize, a1: usize, a2: usize) -> i64 {
     if crate::user::credentials().uid != 0 {
@@ -675,13 +752,46 @@ fn remote(action: usize, a1: usize, a2: usize) -> i64 {
             if current.is_some() {
                 return ERR_EXISTS;
             }
+            if remote_taken() {
+                return user_abi::ERR_PERMISSION;
+            }
             let session = match open_session(&spec) {
                 Ok(session) => session,
                 Err(err) => return err,
             };
             let pointer = spec.flags & user_abi::CAP_POINTER != 0;
+            // 12.12: the session keeps what changed for CAP_REMOTE_DAMAGE
+            // (made outside the lock; the first answer is «everything»).
+            let damage = Damage::new();
+            if let Some(found) = SESSIONS.lock().iter_mut().find(|s| s.id == session) {
+                found.damage = damage;
+            }
             *REMOTE.lock() = Some(Recorder { session, pointer });
             0
+        }
+        user_abi::CAP_REMOTE_DAMAGE => {
+            let Some(remote) = current else { return ERR_NOT_FOUND };
+            let mut answer = user_abi::RemoteDamage::default();
+            {
+                let mut sessions = SESSIONS.lock();
+                let Some(session) = sessions.iter_mut().find(|s| s.id == remote.session) else {
+                    return ERR_NOT_FOUND;
+                };
+                let Some(damage) = session.damage.as_mut() else { return ERR_UNSUPPORTED };
+                if damage.full {
+                    answer.full = 1;
+                } else {
+                    for (slot, r) in answer.rects.iter_mut().zip(&damage.rects) {
+                        *slot = [r.x, r.y, r.w as i32, r.h as i32];
+                    }
+                    answer.count = damage.rects.len().min(user_abi::REMOTE_DAMAGE_RECTS) as u32;
+                }
+                damage.full = false;
+                damage.rects.clear();
+            }
+            let count = i64::from(answer.count);
+            let r = write_out(a1, answer);
+            if r < 0 { r } else { count }
         }
         user_abi::CAP_REMOTE_GRAB => match current {
             Some(remote) => grab(remote.session, a1, a2 as u64, remote.pointer),
@@ -708,6 +818,9 @@ fn remote(action: usize, a1: usize, a2: usize) -> i64 {
                 .iter()
                 .map(|&[x, y, w, h]| Rect::new(x, y, w.max(0) as u32, h.max(0) as u32))
                 .collect();
+            if !rects.is_empty() && remote_taken() {
+                return user_abi::ERR_PERMISSION;
+            }
             super::request_remote_screen((!rects.is_empty()).then_some(rects));
             0
         }
@@ -719,6 +832,9 @@ fn remote(action: usize, a1: usize, a2: usize) -> i64 {
             let bytes = if a2 == 0 { &[][..] } else { unsafe { core::slice::from_raw_parts(a1 as *const u8, a2) } };
             let text = String::from_utf8_lossy(bytes).into_owned();
             crate::kprintln!("  remote      : {}", if text.is_empty() { "session ended" } else { text.as_str() });
+            if !text.is_empty() {
+                REMOTE_TAKEN.store(false, Ordering::Relaxed);
+            }
             *REMOTE_WHO.lock() = (!text.is_empty()).then(|| text.clone());
             *REMOTE_NOTE.lock() = Some(text);
             0
@@ -728,6 +844,8 @@ fn remote(action: usize, a1: usize, a2: usize) -> i64 {
 
 fn end_remote() {
     if let Some(remote) = REMOTE.lock().take() {
+        let damage = SESSIONS.lock().iter_mut().find(|s| s.id == remote.session).and_then(|s| s.damage.take());
+        drop(damage);
         close_session(remote.session, remote.pointer, false);
     }
 }
