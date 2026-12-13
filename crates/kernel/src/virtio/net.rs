@@ -46,6 +46,15 @@ use crate::kprintln;
 /// адрес, которого на этой карте нет, а фильтр устройства их бы отбросил.
 const FEATURE_MAC: u64 = 1 << 5;
 
+/// VIRTIO_NET_F_STATUS (13.12): the device reports its link in the
+/// configuration - `set_link` of QEMU, the cable of a wired adapter for
+/// `net::link_watch` (DHCP when the link comes up).
+const FEATURE_STATUS: u64 = 1 << 16;
+/// Offset of `status` in the network device configuration (after the MAC).
+const CONFIG_STATUS: usize = 6;
+/// VIRTIO_NET_S_LINK_UP.
+const STATUS_LINK_UP: u8 = 1;
+
 /// Смещение MAC-адреса в конфигурации сетевого устройства.
 const CONFIG_MAC: usize = 0;
 
@@ -97,6 +106,8 @@ pub struct VirtioNet {
     /// ответить `NO_VECTOR`, и драйвер, поверивший своей записи, спал бы до
     /// прерывания, которого не будет.
     interrupts: bool,
+    /// VIRTIO_NET_F_STATUS was negotiated: [`Card::link`] answers.
+    link_status: bool,
 }
 
 impl VirtioNet {
@@ -144,7 +155,8 @@ impl VirtioNet {
         // приёмных буферов, управляющая очередь, — требует кода, которого здесь
         // нет; согласовать возможность и не реализовать её значит получить
         // кадры, разобрать которые нечем.
-        let negotiated = transport.negotiate(FEATURE_VERSION_1 | FEATURE_MAC)?;
+        // The link status (13.12) costs nothing to take: one byte to read.
+        let negotiated = transport.negotiate(FEATURE_VERSION_1 | FEATURE_MAC | FEATURE_STATUS)?;
         if negotiated & FEATURE_MAC == 0 {
             transport.set_failed();
             return Err(VirtioError::NoMac);
@@ -179,6 +191,7 @@ impl VirtioNet {
             mac,
             stats: Stats::default(),
             interrupts: false,
+            link_status: negotiated & FEATURE_STATUS != 0,
         };
         // Прерывания просятся после `DRIVER_OK` и до первых буферов. Раньше
         // нельзя: до `DRIVER_OK` устройство не обязано смотреть в очередь
@@ -422,5 +435,16 @@ impl Card for VirtioNet {
 
     fn interrupts(&self) -> bool {
         self.interrupts
+    }
+
+    fn link(&self) -> Option<(bool, u32)> {
+        if !self.link_status {
+            return None;
+        }
+        // SAFETY: the configuration window is mapped in `Transport::open`;
+        // the field exists - VIRTIO_NET_F_STATUS was negotiated.
+        let status = unsafe { self.transport.device_config8(CONFIG_STATUS) };
+        // No speed in the configuration without VIRTIO_NET_F_SPEED_DUPLEX.
+        Some((status & STATUS_LINK_UP != 0, 0))
     }
 }

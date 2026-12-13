@@ -9,7 +9,8 @@
 //!   the PCI class (an NVIDIA function of class `04:03` is "NVIDIA HD Audio -
 //!   звук по HDMI/DP" without a table row);
 //! * [`origin`] - which drivers are native, which are ports of Linux ones;
-//! * [`input`] - PS/2 touchpad identification and the ACPI scan for I2C-HID.
+//! * [`input`] - PS/2 touchpad identification and the ACPI scan for I2C-HID;
+//! * [`choice`] - built-in driver or the Linux one (`/etc/drivers.cfg`, 13.12).
 //!
 //! No allocation: everything is `&'static str` and [`core::fmt`], so the same
 //! code runs in the kernel, in programs and in the host tests. The tracker
@@ -18,6 +19,7 @@
 
 #![no_std]
 
+pub mod choice;
 pub mod input;
 pub mod names;
 pub mod origin;

@@ -190,6 +190,11 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
     if let Some(driver) = claimed(device.address) {
         return (driver, "active");
     }
+    // A card `/etc/drivers.cfg` (or the test setting) gives to the Linux
+    // layer has no native driver here (13.12): `drvd` starts the host for it.
+    if crate::net::ldhost::reserved(device) {
+        return ("-", "none");
+    }
     let known = match (device.vendor, device.device, device.class, device.subclass, device.prog_if) {
         (pci::VENDOR_VIRTIO, pci::DEVICE_VIRTIO_BLK_LEGACY | pci::DEVICE_VIRTIO_BLK_MODERN, ..) => {
             Some("virtio-blk")
@@ -202,7 +207,7 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
         }
         (vendor, model, ..) if crate::net::intel_gbe::supports(vendor, model) => crate::net::intel_gbe::driver_for(vendor, model),
         (vendor, model, ..) if crate::net::r8169::supports(vendor, model) => crate::net::r8169::driver_for(vendor, model),
-        (vendor, model, ..) if crate::net::iwlwifi::supports(vendor, model) => Some("iwlwifi"),
+        (vendor, model, ..) if crate::net::iwlwifi::supports(vendor, model) && !crate::net::ldhost::reserved(device) => Some("iwlwifi"),
         (vendor, model, ..) if crate::net::atl1c::supports(vendor, model) => Some("atl1c"),
         (vendor, model, ..) if crate::net::igc::supports(vendor, model) => Some("igc"),
         (vendor, model, ..) if crate::net::alx::supports(vendor, model) => Some("alx"),

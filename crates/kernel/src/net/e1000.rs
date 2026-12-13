@@ -525,6 +525,13 @@ impl Card for E1000 {
             return Err(CardError::TooLong(frame.len()));
         }
 
+        // No link: the card would not send it (13.12, see `card::no_link`).
+        // SAFETY: the register window is mapped for the card's lifetime.
+        if unsafe { read(self.regs, REG_STATUS) } & STATUS_LU == 0 {
+            self.stats.tx_dropped += 1;
+            return Err(super::card::no_link());
+        }
+
         let index = self.tx_next;
         let desc = self.tx_desc(index);
         // SAFETY: дескриптор внутри кольца.

@@ -87,6 +87,131 @@ pub struct Snapshot {
 static SNAPSHOT: SpinLock<Option<Snapshot>> = SpinLock::new(None);
 static LAST_ERROR: SpinLock<Option<String>> = SpinLock::new(None);
 
+// ---------------------------------------------------------------------------
+// A card that is there and does not run (13.12)
+// ---------------------------------------------------------------------------
+
+/// How far a Wi-Fi card a driver found has got (13.12, the owner's ThinkPad
+/// P52: Intel Wireless-AC 9560 on the bus, «Сетевые подключения» listed it,
+/// and the desktop had no Wi-Fi anywhere - no tray list, no page, no word
+/// why). Until the driver hands the card over ([`register`]) the tray,
+/// «Доступные сети», «Параметры › Wi-Fi» and `wifi` in the shell show this.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CardStage {
+    /// Found; the driver gets it ready.
+    Found,
+    /// Its firmware is not on this system (yet).
+    NoFirmware,
+    /// The firmware is booting.
+    Starting,
+    /// Could not start; the reason is in [`Pending::reason`].
+    Failed,
+    /// No driver of ours runs this card (a family not done, an unknown card).
+    Unsupported,
+}
+
+impl CardStage {
+    /// In words, for the desktop and the shell.
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Found => "найден, драйвер готовит его",
+            Self::NoFirmware => "нет прошивки",
+            Self::Starting => "запускается",
+            Self::Failed => "не запустился",
+            Self::Unsupported => "нет драйвера",
+        }
+    }
+
+    /// Still on its way (not an error yet).
+    #[must_use]
+    pub const fn busy(self) -> bool {
+        matches!(self, Self::Found | Self::Starting)
+    }
+}
+
+/// A Wi-Fi card that does not run (yet).
+#[derive(Clone, Debug)]
+pub struct Pending {
+    /// Driver name (`iwlwifi`), `-` for a card without one.
+    pub driver: &'static str,
+    pub product: String,
+    pub stage: CardStage,
+    /// Why, in words (empty while it is on its way).
+    pub reason: String,
+    /// Since when it is in this stage (uptime, ms).
+    pub since_ms: u64,
+}
+
+static PENDING_CARD: SpinLock<Option<Pending>> = SpinLock::new(None);
+/// The driver's «start again» (the switch and «Повторить» of «Параметры»,
+/// `wifi retry`).
+static RETRY: SpinLock<Option<fn() -> bool>> = SpinLock::new(None);
+/// The last lines of the Wi-Fi driver's log (`wifi log`): a Live stick on
+/// Ventoy writes no LOG.TXT, so the screen is the way to see them.
+static DRIVER_LOG: SpinLock<VecDeque<String>> = SpinLock::new(VecDeque::new());
+/// Lines kept for `wifi log`.
+const DRIVER_LOG_LINES: usize = 64;
+
+/// A driver says how far its card has got.
+pub fn note_card(driver: &'static str, product: &str, stage: CardStage, reason: &str) {
+    let mut slot = PENDING_CARD.lock();
+    let same = slot.as_ref().is_some_and(|p| p.stage == stage && p.reason == reason && p.product == product);
+    if !same {
+        *slot = Some(Pending {
+            driver,
+            product: String::from(product),
+            stage,
+            reason: String::from(reason),
+            since_ms: crate::time::uptime_ms(),
+        });
+    }
+    drop(slot);
+    if !same {
+        super::bump();
+    }
+}
+
+/// The card waiting to run (`None` - there is none, or it runs: [`present`]).
+#[must_use]
+pub fn pending_card() -> Option<Pending> {
+    if present() {
+        return None;
+    }
+    PENDING_CARD.lock().clone()
+}
+
+/// The driver's way to start its card again.
+pub fn set_retry(retry: fn() -> bool) {
+    *RETRY.lock() = Some(retry);
+}
+
+/// Start a card that did not come up again; `false` - nothing to start.
+pub fn retry_card() -> bool {
+    if present() {
+        return false;
+    }
+    let retry = *RETRY.lock();
+    retry.is_some_and(|retry| retry())
+}
+
+/// A line of the Wi-Fi driver's log, kept for `wifi log` (the driver prints
+/// it to the log itself).
+pub fn note_line(driver: &str, line: &str) {
+    let at = crate::time::uptime_ms();
+    let mut log = DRIVER_LOG.lock();
+    if log.len() >= DRIVER_LOG_LINES {
+        log.pop_front();
+    }
+    log.push_back(alloc::format!("{:>5}.{} {driver}: {line}", at / 1000, (at / 100) % 10));
+}
+
+/// What [`note_line`] kept, oldest first.
+#[must_use]
+pub fn driver_lines() -> Vec<String> {
+    DRIVER_LOG.lock().iter().cloned().collect()
+}
+
 fn rng(buffer: &mut [u8]) {
     let _ = crate::random::fill(buffer);
 }
@@ -139,7 +264,11 @@ pub unsafe fn probe(rsdp: u64) {
     // SAFETY: the caller's contract.
     unsafe {
         crate::pci::for_each(&root, |device| {
-            if device.class == 0x02 && device.subclass == 0x80 && crate::devices::claimed_by(device.address).is_none() {
+            // Cards a driver of ours boots by itself (firmware first) are not
+            // «without a driver»: they say how they are in `note_card`.
+            let ours = crate::net::iwlwifi::supports(device.vendor, device.device)
+                || crate::net::ath12k::supports(device.vendor, device.device);
+            if device.class == 0x02 && device.subclass == 0x80 && !ours && crate::devices::claimed_by(device.address).is_none() {
                 seen.push((device.address, device.vendor, device.device));
             }
             true
@@ -148,6 +277,10 @@ pub unsafe fn probe(rsdp: u64) {
     if !present() {
         for (at, vendor, model) in seen {
             kprintln!("  wifi        : {at} {vendor:04x}:{model:04x} is a wireless card, and this kernel has no driver for it");
+            if PENDING_CARD.lock().is_none() {
+                let product = alloc::format!("Беспроводной адаптер {vendor:04x}:{model:04x}");
+                note_card("-", &product, CardStage::Unsupported, "для этой карты в системе нет драйвера");
+            }
         }
     }
 }
@@ -158,6 +291,7 @@ pub fn register(radio: Box<dyn Radio>) {
         kprintln!("  wifi        : {} ignored: one Wi-Fi card is in use already", radio.name());
         return;
     }
+    *PENDING_CARD.lock() = None;
     let station = Station::new(&*radio, rng);
     let mac = radio.address();
     kprintln!("  wifi        : {} ({}), address {}", radio.name(), radio.product(), crate::net::eth::Display(mac));
@@ -338,6 +472,9 @@ fn task() {
                     let len = info.len.min(buf.len());
                     dev.station.on_frame(now, &mut *dev.radio, &buf[..len], &info, &mut eth);
                 }
+                // Fullmac cards (the Linux driver host, `wifi::ldhost`, 13.12):
+                // their events and Ethernet frames; nothing for the others.
+                dev.station.poll_mlme(now, &mut *dev.radio, &mut eth);
                 if !eth.is_empty() {
                     let mut rx = RX.lock();
                     let mut stats = STATS.lock();

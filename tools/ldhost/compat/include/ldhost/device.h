@@ -35,13 +35,15 @@ typedef struct pm_message { int event; } pm_message_t;
 #define PMSG_SUSPEND ((struct pm_message){ .event = 2 })
 #define PMSG_FREEZE ((struct pm_message){ .event = 1 })
 #define SYSTEM_SLEEP_PM_OPS(s, r) .suspend = (s), .resume = (r), .freeze = (s), .thaw = (r), .poweroff = (s), .restore = (r),
-#define SET_SYSTEM_SLEEP_PM_OPS(s, r) SYSTEM_SLEEP_PM_OPS(s, r)
+/* As Linux without CONFIG_PM_SLEEP (13.12): the old-style macros name nothing,
+ * so a driver whose handlers are under #ifdef CONFIG_PM_SLEEP compiles. */
+#define SET_SYSTEM_SLEEP_PM_OPS(s, r)
 #define RUNTIME_PM_OPS(s, r, i) .runtime_suspend = (s), .runtime_resume = (r), .runtime_idle = (i),
 #define SET_RUNTIME_PM_OPS(s, r, i) RUNTIME_PM_OPS(s, r, i)
 #define NOIRQ_SYSTEM_SLEEP_PM_OPS(s, r) .suspend_noirq = (s), .resume_noirq = (r),
 #define SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(s, r) NOIRQ_SYSTEM_SLEEP_PM_OPS(s, r)
 #define DEFINE_SIMPLE_DEV_PM_OPS(name, s, r) const struct dev_pm_ops name = { SYSTEM_SLEEP_PM_OPS(s, r) }
-#define SIMPLE_DEV_PM_OPS(name, s, r) const struct dev_pm_ops __maybe_unused name = { SYSTEM_SLEEP_PM_OPS(s, r) }
+#define SIMPLE_DEV_PM_OPS(name, s, r) const struct dev_pm_ops __maybe_unused name = { SET_SYSTEM_SLEEP_PM_OPS(s, r) }
 #define DEFINE_RUNTIME_DEV_PM_OPS(name, s, r, i) const struct dev_pm_ops name = { SYSTEM_SLEEP_PM_OPS(s, r) RUNTIME_PM_OPS(s, r, i) }
 #define EXPORT_SIMPLE_DEV_PM_OPS(name, s, r) DEFINE_SIMPLE_DEV_PM_OPS(name, s, r)
 #define PTR_IF(cond, ptr) ((cond) ? (ptr) : NULL)
@@ -92,6 +94,10 @@ struct device {
 	struct fwnode_handle *fwnode;
 	struct device_node *of_node;
 	void (*release)(struct device *dev);
+	/* 13.12: devices of a class (the wiphy of cfg80211, hwsim radios). */
+	const struct class *class;
+	const struct attribute_group **groups;
+	u32 devt;
 };
 
 static inline const char *dev_name(const struct device *dev)
@@ -203,7 +209,13 @@ struct module { const char *name; };
 #define MODULE_SOFTDEP(x) __ldh_eat_semicolon
 #define MODULE_FIRMWARE(x) __ldh_eat_semicolon
 #define MODULE_IMPORT_NS(x) __ldh_eat_semicolon
-#define MODULE_DEVICE_TABLE(type, name) __ldh_eat_semicolon
+/* The id table, named so the build finds it (13.12): xtask reads the symbols
+ * __ldh_devtable_<type>_<table> of each object of a module and puts the
+ * vendor:device pairs of the pci tables into the package's `drives` (drvd
+ * starts the host only for cards a driver of it claims). Local: two drivers
+ * may call their tables the same. */
+#define MODULE_DEVICE_TABLE(type, name) \
+	static typeof(name) __ldh_devtable_##type##_##name __attribute__((__used__, __alias__(#name)))
 #define MODULE_PARM_DESC(name, desc) __ldh_eat_semicolon
 #define module_param(name, type, perm) __ldh_eat_semicolon
 #define module_param_named(name, value, type, perm) __ldh_eat_semicolon

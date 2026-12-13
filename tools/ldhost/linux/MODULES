@@ -8,3 +8,17 @@
 # All sources come from the tag in VERSION.
 
 e1000 drivers/net/ethernet/intel/e1000
+
+e1000e drivers/net/ethernet/intel/e1000e
+igb drivers/net/ethernet/intel/igb
+# 13.12: wired network drivers without phylib.
+bnx2 drivers/net/ethernet/broadcom bnx2.o
+alx drivers/net/ethernet/atheros/alx
+atl1c drivers/net/ethernet/atheros/atl1c
+sky2 drivers/net/ethernet/marvell sky2.o
+
+# 13.12: phylib of the layer (compat/src/phy.c) with the Realtek PHY driver of
+# Linux, registered before the MAC drivers that scan their MDIO bus.
+realtek drivers/net/phy
+r8169 drivers/net/ethernet/realtek
+tg3 drivers/net/ethernet/broadcom tg3.o

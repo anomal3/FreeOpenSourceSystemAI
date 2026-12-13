@@ -134,6 +134,10 @@ impl Target {
     }
 }
 
+/// `bluegent --version`: the version number at the start of a line, whatever
+/// release the site serves (13.12: 1.5.4, the scenario waited for 1.5.0).
+const BLUEGENT_VERSION: &[&str] = &["\n1.", "\n2.", "\n3."];
+
 /// Шаг сценария.
 pub enum Step {
     /// Дождаться подстроки в серийной линии (мс).
@@ -304,6 +308,14 @@ pub enum Step {
     /// разных цветов (фаза 67a). У virtio-gpu картинка доходит до хоста только
     /// по команде драйвера: забытый перенос — это чёрный кадр, а не старый.
     Painted(&'static str),
+    /// 13.12 (`rdpc-self`): the RDP client connected to this very computer
+    /// shows its screen — take a shot and compare the picture inside the
+    /// window `title` (where the client said: `mstsc: picture at x,y WxH`)
+    /// with the whole shot scaled the way the client scales: at least
+    /// `permille` of its points within ±24 per channel. The picture contains
+    /// itself, but a still desktop makes that a fixed point — what the
+    /// window shows is what the screen is.
+    Mirror(&'static str, &'static str, u32),
     /// Проверить, что в звуке гостя (`{wav}` в аргументах QEMU) есть тон этой
     /// частоты, — с допуском в 2 % (фаза 67e). Частота меряется по
     /// пересечениям нуля на самом громком участке: тишина или не тот тон —
@@ -890,6 +902,110 @@ pub fn phone_ramdisk(name: &str) -> bool {
 /// `pkg` — оттуда же: он считает пакеты на диске («2 package(s)»), а `edu`,
 /// оставленный `driver-edu` раньше по цепочке, делает их три. Полный прогон
 /// 27.09.2026 уронил на этом `pkg` в release на x86-64.
+/// What the packages `ldhost-net` and `ldhost-net-firmware` leave on the state
+/// partition (13.12): files first, then the emptied directories.
+fn ldhost_net_leftovers() -> &'static [&'static str] {
+    static LIST: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut files: Vec<String> = [
+            "opt/ldhost-net/bin/ldhost",
+            "opt/ldhost-net/share/licenses/ldhost/LICENSE",
+            "var/lib/pkg/ldhost-net.pkg",
+            "var/lib/pkg/ldhost-net-firmware.pkg",
+            "var/lib/drvd/declined",
+            "var/lib/drvd/negative",
+        ]
+        .map(String::from)
+        .to_vec();
+        for (name, _, _) in crate::ldnetfw::FILES {
+            files.push(match name.strip_prefix("LICENSES/") {
+                Some(licence) => format!("opt/ldhost-net-firmware/share/licenses/{licence}"),
+                None => format!("opt/ldhost-net-firmware/firmware/{name}"),
+            });
+        }
+        // Every parent directory, deepest first.
+        let mut dirs: Vec<String> = Vec::new();
+        for file in files.iter().filter(|f| f.starts_with("opt/")) {
+            let mut path = file.as_str();
+            while let Some((parent, _)) = path.rsplit_once('/') {
+                if parent == "opt" || parent.is_empty() {
+                    break;
+                }
+                if !dirs.iter().any(|d| d == parent) {
+                    dirs.push(parent.to_string());
+                }
+                path = parent;
+            }
+        }
+        dirs.sort_by_key(|d| std::cmp::Reverse(d.matches('/').count()));
+        files.extend(dirs);
+        files.into_iter().map(|f| &*Box::leak(f.into_boxed_str())).collect()
+    })
+}
+
+/// `live-ldhost-usb`, `live-ldhost-ventoy` (13.12): the Live system takes the
+/// Linux driver of a wired card from its own medium (`user_progs::medium`).
+const LIVE_LDHOST_STEPS: &[Step] = &[
+    // The start window of the single ISO: Live is the highlighted card.
+    Step::AwaitAny("[choice] shown", BOOT),
+    Step::Key("ret"),
+    Step::Await("FossAi bootloader", BOOT),
+    Step::Await(crate::version::KERNEL_BANNER, 90_000),
+    Step::AwaitAny("SMBIOS asks for the Linux layer for fossai.linux-layer=8086:10d3", BOOT),
+    Step::Await(PROMPT, BOOT),
+    Step::AwaitAny("mounted read-only at /iso-usb", 120_000),
+    // Not in the initrd: on the medium only (in the ISO tree LDHOSTNT.FZC,
+    // seen as .FPK).
+    Step::AwaitAny("drvd: 8086:10d3 is driven by /iso-usb/FREEOS/PKG/LDHOSTNT.FPK; installing it", 180_000),
+    Step::AwaitAny("pkg: ldhost-net-firmware is needed first; installing it", 60_000),
+    Step::AwaitAny("pkg: installed ldhost-net 1.0", 120_000),
+    Step::AwaitAny("drvd: started /opt/ldhost-net/bin/ldhost for 8086:10d3", 60_000),
+    Step::AwaitAny("ldhost: linux driver e1000e registered eth", 60_000),
+    Step::AwaitAny("network     : e1000e (linux), hardware address 52:54:00:12:34:56", 60_000),
+    Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+    Step::Wait(2_000),
+    Step::Line("ping 10.0.2.2 1"),
+    Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+    Step::Line("ip"),
+    Step::Await("  link     e1000e (linux) ", 15_000),
+    Step::Line("drvd which 8086:10d3"),
+    Step::Await("drvd: 8086:10d3: installed ldhost-net 1.0", 30_000),
+    Step::Absent("drvd: pkg refused"),
+    Step::Absent("panicked at"),
+    Step::Absent("KERNEL PANIC"),
+];
+
+/// `ldhost-drivers-cfg` (13.12): what `ldhost-net` leaves and the switch
+/// `/etc/drivers.cfg` itself (the run starts with the built-in driver).
+fn ldhost_cfg_leftovers() -> &'static [&'static str] {
+    static LIST: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut all: Vec<&'static str> = vec!["etc/drivers.cfg"];
+        all.extend_from_slice(ldhost_net_leftovers());
+        all
+    })
+}
+
+/// `ldhost-wifi-hwsim` (13.12): what `ldhost-net` leaves, and the package of
+/// 11.12 under its old name `ldhost` - a state partition that still has it
+/// starts the old host for the air card instead of installing `ldhost-net`.
+fn ldhost_wifi_leftovers() -> &'static [&'static str] {
+    static LIST: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let mut all: Vec<&'static str> = vec![
+            "opt/ldhost/bin/ldhost",
+            "opt/ldhost/share/licenses/ldhost/LICENSE",
+            "var/lib/pkg/ldhost.pkg",
+            "opt/ldhost/share/licenses/ldhost",
+            "opt/ldhost/share/licenses",
+            "opt/ldhost/share",
+            "opt/ldhost/bin",
+            "opt/ldhost",
+        ];
+        all.extend_from_slice(ldhost_net_leftovers());
+        all
+    })
+}
 #[must_use]
 pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
     match name {
@@ -898,34 +1014,27 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
             "opt/edu/bin",
             "opt/edu",
             "var/lib/pkg/edu.pkg",
-            // `ldhost-e1000` leaves the host package behind (11.12).
-            "opt/ldhost/bin/ldhost",
-            "opt/ldhost/bin",
-            "opt/ldhost/share/licenses/ldhost/LICENSE",
-            "opt/ldhost/share/licenses/ldhost",
-            "opt/ldhost/share/licenses",
-            "opt/ldhost/share",
-            "opt/ldhost",
-            "var/lib/pkg/ldhost.pkg",
+            // `ldhost-*` leave the host package behind (11.12; `ldhost-net`
+            // since 13.12; its firmware - `ldhost_net_leftovers`).
+            "opt/ldhost-net/bin/ldhost",
+            "opt/ldhost-net/bin",
+            "opt/ldhost-net/share/licenses/ldhost/LICENSE",
+            "opt/ldhost-net/share/licenses/ldhost",
+            "opt/ldhost-net/share/licenses",
+            "opt/ldhost-net/share",
+            "opt/ldhost-net",
+            "var/lib/pkg/ldhost-net.pkg",
             // Память службы `drvd` (03.12): «удалено человеком» и «в
             // репозитории нет» прошлого прогона не решают за этот.
             "var/lib/drvd/declined",
             "var/lib/drvd/negative",
         ],
         // The Linux driver host (11.12): `drvd` installs the package from
-        // `/media`, the next run installs it again.
-        "ldhost-e1000" => &[
-            "opt/ldhost/bin/ldhost",
-            "opt/ldhost/bin",
-            "opt/ldhost/share/licenses/ldhost/LICENSE",
-            "opt/ldhost/share/licenses/ldhost",
-            "opt/ldhost/share/licenses",
-            "opt/ldhost/share",
-            "opt/ldhost",
-            "var/lib/pkg/ldhost.pkg",
-            "var/lib/drvd/declined",
-            "var/lib/drvd/negative",
-        ],
+        // `/media`, the next run installs it again (13.12: `ldhost-net` and
+        // its firmware package).
+        "ldhost-wifi-hwsim" => ldhost_wifi_leftovers(),
+        "ldhost-e1000" | "ldhost-e1000e" | "ldhost-igb" => ldhost_net_leftovers(),
+        "ldhost-drivers-cfg" => ldhost_cfg_leftovers(),
         // The WCN7850 firmware package (03.12): installed by `drvd` for the
         // fake 17cb:1107, so the next run installs it again.
         "ath12k-pkg" => &[
@@ -4644,7 +4753,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "rdpc-self",
-        about: "RDP-клиент «Подключение к удалённому рабочему столу» (03.12): /bin/mstsc к нашему /bin/rdpd в той же машине (127.0.0.1) — окно подключения, параметры, учётные данные, вопрос о сертификате с «Больше не спрашивать», вход по TLS (пароль в Client Info), картинка стола в окне сеанса, закрытие Alt+F4; второй вход из .rdp-файла — NLA (CredSSP/NTLMv2: SPNEGO, затем NTLM без обёртки, как у rdpd), сертификат уже запомнен.",
+        about: "RDP-клиент «Подключение к удалённому рабочему столу» (03.12): /bin/mstsc к нашему /bin/rdpd в той же машине (127.0.0.1) — окно подключения, параметры, учётные данные, вопрос о сертификате с «Больше не спрашивать», вход по TLS (пароль в Client Info), картинка стола в окне сеанса, закрытие Alt+F4; второй вход из .rdp-файла — NLA (CredSSP/NTLMv2: SPNEGO, затем NTLM без обёртки, как у rdpd), сертификат уже запомнен. 13.12: клиент берёт графический конвейер (drdynvc, GFX 10.7, RemoteFX Progressive), картинка в окне сеанса совпадает с экраном гостя (Mirror).",
         target: Target::Live,
         usb_only: false,
         tablet: false,
@@ -4706,9 +4815,16 @@ pub const ALL: &[Scenario] = &[
             Step::Await("mstsc: certificate remembered", 15_000),
             Step::Await("mstsc: connected ", 60_000),
             Step::AwaitAny("rdpd: 'test' logged on (TLS, password)", 30_000),
+            // 13.12: the graphics pipeline, not bitmap updates.
+            Step::Await("mstsc: drdynvc: Microsoft::Windows::RDS::Graphics open", 30_000),
+            Step::Await("mstsc: GFX: the server confirmed capabilities 10.7", 30_000),
+            Step::AwaitAny("rdpd: GFX: ready", 30_000),
             Step::Await("mstsc: frame update 1:", 30_000),
             Step::Wait(4_000),
             Step::Shot("rdpc-05-session"),
+            // The window shows this very screen (a still desktop: the
+            // picture of the picture is the same picture).
+            Step::Mirror("127.0.0.1 — Удалённый стол", "rdpc-05-mirror", 900),
             Step::Key("alt-f4"),
             Step::Await("mstsc: session closed", 30_000),
             Step::AwaitAny("remote      : session ended", 30_000),
@@ -4733,11 +4849,222 @@ pub const ALL: &[Scenario] = &[
             Step::Await("mstsc: connected ", 60_000),
             Step::Expect("NLA (CredSSP/NTLMv2)"),
             Step::AwaitAny("rdpd: NLA: 'test' (domain '') authenticated with NTLMv2", 30_000),
+            Step::Await("mstsc: GFX: the server confirmed capabilities 10.7", 30_000),
             Step::Await("mstsc: frame update 1:", 30_000),
             Step::Wait(4_000),
             Step::Shot("rdpc-06-nla-session"),
+            Step::Mirror("127.0.0.1 — Удалённый стол", "rdpc-06-mirror", 900),
             Step::Key("alt-f4"),
+            Step::Await("mstsc: stats session", 30_000),
+            Step::Expect("GFX 10.7"),
             Step::Await("mstsc: session closed", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "rdpc-bar",
+        about: "RDP-клиент (13.12): выпадающий список разрешений в окне подключения (как «Параметры экрана» mstsc: «Во весь экран», размеры до размера монитора, «как этот экран»), выбор «Во весь экран»; во весь экран — полоса подключения как у Windows mstsc: булавка, качество связи (полоски, по нажатию — задержка, кадры/с, кодек), имя компьютера, «Свернуть», «Восстановить», «Закрыть»; откреплённая полоса уезжает вверх и возвращается у верхнего края; Ctrl+Alt+Break — из полного экрана в окно и обратно; «Свернуть». Снимки rdpc-b*.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 3389,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("rdpd: started", 30_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            Step::Line("echo test:1001:1001:0750:/tmp:fnv1a64-64:0000000000001234:403a413ab4857b55 > /etc/passwd"),
+            Step::Wait(800),
+            Step::Line("echo enabled=1 > /etc/rdp.cfg"),
+            Step::AwaitAny("rdpd: listening on port 3389", 30_000),
+            // View only: a session to this very computer would get its own
+            // mouse back (the window covers the screen it shows).
+            Step::Line("run -b /bin/mstsc /viewonly"),
+            Step::Capture("/bin/mstsc: started as #", 15_000),
+            Step::Await("mstsc: window 'Подключение к удалённому столу' opened", 30_000),
+            Step::Wait(1_500),
+            Step::Type("127.0.0.1"),
+            Step::Key("tab"),
+            Step::Type("test"),
+            Step::Wait(500),
+            Step::Aim(Aim::Program("Подключение к удалённому столу", 130, 339)),
+            Step::Click,
+            Step::Await("mstsc: screens row at ", 15_000),
+            Step::Wait(1_000),
+            // «Экран:» is a drop-down list now.
+            Step::Aim(Aim::ProgramSpot("Подключение к удалённому столу", "mstsc: screens row")),
+            Step::Click,
+            Step::Await("mstsc: screen size list opened", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("rdpc-b1-screens"),
+            Step::Aim(Aim::ProgramSpot("Подключение к удалённому столу", "mstsc: screens entry 0")),
+            Step::Click,
+            Step::Await("mstsc: screen size full screen", 15_000),
+            Step::Wait(800),
+            Step::Shot("rdpc-b2-full-screen-chosen"),
+            Step::Aim(Aim::ProgramSpot("Подключение к удалённому столу", "mstsc: screens row")),
+            Step::Click,
+            Step::Await("mstsc: screen size list opened", 15_000),
+            // The arrows of the keyboard walk the list; Escape closes it.
+            Step::Key("down"),
+            Step::Key("down"),
+            Step::Wait(600),
+            Step::Shot("rdpc-b2a-keys"),
+            Step::Key("esc"),
+            Step::Wait(500),
+            Step::Aim(Aim::Program("Подключение к удалённому столу", 300, 100)),
+            Step::Click,
+            Step::Key("ret"),
+            Step::Await("mstsc: credentials asked for 127.0.0.1", 15_000),
+            Step::Type("Passw0rd"),
+            Step::Line("echo rdp: next client"),
+            Step::Key("ret"),
+            Step::Await("mstsc: session window ", 30_000),
+            Step::Expect("full screen, view only"),
+            Step::Await("mstsc: certificate of 'FOSSAI'", 60_000),
+            Step::Wait(1_000),
+            Step::Key("ret"),
+            Step::Await("mstsc: connected ", 60_000),
+            Step::Await("mstsc: GFX: the server confirmed capabilities", 30_000),
+            Step::Await("mstsc: frame update 1:", 30_000),
+            Step::Await("mstsc spot close at ", 30_000),
+            Step::Wait(3_000),
+            Step::Shot("rdpc-b3-bar"),
+            // The signal button: the quality panel.
+            Step::Aim(Aim::Spot("mstsc:signal")),
+            Step::Click,
+            Step::Await("mstsc: connection info:", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("rdpc-b4-info"),
+            Step::Click,
+            Step::Wait(500),
+            // Unpinned, the bar slides away when the mouse leaves it ...
+            Step::Aim(Aim::Spot("mstsc:pin")),
+            Step::Click,
+            Step::Await("mstsc: connection bar unpinned", 15_000),
+            Step::Aim(Aim::Point(640, 420)),
+            Step::Wait(2_500),
+            Step::Shot("rdpc-b5-hidden"),
+            // ... and comes back at the top edge.
+            Step::Aim(Aim::Point(640, 0)),
+            Step::Wait(1_500),
+            Step::Shot("rdpc-b6-back"),
+            Step::Aim(Aim::Spot("mstsc:pin")),
+            Step::Click,
+            Step::Await("mstsc: connection bar pinned", 15_000),
+            // «Восстановить»: into a window; Ctrl+Alt+Break back to full screen.
+            Step::Aim(Aim::Spot("mstsc:restore")),
+            Step::Click,
+            Step::Await("mstsc: full screen off", 15_000),
+            Step::Wait(2_000),
+            Step::Shot("rdpc-b7-window"),
+            Step::Key("ctrl-alt-pause"),
+            Step::Await("mstsc: full screen on", 15_000),
+            Step::Await("mstsc spot minimize at ", 15_000),
+            Step::Wait(1_500),
+            Step::Aim(Aim::Spot("mstsc:minimize")),
+            Step::Click,
+            Step::Await("mstsc: minimized (0)", 15_000),
+            Step::AwaitAny("minimized '127.0.0.1", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("rdpc-b8-minimized"),
+            Step::Line("kill {}"),
+            Step::AwaitAny("remote      : session ended", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "rdpc-perf",
+        about: "Замеры RDP-клиента (13.12): /bin/anim рисует «плазму» 1000x560 ~30 кадров/с, /bin/mstsc к своему rdpd (127.0.0.1, окно 1024x600) смотрит её дважды по ~12 с — bitmap update (/gfx:0, как было до 13.12) и графический конвейер (GFX 10.7, RemoteFX Progressive); клиент печатает «mstsc: stats …» (кадры/с, КБ на кадр, Мбит/с, мс декодирования и вывода на кадр, задержка), rdpd — свои «rdpd: stats …». Сеанс к самому себе: окно клиента само входит в картинку, нагрузка не ниже, чем у анимации.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 3389,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("rdpd: started", 30_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            Step::Line("echo test:1001:1001:0750:/tmp:fnv1a64-64:0000000000001234:403a413ab4857b55 > /etc/passwd"),
+            Step::Wait(800),
+            Step::Line("echo enabled=1 > /etc/rdp.cfg"),
+            Step::AwaitAny("rdpd: listening on port 3389", 30_000),
+            // Big: the client window covers the middle of it, the edges stay in view.
+            Step::Line("run -b /bin/anim 150 1000 560"),
+            Step::Await("anim: window 1000x560", 30_000),
+            Step::Wait(1_000),
+            // Before 13.12: bitmap updates.
+            Step::Line("run -b /bin/mstsc /v:127.0.0.1 /u:test /w:1024 /h:600 /gfx:0"),
+            Step::Await("mstsc: window 'Подключение к удалённому столу' opened", 30_000),
+            Step::Wait(1_000),
+            Step::Type("Passw0rd"),
+            Step::Line("echo rdp: next client"),
+            Step::Key("ret"),
+            Step::Await("mstsc: certificate of 'FOSSAI'", 60_000),
+            Step::Wait(800),
+            Step::Key("ret"),
+            Step::Await("mstsc: connected ", 60_000),
+            Step::Await("mstsc: frame update 1:", 30_000),
+            Step::Wait(12_000),
+            Step::Shot("rdpc-p1-bitmap"),
+            Step::Key("alt-f4"),
+            Step::Await("mstsc: stats session", 30_000),
+            Step::Expect("bitmap updates"),
+            Step::AwaitAny("remote      : session ended", 30_000),
+            Step::Wait(1_500),
+            // The graphics pipeline.
+            Step::Line("run -b /bin/mstsc /v:127.0.0.1 /u:test /w:1024 /h:600"),
+            Step::Await("mstsc: window 'Подключение к удалённому столу' opened", 30_000),
+            Step::Wait(1_000),
+            Step::Type("Passw0rd"),
+            Step::Line("echo rdp: next client"),
+            Step::Key("ret"),
+            Step::Await("mstsc: certificate of 'FOSSAI'", 60_000),
+            Step::Wait(800),
+            Step::Key("ret"),
+            // NLA now (rdpd keeps the NT hash of the first logon): SPNEGO,
+            // then raw NTLM — a second connection, the question again.
+            Step::Await("mstsc: the server takes no SPNEGO", 60_000),
+            Step::Await("mstsc: certificate of 'FOSSAI'", 60_000),
+            Step::Wait(800),
+            Step::Key("ret"),
+            Step::Await("mstsc: connected ", 60_000),
+            Step::Await("mstsc: GFX: the server confirmed capabilities 10.7", 30_000),
+            Step::Await("mstsc: frame update 1:", 30_000),
+            Step::Wait(12_000),
+            Step::Shot("rdpc-p2-gfx"),
+            Step::Key("alt-f4"),
+            Step::Await("mstsc: stats session", 30_000),
+            Step::Expect("GFX 10.7"),
+            Step::AwaitAny("remote      : session ended", 30_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -4798,7 +5125,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "settings-ipv4",
-        about: "«Параметры › Сеть» (11.12): поле IPv4 из четырёх ячеек 0–255 (583.123.743.875 не набрать, автопереход после трёх цифр), «Использовать следующий IP-адрес» 10.0.2.15/255.255.255.0/10.0.2.2/DNS 10.0.2.3 применяется сразу (ping шлюза), «автоматически» — DHCP снова даёт 10.0.2.15, «Диагностика»; то же поле в «Сетевых подключениях».",
+        about: "«Параметры › Сеть» (13.12): адрес здесь не правят - «Назначение IP» › «Изменить» открывает «Свойства: IP версии 4» в «Сетевых подключениях» (ncpa): поле из четырёх ячеек 0-255 (583.123.743.875 не набрать, автопереход после трёх цифр); «Диагностика» остаётся в «Параметрах»: DHCP снова, причина словами.",
         target: Target::Live,
         usb_only: false,
         tablet: false,
@@ -4829,125 +5156,16 @@ pub const ALL: &[Scenario] = &[
             Step::Await("reason Подключено: 10.0.2.15/24 (по DHCP от 10.0.2.2), шлюз 10.0.2.2", 15_000),
             Step::Line("ui open settings network"),
             Step::Await("desktop     : settings opened on Network", 15_000),
-            // Drawn (and told to the log) before the line above.
-            Step::Expect("settings    : network apply at "),
             Step::Wait(1_500),
-            Step::Shot("01-network-dhcp"),
-            // Keyboard order of the page: «Общий доступ», «автоматически»,
-            // «Использовать следующий IP-адрес».
+            Step::Shot("01-network-state"),
+            // 13.12 (Roman): no IPv4 form in «Параметры» - IP is changed in
+            // «Сетевые подключения», as in Windows. Keyboard order of the
+            // page: «Общий доступ», «Назначение IP» › «Изменить».
             Step::Key("tab"),
             Step::Key("down"),
-            Step::Key("down"),
-            Step::Await("settings    : focus NetStatic", 15_000),
+            Step::Await("settings    : focus Launch(/bin/ncpa --ipv4)", 15_000),
             Step::Key("ret"),
-            Step::Await("settings    : ipv4 form auto_ip=false auto_dns=false", 15_000),
-            // Roman's complaint: anything was accepted. Each number over 255
-            // becomes 255 with the Windows warning, three digits move on and
-            // the dot typed after them is a habit, not a step further.
-            Step::Key("ctrl-a"),
-            Step::Type("583.123.743.875"),
-            Step::Await("settings    : ip field 0: 583 — неверное значение. Укажите значение от 0 до 255.", 15_000),
-            Step::Await("settings    : ip field 0 = '255.123.255.255'", 15_000),
-            Step::Absent("settings    : ip field 0 = '583"),
-            Step::Wait(800),
-            Step::Shot("02-over-255-refused"),
-            // Typed by hand: dots, auto-advance without dots (mask), Tab.
-            Step::Key("ctrl-a"),
-            Step::Type("10.0.2.15"),
-            Step::Await("settings    : ip field 0 = '10.0.2.15'", 15_000),
-            Step::Key("tab"),
-            Step::Key("ctrl-a"),
-            Step::Type("2552552550"),
-            Step::Await("settings    : ip field 1 = '255.255.255.0'", 15_000),
-            Step::Key("tab"),
-            Step::Key("ctrl-a"),
-            Step::Type("10.0.2.2"),
-            Step::Await("settings    : ip field 2 = '10.0.2.2'", 15_000),
-            Step::Key("tab"),
-            Step::Key("ctrl-a"),
-            Step::Type("10.0.2.3"),
-            Step::Await("settings    : ip field 3 = '10.0.2.3'", 15_000),
-            // Backspace at the start of a cell goes to the one before.
-            Step::Key("tab"),
-            Step::Type("1.2"),
-            Step::Await("settings    : ip field 4 = '1.2..'", 15_000),
-            Step::Repeat("backspace", 3),
-            Step::Await("settings    : ip field 4 = ''", 15_000),
-            Step::Wait(800),
-            Step::Shot("04-static-typed"),
-            Step::Key("esc"),
-            Step::Aim(aim::Aim::ProgramSpot("Settings", "settings    : network apply")),
-            Step::Click,
-            Step::Await("settings    : netcfg dns 10.0.2.3 -: ok", 15_000),
-            Step::Await("settings    : netcfg ipv4 static 10.0.2.15 255.255.255.0 10.0.2.2: ok", 15_000),
-            Step::Await("settings    : address 10.0.2.15/24 static, saved", 15_000),
-            Step::AwaitAny("dhcp: the address is set by hand or the adapter is off, standing by", 15_000),
-            Step::Wait(1_500),
-            Step::Shot("05-static-applied"),
-            // The static address works: the state, the gateway answers.
-            Step::Line("netcfg"),
-            Step::Await("ipv4 static", 15_000),
-            Step::Await("dns manual", 15_000),
-            Step::Await("address 10.0.2.15", 15_000),
-            Step::Await("gateway 10.0.2.2", 15_000),
-            Step::Line("ping 10.0.2.2 1"),
-            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
-            // A gateway outside the subnet: refused in words, nothing
-            // changes. From «Применить» six up is «Основной шлюз».
-            Step::Repeat("up", 6),
-            Step::Await("settings    : focus NetEdit(Ip(2))", 15_000),
-            Step::Key("ret"),
-            Step::Key("ctrl-a"),
-            Step::Type("192.168.1.1"),
-            Step::Await("settings    : ip field 2 = '192.168.1.1'", 15_000),
-            Step::Key("esc"),
-            Step::Aim(aim::Aim::ProgramSpot("Settings", "settings    : network apply")),
-            Step::Click,
-            Step::Await("settings    : ipv4 refused: Основной шлюз 192.168.1.1 не в подсети 10.0.2.0/24", 15_000),
-            Step::Wait(800),
-            Step::Shot("06-gateway-refused"),
-            Step::Line("netcfg"),
-            Step::Await("gateway 10.0.2.2", 15_000),
-            // ── Back to «автоматически»: DHCP again, live ──────────────────
-            Step::Line("ui open settings network"),
-            Step::Await("desktop     : settings opened on Network", 15_000),
-            Step::Wait(1_000),
-            Step::Key("tab"),
-            Step::Key("down"),
-            Step::Await("settings    : focus NetDhcp", 15_000),
-            Step::Key("ret"),
-            Step::Await("settings    : ipv4 form auto_ip=true auto_dns=false", 15_000),
-            Step::Key("down"),
-            Step::Key("down"),
-            Step::Await("settings    : focus NetDnsAuto", 15_000),
-            Step::Key("ret"),
-            Step::Await("settings    : ipv4 form auto_ip=true auto_dns=true", 15_000),
-            Step::Aim(aim::Aim::ProgramSpot("Settings", "settings    : network apply")),
-            Step::Click,
-            Step::Await("settings    : netcfg ipv4 dhcp: ok", 15_000),
-            Step::Await("settings    : netcfg dns auto: ok", 15_000),
-            Step::Await("settings    : ipv4 by DHCP, applied", 15_000),
-            Step::Await("dhcp: asked to lease an address", 15_000),
-            Step::Await("dhcp: lease 10.0.2.15/24 gw 10.0.2.2 dns 10.0.2.3", 30_000),
-            Step::Wait(1_500),
-            Step::Shot("07-dhcp-again"),
-            Step::Line("netcfg"),
-            Step::Await("ipv4 dhcp", 15_000),
-            Step::Await("dns auto", 15_000),
-            // «Диагностика»: DHCP asked again, the cause in words.
-            Step::Line("ui open settings network"),
-            Step::Await("desktop     : settings opened on Network", 15_000),
-            Step::Wait(1_000),
-            Step::Key("tab"),
-            Step::Repeat("down", 5),
-            Step::Await("settings    : focus NetDiag", 15_000),
-            Step::Key("ret"),
-            Step::Await("network     : DHCP renew asked (Параметры › Диагностика)", 15_000),
-            Step::Await("settings    : diagnostics: ok: Подключено: 10.0.2.15/24", 15_000),
-            Step::Wait(1_500),
-            Step::Shot("08-diagnostics"),
-            // ── The same control in «Сетевые подключения» ───────────────────
-            Step::Line("run -b /bin/ncpa --ipv4"),
+            Step::Await("settings    : started '/bin/ncpa --ipv4'", 15_000),
             Step::Await("ncpa: dialog ipv4 opened", 30_000),
             Step::Wait(1_000),
             Step::Key("alt-s"),
@@ -4961,8 +5179,246 @@ pub const ALL: &[Scenario] = &[
             Step::Key("esc"),
             Step::Await("ncpa: closing on request", 15_000),
             Step::Wait(800),
+            // «Диагностика» stays in «Параметры»: DHCP asked again, the
+            // cause in words.
+            Step::Line("ui open settings network"),
+            Step::Await("desktop     : settings opened on Network", 15_000),
+            Step::Wait(1_000),
+            Step::Key("tab"),
+            Step::Repeat("down", 2),
+            Step::Await("settings    : focus NetDiag", 15_000),
+            Step::Key("ret"),
+            Step::Await("network     : DHCP renew asked (", 15_000),
+            Step::Await("settings    : diagnostics: ok: Подключено: 10.0.2.15/24", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("03-diagnostics"),
+            Step::Absent("settings    : ip field"),
             Step::Line("netcfg"),
             Step::Await("ipv4 dhcp", 15_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "lan-cable",
+        about: "Кабель на ходу (13.12, ThinkPad P52: загрузились без кабеля, воткнули - адреса нет никогда): Intel 82574L (e1000e, тот же драйвер, что у I219) стартует с выдернутым кабелем (set_link off до загрузки), DHCP ждёт; кабель вставлен - адрес по DHCP сразу, ping; выдернут - адрес снят, как в Windows; вставлен снова - DHCP снова.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &["-netdev", "user,id=inet", "-device", "e1000e,netdev=inet"],
+        steps: &[
+            // The cable is out before the firmware starts.
+            Step::Hmp("set_link inet off"),
+            Step::Await("network     : e1000e, hardware address 52:54:00:12:34:56", BOOT),
+            Step::Await(PROMPT, BOOT),
+            // DHCP tries without a link for a while.
+            Step::Wait(12_000),
+            Step::Line("netcfg"),
+            Step::Await("reason Нет связи (линка)", 15_000),
+            Step::Hmp("set_link inet on"),
+            Step::Await("network     : e1000e: cable in, asking for an address", 15_000),
+            Step::Await("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::Wait(1_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            // Out again: the address is released (as Windows); in: DHCP again.
+            Step::Hmp("set_link inet off"),
+            Step::Await("network     : e1000e: cable out", 15_000),
+            Step::Await("network     : e1000e: address 10.0.2.15 released (no cable)", 15_000),
+            Step::Line("netcfg"),
+            Step::Await("reason Нет связи (линка)", 15_000),
+            Step::Hmp("set_link inet on"),
+            Step::Await("network     : e1000e: cable in, asking for an address", 15_000),
+            Step::Await("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::Wait(1_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "lan-cable-e1000",
+        about: "Кабель на ходу (13.12, ThinkPad P52: загрузились без кабеля, воткнули - адреса нет никогда): Intel 82540EM (e1000) стартует с выдернутым кабелем (set_link off до загрузки), DHCP ждёт; кабель вставлен - адрес по DHCP сразу, ping; выдернут - адрес снят, как в Windows; вставлен снова - DHCP снова.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: true,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            // The cable is out before the firmware starts.
+            Step::Hmp("set_link net0 off"),
+            Step::Await("network     : e1000, hardware address", BOOT),
+            Step::Await(PROMPT, BOOT),
+            // DHCP tries without a link for a while.
+            Step::Wait(12_000),
+            Step::Line("netcfg"),
+            Step::Await("reason Нет связи (линка)", 15_000),
+            Step::Hmp("set_link net0 on"),
+            Step::Await("network     : e1000: cable in, asking for an address", 15_000),
+            Step::Await("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::Wait(1_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            // Out again: the address is released (as Windows); in: DHCP again.
+            Step::Hmp("set_link net0 off"),
+            Step::Await("network     : e1000: cable out", 15_000),
+            Step::Await("network     : e1000: address 10.0.2.15 released (no cable)", 15_000),
+            Step::Line("netcfg"),
+            Step::Await("reason Нет связи (линка)", 15_000),
+            Step::Hmp("set_link net0 on"),
+            Step::Await("network     : e1000: cable in, asking for an address", 15_000),
+            Step::Await("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::Wait(1_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "lan-cable-virtio",
+        about: "Кабель на ходу (13.12, ThinkPad P52: загрузились без кабеля, воткнули - адреса нет никогда): virtio-net (линк из VIRTIO_NET_F_STATUS) стартует с выдернутым кабелем (set_link off до загрузки), DHCP ждёт; кабель вставлен - адрес по DHCP сразу, ping; выдернут - адрес снят, как в Windows; вставлен снова - DHCP снова.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            // The cable is out before the firmware starts.
+            Step::Hmp("set_link net0 off"),
+            Step::Await("network     : virtio-net, hardware address", BOOT),
+            Step::Await(PROMPT, BOOT),
+            // DHCP tries without a link for a while.
+            Step::Wait(12_000),
+            Step::Line("netcfg"),
+            Step::Await("reason Нет связи (линка)", 15_000),
+            Step::Hmp("set_link net0 on"),
+            Step::Await("network     : virtio-net: cable in, asking for an address", 15_000),
+            Step::Await("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::Wait(1_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            // Out again: the address is released (as Windows); in: DHCP again.
+            Step::Hmp("set_link net0 off"),
+            Step::Await("network     : virtio-net: cable out", 15_000),
+            Step::Await("network     : virtio-net: address 10.0.2.15 released (no cable)", 15_000),
+            Step::Line("netcfg"),
+            Step::Await("reason Нет связи (линка)", 15_000),
+            Step::Hmp("set_link net0 on"),
+            Step::Await("network     : virtio-net: cable in, asking for an address", 15_000),
+            Step::Await("dhcp: lease 10.0.2.15/24", 60_000),
+            Step::Wait(1_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "wifi-pending",
+        about: "Wi-Fi-карта есть, но не запущена (13.12, P52: Intel 9560 видна, а настройки Wi-Fi нигде нет): карта стенда `wifi bench-card` (не запустилась) - `wifi` в оболочке (что, почему, строки драйвера), `wifi log`; панель сети в трее - «Wi-Fi не работает» с причиной; «Параметры › Сеть» - строка Wi-Fi; «Параметры › Wi-Fi» - адаптер, причина, «Повторить»; «Свойства оборудования»; `wifi retry`.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: true,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            Step::Line("wifi"),
+            Step::Await("no Wi-Fi card this system knows", 15_000),
+            Step::Line("wifi bench-card"),
+            Step::Await("wifi: bench card noted", 15_000),
+            Step::Line("wifi"),
+            Step::Await("wifi: Intel(R) Wireless-AC 9560 (bench) (iwlwifi) - не запустился", 15_000),
+            Step::Await("  reason   no ALIVE in 2 s (bench)", 15_000),
+            Step::Await("iwlwifi: bench: the card stays off", 15_000),
+            Step::Await("  again    wifi retry", 15_000),
+            Step::Line("wifi log"),
+            Step::Await("iwlwifi: bench: the card stays off", 15_000),
+            // The network flyout of the tray: Wi-Fi with the reason, the
+            // wired connection above it.
+            Step::Line("ui taskbar panel"),
+            Step::Await("desktop     : start spot tray:network at ", 15_000),
+            Step::Wait(1_500),
+            Step::Aim(aim::Aim::Spot("tray:network")),
+            Step::Click,
+            Step::Await("desktop     : tray popup Network opened", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("01-flyout-pending"),
+            Step::Aim(aim::Aim::Empty),
+            Step::Click,
+            Step::Await("desktop     : tray popup closed", 15_000),
+            Step::Line("ui open settings network"),
+            Step::Await("desktop     : settings opened on Network", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("02-settings-network"),
+            Step::Line("ui open settings wifi"),
+            Step::Await("desktop     : settings opened on Wifi", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("03-settings-wifi"),
+            Step::Line("ui open settings wifi-properties"),
+            Step::Await("desktop     : settings opened on WifiProps", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("04-wifi-properties"),
+            Step::Line("wifi retry"),
+            Step::Await("wifi        : bench card: start again asked", 15_000),
+            Step::Line("wifi"),
+            Step::Await("(iwlwifi) - запускается", 15_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -11302,6 +11758,67 @@ pub const ALL: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "live-ldhost-usb",
+        about: "Live с ISO на флешке (13.12): карта QEMU e1000e (8086:10d3), родной драйвер ядра выключен строкой SMBIOS fossai.linux-layer=8086:10d3. В initrd пакетов ldhost-net нет - drvd находит их на самом носителе (/iso-usb/FREEOS/PKG/LDHOSTNT.FPK, в дереве ISO - LDHOSTNT.FZC; user_progs::medium), pkg ставит с носителя и зависимость ldhost-net-firmware (LDHNETFW), хост поднимает e1000e (linux): DHCP 10.0.2.15, ping.",
+        target: Target::IsoUsb,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Usb,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[
+            "-netdev",
+            "user,id=inet",
+            "-device",
+            "e1000e,netdev=inet",
+            "-smbios",
+            "type=11,value=fossai.linux-layer=8086:10d3",
+        ],
+        steps: LIVE_LDHOST_STEPS,
+    },
+    Scenario {
+        name: "live-ldhost-ventoy",
+        about: "Live с Ventoy (13.12): как iso-ventoy (ISO в приводе, флешка exFAT Ventoy с ISO этого прогона, дерево ISO-файла в /iso-usb) плюс карта QEMU e1000e с выключенным родным драйвером (SMBIOS fossai.linux-layer=8086:10d3). Флешка монтируется после прохода drvd при загрузке - наблюдатель drvd замечает новый носитель, ставит ldhost-net и его прошивки из ISO-файла, e1000e (linux): DHCP 10.0.2.15, ping.",
+        target: Target::Iso,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[
+            "-drive", "if=none,id=ventoy,format=raw,file={ventoy}",
+            "-device", "usb-storage,bus=xhci.0,drive=ventoy,id=ventoydev",
+            "-netdev", "user,id=inet",
+            "-device", "e1000e,netdev=inet",
+            "-smbios", "type=11,value=fossai.linux-layer=8086:10d3",
+        ],
+        steps: LIVE_LDHOST_STEPS,
+    },
+    Scenario {
         name: "aslr",
         about: "Стек, память по запросу и сам код у каждого запуска программы лежат по своим адресам.",
         target: Target::Live,
@@ -15156,7 +15673,11 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install nodejs"),
-            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed"], 1_800_000),
+            // No package on the medium (the image built without nodejs) ends
+            // the scenario at once instead of after the whole timeout (13.12:
+            // 90 minutes of waiting for a `pkg` that had answered in a second).
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
+            Step::Absent("pkg: no package 'nodejs'"),
             Step::Wait(5_000),
             Step::Line("node --version"),
             Step::Await("v24.", 600_000),
@@ -15171,9 +15692,10 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(5_000),
             Step::Shot("bluegent-01-pipe"),
             Step::Line("bluegent --version"),
-            // Bluegent 1.5.0 is what the site serves on 10.12 (package.json of
-            // bluegent.zip); a later release changes this line - see the shot.
-            Step::Await("1.5.0", 300_000),
+            // The version at the start of a line: 1.5.0 on 10.12, 1.5.4 on 13.12
+            // - the site serves the latest release, so the number is not fixed
+            // (see the shot).
+            Step::AwaitOneOf(BLUEGENT_VERSION, 300_000),
             Step::Wait(2_000),
             Step::Shot("bluegent-02-version"),
             // The same through `bash -c` (the bar inside quotes belongs to
@@ -15183,7 +15705,7 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(5_000),
             Step::Shot("bluegent-03-bash-c"),
             Step::Line("bluegent --version"),
-            Step::Await("1.5.0", 300_000),
+            Step::AwaitOneOf(BLUEGENT_VERSION, 300_000),
             Step::Line("exit"),
             Step::Await("finishing the session", 30_000),
         ],
@@ -21593,19 +22115,35 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove hello"),
             Step::Await(PROMPT, 30_000),
 
-            // Зависимость проверяется **до** первой записи: пакет, которому
-            // нужен `hello`, обязан не встать, пока того нет.
-            Step::Line("run /bin/pkg install /media/extra-1.0.fpk"),
-            Step::Await("requires hello, which is not installed", 30_000),
+            Step::Line("run /bin/pkg remove orphan"),
+            Step::Await(PROMPT, 30_000),
 
-            // Теперь сам пакет. Число файлов в строке точное: «что-то
+            // Зависимости (13.12, как apt): пакет с носителя, которому нужен
+            // пакет, которого нет нигде, не встаёт - и говорит почему, до
+            // первой записи.
+            Step::Line("run /bin/pkg install /media/orphan-1.0.fpk"),
+            Step::Await("pkg: absent is needed first; installing it", 30_000),
+            Step::Await("pkg: no package 'absent' on the medium", 30_000),
+            Step::Await("pkg: /media/orphan-1.0.fpk is not installed: it requires absent, which could not be installed", 15_000),
+            Step::Absent("pkg: installed orphan"),
+            Step::Line("run /bin/pkg remove orphan"),
+            Step::Await("pkg: orphan is not installed", 30_000),
+
+            // Пакет, которому нужен `hello`, тянет его с носителя сам, и
+            // `hello` встаёт первым. Число файлов в строке точное: «что-то
             // поставилось» выглядело бы так же, как «поставилось не то».
-            Step::Line("run /bin/pkg install /media/hello-1.0.fpk"),
+            Step::Line("run /bin/pkg install /media/extra-1.0.fpk"),
+            Step::Await("pkg: hello is needed first; installing it", 30_000),
             Step::Await("pkg: installed hello 1.0, 2 file(s)", 60_000),
             // Права называются при установке — человек решает по этой строке.
             // `hello` не просит ничего, и так и написано словом: пустой набор
             // обязан называться, а не выглядеть пропущенной строкой.
             Step::Await("pkg: hello may use none", 15_000),
+            // И за ним сам зависимый пакет.
+            Step::Await("pkg: installed extra 1.0", 60_000),
+            // (Строка прав `extra` - здесь, чтобы «may use none» ниже было
+            // строкой запуска `greet`, а не этой.)
+            Step::Await("pkg: extra may use none", 15_000),
 
             // Главное утверждение фазы: программа, которой в системе не было,
             // приехала пакетом и работает. `/bin/greet` не существует — она
@@ -21633,9 +22171,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg verify hello"),
             Step::Await("2 file(s) intact, 0 changed", 30_000),
 
-            // Зависимый пакет теперь ставится.
-            Step::Line("run /bin/pkg install /media/extra-1.0.fpk"),
-            Step::Await("pkg: installed extra 1.0", 60_000),
+            // Оба пакета в списке.
             Step::Line("run /bin/pkg list"),
             // Both are listed; the total is not counted - on the shared
             // installed disk of a whole run Proton, Debian, OBS... are there
@@ -23486,7 +24022,7 @@ pub const ALL: &[Scenario] = &[
     // пакет на `/media`, и первое ожидание сценария сказало бы об этом прямо.
     Scenario {
         name: "ldhost-e1000",
-        about: "Драйвер-хост Linux (11.12, этап 3): в процессе ldhost работает НАСТОЯЩИЙ драйвер e1000 из Linux v6.12 (tools/ldhost/linux, без правок) поверх слоя linux-compat (tools/ldhost/compat). e1000 QEMU с настройкой «предпочитать слой» (строка SMBIOS fossai.linux-layer=8086:100e) ядро не берёт, drvd ставит с /media пакет ldhost и запускает его; module_init драйвера регистрирует pci_driver, хост находит его по таблице pci_device_id, probe() драйвера читает EEPROM и печатает свои строки («Intel(R) PRO/1000 Network Connection»), watchdog драйвера поднимает линк («NIC Link is Up»), прерывание и NAPI драйвера, интерфейс `e1000 (linux)`; DHCP, ping, 576044 байта по HTTP, перепись показывает origin linux-layer; убитый ldhost поднимается снова, а система живёт. Интернет не нужен: файл отдаёт сайт на хосте.",
+        about: "Драйвер-хост Linux (11.12, этап 3): в процессе ldhost работает НАСТОЯЩИЙ драйвер e1000 из Linux v6.12 (tools/ldhost/linux, без правок) поверх слоя linux-compat (tools/ldhost/compat). e1000 QEMU с настройкой «предпочитать слой» (строка SMBIOS fossai.linux-layer=8086:100e) ядро не берёт, drvd ставит с /media пакет ldhost-net (13.12: хост с проводными драйверами Linux, drives - из их таблиц pci_device_id) и запускает его; module_init драйвера регистрирует pci_driver, хост находит его по таблице pci_device_id, probe() драйвера читает EEPROM и печатает свои строки («Intel(R) PRO/1000 Network Connection»), watchdog драйвера поднимает линк («NIC Link is Up»), прерывание и NAPI драйвера, интерфейс `e1000 (linux)`; DHCP, ping, 576044 байта по HTTP, перепись показывает origin linux-layer; убитый ldhost поднимается снова, а система живёт. Интернет не нужен: файл отдаёт сайт на хосте.",
         // Installed system: the package goes to `/opt` on the state partition.
         target: Target::Installed,
         usb_only: false,
@@ -23521,15 +24057,17 @@ pub const ALL: &[Scenario] = &[
         steps: &[
             // Nobody installs anything by hand: the kernel has no driver for
             // this card (the marker), `drvd` finds the package on `/media`.
-            Step::Await("drvd: 8086:100e is driven by /media/ldhost-1.0.fpk; installing it", BOOT),
-            Step::Await("pkg: installed ldhost 1.0", 60_000),
-            Step::AwaitAny("pkg: ldhost drives 8086:100e", 30_000),
-            Step::AwaitAny("pkg: ldhost may use devices", 30_000),
-            Step::Await("drvd: started /opt/ldhost/bin/ldhost for 8086:100e", 30_000),
+            Step::Await("drvd: 8086:100e is driven by /media/ldhost-net-1.0.fpk; installing it", BOOT),
+            Step::Await("pkg: installed ldhost-net 1.0", 60_000),
+            Step::AwaitAny("pkg: ldhost-net may use devices", 30_000),
+            Step::Await("drvd: started /opt/ldhost-net/bin/ldhost for 8086:100e", 30_000),
             // module_init() of the driver of Linux: its own banner (pr_info
             // with the driver's pr_fmt "e1000: ").
             Step::Await("ldhost: e1000: Intel(R) PRO/1000 Network Driver", 30_000),
-            Step::Await("given to", 30_000),
+            // The kernel gives the card to the host when it starts, before
+            // module_init of the drivers (13.12: ldhost-net runs the init of
+            // e1000, e1000e, igb... after the card is its) - anywhere.
+            Step::AwaitAny("given to", 30_000),
             // The process reads the configuration space by itself...
             Step::Await("ldhost: PCI 8086:100e subsystem 1af4:1100", 30_000),
             // ...the layer matches the pci_device_id table of the driver...
@@ -23570,12 +24108,263 @@ pub const ALL: &[Scenario] = &[
             // interface is replaced and carries traffic again.
             Step::Line("kill ldhost"),
             Step::Await("the interface of place", 30_000),
-            Step::Await("drvd: /opt/ldhost/bin/ldhost for 8086:100e stopped", 30_000),
+            Step::Await("drvd: /opt/ldhost-net/bin/ldhost for 8086:100e stopped", 30_000),
             Step::Await("network     : e1000 (linux) replaces the previous USB adapter", 60_000),
             Step::Wait(2_000),
             Step::Line("ping 10.0.2.2 2"),
             Step::Await("reply from 10.0.2.2, seq 2", 30_000),
             Step::Absent("drvd: pkg refused"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Wi-Fi through the Linux driver host (13.12): cfg80211, mac80211 and
+    // mac80211_hwsim of Linux v6.12 in the process ldhost, the air of the
+    // harness carried by an e1000 of the same host (MAC 02:57:41, given to
+    // the host by the SMBIOS string), the kernel's station and supplicant over
+    // the ring LDW1.
+    Scenario {
+        name: "ldhost-wifi-hwsim",
+        about: "Wi-Fi через драйвер-хост Linux (13.12): в процессе ldhost работают cfg80211, mac80211 и mac80211_hwsim из Linux v6.12 (без правок) поверх linux-compat; эфир стенда несёт e1000 того же хоста (MAC 02:57:41, строка SMBIOS fossai.linux-layer=8086:100e), хост - wmediumd для радио 0 hwsim. Ядро видит карту `mac80211_hwsim (linux)` через кольцо LDW1 (fullmac: скан, подключение - mac80211, ключи), 4-way handshake WPA2 делает свой supplicant ядра по EAPOL. Поиск сетей стенда, WPA2 FossAiTest - DHCP, ping через CCMP mac80211.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[
+            "-netdev",
+            "{air}",
+            "-device",
+            "e1000,netdev=wifiair,mac=02:57:41:00:00:01",
+            "-smbios",
+            "type=11,value=fossai.linux-layer=8086:100e",
+        ],
+        steps: &[
+            Step::AwaitAny("drvd: started /opt/", BOOT),
+            // module_init of cfg80211, mac80211 and mac80211_hwsim: the radios.
+            Step::AwaitAny("ldhost: mac80211_hwsim radio 0 is on the air of eth", 60_000),
+            Step::AwaitAny("ldhost: mac80211_hwsim (linux) is a Wi-Fi card of the system", 60_000),
+            Step::AwaitAny("wifi        : mac80211_hwsim (linux)", 60_000),
+            Step::AwaitAny(PROMPT, BOOT),
+            // The scan: mac80211's software scan on hwsim, beacons from the air.
+            Step::AwaitAny("wifi        : scan done", 90_000),
+            Step::Line("wifi list"),
+            Step::Await("FossAiTest", 15_000),
+            // Authentication and association by mac80211, the 4-way handshake
+            // by the kernel's supplicant, keys to mac80211 (software CCMP).
+            Step::Line("wifi connect FossAiTest fossai-test-1"),
+            Step::AwaitAny("ldhost: wlan0: associated with", 60_000),
+            Step::Await("wifi        : connected to 'FossAiTest' (WPA2-Personal, channel 6", 60_000),
+            Step::AwaitAny("dhcp: lease 192.168.77.10/24", 120_000),
+            Step::Wait(1_000),
+            Step::Line("ping 192.168.77.1 2"),
+            Step::Await("reply from 192.168.77.1, seq 2", 30_000),
+            Step::Line("wifi"),
+            Step::Await("  link     'FossAiTest' WPA2-Personal ch 6", 15_000),
+            Step::Shot("ldhost-wifi-hwsim"),
+        ],
+    },
+    Scenario {
+        name: "ldhost-e1000e",
+        about: "Драйвер-хост Linux, 13.12: НАСТОЯЩИЙ драйвер e1000e из Linux v6.12 (tools/ldhost/linux, без правок) на карте QEMU e1000e (82574L, 8086:10d3). Родной драйвер ядра (intel_gbe) выключен переключателем «предпочитать слой Linux» (строка SMBIOS fossai.linux-layer=8086:10d3, тот же список, что /etc/drivers.cfg); drvd ставит с /media пакет ldhost-net (и его прошивки) и запускает хост; module_init и probe() e1000e печатают свои строки, MSI-X драйвер просит и откатывается на MSI, watchdog поднимает линк; интерфейс `e1000e (linux)`: DHCP, ping, 576044 байта по HTTP; перепись: origin linux-layer.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[
+            "-netdev",
+            "user,id=inet",
+            "-device",
+            "e1000e,netdev=inet",
+            "-smbios",
+            "type=11,value=fossai.linux-layer=8086:10d3",
+        ],
+        steps: &[
+            Step::AwaitAny("SMBIOS asks for the Linux layer for fossai.linux-layer=8086:10d3", BOOT),
+            Step::Await("drvd: 8086:10d3 is driven by /media/ldhost-net-1.0.fpk; installing it", BOOT),
+            Step::Await("pkg: installed ldhost-net 1.0", 60_000),
+            Step::Await("drvd: started /opt/ldhost-net/bin/ldhost for 8086:10d3", 30_000),
+            // module_init() of e1000e (pr_info with its pr_fmt).
+            Step::Await("ldhost: e1000e: Intel(R) PRO/1000 Network Driver", 30_000),
+            Step::Await("ldhost: PCI 8086:10d3", 30_000),
+            Step::Await("ldhost: linux driver e1000e claims", 30_000),
+            // e1000_probe() of e1000e/netdev.c: its closing lines.
+            Step::Await("eth0: Intel(R) PRO/1000 Network Connection", 30_000),
+            Step::AwaitAny("eth0: MAC: ", 30_000),
+            Step::Await("ldhost: linux driver e1000e registered eth0, hardware address 52:54:00:12:34:56", 30_000),
+            Step::AwaitAny("network     : e1000e (linux), hardware address 52:54:00:12:34:56", 30_000),
+            Step::AwaitAny("ldhost: e1000e (linux) is a network interface of the system", 30_000),
+            // e1000_watchdog_task() of e1000e.
+            Step::AwaitAny("NIC Link is Up 1000 Mbps Full Duplex", 30_000),
+            Step::AwaitAny(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::AwaitAny("ldhost: first interrupt handled by the driver", 30_000),
+            Step::Wait(2_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Line("ip"),
+            Step::Await("  link     e1000e (linux) ", 15_000),
+            Step::Line("run /bin/fetch http://10.0.2.2:{site}/tone.wav -"),
+            Step::Await("fetch: 576044 bytes in", 120_000),
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("devmgr: origin ", 30_000),
+            Step::Await("e1000e (linux) linux-layer", 30_000),
+            Step::Absent("drvd: pkg refused"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "ldhost-igb",
+        about: "Драйвер-хост Linux, 13.12: НАСТОЯЩИЙ драйвер igb из Linux v6.12 на карте QEMU igb (82576, 8086:10c9). Родной драйвер ядра выключен переключателем (SMBIOS fossai.linux-layer=8086:10c9); drvd ставит ldhost-net с /media; igb пробует MSI-X, откатывается на MSI с одной очередью, приём - страницами (alloc_pages слоя с запасом DMA под кадры ядра), XDP-структуры есть, но программа не ставится; интерфейс `igb (linux)`: DHCP, ping, 576044 байта по HTTP, перепись linux-layer.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: true,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[
+            "-netdev",
+            "user,id=inet",
+            "-device",
+            "igb,netdev=inet",
+            "-smbios",
+            "type=11,value=fossai.linux-layer=8086:10c9",
+        ],
+        steps: &[
+            Step::AwaitAny("SMBIOS asks for the Linux layer for fossai.linux-layer=8086:10c9", BOOT),
+            Step::Await("drvd: 8086:10c9 is driven by /media/ldhost-net-1.0.fpk; installing it", BOOT),
+            Step::Await("pkg: installed ldhost-net 1.0", 60_000),
+            Step::Await("drvd: started /opt/ldhost-net/bin/ldhost for 8086:10c9", 30_000),
+            // igb_init_module() and igb_probe() of Linux.
+            Step::Await("ldhost: igb: Intel(R) Gigabit Ethernet Network Driver", 30_000),
+            Step::Await("ldhost: PCI 8086:10c9", 30_000),
+            Step::Await("ldhost: linux driver igb claims", 30_000),
+            Step::Await("Intel(R) Gigabit Ethernet Network Connection", 30_000),
+            Step::AwaitAny("eth0: (PCIe:", 30_000),
+            Step::Await("ldhost: linux driver igb registered eth0, hardware address 52:54:00:12:34:56", 30_000),
+            Step::AwaitAny("network     : igb (linux), hardware address 52:54:00:12:34:56", 30_000),
+            Step::AwaitAny("ldhost: igb (linux) is a network interface of the system", 30_000),
+            // igb_watchdog_task().
+            Step::AwaitAny("NIC Link is Up 1000 Mbps Full Duplex", 30_000),
+            Step::AwaitAny(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::AwaitAny("ldhost: first interrupt handled by the driver", 30_000),
+            Step::Wait(2_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Line("ip"),
+            Step::Await("  link     igb (linux) ", 15_000),
+            Step::Line("run /bin/fetch http://10.0.2.2:{site}/tone.wav -"),
+            Step::Await("fetch: 576044 bytes in", 120_000),
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("devmgr: origin ", 30_000),
+            Step::Await("igb (linux) linux-layer", 30_000),
+            Step::Absent("drvd: pkg refused"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "ldhost-drivers-cfg",
+        about: "Переключатель <драйвер Linux> для проводной карты (13.12), без SMBIOS: установленная система, QEMU e1000e (8086:10d3). Сначала родной драйвер ядра (e1000e), DHCP; `drvd linux 8086:10d3` пишет /etc/drivers.cfg (пакет ldhost-net ещё не установлен - достаточно, что он на носителе /media); после перезагрузки ядро оставляет карту хосту, drvd ставит ldhost-net с /media, e1000e (linux): DHCP, ping; `drvd native 8086:10d3` и перезагрузка - снова родной драйвер, сеть работает.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: true,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &["-netdev", "user,id=inet", "-device", "e1000e,netdev=inet"],
+        steps: &[
+            // The built-in driver: no drivers.cfg (the stand removed it).
+            Step::Await("network     : e1000e, hardware address 52:54:00:12:34:56", BOOT),
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::Line("drvd linux 8086:10d3"),
+            Step::Await("drvd: 8086:10d3 takes the Linux driver after a restart (/etc/drivers.cfg)", 30_000),
+            Step::Line("cat /etc/drivers.cfg"),
+            Step::Await("linux=8086:10d3", 15_000),
+            Step::Line("reboot"),
+            Step::Await(crate::version::KERNEL_BANNER, BOOT),
+            Step::Await("/etc/drivers.cfg gives 8086:10d3 to the Linux driver", BOOT),
+            Step::Await("drvd: 8086:10d3 is driven by /media/ldhost-net-1.0.fpk; installing it", BOOT),
+            Step::Await("pkg: installed ldhost-net 1.0", 60_000),
+            Step::Await("drvd: started /opt/ldhost-net/bin/ldhost for 8086:10d3", 30_000),
+            Step::Await("ldhost: linux driver e1000e registered eth", 60_000),
+            // After a reboot in the same QEMU slirp hands out the next address (10.0.2.16).
+            Step::Await("dhcp: lease 10.0.2.", 120_000),
+            Step::Wait(2_000),
+            Step::Line("ping 10.0.2.2 1"),
+            Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Line("ip"),
+            Step::Await("  link     e1000e (linux) ", 15_000),
+            Step::Line("drvd native 8086:10d3"),
+            Step::Await("drvd: 8086:10d3 takes the built-in driver after a restart (/etc/drivers.cfg)", 30_000),
+            Step::Line("reboot"),
+            Step::Await(crate::version::KERNEL_BANNER, BOOT),
+            Step::Await("network     : e1000e, hardware address 52:54:00:12:34:56", BOOT),
+            // After a reboot in the same QEMU slirp may hand out the next
+            // address (10.0.2.16). The lease and the prompt come in either
+            // order (13.12: the lease before the prompt, and waiting for the
+            // lease after the prompt failed) - the lease first, then a fresh
+            // prompt by an empty line.
+            Step::Await("dhcp: lease 10.0.2.", 120_000),
+            Step::Wait(3_000),
+            Step::Line(""),
+            Step::Await(PROMPT, BOOT),
+            Step::Wait(2_000),
+            Step::Line("ping 10.0.2.2 2"),
+            Step::Await("reply from 10.0.2.2, seq 2", 30_000),
+            Step::Absent("drvd: pkg refused"),
+            Step::Absent("panicked at"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -23609,7 +24398,7 @@ pub const ALL: &[Scenario] = &[
             // спросил репозиторий. Процессы идут друг за другом (`drvd` ждёт
             // каждого), поэтому порядок строк определён, кроме приглашения
             // оболочки и строк прав от `pkg`.
-            Step::Await("drvd: 1234:11e8 is neither installed nor on /media; asking the repository", BOOT),
+            Step::Await("drvd: 1234:11e8 is neither installed nor on the medium; asking the repository", BOOT),
             // Подпись каталога сошлась с ключом из `/os-keys` — первой, до того
             // как программа поверила хоть одному полю.
             Step::Await("sysupdate: подпись каталога драйверов верна", 120_000),
@@ -23713,7 +24502,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("drvd: the driver catalogue offers 0 driver(s) for the devices of this machine", 120_000),
             Step::Plug("pci-testdev,bus=rp2,id=hottest"),
             Step::Await("drvd: 1b36:0005 appeared at ", 30_000),
-            Step::Await("drvd: 1b36:0005 is neither installed nor on /media; asking the repository", 30_000),
+            Step::Await("drvd: 1b36:0005 is neither installed nor on the medium; asking the repository", 30_000),
             Step::Await("drvd: no driver for 1b36:0005 anywhere", 300_000),
             Step::Wait(2_000),
             // Обход по просьбе (как «Обновить» диспетчера): отказ каталога

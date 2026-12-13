@@ -20,6 +20,8 @@ use alloc::format;
 use crate::certinfo;
 use crate::cliprdr::{self, Clipboard};
 use crate::codec;
+use crate::dvc::{self, Reassembly, ServerPdu};
+use crate::gfx::{self, Gfx};
 use crate::licensing;
 use crate::credssp::{self, CredSspClient, CredSspError, Wrap};
 use crate::ntlm::NtlmClient;
@@ -64,6 +66,9 @@ pub struct Config {
     pub performance: u32,
     /// Minutes west of UTC.
     pub bias: i32,
+    /// Offer the graphics pipeline (13.12; `false` — bitmap updates only,
+    /// as before).
+    pub gfx: bool,
     /// Now as FILETIME (NTLM).
     pub filetime: u64,
 }
@@ -86,6 +91,7 @@ impl Default for Config {
             clipboard: true,
             performance: 0x80,
             bias: -180,
+            gfx: true,
             filetime: 0,
         }
     }
@@ -138,6 +144,10 @@ pub enum Event {
     Beep,
     /// The person logged on at the remote computer.
     LoggedOn,
+    /// A frame of the graphics pipeline was decoded (its changes came as
+    /// [`Event::Update`]s before this); `server_ms` — the server's time of
+    /// day at its Start Frame.
+    GfxFrame { server_ms: u32 },
     Closed(Closed),
 }
 
@@ -213,12 +223,19 @@ pub struct Client {
     nla_answered: bool,
     /// Mouse position last sent (for wheel events).
     mouse: (u16, u16),
+    /// The graphics pipeline: its dynamic channel id and state.
+    gfx_channel: Option<u32>,
+    gfx_parts: Reassembly,
+    gfx: Option<Box<Gfx>>,
 }
 
 fn channel_defs(config: &Config) -> Vec<ChannelDef> {
     let mut out = Vec::new();
     if config.clipboard {
         out.push(ChannelDef { name: "cliprdr", options: 0xC0A0_0000 });
+    }
+    if config.gfx {
+        out.push(ChannelDef { name: "drdynvc", options: 0xC080_0000 });
     }
     if config.sound {
         out.push(ChannelDef { name: "rdpdr", options: 0x8080_0000 });
@@ -274,6 +291,9 @@ impl Client {
             error_info: 0,
             nla_answered: false,
             mouse: (0, 0),
+            gfx_channel: None,
+            gfx_parts: Reassembly::default(),
+            gfx: None,
         }
     }
 
@@ -288,10 +308,58 @@ impl Client {
         core::mem::take(&mut self.events)
     }
 
-    /// The session's picture, `0xAARRGGBB`, `size()` wide.
+    /// The session's picture, `0xAARRGGBB`, `size()` wide. With the
+    /// graphics pipeline and one surface over the whole desktop — that
+    /// surface itself (no copy).
     #[must_use]
     pub fn frame(&self) -> &[u32] {
+        if let Some(pixels) = self.gfx.as_ref().and_then(|g| g.direct()) {
+            if pixels.len() == self.frame.len() {
+                return pixels;
+            }
+        }
         &self.frame
+    }
+
+    /// Take the picture away (the session ended; the program keeps showing
+    /// the last one).
+    pub fn take_frame(&mut self) -> Vec<u32> {
+        if let Some(pixels) = self.gfx.as_ref().and_then(|g| g.direct()) {
+            if pixels.len() == self.frame.len() {
+                return pixels.to_vec();
+            }
+        }
+        core::mem::take(&mut self.frame)
+    }
+
+    /// Between Start Frame and End Frame of the graphics pipeline.
+    #[must_use]
+    pub fn gfx_in_frame(&self) -> bool {
+        self.gfx.as_ref().is_some_and(|g| g.in_frame())
+    }
+
+    /// The graphics pipeline is up (the server confirmed capabilities).
+    #[must_use]
+    pub fn gfx_active(&self) -> bool {
+        self.gfx.as_ref().is_some_and(|g| g.version.is_some())
+    }
+
+    /// Statistics of the graphics pipeline, if it runs.
+    #[must_use]
+    pub fn gfx_stats(&self) -> Option<&gfx::Stats> {
+        self.gfx.as_ref().filter(|g| g.version.is_some()).map(|g| &g.stats)
+    }
+
+    /// «GFX 10.7» or «bitmap updates».
+    #[must_use]
+    pub fn graphics_summary(&self) -> String {
+        match self.gfx.as_ref().and_then(|g| g.version) {
+            Some((version, _)) => {
+                let name = rdp::gfx::VERSIONS.iter().find(|(v, _)| *v == version).map_or("?", |(_, n)| n);
+                format!("GFX {name}")
+            }
+            None => String::from("bitmap updates"),
+        }
     }
 
     #[must_use]
@@ -517,6 +585,7 @@ impl Client {
             client_name: &self.config.client_name,
             selected: self.selected,
             channels: &defs,
+            gfx: self.config.gfx,
         };
         let packet = pdu::connect_initial(&data);
         self.stage = Stage::McsConnect;
@@ -1043,6 +1112,7 @@ impl Client {
                     }
                 }
             }
+            "drdynvc" => self.dynvc(&message),
             "rdpdr" => {
                 let name = self.config.client_name.clone();
                 for m in rdpdr::on_message(&message, &name) {
@@ -1051,6 +1121,110 @@ impl Client {
             }
             _ => {}
         }
+    }
+
+    /// A whole message of `drdynvc` (13.12): open the graphics pipeline,
+    /// refuse the rest.
+    fn dynvc(&mut self, message: &[u8]) {
+        let Some(pdu) = dvc::parse(message) else { return };
+        match pdu {
+            ServerPdu::Caps { version } => {
+                let answer = version.min(2);
+                self.log(format!("drdynvc: server version {version}, answering {answer}"));
+                self.send_virtual("drdynvc", &dvc::caps_response(answer));
+            }
+            ServerPdu::Create { id, name } => {
+                if name == gfx::CHANNEL && self.config.gfx {
+                    self.log(format!("drdynvc: {name} open (channel {id}); graphics pipeline: capabilities sent"));
+                    self.send_virtual("drdynvc", &dvc::create_response(id, 0));
+                    self.gfx_channel = Some(id);
+                    self.gfx_parts = Reassembly::default();
+                    self.gfx = Some(Box::new(Gfx::new()));
+                    self.send_dvc(id, &Gfx::caps_advertise());
+                } else {
+                    self.log(format!("drdynvc: {name} refused"));
+                    self.send_virtual("drdynvc", &dvc::create_response(id, dvc::REFUSED));
+                }
+            }
+            ServerPdu::DataFirst { id, total, data } => {
+                if Some(id) == self.gfx_channel {
+                    if let Some(whole) = self.gfx_parts.first(total, data) {
+                        self.gfx_message(&whole);
+                    }
+                }
+            }
+            ServerPdu::Data { id, data } => {
+                if Some(id) == self.gfx_channel {
+                    if let Some(whole) = self.gfx_parts.more(data) {
+                        self.gfx_message(&whole);
+                    }
+                }
+            }
+            ServerPdu::Close { id } => {
+                self.send_virtual("drdynvc", &dvc::close(id));
+                if Some(id) == self.gfx_channel {
+                    self.log("drdynvc: the server closed the graphics pipeline; bitmap updates from now on");
+                    self.gfx_channel = None;
+                    if let Some(direct) = self.gfx.as_ref().and_then(|g| g.direct()) {
+                        if direct.len() == self.frame.len() {
+                            self.frame.copy_from_slice(direct);
+                        }
+                    }
+                    self.gfx = None;
+                }
+            }
+            ServerPdu::Other(cmd) => self.log(format!("drdynvc: command {cmd} ignored")),
+        }
+    }
+
+    fn send_dvc(&mut self, id: u32, payload: &[u8]) {
+        for piece in dvc::data_pdus(id, payload) {
+            self.send_virtual("drdynvc", &piece);
+        }
+    }
+
+    /// A whole message of the graphics pipeline.
+    fn gfx_message(&mut self, data: &[u8]) {
+        let Some(mut g) = self.gfx.take() else { return };
+        g.message(data);
+        for line in g.logs.drain(..) {
+            self.events.push(Event::Log(line));
+        }
+        if let Some((w, h)) = g.resized.take() {
+            if (w, h) != (self.width, self.height) {
+                self.width = w;
+                self.height = h;
+                self.frame = vec![0xFF00_0000; usize::from(w) * usize::from(h)];
+                self.events.push(Event::Connected { width: w, height: h, bpp: self.bpp });
+            } else if self.frame.len() != usize::from(w) * usize::from(h) {
+                self.frame = vec![0xFF00_0000; usize::from(w) * usize::from(h)];
+            }
+        }
+        let replies = core::mem::take(&mut g.replies);
+        if let Some(id) = self.gfx_channel {
+            for reply in &replies {
+                self.send_dvc(id, reply);
+            }
+        }
+        // Show what changed once a frame is complete (or when the server
+        // draws outside frames).
+        if !g.done.is_empty() || !g.in_frame() {
+            let damage = core::mem::take(&mut g.damage);
+            let (fw, fh) = (usize::from(self.width), usize::from(self.height));
+            if g.direct().is_none_or(|p| p.len() != self.frame.len()) {
+                g.compose(&mut self.frame, fw, fh, &damage);
+            }
+            for r in damage {
+                let (x0, y0, x1, y1) = (r.0.min(fw), r.1.min(fh), r.2.min(fw), r.3.min(fh));
+                if x0 < x1 && y0 < y1 {
+                    self.events.push(Event::Update { x: x0 as u16, y: y0 as u16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 });
+                }
+            }
+            for done in g.done.drain(..) {
+                self.events.push(Event::GfxFrame { server_ms: done.server_ms });
+            }
+        }
+        self.gfx = Some(g);
     }
 
     fn send_virtual(&mut self, name: &str, data: &[u8]) {

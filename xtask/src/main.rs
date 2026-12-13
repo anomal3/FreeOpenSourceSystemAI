@@ -34,6 +34,7 @@ mod inspect;
 mod iwlfw;
 mod keys;
 mod ldhost_c;
+mod ldnetfw;
 mod package;
 mod paths;
 mod phone;

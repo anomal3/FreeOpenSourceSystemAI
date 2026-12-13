@@ -74,6 +74,9 @@ pub enum CardError {
     Busy,
     /// Карта остановлена или перестала отвечать.
     Stopped,
+    /// No link (13.12): the cable is out, the card does not send - the frame
+    /// is dropped here and not left in the ring (Linux `netif_carrier_off`).
+    NoLink,
 }
 
 impl fmt::Display for CardError {
@@ -82,6 +85,7 @@ impl fmt::Display for CardError {
             Self::TooLong(len) => write!(f, "{len} bytes do not fit in a frame buffer"),
             Self::Busy => f.write_str("every transmit descriptor is still in flight"),
             Self::Stopped => f.write_str("the card is stopped"),
+            Self::NoLink => f.write_str("no link (cable out)"),
         }
     }
 }
@@ -133,4 +137,22 @@ pub trait Card: Send {
     fn wireless(&self) -> bool {
         false
     }
+}
+
+/// A frame was dropped for lack of a link since the last look (13.12).
+static NO_LINK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The error of a wired card without a link; remembers that a frame was lost
+/// for it: when the link comes up, `net::link_watch` asks `/bin/dhcp` for an
+/// address at once instead of its 10 s pause after a round whose frames
+/// never left (the P52, 13.12: booted without the cable, plugged in later).
+#[must_use]
+pub fn no_link() -> CardError {
+    NO_LINK.store(true, core::sync::atomic::Ordering::Relaxed);
+    CardError::NoLink
+}
+
+/// Were frames dropped for lack of a link since the last call.
+pub fn take_no_link() -> bool {
+    NO_LINK.swap(false, core::sync::atomic::Ordering::Relaxed)
 }

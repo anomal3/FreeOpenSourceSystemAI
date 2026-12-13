@@ -39,9 +39,7 @@ pub use start::Args;
 use core::panic::PanicInfo;
 
 use abi::{
-    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, DEVICE_MAP_SIZE, FD_STDERR, FD_STDOUT, NETDEV_DOORBELL, NETDEV_REGISTER,
-    NETDEV_UNREGISTER, SYS_DEVICE_CONFIG, SYS_DEVICE_MAP, SYS_DEVICE_OPEN, SYS_DEVICE_WAIT, SYS_DMA_ALLOC, SYS_EXIT,
-    SYS_MMAP, SYS_NETDEV, SYS_SLEEP, SYS_UPTIME, SYS_WRITE, SYS_YIELD,
+    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, DEVICE_MAP_SIZE, DEVICE_PORT_WIDTH_SHIFT, DEVICE_PORT_WRITE, FD_STDERR, FD_STDOUT, NETDEV_DOORBELL, NETDEV_REGISTER, NETDEV_UNREGISTER, NETDEV_WIFI_REGISTER, SYS_CLOSE, SYS_DEVICE_CONFIG, SYS_DEVICE_MAP, SYS_DEVICE_OPEN, SYS_DEVICE_PORT, SYS_DEVICE_WAIT, SYS_DMA_ALLOC, SYS_EXIT, SYS_MMAP, SYS_NETDEV, SYS_OPEN, SYS_READ, SYS_SLEEP, SYS_UPTIME, SYS_WRITE, SYS_YIELD,
 };
 
 /// A system call: `number` and three arguments; the answer (negative - an
@@ -156,8 +154,46 @@ pub fn device_wait(handle: usize, ms: u64) -> i64 {
 
 /// DMA memory of `len` bytes: the address; the physical one goes to `phys`.
 pub fn dma_alloc(len: usize, phys: &mut u64) -> i64 {
+    dma_alloc_below(len, phys, 0)
+}
+
+/// As [`dma_alloc`], but nothing above the physical address `limit` (the DMA
+/// mask of the device; 0 - any). A kernel before 13.12 ignores the limit.
+pub fn dma_alloc_below(len: usize, phys: &mut u64, limit: u64) -> i64 {
     // SAFETY: `phys` is a live variable of eight bytes.
-    unsafe { syscall(SYS_DMA_ALLOC, len, core::ptr::from_mut(phys) as usize, 0) }
+    unsafe { syscall(SYS_DMA_ALLOC, len, core::ptr::from_mut(phys) as usize, limit as usize) }
+}
+
+/// Read `width` (1, 2, 4) bytes of port `port` of the held device (13.12).
+pub fn device_port_read(handle: usize, port: u16, width: usize) -> i64 {
+    let arg = usize::from(port) | (width << DEVICE_PORT_WIDTH_SHIFT);
+    // SAFETY: numbers.
+    unsafe { syscall(SYS_DEVICE_PORT, handle, arg, 0) }
+}
+
+/// Write `width` bytes of port `port` of the held device (13.12).
+pub fn device_port_write(handle: usize, port: u16, width: usize, value: u32) -> i64 {
+    let arg = usize::from(port) | (width << DEVICE_PORT_WIDTH_SHIFT) | DEVICE_PORT_WRITE;
+    // SAFETY: numbers.
+    unsafe { syscall(SYS_DEVICE_PORT, handle, arg, value as usize) }
+}
+
+/// Open the file `path` for reading; the descriptor or an error.
+pub fn open_read(path: &str) -> i64 {
+    // SAFETY: the path is a live slice for the call.
+    unsafe { syscall(SYS_OPEN, path.as_ptr() as usize, path.len(), 0) }
+}
+
+/// Read from `fd` into `buf`; bytes read (0 - the end) or an error.
+pub fn read(fd: usize, buf: &mut [u8]) -> i64 {
+    // SAFETY: the buffer is live and writable for the call.
+    unsafe { syscall(SYS_READ, fd, buf.as_mut_ptr() as usize, buf.len()) }
+}
+
+/// Close `fd`.
+pub fn close(fd: usize) {
+    // SAFETY: a number.
+    unsafe { syscall(SYS_CLOSE, fd, 0, 0) };
 }
 
 /// Read `width` (1, 2, 4) bytes of the PCI configuration space at `offset`.
@@ -179,6 +215,13 @@ pub fn device_config_write(handle: usize, offset: usize, width: usize, value: u3
 pub fn netdev_register(handle: usize, ring_phys: u64) -> i64 {
     // SAFETY: numbers.
     unsafe { syscall(SYS_NETDEV, NETDEV_REGISTER, handle, ring_phys as usize) }
+}
+
+/// The held device is a Wi-Fi card of the system: its ring (`WIFIRING_*`,
+/// physical address from [`dma_alloc`]).
+pub fn wifidev_register(handle: usize, ring_phys: u64) -> i64 {
+    // SAFETY: numbers.
+    unsafe { syscall(SYS_NETDEV, NETDEV_WIFI_REGISTER, handle, ring_phys as usize) }
 }
 
 /// Take the interface away.

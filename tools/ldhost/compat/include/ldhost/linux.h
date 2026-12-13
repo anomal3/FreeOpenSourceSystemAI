@@ -16,5 +16,10 @@
 #include <ldhost/pci.h>
 #include <ldhost/net.h>
 #include <ldhost/ethtool.h>
+#include <ldhost/kmore.h>
+#include <ldhost/netlink.h>
+#include <ldhost/crypto.h>
+#include <ldhost/wnet.h>
+#include <ldhost/netx.h>
 
 #endif /* LDHOST_LINUX_H */

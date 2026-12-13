@@ -14,7 +14,9 @@
 //!   Подкаталог не для красоты: удаление пакета обязано убрать и его, и
 //!   проверить это на пакете из одного файла нечем.
 //! * `extra-1.0.fpk` — пакет, который **зависит** от первого. Существует ровно
-//!   затем, чтобы проверить отказ: поставленный первым, он обязан не встать.
+//!   затем, чтобы проверить зависимости: с носителя он тянет `hello` за собой
+//!   (13.12), из файла вне носителя без `hello` - не встаёт.
+//! * `orphan-1.0.fpk` — зависит от `absent`, которого нет нигде: отказ словами.
 //! * `freeos-<версия>.fpk` — система целиком: образ корня, ядро и initrd. То,
 //!   что `sysupdate` кладёт в неактивный слот.
 
@@ -89,6 +91,20 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         data: EXTRA.as_bytes().to_vec(),
     });
 
+    // A package whose requirement is nowhere on the medium (13.12): `pkg`
+    // pulls the requirements of a package on the medium from the medium, and
+    // this one must be refused with words, not installed half-way.
+    let mut orphan = Builder::new(Kind::Package, "orphan", "1.0");
+    orphan.field("summary", "A package requiring one that no medium carries");
+    orphan.requires("absent");
+    orphan.file(&Entry {
+        path: String::from("x.txt"),
+        mode: 0o644,
+        uid: 0,
+        gid: 0,
+        data: EXTRA.as_bytes().to_vec(),
+    });
+
     // Программа WinForms пакетом (фаза N8): управляемая сборка, её
     // `.runtimeconfig.json` и строка запуска в манифесте — по `start=` стол
     // ставит программу в «Пуск». Файлы берутся из `initrd/`, куда их кладёт
@@ -136,6 +152,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
     let mut samples = vec![
         ("hello-1.0.fpk", hello.finish()),
         ("extra-1.0.fpk", extra.finish()),
+        ("orphan-1.0.fpk", orphan.finish()),
         ("winforms-1.0.fpk", winforms.finish()),
         ("edu-1.0.fpk", edu_bytes),
         ("edu-nodev-1.0.fpk", edu_nodev.finish()),
@@ -153,6 +170,14 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
             samples.push((Box::leak(crate::iwlfw::file_name().into_boxed_str()), firmware));
         }
     }
+    // The Linux driver host with its wired network drivers (13.12) and their
+    // firmware: a card without a native driver works without a network.
+    let net_firmware = crate::ldnetfw::package_if_possible()?;
+    let with_firmware = net_firmware.is_some();
+    if let Some(firmware) = net_firmware {
+        samples.push((Box::leak(crate::ldnetfw::file_name().into_boxed_str()), firmware));
+    }
+    samples.push((LDHOST_NET_FILE, ldhost_net(arch, release, with_firmware)?));
     if let Some(game) = freedoom(arch)? {
         samples.push(("freedoom-0.13.fpk", game));
     }
@@ -543,27 +568,70 @@ pub fn edu_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// The Linux driver host as a driver package (11.12, `docs/LINUX_DRIVER_HOST.md`):
-/// the program `ldhost` of `tools/ldhost` with its licence (GPL-2.0-only, a
-/// directory of its own), signed with the working key like every package that
-/// asks for `devices`. It names the cards the host carries a driver for
-/// (`drives`); `drvd` starts it for such a card **only if the kernel has no
-/// driver of its own for it**.
+/// The name of the package of the Linux driver host with its wired network
+/// drivers (13.12; it was `ldhost` on 11.12).
+pub const LDHOST_NET: &str = "ldhost-net";
+/// Its file name and 8.3 name on the medium.
+pub const LDHOST_NET_FILE: &str = "ldhost-net-1.0.fpk";
+pub const LDHOST_NET_ESP: &str = "LDHOSTNT";
+
+/// Is a module of the host a wired network driver (its directory): Ethernet,
+/// PHYs, USB network adapters - not Wi-Fi (`drivers/net/wireless`, a package
+/// of its own).
+fn wired_net(dir: &str) -> bool {
+    dir.starts_with("drivers/net/") && !dir.starts_with("drivers/net/wireless")
+}
+
+/// The `vendor:device` pairs the wired drivers of the host claim, in the
+/// order of their modules, without repeats (`ldhost_c::pci_ids`).
+pub fn ldhost_net_drives(arch: Arch, release: bool) -> Result<Vec<(u16, u16)>> {
+    let mut drives = Vec::new();
+    for module in crate::ldhost_c::pci_ids(arch, release)? {
+        if !wired_net(&module.dir) {
+            continue;
+        }
+        for id in module.ids {
+            if !drives.contains(&id) {
+                drives.push(id);
+            }
+        }
+    }
+    Ok(drives)
+}
+
+/// The Linux driver host as a driver package (11.12, `docs/LINUX_DRIVER_HOST.md`;
+/// `ldhost-net` since 13.12): the program `ldhost` of `tools/ldhost` with its
+/// licence (GPL-2.0-only, a directory of its own), signed with the working key
+/// like every package that asks for `devices`. It names every card its wired
+/// network drivers claim (`drives`, read from their `pci_device_id` tables at
+/// build time); `drvd` starts it for such a card **only if the kernel has no
+/// driver of its own for it** or `/etc/drivers.cfg` gives the card to the
+/// layer. The firmware of r8169/tg3/bnx2 is a package of its own
+/// (`ldnetfw`), required when it was built.
 ///
-/// Not in the catalogue of the repository and not in the samples of the medium:
-/// the e1000 inside is the stage 2 proof of the layer, and a real machine with
-/// the card drives it natively. The scenario `ldhost-e1000` puts the file into
-/// `/media` of its disk (`harness::mod`).
-pub fn ldhost_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
+/// On every medium (samples: `/media` of the installed system, the Live
+/// system) - a card without a native driver gets its Linux driver without a
+/// network.
+pub fn ldhost_net(arch: Arch, release: bool, with_firmware: bool) -> Result<Vec<u8>> {
     let host = build::ldhost_program(arch, release)?;
     let host_bytes = fs::read(&host).with_context(|| format!("не удалось прочитать {}", host.display()))?;
     let license_path = paths::workspace_root().join("tools/ldhost/LICENSE");
     let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
-    let mut package = Builder::new(Kind::Package, "ldhost", "1.0");
-    package.field("summary", "The Linux driver host: drivers that come from Linux run in a program, outside the kernel (GPL-2.0-only)");
+    let drives = ldhost_net_drives(arch, release)?;
+    if drives.is_empty() {
+        bail!("драйвер-хост: ни один модуль из tools/ldhost/linux/MODULES не назвал карт (pci_device_id)");
+    }
+    let drives: Vec<String> = drives.iter().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
+    let mut package = Builder::new(Kind::Package, LDHOST_NET, "1.0");
+    package.field("summary", "The Linux driver host with wired network drivers of Linux v6.12 (e1000, e1000e, igb, igc, r8169, tg3, ...): they run in a program, outside the kernel (GPL-2.0-only)");
+    package.field("caption", "Драйверы сетевых карт из Linux");
+    package.field("about", "проводные сетевые карты, для которых в ядре нет своего драйвера; драйверы Linux работают в отдельной программе");
     package.field("permissions", "devices");
-    package.field("drives", "8086:100e");
+    package.field("drives", &drives.join(" "));
     package.field("driver", "bin/ldhost");
+    if with_firmware {
+        package.requires(crate::ldnetfw::PACKAGE);
+    }
     package.file(&Entry { path: String::from("bin/ldhost"), mode: 0o755, uid: 0, gid: 0, data: host_bytes });
     package.file(&Entry { path: String::from("share/licenses/ldhost/LICENSE"), mode: 0o644, uid: 0, gid: 0, data: license });
     let mut bytes = package.finish();
@@ -1414,4 +1482,29 @@ mod big_file_check {
         format!("filemap: /media/big.dat is {bytes} bytes")
     }
 
+}
+
+/// Remove `/media/<name>` from the root partition of an installed disk, if it
+/// is there (13.12: the package `ldhost-1.0.fpk` of 11.12 - `drvd` would take
+/// it for 8086:100e before `ldhost-net`).
+pub fn remove_media_file(disk_path: &std::path::Path, name: &str) -> Result<bool> {
+    use disk::BlockDevice as _;
+
+    let mut dev = crate::diskfile::DiskFile::open(disk_path, 512)?;
+    let table = disk::gpt::read(&mut dev).map_err(|err| anyhow::anyhow!("{}: GPT: {err}", disk_path.display()))?;
+    let Some(root) = table.find(disk::gpt::FREEOS_ROOT_TYPE) else { return Ok(false) };
+    let mut fs = ext2::Editor::open(&mut dev, root.first_lba).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let Some((dir, _)) = fs.lookup(&mut dev, ext2::ROOT_INODE, "media").map_err(|err| anyhow::anyhow!("{err}"))? else {
+        return Ok(false);
+    };
+    fs.mark_dirty(&mut dev).map_err(|err| anyhow::anyhow!("{err}"))?;
+    let removed = match fs.unlink(&mut dev, dir, name) {
+        Ok(()) => true,
+        Err(ext2::Error::NotFound) => false,
+        Err(err) => return Err(anyhow::anyhow!("/media/{name}: {err}")),
+    };
+    fs.flush_everywhere(&mut dev).map_err(|err| anyhow::anyhow!("{err}"))?;
+    fs.mark_clean(&mut dev).map_err(|err| anyhow::anyhow!("{err}"))?;
+    dev.flush().map_err(|err| anyhow::anyhow!("{err}"))?;
+    Ok(removed)
 }

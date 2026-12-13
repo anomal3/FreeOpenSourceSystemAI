@@ -26,8 +26,12 @@
 #define MAX_JIFFY_OFFSET ((LONG_MAX >> 1) - 1)
 #define MAX_SCHEDULE_TIMEOUT LONG_MAX
 
+/* The time in jiffies, read afresh. `jiffies` itself is a variable (Linux
+ * structures have members of that name, 13.12) that ldh_jiffies() and every
+ * delay, sleep and turn of the loop bring up to date. */
 unsigned long ldh_jiffies(void);
-#define jiffies (ldh_jiffies())
+extern volatile unsigned long ldh_jiffies_var;
+#define jiffies ldh_jiffies_var
 #define jiffies_64 ((u64)ldh_jiffies())
 #define get_jiffies_64() ((u64)ldh_jiffies())
 #define time_after(a, b) ((long)((b) - (a)) < 0)

@@ -497,28 +497,32 @@ int rtnl_is_locked(void)
 	return rtnl_held != 0;
 }
 
-/* ---- Port I/O: the kernel of FossAi gives a program none yet ---------------- */
+/* ---- Port I/O: SYS_DEVICE_PORT, inside an I/O BAR of the held function --------- */
 
 u32 ldh_port_in(unsigned long port, int width)
 {
+	s64 v = ldh_host_port((u32)port, (u32)width, 0, 0);
 	static bool said;
 
-	if (!said) {
-		said = true;
-		pr_warn("port I/O (in%c 0x%lx) is not available to the driver host\n",
-			width == 1 ? 'b' : width == 2 ? 'w' : 'l', port);
+	if (v < 0) {
+		if (!said) {
+			said = true;
+			pr_warn("port I/O (in%c 0x%lx) refused by the kernel (%lld)\n",
+				width == 1 ? 'b' : width == 2 ? 'w' : 'l', port, (long long)v);
+		}
+		return width == 1 ? 0xff : width == 2 ? 0xffff : 0xffffffff;
 	}
-	return width == 1 ? 0xff : width == 2 ? 0xffff : 0xffffffff;
+	return (u32)v;
 }
 
 void ldh_port_out(unsigned long port, u32 value, int width)
 {
+	s64 v = ldh_host_port((u32)port, (u32)width, 1, value);
 	static bool said;
 
-	(void)value;
-	if (!said) {
+	if (v < 0 && !said) {
 		said = true;
-		pr_warn("port I/O (out%c 0x%lx) is not available to the driver host\n",
-			width == 1 ? 'b' : width == 2 ? 'w' : 'l', port);
+		pr_warn("port I/O (out%c 0x%lx) refused by the kernel (%lld)\n",
+			width == 1 ? 'b' : width == 2 ? 'w' : 'l', port, (long long)v);
 	}
 }

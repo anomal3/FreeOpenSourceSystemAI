@@ -11,6 +11,12 @@
 //! (the radio stays awake, as on the phone since 05.11), fragmentation,
 //! block-ack sessions (declined — access points then send single MPDUs),
 //! 802.1X, WEP, OWE, SAE hash-to-element.
+//!
+//! A fullmac card ([`Radio::mlme`], 13.12: the Linux driver host) scans and
+//! associates by itself: the station asks it to, takes its events and
+//! Ethernet frames in [`Station::poll_mlme`] and keeps the 4-way handshake,
+//! the keys, the table of networks and the events - the kernel sees no
+//! difference. WPA3-SAE is not offered through it yet.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -21,7 +27,9 @@ use crate::crypto::{self, Aes128};
 use crate::data::{self, ETH_EAPOL};
 use crate::frame::{self, Frame, kind};
 use crate::ie::{self, suite};
-use crate::radio::{BssConf, Caps, Channel, Cipher, Join, Key, Radio, RadioError, RxInfo, ScanRequest, TxOpts};
+use crate::radio::{
+    BssConf, Caps, Channel, Cipher, Join, Key, MlmeAuth, MlmeConnect, MlmeEvent, Radio, RadioError, RxInfo, ScanRequest, TxOpts,
+};
 use crate::regdom::{self, Country, Rule};
 use crate::sae::Sae;
 use crate::supplicant::{self, Akm, Output, Setup, Supplicant};
@@ -209,6 +217,10 @@ const BEACON_LOSS_MS: u64 = 8_000;
 const PROBE_WAIT_MS: u64 = 2_000;
 /// Scan results older than this are not used to join without a new scan.
 const FRESH_MS: u64 = 30_000;
+/// Fullmac: the longest scan and connection before we stop waiting for the
+/// card's answer.
+const MLME_SCAN_MS: u64 = 15_000;
+const MLME_CONNECT_MS: u64 = 15_000;
 
 /// Reason codes we send.
 pub const REASON_LEAVING: u16 = 3;
@@ -219,6 +231,11 @@ pub struct Station {
     caps: Caps,
     /// The card hears 6 GHz.
     six: bool,
+    /// The card does the MLME itself (fullmac, [`Radio::mlme`]).
+    mlme: bool,
+    /// Fullmac: EAPOL that came before the card's "connected" (frames and
+    /// events travel in different rings), kept for the supplicant.
+    early_eapol: Vec<Vec<u8>>,
     /// Regulatory domain (00 by default, RU by setting or by the access points).
     pub country: Country,
     /// The country was set by the user, not to be changed by beacons.
@@ -243,6 +260,8 @@ impl Station {
             own: radio.address(),
             caps: radio.caps(),
             six: radio.band_6ghz(),
+            mlme: radio.mlme(),
+            early_eapol: Vec::new(),
             country: Country::World,
             country_fixed: false,
             table: Table::default(),
@@ -338,6 +357,15 @@ impl Station {
         if matches!(self.phase, Phase::Authenticating | Phase::Associating | Phase::Handshake) {
             return;
         }
+        if self.mlme {
+            if self.phase != Phase::Connected {
+                self.phase = Phase::Scanning;
+            }
+            // A refused scan ends at the next poll, as an empty one.
+            let until = if radio.mlme_scan(ssid).is_ok() { now + MLME_SCAN_MS } else { now };
+            self.scan = Some(Scan { rules: Vec::new(), next: 0, until, ssid: ssid.to_vec(), then, hw: true });
+            return;
+        }
         let mut rules = regdom::channels(self.country, &self.caps);
         if self.six {
             rules.extend(regdom::channels_6ghz(self.country));
@@ -358,6 +386,13 @@ impl Station {
 
     fn scan_step(&mut self, now: u64, radio: &mut dyn Radio) {
         let Some(scan) = self.scan.as_mut() else { return };
+        if self.mlme {
+            // The card says when it is done (`ScanDone`); this is the net.
+            if now >= scan.until {
+                self.finish_scan(now, radio);
+            }
+            return;
+        }
         if scan.hw {
             if radio.hw_scan_done() {
                 self.finish_scan(now, radio);
@@ -397,11 +432,13 @@ impl Station {
         self.scanned_at = Some(now);
         self.adopt_country();
         if self.phase == Phase::Connected {
-            if let Some(link) = self.link.as_mut() {
-                let _ = radio.set_channel(link.conf.channel);
-                link.last_beacon = now;
+            if !self.mlme {
+                if let Some(link) = self.link.as_mut() {
+                    let _ = radio.set_channel(link.conf.channel);
+                    link.last_beacon = now;
+                }
+                self.send_null(radio, false);
             }
-            self.send_null(radio, false);
         } else {
             self.phase = Phase::Idle;
         }
@@ -470,6 +507,10 @@ impl Station {
         match self.prepare(bss, &req) {
             Ok(link) => {
                 self.link = Some(link);
+                if self.mlme {
+                    self.mlme_join(now, radio);
+                    return;
+                }
                 self.phase = Phase::Authenticating;
                 let conf = self.link.as_ref().map(|l| l.conf.clone());
                 if let Some(conf) = conf {
@@ -659,7 +700,9 @@ impl Station {
     fn leave(&mut self, _now: u64, radio: &mut dyn Radio, reason: u16, notify: bool) {
         let Some(link) = self.link.as_ref() else { return };
         let bssid = link.bss.bssid;
-        if matches!(self.phase, Phase::Associating | Phase::Handshake | Phase::Connected) {
+        if self.mlme && matches!(self.phase, Phase::Associating | Phase::Handshake | Phase::Connected) {
+            radio.mlme_disconnect(reason);
+        } else if matches!(self.phase, Phase::Associating | Phase::Handshake | Phase::Connected) {
             let seq = self.next_seq();
             let frame = frame::deauth(kind::DEAUTH, &self.own, &bssid, &bssid, reason, seq);
             let frame = self.protect_mgmt(frame);
@@ -688,6 +731,15 @@ impl Station {
         }
         let Some(link) = self.link.as_mut() else { return };
         match self.phase {
+            // Fullmac: the card retries by itself; only the last deadline is
+            // ours, and beacon loss is the card's business too.
+            Phase::Associating if self.mlme => {
+                if now >= link.deadline {
+                    radio.mlme_disconnect(REASON_LEAVING);
+                    self.fail(radio, Failure::NoAssocAnswer);
+                }
+            }
+            Phase::Connected if self.mlme => {}
             Phase::Authenticating if now >= link.deadline => {
                 link.attempts += 1;
                 if link.attempts >= AUTH_TRIES {
@@ -1137,7 +1189,7 @@ impl Station {
     fn install_group(&mut self, radio: &mut dyn Radio, index: u8, key: &[u8], rsc: u64) {
         let Some(link) = self.link.as_mut() else { return };
         let cipher = if link.group_cipher == suite::TKIP { Cipher::Tkip } else { Cipher::Ccmp };
-        let hw = radio.set_key(&Key { cipher, pairwise: false, index, key, peer: [0xff; 6] }).is_ok();
+        let hw = radio.set_key_rsc(&Key { cipher, pairwise: false, index, key, peer: [0xff; 6] }, rsc).is_ok();
         link.keys.hw_group = hw;
         let group = match cipher {
             Cipher::Tkip if key.len() >= 32 => GroupKey::Tkip(key.to_vec()),
@@ -1158,7 +1210,158 @@ impl Station {
         eth.extend_from_slice(&self.own);
         eth.extend_from_slice(&ETH_EAPOL.to_be_bytes());
         eth.extend_from_slice(body);
+        if self.mlme {
+            let _ = radio.send_eth(&eth);
+            return;
+        }
         let _ = self.transmit_data(radio, &eth, true);
+    }
+
+    // -----------------------------------------------------------------------
+    // Fullmac (13.12): the card does the MLME itself
+    // -----------------------------------------------------------------------
+
+    /// Ask a fullmac card to join the access point `begin` chose (the link
+    /// is in place, its RSN element and PMK ready).
+    fn mlme_join(&mut self, now: u64, radio: &mut dyn Radio) {
+        let Some(link) = self.link.as_mut() else { return };
+        if link.akm == Some(Akm::Sae) {
+            // SAE needs the authentication frames, which the host's
+            // mac80211 would have to pass up to us (later).
+            self.fail(radio, Failure::Sae("через драйвер Linux WPA3 пока не поддерживается, подключитесь к сети WPA2"));
+            return;
+        }
+        if link.wpa1 {
+            let security = link.security;
+            self.fail(radio, Failure::Unsupported(security));
+            return;
+        }
+        let secured = link.akm.is_some();
+        let request = MlmeConnect {
+            bssid: link.bss.bssid,
+            channel: link.conf.channel,
+            ssid: link.bss.ssid.clone(),
+            auth: MlmeAuth::Open,
+            pairwise: if secured { suite::CCMP } else { 0 },
+            group: if secured { link.group_cipher } else { 0 },
+            akm: link.akm.map_or(0, Akm::suite),
+            ie: link.our_ie.clone(),
+        };
+        link.deadline = now + MLME_CONNECT_MS;
+        link.attempts = 0;
+        self.early_eapol.clear();
+        self.phase = Phase::Associating;
+        match radio.mlme_connect(&request) {
+            Ok(()) => {}
+            Err(RadioError::Failed(why)) => self.fail(radio, Failure::Radio(why)),
+            Err(_) => self.fail(radio, Failure::Radio("адаптер не принял подключение")),
+        }
+    }
+
+    /// Fullmac cards: take the card's events and received Ethernet frames
+    /// (the kernel's Wi-Fi task calls this every turn; for a softmac card it
+    /// does nothing). EAPOL goes to the supplicant, the rest - once connected
+    /// - is appended to `eth` for the network stack.
+    pub fn poll_mlme(&mut self, now: u64, radio: &mut dyn Radio, eth: &mut Vec<Vec<u8>>) {
+        if !self.mlme {
+            return;
+        }
+        for _ in 0..64 {
+            let Some(event) = radio.mlme_event() else { break };
+            self.on_mlme_event(now, radio, event);
+        }
+        let mut buf = alloc::vec![0u8; 2048];
+        for _ in 0..64 {
+            let Some(len) = radio.receive_eth(&mut buf) else { break };
+            let frame = &buf[..len.min(buf.len())];
+            if frame.len() < 14 {
+                continue;
+            }
+            if frame[12..14] == ETH_EAPOL.to_be_bytes() {
+                if self.phase == Phase::Associating {
+                    // Message 1 overtook the card's "connected": keep it.
+                    if self.early_eapol.len() < 4 {
+                        self.early_eapol.push(frame[14..].to_vec());
+                    }
+                } else {
+                    self.on_eapol(now, radio, &frame[14..]);
+                }
+            } else if self.phase == Phase::Connected {
+                self.stats.rx_data += 1;
+                eth.push(frame.to_vec());
+            }
+        }
+    }
+
+    fn on_mlme_event(&mut self, now: u64, radio: &mut dyn Radio, event: MlmeEvent) {
+        match event {
+            MlmeEvent::Bss { bssid, channel, signal_dbm, capability, interval, tsf, ies } => {
+                let info = frame::BeaconInfo { bssid, tsf, interval, capability, ies: &ies };
+                let bss = Bss::from_beacon(&info, channel, signal_dbm, now);
+                if let Some(link) = self.link.as_mut() {
+                    if bss.bssid == link.bss.bssid {
+                        self.stats.beacons += 1;
+                        link.last_beacon = now;
+                        link.signal = ((i16::from(link.signal) * 7 + i16::from(signal_dbm)) / 8) as i8;
+                    }
+                }
+                self.table.heard(bss);
+            }
+            MlmeEvent::ScanDone { .. } => {
+                if self.scan.is_some() {
+                    self.finish_scan(now, radio);
+                }
+            }
+            MlmeEvent::Connected { aid, .. } => {
+                if self.phase != Phase::Associating {
+                    return;
+                }
+                let random = self.random;
+                let own = self.own;
+                let Some(link) = self.link.as_mut() else { return };
+                link.aid = aid;
+                link.last_beacon = now;
+                let _ = radio.join(&Join::Associated(link.conf.clone(), aid));
+                match link.akm {
+                    None => self.authorize(now, radio),
+                    Some(akm) => {
+                        let setup =
+                            Setup { akm, wpa1: link.wpa1, group: link.group_cipher, our_ie: link.our_ie.clone(), pmk: link.pmk };
+                        link.supplicant = Some(Supplicant::new(setup, link.bss.bssid, own, random));
+                        link.deadline = now + HANDSHAKE_MS;
+                        self.phase = Phase::Handshake;
+                    }
+                }
+                for eapol in core::mem::take(&mut self.early_eapol) {
+                    self.on_eapol(now, radio, &eapol);
+                }
+            }
+            MlmeEvent::ConnectFailed { status, timed_out } => {
+                if self.phase == Phase::Associating {
+                    let failure = if timed_out || status == 0 { Failure::NoAssocAnswer } else { Failure::AssocRefused(status) };
+                    self.fail(radio, failure);
+                }
+            }
+            MlmeEvent::Disconnected { reason, local } => match self.phase {
+                Phase::Connected => {
+                    self.link = None;
+                    radio.clear_keys();
+                    let _ = radio.join(&Join::Idle);
+                    self.phase = if self.scan.is_some() { Phase::Scanning } else { Phase::Idle };
+                    // Lost by the card itself (beacons, the host restarted):
+                    // as our own beacon loss - the kernel joins again.
+                    self.events.push_back(Event::Disconnected { reason, lost: local && reason != REASON_LEAVING });
+                }
+                Phase::Handshake => {
+                    let wrong = self.link.as_ref().is_some_and(|l| l.saw_message1) && matches!(reason, 2 | 15 | 23);
+                    self.fail(radio, if wrong { Failure::WrongPassword } else { Failure::AssocRefused(reason) });
+                }
+                // A local one here is the late end of the network we left
+                // for this one, not about this connection.
+                Phase::Associating if !local => self.fail(radio, Failure::AuthRefused(reason)),
+                _ => {}
+            },
+        }
     }
 
     // -----------------------------------------------------------------------
@@ -1170,10 +1373,10 @@ impl Station {
         if self.phase != Phase::Connected {
             return Err(RadioError::Failed("not connected"));
         }
-        if self.scan.is_some() {
+        if self.scan.is_some() && !self.mlme {
             return Err(RadioError::Busy);
         }
-        let result = self.transmit_data(radio, eth, false);
+        let result = if self.mlme { radio.send_eth(eth) } else { self.transmit_data(radio, eth, false) };
         match result {
             Ok(()) => self.stats.tx_data += 1,
             Err(_) => self.stats.tx_failed += 1,

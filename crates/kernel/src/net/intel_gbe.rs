@@ -682,6 +682,9 @@ pub struct IntelGbe {
     overflow_told: u32,
     link: LinkState,
     link_checked_ns: u64,
+    /// When the card was last brought up again because the link went down
+    /// with frames in the transmit ring (uptime, ns; 0 - never).
+    lost_reset_ns: u64,
     mac: [u8; 6],
     stats: Stats,
     /// The management engine firmware is active (`FWSM.FW_VALID`).
@@ -790,6 +793,7 @@ impl IntelGbe {
             overflow_told: 0,
             link: link::link_state(0),
             link_checked_ns: 0,
+            lost_reset_ns: 0,
             mac: [0; 6],
             stats: Stats::default(),
             me,
@@ -981,10 +985,10 @@ impl IntelGbe {
     }
 
     /// `nic reset`: the whole bring-up again on the running card.
-    fn restart(&mut self, mode: Mode) {
+    fn restart(&mut self, mode: Mode, why: &str) {
         let tag = self.driver_name();
         DIAG.lock().clear();
-        note!("  {tag:<12}: restart requested from the shell");
+        note!("  {tag:<12}: restart {why}");
         let r = self.regs;
         r.w32(IMC, u32::MAX);
         r.w32(RCTL, 0);
@@ -1351,8 +1355,8 @@ impl IntelGbe {
         }
         let now_ns = crate::time::uptime_ns();
         match RESET_REQUEST.swap(0, Ordering::Relaxed) {
-            1 => self.restart(Mode::Linux),
-            2 => self.restart(Mode::MacOnly),
+            1 => self.restart(Mode::Linux, "requested from the shell"),
+            2 => self.restart(Mode::MacOnly, "requested from the shell"),
             _ => {}
         }
         self.sample_counters(now_ns);
@@ -1365,6 +1369,19 @@ impl IntelGbe {
                 self.link = now;
                 note!("  {tag:<12}: link {} (STATUS {:#010x})", describe(now), self.regs.r32(STATUS));
                 self.link_changed(now);
+                if !now.up {
+                    // Linux `e1000_watchdog_task`: the link went down with
+                    // frames still in the transmit ring - the card will not
+                    // send them, and the ring may stay stuck after the link
+                    // returns (FLAG_RESTART_NOW): bring the card up again.
+                    let (head, tail) = (self.regs.r32(TDH), self.regs.r32(TDT));
+                    let calm = self.lost_reset_ns == 0 || now_ns.saturating_sub(self.lost_reset_ns) >= 10_000_000_000;
+                    if head != tail && calm {
+                        self.lost_reset_ns = now_ns;
+                        self.restart(Mode::Linux, "after the link went down with frames in the transmit ring");
+                        return;
+                    }
+                }
                 if now.up {
                     // Counters again 5/15/60 s after the link came up.
                     self.started_ns = now_ns;
@@ -1397,6 +1414,13 @@ impl Card for IntelGbe {
         if frame.len() > FRAME_MAX {
             self.stats.tx_dropped += 1;
             return Err(CardError::TooLong(frame.len()));
+        }
+        // No link (13.12, P52: booted without the cable): the card does not
+        // send, and descriptors queued now would wait in the ring past the
+        // link coming up (Linux stops the queue: `netif_carrier_off`).
+        if self.regs.r32(STATUS) & STATUS_LU == 0 {
+            self.stats.tx_dropped += 1;
+            return Err(super::card::no_link());
         }
         let index = self.tx_next;
         let d = Self::desc(&self.tx_ring, index);
@@ -1480,7 +1504,10 @@ unsafe fn find(root: &pci::Root) -> Option<(Device, &'static Model)> {
     // SAFETY: contract of the function.
     unsafe {
         pci::for_each(root, |device| {
-            if let Some(model) = ids::lookup(device.vendor, device.device).filter(|m| m.driven()) {
+            // `/etc/drivers.cfg` may give the card to the Linux layer (13.12).
+            if let Some(model) =
+                ids::lookup(device.vendor, device.device).filter(|m| m.driven() && !super::ldhost::reserved(device))
+            {
                 found = Some((*device, model));
                 return false;
             }

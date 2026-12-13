@@ -1237,7 +1237,7 @@ impl Device {
             let command = self.read16(CFG_COMMAND);
             self.write16(
                 CFG_COMMAND,
-                (command & !(COMMAND_BUS_MASTER | COMMAND_MEMORY_SPACE)) | COMMAND_INTX_DISABLE,
+                (command & !(COMMAND_BUS_MASTER | COMMAND_MEMORY_SPACE | COMMAND_IO_SPACE)) | COMMAND_INTX_DISABLE,
             );
             if let Some(msi) = self.msi() {
                 let control = self.read16(msi.capability + MSI_CONTROL);
@@ -1246,6 +1246,59 @@ impl Device {
             if let Some(msix) = self.msix() {
                 let control = self.read16(msix.capability + MSIX_CONTROL);
                 self.write16(msix.capability + MSIX_CONTROL, control & !MSIX_CONTROL_ENABLE);
+            }
+        }
+    }
+
+    /// The I/O BAR `index`: its first port and its length in ports, sized as
+    /// [`Device::memory_bar_size`] does (13.12, `SYS_DEVICE_PORT`). `None` - not
+    /// an I/O BAR, or unset. Call only for a device nobody works with right now
+    /// (the driver program, when it takes the device): I/O decoding is off for
+    /// the time of the sizing.
+    #[must_use]
+    pub fn io_bar(&self, index: usize) -> Option<(u16, u32)> {
+        if index >= 6 {
+            return None;
+        }
+        let offset = CFG_BAR0 + index * 4;
+        // SAFETY: the offsets of the BARs lie in the first 64 bytes of the
+        // header; everything written goes back.
+        unsafe {
+            let low = self.read32(offset);
+            if low & BAR_IO_SPACE == 0 {
+                return None;
+            }
+            let base = low & !0x3;
+            if base == 0 || base > 0xFFFF {
+                return None;
+            }
+            let command = self.read16(CFG_COMMAND);
+            self.write16(CFG_COMMAND, command & !COMMAND_IO_SPACE);
+            self.write32(offset, u32::MAX);
+            let probe = self.read32(offset);
+            self.write32(offset, low);
+            self.write16(CFG_COMMAND, command);
+            // The upper 16 bits of an I/O BAR may read back as zero (16-bit
+            // decoders): only the low half counts.
+            let mask = (probe & !0x3) | 0xFFFF_0000;
+            let size = (!mask).wrapping_add(1);
+            (size != 0 && size.is_power_of_two() && base + size <= 0x1_0000).then_some((base as u16, size))
+        }
+    }
+
+    /// Let the device answer port I/O (`Command`, bit 0), for the driver
+    /// program that holds it (13.12).
+    ///
+    /// # Safety
+    ///
+    /// The device belongs to the caller's driver; its I/O BAR was given out by
+    /// the firmware or the kernel and does not overlap another device.
+    pub unsafe fn enable_io_space(&self) {
+        // SAFETY: contract of the function.
+        unsafe {
+            let command = self.read16(CFG_COMMAND);
+            if command & COMMAND_IO_SPACE == 0 {
+                self.write16(CFG_COMMAND, command | COMMAND_IO_SPACE);
             }
         }
     }

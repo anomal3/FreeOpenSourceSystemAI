@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub mod hwsim;
+pub mod ldhost;
 pub mod pc;
 
 use alloc::string::String;
@@ -379,10 +380,38 @@ pub fn command(argument: &str) -> Vec<String> {
     match verb {
         "" | "status" => {
             if pc::present() {
-                pc::status_lines()
+                let mut out = pc::status_lines();
+                out.push(String::from("  more     wifi log - the last lines of the driver"));
+                out
+            } else if let Some(card) = pc::pending_card() {
+                pending_lines(&card)
             } else {
-                alloc::vec![alloc::format!("wifi: {}", state().note())]
+                let mut out = alloc::vec![alloc::format!("wifi: {}", state().note())];
+                if cfg!(target_arch = "x86_64") {
+                    out.push(String::from("  no Wi-Fi card this system knows; `pci` lists the devices"));
+                }
+                out
             }
+        }
+        // 13.12: what the driver said (a Live stick on Ventoy has no LOG.TXT).
+        "log" => {
+            let lines = pc::driver_lines();
+            if lines.is_empty() { ok("wifi: the driver has said nothing yet") } else { lines }
+        }
+        "retry" => {
+            if pc::retry_card() {
+                ok("wifi: starting the adapter again; `wifi` shows how far it got")
+            } else {
+                ok("wifi: nothing to start again")
+            }
+        }
+        // The bench (13.12): a card that does not run, as on the owner's
+        // P52, for the scenario `wifi-pending` - QEMU has no Intel Wi-Fi.
+        "bench-card" => {
+            pc::note_card("iwlwifi", BENCH_CARD, pc::CardStage::Failed, "no ALIVE in 2 s (bench)");
+            pc::note_line("iwlwifi", "bench: the card stays off");
+            pc::set_retry(bench_retry);
+            ok("wifi: bench card noted")
         }
         "scan" => {
             rescan();
@@ -442,8 +471,51 @@ pub fn command(argument: &str) -> Vec<String> {
             ok("wifi: ok")
         }
         "known" => saved_networks().into_iter().map(|k| alloc::format!("  {} auto {}", k.ssid, u8::from(k.auto))).collect(),
-        _ => ok("usage: wifi [status|scan|list|connect <ssid> [password]|disconnect|forget <ssid>|known|auto <ssid> on|off|on|off|country RU|00]"),
+        _ => ok("usage: wifi [status|scan|list|connect <ssid> [password]|disconnect|forget <ssid>|known|auto <ssid> on|off|on|off|country RU|00|log|retry]"),
     }
+}
+
+/// The bench's card of `wifi bench-card`.
+const BENCH_CARD: &str = "Intel(R) Wireless-AC 9560 (bench)";
+
+/// `wifi retry` of the bench's card: it «starts».
+fn bench_retry() -> bool {
+    crate::kprintln!("  wifi        : bench card: start again asked");
+    pc::note_card("iwlwifi", BENCH_CARD, pc::CardStage::Starting, "");
+    true
+}
+
+/// A card that does not run, in one line for the desktop (13.12).
+#[must_use]
+pub fn pending_words(card: &pc::Pending) -> String {
+    if card.reason.is_empty() {
+        alloc::format!("{}: {}", card.product, card.stage.words())
+    } else {
+        alloc::format!("{}: {} - {}", card.product, card.stage.words(), card.reason)
+    }
+}
+
+/// `wifi` for a card that does not run: what, how far, why, the driver's
+/// last lines - one photo of the screen is the report (13.12).
+fn pending_lines(card: &pc::Pending) -> Vec<String> {
+    let mut out = alloc::vec![alloc::format!("wifi: {} ({}) - {}", card.product, card.driver, card.stage.words())];
+    if !card.reason.is_empty() {
+        out.push(alloc::format!("  reason   {}", card.reason));
+    }
+    let seconds = crate::time::uptime_ms().saturating_sub(card.since_ms) / 1000;
+    out.push(alloc::format!("  for      {seconds} s"));
+    let lines = pc::driver_lines();
+    if !lines.is_empty() {
+        let shown = lines.len().min(14);
+        out.push(alloc::format!("  driver   last {shown} of {} lines (all: wifi log)", lines.len()));
+        for line in &lines[lines.len() - shown..] {
+            out.push(alloc::format!("    {line}"));
+        }
+    }
+    if matches!(card.stage, pc::CardStage::Failed) {
+        out.push(String::from("  again    wifi retry"));
+    }
+    out
 }
 
 /// `"name with spaces" password` or `name password`.
@@ -738,6 +810,11 @@ pub fn state() -> State {
             State::Ready
         };
     }
+    // A card on the bus that does not run (13.12): there is Wi-Fi hardware,
+    // it is on its way or failed - not «no hardware».
+    if let Some(card) = pc::pending_card() {
+        return if card.stage.busy() { State::Starting } else { State::Failed };
+    }
     State::from_code(STATE.load(Ordering::Relaxed))
 }
 
@@ -762,6 +839,9 @@ pub fn report() -> Vec<String> {
     if let Some(snap) = pc::snapshot() {
         return snap.last_error.into_iter().collect();
     }
+    if let Some(card) = pc::pending_card() {
+        return alloc::vec![pending_words(&card)];
+    }
     REPORT.lock().clone()
 }
 
@@ -770,6 +850,14 @@ pub fn report() -> Vec<String> {
 pub fn enable() {
     if pc::present() {
         pc::set_enabled(true);
+        return;
+    }
+    // A PC card that did not come up (13.12): «on» starts it again.
+    if pc::pending_card().is_some() {
+        if pc::retry_card() {
+            crate::kprintln!("  wifi        : starting the adapter again");
+        }
+        bump();
         return;
     }
     if matches!(state(), State::Absent | State::Starting | State::Scanning | State::Ready) {
@@ -787,6 +875,9 @@ pub fn enable() {
 pub fn disable() {
     if pc::present() {
         pc::set_enabled(false);
+        return;
+    }
+    if pc::pending_card().is_some() {
         return;
     }
     if !matches!(state(), State::Ready | State::FirmwareUp | State::Failed) || joining() {

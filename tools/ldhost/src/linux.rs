@@ -12,8 +12,9 @@ use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 
 use ldhost_rt::abi::{FD_STDOUT, NETRING_SLOT_BYTES, NETRING_SLOTS};
 use ldhost_rt::{
-    Line, device_bar_size, device_config_read, device_config_write, device_map, device_wait, exit,
-    netdev_doorbell, sleep_ms, uptime_ms, write,
+    Line, close, device_bar_size, device_config_read, device_config_write, device_map,
+    device_port_read, device_port_write, device_wait, exit, netdev_doorbell, open_read, read,
+    sleep_ms, uptime_ms, write,
 };
 
 use crate::{Ring, clock, dma};
@@ -69,7 +70,7 @@ pub fn probe(handle: usize, address: &str) -> i32 {
 
 /// A `net_device` of the layer.
 #[derive(Clone, Copy)]
-pub struct NetDev(*mut c_void);
+pub struct NetDev(pub *mut c_void);
 
 impl NetDev {
     /// The first registered interface.
@@ -224,6 +225,62 @@ extern "C" fn ldh_host_dma_alloc(size: usize, align: usize, phys: *mut u64) -> *
     }
 }
 
+/// The DMA mask of the device (13.12, `dma_set_mask`): new DMA memory comes
+/// from below it. 0 - fine; -1 - memory already given lies above it.
+/// DMA memory still to be had (13.12).
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_dma_left() -> usize {
+    dma::left()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_dma_limit(mask: u64) -> c_int {
+    if dma::set_limit(mask) { 0 } else { -1 }
+}
+
+/// Port I/O of the held device (13.12, `SYS_DEVICE_PORT`); a read gives
+/// all ones and a write is lost when the kernel refuses (the answer < 0).
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_port(port: u32, width: u32, write: c_int, value: u32) -> i64 {
+    let handle = state().handle;
+    let (port, width) = (port as u16, width as usize);
+    if write != 0 {
+        device_port_write(handle, port, width, value)
+    } else {
+        device_port_read(handle, port, width)
+    }
+}
+
+/// Files for `request_firmware` (13.12): open for reading, read, close.
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_file_open(path: *const c_char) -> c_long {
+    if path.is_null() {
+        return -1;
+    }
+    // SAFETY: the layer passes a zero-terminated path.
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return -1;
+    };
+    open_read(path) as c_long
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_file_read(fd: c_long, buf: *mut u8, len: usize) -> c_long {
+    if fd < 0 || buf.is_null() {
+        return -1;
+    }
+    // SAFETY: the layer passes a live buffer of `len` bytes.
+    let slice = unsafe { core::slice::from_raw_parts_mut(buf, len) };
+    read(fd as usize, slice) as c_long
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_file_close(fd: c_long) {
+    if fd >= 0 {
+        close(fd as usize);
+    }
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn ldh_host_dma_free(ptr: *mut c_void, size: usize, align: usize) {
     dma::free(ptr as usize, size, align);
@@ -306,7 +363,15 @@ extern "C" fn ldh_host_udelay(us: u32) {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn ldh_host_rx(_netdev: *mut c_void, frame: *const u8, len: u32) -> c_int {
+extern "C" fn ldh_host_rx(netdev: *mut c_void, frame: *const u8, len: u32) -> c_int {
+    if !frame.is_null() {
+        // SAFETY: the layer passes its frame buffer and its length.
+        let bytes = unsafe { core::slice::from_raw_parts(frame, len as usize) };
+        // The Wi-Fi interface and the air card are not the network ring's.
+        if crate::wifi::rx_hook(netdev, bytes) {
+            return 1;
+        }
+    }
     let st = state();
     let Some(ring) = st.ring.as_ref() else {
         return 0;

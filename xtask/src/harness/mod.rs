@@ -204,6 +204,10 @@ pub fn default_jobs() -> usize {
     (cores / 2).clamp(1, 3)
 }
 
+/// Scenarios that install the `nodejs` package from `/media`: a run with any
+/// of them puts it on the medium (`FOSSAI_WITH_NODE=1`).
+const NODE_SCENARIOS: [&str; 2] = ["bluegent", "ai-agents"];
+
 pub fn run(opts: &TestOptions) -> Result<()> {
     let selected: Vec<&'static Scenario> = match &opts.only {
         // Через запятую — несколько сценариев одним прогоном (регрессия по
@@ -235,6 +239,14 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         say!("стенд: сценарии Trackmania - FOSSAI_WITH_TMNF=1 для этого прогона");
         // SAFETY: no other threads exist yet.
         unsafe { std::env::set_var("FOSSAI_WITH_TMNF", "1") };
+    }
+    // The same for Node.js (13.12): `bluegent` and `ai-agents` start with
+    // `pkg install nodejs`, and an image without the package (no
+    // `FOSSAI_WITH_NODE=1` in the environment of the run) failed them.
+    if selected.iter().any(|s| NODE_SCENARIOS.contains(&s.name)) && !crate::nodejs::enabled() {
+        say!("стенд: сценарии Node.js - FOSSAI_WITH_NODE=1 для этого прогона");
+        // SAFETY: no other threads exist yet.
+        unsafe { std::env::set_var("FOSSAI_WITH_NODE", "1") };
     }
 
     let plan = schedule(&selected, opts)?;
@@ -1948,6 +1960,37 @@ fn play(
                 say!("             слышно {heard} мс");
                 if heard < *min_ms {
                     bail!("шаг {index}: слышно {heard} мс, нужно {min_ms}");
+                }
+            }
+            Step::Mirror(title, name, permille) => {
+                line.finish_line(Duration::from_secs(1));
+                let log = line.text();
+                say!("  [{at:>6} мс] шаг {index}: снимок '{name}': окно '{title}' показывает этот же экран");
+                let (cx, cy) = aim::content_origin(&log, title).with_context(|| format!("шаг {index}"))?;
+                let marker = "mstsc: picture at ";
+                let picture = log
+                    .lines()
+                    .filter_map(|l| l.split(marker).nth(1))
+                    .last()
+                    .and_then(|rest| {
+                        let mut words = rest.split_whitespace();
+                        let (x, y) = words.next()?.split_once(',')?;
+                        let (w, h) = words.next()?.split_once('x')?;
+                        Some((x.parse::<i32>().ok()?, y.parse::<i32>().ok()?, w.parse::<u32>().ok()?, h.parse::<u32>().ok()?))
+                    })
+                    .with_context(|| format!("шаг {index}: в журнале нет '{marker}'"))?;
+                let ppm = paths::test_dir().join(format!("{prefix}-{name}.ppm"));
+                let png = paths::shot_png(&ppm);
+                std::fs::create_dir_all(paths::test_dir()).ok();
+                let took = hmp.screendump(&ppm).with_context(|| format!("шаг {index}"))?;
+                report_slow_shot(index, took);
+                shot::ppm_to_png(&ppm, &png).with_context(|| format!("шаг {index}"))?;
+                shots.push(png.clone());
+                let part = (cx + picture.0, cy + picture.1, picture.2, picture.3);
+                let (same, total) = rdpclient::mirror(&png, part).with_context(|| format!("шаг {index}"))?;
+                say!("             картинка окна {part:?}: {same} из {total} точек совпали с экраном");
+                if (same as u64) * 1000 < u64::from(*permille) * total as u64 {
+                    bail!("шаг {index}: окно '{title}' показывает не этот экран: {same} из {total} точек");
                 }
             }
             Step::Painted(name) => {
@@ -3974,12 +4017,23 @@ fn prepare_drives(
                 let bytes = std::fs::read(&path).with_context(|| format!("sdk-dotnet: нет пакета {}: dotnet new fossai-winforms -n SdkDemo, dotnet build -c Release в build/sdk-test", path.display()))?;
                 crate::package::place_media_file(&disk, "sdkdemo.fpk", &bytes)?;
             }
-            // ldhost-e1000 (11.12): the Linux driver host as a package on the
-            // medium, as the installer would have put it (it does not know this
-            // package yet - `crates/installer` was not touched).
-            if scenario.name == "ldhost-e1000" {
-                let bytes = crate::package::ldhost_driver(arch, built.release)?;
-                crate::package::place_media_file(&disk, "ldhost-1.0.fpk", &bytes)?;
+            // ldhost-* (11.12, 13.12): the Linux driver host `ldhost-net` and
+            // its firmware on the medium. The installer puts them into `/media`
+            // too (samples); placed here as well so that a disk installed by
+            // an older installer runs the scenario as it is now.
+            if scenario.name.starts_with("ldhost-") {
+                // The host of 11.12 under its old name would win the match.
+                if crate::package::remove_media_file(&disk, "ldhost-1.0.fpk")? {
+                    say!("стенд: убран старый /media/ldhost-1.0.fpk");
+                }
+                // ldhost-wifi-hwsim: the air card needs no firmware - the host
+                // without `requires` (drvd installs a package by its path).
+                let firmware = if scenario.name == "ldhost-wifi-hwsim" { None } else { crate::ldnetfw::package_if_possible()? };
+                if let Some(bytes) = &firmware {
+                    crate::package::place_media_file(&disk, &crate::ldnetfw::file_name(), bytes)?;
+                }
+                let bytes = crate::package::ldhost_net(arch, built.release, firmware.is_some())?;
+                crate::package::place_media_file(&disk, crate::package::LDHOST_NET_FILE, &bytes)?;
             }
             // Обновление кладётся в образ **до** запуска — так же, как человек
             // положил бы его туда с флешки. Почему не через установочный

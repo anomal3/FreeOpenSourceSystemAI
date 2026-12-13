@@ -244,6 +244,13 @@ struct page *ldh_alloc_pages(gfp_t gfp, unsigned int order)
 
 	if (order > MAX_PAGE_ORDER)
 		return NULL;
+	/* Pages are what receive rings of drivers like igb fill themselves with,
+	 * as many as they can: keep a reserve of DMA memory for the frames the
+	 * kernel sends (sk_buff heads) and for the driver's own later needs, so
+	 * a ring that wants more than the budget gets fewer buffers instead of
+	 * starving transmit (13.12). */
+	if (ldh_host_dma_left() < (PAGE_SIZE << order) + LDH_DMA_RESERVE)
+		return NULL;
 	page = kzalloc(sizeof(*page), gfp);
 	if (!page)
 		return NULL;
@@ -395,10 +402,90 @@ void ldh_devres_release_all(struct device *dev)
 
 /* ---- Firmware ------------------------------------------------------------------- */
 
+/* Where the files of linux-firmware are looked for (13.12): the firmware
+ * package of the host's drivers, the host's own package, and /lib/firmware.
+ * The name is the one the driver asks for ("rtl_nic/rtl8168h-2.fw"). */
+static const char *const firmware_dirs[] = {
+	"/opt/ldhost-net-firmware/firmware/",
+	"/opt/ldhost-net/firmware/",
+	"/opt/linux-firmware/firmware/",
+	/* Intel Wi-Fi firmware (package wifi-iwlwifi, also used by the native driver; 13.12). */
+	"/opt/wifi-iwlwifi/firmware/",
+	"/lib/firmware/",
+	NULL,
+};
+
+/* The whole file, read in pieces into a growing buffer; NULL - no file. */
+static u8 *read_whole(const char *path, size_t *len)
+{
+	long fd = ldh_host_file_open(path);
+	size_t cap = 0, used = 0;
+	u8 *buf = NULL;
+
+	if (fd < 0)
+		return NULL;
+	for (;;) {
+		long got;
+		if (used == cap) {
+			size_t more = cap ? cap * 2 : 64 * 1024;
+			u8 *bigger;
+			if (more > LDH_FIRMWARE_MAX) {
+				kfree(buf);
+				ldh_host_file_close(fd);
+				pr_err("firmware %s: larger than %u bytes\n", path, LDH_FIRMWARE_MAX);
+				return NULL;
+			}
+			bigger = kmalloc(more, GFP_KERNEL);
+			if (!bigger) {
+				kfree(buf);
+				ldh_host_file_close(fd);
+				return NULL;
+			}
+			if (buf)
+				memcpy(bigger, buf, used);
+			kfree(buf);
+			buf = bigger;
+			cap = more;
+		}
+		got = ldh_host_file_read(fd, buf + used, cap - used);
+		if (got <= 0)
+			break;
+		used += (size_t)got;
+	}
+	ldh_host_file_close(fd);
+	*len = used;
+	return buf;
+}
+
 int request_firmware(const struct firmware **fw, const char *name, struct device *dev)
 {
+	char path[192];
+	int i;
+
 	*fw = NULL;
-	dev_warn(dev, "firmware %s: the driver host cannot read files yet\n", name);
+	if (!name || !*name || strstr(name, ".."))
+		return -EINVAL;
+	for (i = 0; firmware_dirs[i]; i++) {
+		struct firmware *f;
+		size_t len = 0;
+		u8 *data;
+
+		snprintf(path, sizeof(path), "%s%s", firmware_dirs[i], name);
+		data = read_whole(path, &len);
+		if (!data)
+			continue;
+		f = kzalloc(sizeof(*f), GFP_KERNEL);
+		if (!f) {
+			kfree(data);
+			return -ENOMEM;
+		}
+		f->data = data;
+		f->size = len;
+		*fw = f;
+		dev_info(dev, "firmware %s: %zu bytes from %s\n", name, len, path);
+		return 0;
+	}
+	dev_warn(dev, "firmware %s: not found (package ldhost-net-firmware)\n", name);
 	return -ENOENT;
 }
 

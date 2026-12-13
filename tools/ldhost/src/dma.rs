@@ -15,14 +15,14 @@ use core::alloc::Layout;
 use core::cell::UnsafeCell;
 use core::ptr::NonNull;
 
-use ldhost_rt::dma_alloc;
+use ldhost_rt::dma_alloc_below;
 use linked_list_allocator::Heap;
 
 /// Bytes asked of the kernel at a time (a smaller request is tried when the
 /// budget left is smaller).
 const CHUNK_BYTES: usize = 128 * 1024;
 /// Chunks at most.
-const CHUNKS: usize = 24;
+const CHUNKS: usize = 128;
 const PAGE: usize = 4096;
 
 struct Chunk {
@@ -36,6 +36,9 @@ struct Pool {
     chunks: [Option<Chunk>; CHUNKS],
     /// Bytes taken from the kernel.
     taken: usize,
+    /// The highest physical address the device reaches (`dma_set_mask`,
+    /// 13.12); 0 - any.
+    limit: u64,
 }
 
 struct Global(UnsafeCell<Pool>);
@@ -46,6 +49,7 @@ unsafe impl Sync for Global {}
 static POOL: Global = Global(UnsafeCell::new(Pool {
     chunks: [const { None }; CHUNKS],
     taken: 0,
+    limit: 0,
 }));
 
 fn pool() -> &'static mut Pool {
@@ -60,11 +64,11 @@ impl Pool {
         let need = (layout.size() + layout.align()).next_multiple_of(PAGE);
         let mut phys = 0u64;
         let mut len = need.max(CHUNK_BYTES);
-        let mut base = dma_alloc(len, &mut phys);
+        let mut base = dma_alloc_below(len, &mut phys, self.limit);
         if base < 0 && len > need {
             // The budget left is smaller than a chunk: just what is asked.
             len = need;
-            base = dma_alloc(len, &mut phys);
+            base = dma_alloc_below(len, &mut phys, self.limit);
         }
         if base < 0 {
             return None;
@@ -156,6 +160,41 @@ pub fn virt(phys: u64) -> Option<usize> {
 }
 
 /// Bytes of DMA memory taken from the kernel for the layer.
+/// The device reaches physical addresses up to `mask` (`dma_set_mask`): later
+/// chunks come from below it. `false` - a chunk already taken lies above.
+pub fn set_limit(mask: u64) -> bool {
+    let pool = pool();
+    let limit = if mask == u64::MAX { 0 } else { mask };
+    if limit != 0 && (pool.limit == 0 || limit < pool.limit) {
+        pool.limit = limit;
+    }
+    pool.chunks
+        .iter()
+        .flatten()
+        .all(|chunk| limit == 0 || chunk.phys + chunk.len as u64 - 1 <= limit)
+}
+
+/// DMA memory still to be had: what the program may yet ask of the kernel
+/// plus what is free inside the chunks (13.12; the layer keeps a reserve for
+/// the frames of the kernel, see `ldh_alloc_pages`).
+pub fn left() -> usize {
+    let pool = pool();
+    let inside: usize = pool.chunks.iter().flatten().map(|chunk| chunk.heap.free()).sum();
+    BUDGET.saturating_sub(pool.taken + OUTSIDE.load(core::sync::atomic::Ordering::Relaxed)) + inside
+}
+
+/// DMA memory the host took from the kernel past the pool (the network ring).
+static OUTSIDE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Count `bytes` of DMA memory taken past the pool (13.12): the budget of the
+/// program is one for both.
+pub fn note_outside(bytes: usize) {
+    OUTSIDE.fetch_add(bytes, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The kernel's limit of DMA memory for one program (`MAX_DMA_BYTES`).
+const BUDGET: usize = 16 * 1024 * 1024;
+
 pub fn taken() -> usize {
     pool().taken
 }

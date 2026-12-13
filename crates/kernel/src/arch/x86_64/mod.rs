@@ -644,6 +644,40 @@ pub unsafe fn port_write32(port: u16, value: u32) {
     unsafe { outl(port, value) }
 }
 
+/// Read a port of a device, 1, 2 or 4 bytes wide (13.12, `SYS_DEVICE_PORT`
+/// of the Linux driver host).
+///
+/// # Safety
+///
+/// As [`port_read32`]: the port lies in an I/O BAR of a device found on the
+/// bus, whose driver asked for the access; `width` is 1, 2 or 4.
+pub unsafe fn port_read(port: u16, width: usize) -> u32 {
+    // SAFETY: contract of the function.
+    unsafe {
+        match width {
+            1 => u32::from(inb(port)),
+            2 => u32::from(inw(port)),
+            _ => inl(port),
+        }
+    }
+}
+
+/// Write a port of a device, 1, 2 or 4 bytes wide (13.12).
+///
+/// # Safety
+///
+/// See [`port_read`]; the write changes the state of the device.
+pub unsafe fn port_write(port: u16, width: usize, value: u32) {
+    // SAFETY: contract of the function.
+    unsafe {
+        match width {
+            1 => outb(port, value as u8),
+            2 => outw(port, value as u16),
+            _ => outl(port, value),
+        }
+    }
+}
+
 /// Порты интерфейса Bochs VBE: номер регистра и его значение.
 const VBE_INDEX: u16 = 0x1CE;
 const VBE_DATA: u16 = 0x1CF;

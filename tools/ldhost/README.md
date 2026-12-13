@@ -51,3 +51,16 @@
 ## Проверка
 
 `cargo xtask test -r -a x86_64 -s ldhost-e1000` - QEMU с `-device e1000`; сценарий ждёт строк самого драйвера Linux (`e1000: Intel(R) PRO/1000 Network Driver` из `module_init`, `... eth0: Intel(R) PRO/1000 Network Connection` из `e1000_probe`, `NIC Link is Up` из `e1000_watchdog`). QEMU и `-smbios type=11,value=fossai.linux-layer=8086:100e`. Строка OEM в SMBIOS - настройка «предпочитать слой Linux для этой карты», только для теста (`crates/kernel/src/net/ldhost.rs`): ядро не берёт такую карту своим драйвером `e1000`, и её получает хост. На настоящей машине строки нет, карту ведёт родной драйвер.
+
+## Проводные сетевые драйверы (13.12)
+
+- `compat/include/ldhost/netx.h`, `compat/src/netx.c` - то, что просят e1000e, igb, bnx2, alx, atl1c, sky2, tg3, r8169 сверх e1000 (PTP-заглушки, timecounter, XDP/tc-структуры, ethtool rxnfc/RSS/keee, DMI/VPD/I2C/hwmon «нет»); `pci_ids_net.h` - номера PCI.
+- `compat/include/ldhost/phy.h`, `compat/src/phy.c` - **свой phylib**: шина MDIO (`mdiobus_*`), PHY-драйверы Linux (`module_phy_driver`, по id), genphy C22, MMD, страницы, `phy_connect*`, машина состояний (раз в секунду и по `phy_mac_interrupt`), ethtool/ioctl. PHY-драйвер Linux (`drivers/net/phy/realtek.c`) собирается как модуль и должен стоять в `MODULES` **раньше** MAC-драйвера.
+- `MODULES`: после каталога - `CONFIG_X`, объекты `file.o` (вместо Makefile), `+file.o`/`-file.o`; модуль из одного файла (`obj-$(CONFIG_X) += tg3.o`) находится сам. `LDHOST_ONLY=drivers/net/ethernet,...` - собрать только эти каталоги.
+- Пакет `ldhost-net-1.0.fpk` (`xtask/src/package.rs`, `ldhost_net`): `drives` собирается из таблиц `pci_device_id` модулей (`ldhost_c::pci_ids`), прошивки - `ldhost-net-firmware` (`xtask/src/ldnetfw.rs`). Новый драйвер больше не требует номера кольца: ядро берёт имя из заголовка (`NETDEV_DRIVER_NAMED`).
+- Порты (`inb/outl`) - `SYS_DEVICE_PORT`; `request_firmware` - файлы пакетов (`compat/src/mm.c`, `firmware_dirs`); `dma_set_mask` - порог адреса `SYS_DMA_ALLOC`.
+- Проверка: `cargo xtask test -r -a x86_64 -s install,ldhost-e1000,ldhost-e1000e,ldhost-igb`.
+
+## Wi-Fi (13.12)
+
+cfg80211, mac80211 (с nl80211, без сокетов: generic netlink внутри процесса), mac80211_hwsim, iwlwifi+iwlmvm и rtw88 (PCIe) из v6.12 — `linux/MODULES.wifi`, собираются в хост только с `FOSSAI_LDHOST_WIFI=1` (`=hwsim` — только стек и тестовое радио). Мост к ядру — кольцо `LDW1` (`SYS_NETDEV`, действие 4; `rt/src/abi.rs`): хост для ядра — fullmac-карта, WPA2 делает supplicant ядра. Код: `compat/src/{kmore,netlink,crypto,wifi}.c`, `compat/include/ldhost/{kmore,netlink,crypto,wnet,whost}.h`, `src/wifi.rs`. Заголовки подсистем Wi-Fi взяты из тега в `linux/include` (после `compat/include` в пути поиска). Строка `MODULES`: `+file.o`/`-file.o` — добавить/убрать объект Makefile; модуль без `module_init` получает пустой вход. Сценарий — `ldhost-wifi-hwsim`. Подробно — `docs/LINUX_DRIVER_HOST.md`, раздел 8.

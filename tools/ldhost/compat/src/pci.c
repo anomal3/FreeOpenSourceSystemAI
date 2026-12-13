@@ -443,9 +443,11 @@ static void read_bars(struct pci_dev *dev)
 		if (low & PCI_BASE_ADDRESS_SPACE_IO) {
 			r->start = low & PCI_BASE_ADDRESS_IO_MASK;
 			r->flags = IORESOURCE_IO;
-			/* No port I/O for programs: the length is unknown and the
-			 * range unusable; a driver sees a zero-length I/O BAR. */
-			r->end = 0;
+			/* The kernel sizes it (13.12) and lets the host at the ports
+			 * inside (SYS_DEVICE_PORT; inb/outl of the layer). A kernel
+			 * before that: a zero-length I/O BAR. */
+			size = ldh_host_bar_size(dev->ldh_handle, (u32)i);
+			r->end = size > 0 ? r->start + (u64)size - 1 : 0;
 			continue;
 		}
 		r->flags = IORESOURCE_MEM;

@@ -33,6 +33,12 @@
 //! (`requires=`) ставятся оттуда же первыми (фаза 71i: Chromium тянет корень
 //! Debian). Путь к файлу по-прежнему годится. Репозитория в сети нет — только
 //! то, что лежит на носителе.
+//!
+//! С 13.12 <носитель> - не только `/media` установленной системы, но и сам
+//! носитель Live: `FREEOS/PKG` дерева ISO на флешке или Ventoy (`/iso-usb*`),
+//! ISO в приводе (`/iso*`), флешки (`/usb*`) - `user_progs::medium`. Один
+//! пакет в нескольких местах берётся один раз: новее версия, при равной - первое
+//! место.
 
 #![no_std]
 #![no_main]
@@ -112,18 +118,17 @@ fn usage() -> i64 {
 
 // --- установка --------------------------------------------------------------
 
-/// Где искать пакет, названный по имени.
-const MEDIA: &str = "/media";
-
 /// Сколько уровней зависимостей разбирать — от петли в манифестах.
 const MAX_DEPTH: u32 = 4;
 
 /// Поставить пакет: файл по пути или пакет по имени с носителя.
 ///
-/// Как `dpkg -i` и `apt install`: файл, названный путём, ставится сам по себе
-/// и без зависимостей отказывает («requires X, which is not installed»), а
-/// пакет, названный по имени, тянет недостающие зависимости с того же
-/// носителя.
+/// Как `apt install`: пакет, названный по имени или путём к файлу на носителе
+/// (13.12), тянет недостающие зависимости с носителя; зависимости, которой на
+/// носителе нет, - отказ («... is not installed: it requires X, which could
+/// not be installed»). Как `dpkg -i`: файл вне носителя (`/tmp/x.fpk`)
+/// ставится сам по себе и без зависимостей отказывает («requires X, which is
+/// not installed»).
 fn install(argument: &str) -> i64 {
     install_with_requirements(argument, 0)
 }
@@ -137,14 +142,19 @@ fn install_with_requirements(argument: &str, depth: u32) -> i64 {
             Line::new()
                 .str("pkg: no package '")
                 .str(argument)
-                .str("' on ")
-                .str(MEDIA)
+                .str("' on the medium (")
+                .str(user_progs::medium::WHERE)
+                .str(")")
                 .end();
             return 1;
         }
         found.as_str()
     };
-    if depth < MAX_DEPTH && !argument.contains('/') {
+    // A package on the medium named by its path (`drvd` installs
+    // `/media/ldhost-net-1.0.fpk` or, in the Live system,
+    // `/iso-usb/FREEOS/PKG/LDHOSTNT.FPK`, 13.12) gets its requirements from
+    // the medium too, as one named by its name.
+    if depth < MAX_DEPTH && (!argument.contains('/') || user_progs::medium::on_medium(argument)) {
         let mut names = [[0u8; 64]; 8];
         let mut lengths = [0usize; 8];
         let count = requirements(path, &mut names, &mut lengths);
@@ -158,6 +168,13 @@ fn install_with_requirements(argument: &str, depth: u32) -> i64 {
             Line::new().str("pkg: ").str(required).str(" is needed first; installing it").end();
             let code = install_with_requirements(required, depth + 1);
             if code != 0 {
+                Line::new()
+                    .str("pkg: ")
+                    .str(argument)
+                    .str(" is not installed: it requires ")
+                    .str(required)
+                    .str(", which could not be installed")
+                    .end();
                 return code;
             }
         }
@@ -191,48 +208,22 @@ fn requirements(path: &str, names: &mut [[u8; 64]; 8], lengths: &mut [usize; 8])
 }
 
 /// Найти на носителе пакет по имени: имя из манифеста или начало имени
-/// файла до версии (`linuxweb` у `linuxweb-150.fpk`).
+/// файла до версии (`linuxweb` у `linuxweb-150.fpk`). Носитель - все места
+/// `user_progs::medium::PLACES` (13.12: и дерево ISO живой системы); из
+/// одинаковых - новее версия.
 fn find_on_media(name: &str, out: &mut Path) -> bool {
-    let dir = open(MEDIA);
-    if dir < 0 {
+    // SAFETY: см. [`requirements`].
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
+    let Some(package) = user_progs::medium::find(name, buffer) else {
         return false;
-    }
-    let mut entry = Dirent::default();
-    let mut found = false;
-    while !found && readdir(dir, &mut entry) {
-        let Some(file) = entry.name() else { continue };
-        let Some(stem) = file.strip_suffix(".fpk") else { continue };
-        let mut path = Path::new();
-        if !path.push(MEDIA) || !path.join(file) {
-            continue;
-        }
-        let by_file = stem.rsplit_once('-').map_or(stem, |(base, _)| base) == name || stem == name;
-        let by_manifest = by_file || manifest_name_is(path.as_str(), name);
-        if by_manifest {
+    };
+    match Path::from(&package.path) {
+        Some(path) => {
             *out = path;
-            found = true;
+            true
         }
+        None => false,
     }
-    close(dir);
-    found
-}
-
-/// Называет ли манифест пакета в файле `path` его именем `name`.
-fn manifest_name_is(path: &str, name: &str) -> bool {
-    let fd = open(path);
-    if fd < 0 {
-        return false;
-    }
-    let mut matches = false;
-    if let Ok(header) = read_header(fd) {
-        // SAFETY: см. [`requirements`].
-        let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
-        if let Ok(manifest) = read_manifest(fd, &header, buffer) {
-            matches = matches!(manifest.name(), Ok(found) if found == name);
-        }
-    }
-    close(fd);
-    matches
 }
 
 /// Поставить пакет из файла.

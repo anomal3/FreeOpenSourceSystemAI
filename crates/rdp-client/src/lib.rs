@@ -40,18 +40,24 @@ extern crate alloc;
 extern crate std;
 
 pub mod certinfo;
+pub mod clear;
 pub mod client;
 pub mod cliprdr;
 pub mod codec;
 pub mod credssp;
+pub mod dvc;
+pub mod gfx;
 pub mod licensing;
 pub mod ntlm;
 pub mod pdu;
 pub mod pointer;
+pub mod progressive;
 pub mod rdpdr;
 pub mod rdpfile;
 pub mod rdpsnd;
+pub mod rfx;
 pub mod tls;
+pub mod zgfx;
 
 pub use client::{Client, Closed, Config, Event, Security};
 pub use credssp::Wrap;

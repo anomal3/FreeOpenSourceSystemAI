@@ -18,9 +18,12 @@ void ldh_net_watchdog(void);
 
 /* ---- Time ------------------------------------------------------------------------ */
 
+volatile unsigned long ldh_jiffies_var;
+
 unsigned long ldh_jiffies(void)
 {
-	return (unsigned long)ldh_host_uptime_ms();
+	ldh_jiffies_var = (unsigned long)ldh_host_uptime_ms();
+	return ldh_jiffies_var;
 }
 
 u64 ldh_ktime_ns(void)
@@ -35,11 +38,13 @@ void ldh_udelay(unsigned long usecs)
 		usecs -= 100000;
 	}
 	ldh_host_udelay((u32)usecs);
+	ldh_jiffies();
 }
 
 void ldh_msleep(unsigned int msecs)
 {
 	ldh_host_sleep_ms(msecs);
+	ldh_jiffies();
 }
 
 static struct task_struct host_task = { .comm = "ldhost", .pid = 1 };
@@ -390,6 +395,7 @@ u32 ldh_poll(long irqs)
 	int turns = 0;
 
 	depth++;
+	ldh_jiffies();
 	if (irqs > 0)
 		ldh_irq_dispatch(irqs);
 	/* Bounded: a driver that keeps rescheduling itself must not starve the
@@ -415,5 +421,6 @@ void ldh_run_events(unsigned int ms)
 {
 	long came = ldh_host_wait_irq(ms);
 
+	ldh_jiffies();
 	ldh_poll(came > 0 ? came : 0);
 }

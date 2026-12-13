@@ -19,7 +19,7 @@
 //!   drvd check              обновить каталог драйверов из сети сейчас
 //!   drvd status             что служба знает (файл /var/lib/drvd/status)
 //!   drvd which vvvv:dddd    какой пакет обслужил бы устройство: установленный,
-//!                           на /media, в каталоге на диске (без самого
+//!                           на носителе, в каталоге на диске (без самого
 //!                           устройства — проверка выбора пакета)
 //! ```
 //!
@@ -28,8 +28,13 @@
 //! 1. Среди установленных пакетов (`/var/lib/pkg`) — тот, что называет
 //!    устройство в поле `drives`; запускается его программа (поле `driver`)
 //!    с двумя аргументами: `vendor:device` и место на шине.
-//! 2. Пакет на `/media`, который его называет: ставит обычный `pkg install`
-//!    (подпись, права и файлы проверяет установщик, а не служба).
+//! 2. Пакет на носителе, который его называет: ставит обычный `pkg install`
+//!    (подпись, права и файлы проверяет установщик, а не служба). Носитель -
+//!    `/media` установленной системы и (13.12) сам носитель Live: `FREEOS/PKG`
+//!    в `/iso-usb*` (ISO на флешке, Ventoy), `/iso*`, `/usb*`
+//!    (`user_progs::medium`); из одинаковых пакетов - новее версия. Носитель,
+//!    пришедший после загрузки (флешка смонтировалась позже прохода),
+//!    наблюдатель замечает по списку файлов и смотрит в него снова.
 //! 3. Репозиторий (Д4): `sysupdate driver vvvv:dddd` проверяет подпись
 //!    каталога драйверов, качает пакет и сверяет SHA-256; ставит снова `pkg`.
 //!    Серверы — те же, что для обновлений (`update.cfg`).
@@ -58,7 +63,10 @@
 //! * **просьбы** — файлы в `/var/lib/drvd/ask` (каталог `1777`): их кладут
 //!   диспетчер устройств и «Параметры» от имени человека, а `drvd <просьба>` —
 //!   из оболочки. Имя файла и есть просьба: `scan`, `find-1234_11e8`,
-//!   `update-1234_11e8`, `remove-edu`, `check`.
+//!   `update-1234_11e8`, `remove-edu`, `check`; с 13.12 `linux-8086_a370` и
+//!   `native-8086_a370` - какой драйвер берёт карту, у которой есть оба
+//!   (встроенный и драйвер Linux из пакета): `/etc/drivers.cfg`
+//!   (`devnames::choice`), ядро читает его при загрузке.
 //! * **каталог** — раз в сутки (и по просьбе), если в машине есть устройство,
 //!   которому пакет вообще мог бы пригодиться, и есть сеть: `sysupdate drivers`
 //!   кладёт проверенный каталог в `/var/cache/drivers/catalogue`, а служба
@@ -114,12 +122,11 @@ use osupdate::drivers::Catalogue;
 use user_abi::ERR_AGAIN;
 use user_progs::{
     Args, Dirent, NetInfo, chmod, close, create, devices, devices_changed, exit, kill, mkdir, netinfo, open,
-    println, read, read_at, readdir, remove, rename, sleep_ms, spawn, time_now, uid, uptime_ms, wait, wait_now,
+    println, read, readdir, remove, rename, sleep_ms, spawn, time_now, uid, uptime_ms, wait, wait_now,
     write,
 };
 
 const REGISTRY: &str = "/var/lib/pkg";
-const MEDIA: &str = "/media";
 
 /// Куда `sysupdate driver` кладёт скачанный пакет.
 const DOWNLOADED: &str = "/var/cache/drivers/driver.fpk";
@@ -184,6 +191,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
             Some(id) => ask(if verb == "install" { "find" } else { verb }, Some(id)),
             None => usage(),
         },
+        Some(verb @ ("linux" | "native")) => match args.get(2).filter(|id| parse_drive(id).is_some()) {
+            Some(id) => ask(verb, Some(id)),
+            None => usage(),
+        },
         Some("which") => match args.get(2) {
             Some(id) => which(id),
             None => usage(),
@@ -198,7 +209,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
 }
 
 fn usage() -> i64 {
-    println("usage: drvd [watch | status | scan | check | find vvvv:dddd | update vvvv:dddd | which vvvv:dddd | remove <package>]");
+    println("usage: drvd [watch | status | scan | check | find vvvv:dddd | update vvvv:dddd | which vvvv:dddd | remove <package> | linux vvvv:dddd | native vvvv:dddd]");
     println("  without arguments: the boot pass of the service (run by init)");
     2
 }
@@ -216,6 +227,9 @@ fn service() -> i64 {
     // Состояние прошлой загрузки не годится: номера задач и места на шине —
     // этой. Память отказов и «удалённые человеком» живут в своих файлах.
     let mut book = Book::default();
+    // What the medium holds before the pass: a stick mounted while the pass
+    // runs (the Live system) is new to the watcher, and it looks again.
+    book.medium = user_progs::medium::signature();
     let mut missing = 0u64;
     for found in census() {
         if !found.wants_package() {
@@ -274,6 +288,7 @@ fn watch() -> i64 {
         if changed || tick % SCAN_TICKS == 0 {
             book.rescan();
             book.retry_offline();
+            book.medium_changed();
         }
         if tick % CATALOGUE_TICKS == 3 {
             book.refresh_catalogue(false);
@@ -410,6 +425,9 @@ struct Book {
     catalogue_tried_ms: u64,
     /// `sysupdate drivers`, который ещё идёт (ноль — не идёт).
     catalogue_task: i64,
+    /// Что лежало на носителе, когда служба смотрела туда последний раз
+    /// (`user_progs::medium::signature`, 13.12).
+    medium: String,
     dirty: bool,
 }
 
@@ -447,6 +465,7 @@ impl Book {
                     book.catalogue_time = fields[1].parse().unwrap_or(0);
                     book.catalogue_count = fields[2].parse().unwrap_or(0);
                 }
+                Some("medium") if fields.len() >= 2 => book.medium = fields[1].to_string(),
                 _ => {}
             }
         }
@@ -483,6 +502,7 @@ impl Book {
             ));
         }
         text.push_str(&format!("catalogue\t{}\t{}\n", self.catalogue_time, self.catalogue_count));
+        text.push_str(&format!("medium\t{}\n", self.medium.replace(['\t', '\n'], " ")));
         if !write_text(STATUS, &text) {
             println("drvd: cannot write /var/lib/drvd/status");
         }
@@ -547,8 +567,8 @@ impl Book {
                 return;
             }
             if let Some(file) = on_media(vendor, device) {
-                println(&format!("drvd: {id} is driven by {MEDIA}/{file}; installing it"));
-                let code = wait(spawn(&format!("/bin/pkg install {MEDIA}/{file}")));
+                println(&format!("drvd: {id} is driven by {file}; installing it"));
+                let code = wait(spawn(&format!("/bin/pkg install {file}")));
                 if code != 0 {
                     println(&format!("drvd: pkg refused the package ({code})"));
                     self.set(at, State::Refused, &format!("pkg refused {file} ({code})"));
@@ -602,7 +622,7 @@ impl Book {
         let wait_ms = if why == Why::Boot { NETWORK_WAIT_MS } else { NETWORK_WAIT_LATER_MS };
         if !network_ready(wait_ms) {
             println(&format!(
-                "drvd: no driver for {id}, neither installed nor on /media, and there is no network to ask"
+                "drvd: no driver for {id}, neither installed nor on the medium, and there is no network to ask"
             ));
             self.set(at, State::NoNetwork, "");
             return;
@@ -610,7 +630,7 @@ impl Book {
         if why == Why::Update {
             println(&format!("drvd: asking the repository for a newer driver for {id}"));
         } else {
-            println(&format!("drvd: {id} is neither installed nor on /media; asking the repository"));
+            println(&format!("drvd: {id} is neither installed nor on the medium; asking the repository"));
         }
         self.set(at, State::Searching, "");
         self.save();
@@ -619,7 +639,7 @@ impl Book {
             0 => {}
             3 => {
                 println(&format!(
-                    "drvd: no driver for {id} anywhere: not installed, not on /media, not in the repository"
+                    "drvd: no driver for {id} anywhere: not installed, not on the medium, not in the repository"
                 ));
                 remember(NEGATIVE, &id);
                 self.set(at, State::Missing, "not in the repository");
@@ -826,6 +846,30 @@ impl Book {
         }
     }
 
+    /// A medium came (13.12: the Live stick or Ventoy mounts after the boot
+    /// pass, a stick with packages is plugged in): devices still without a
+    /// driver look at it, if it has a package for them.
+    fn medium_changed(&mut self) {
+        let now = user_progs::medium::signature();
+        if now == self.medium {
+            return;
+        }
+        self.medium = now;
+        self.dirty = true;
+        for at in 0..self.entries.len() {
+            if !matches!(
+                self.entries[at].state,
+                State::Missing | State::NotAsked | State::NoNetwork | State::Unreachable
+            ) {
+                continue;
+            }
+            let (place, vendor, device) = (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device);
+            let Some(file) = on_media(vendor, device) else { continue };
+            println(&format!("drvd: {}: the medium has changed, {file} drives it", hex_id(vendor, device)));
+            self.serve(&place, vendor, device, Why::Scan);
+        }
+    }
+
     // -- Просьбы ------------------------------------------------------------
 
     fn requests(&mut self) {
@@ -891,6 +935,7 @@ impl Book {
                     self.serve(&place, vendor, device, Why::Update);
                 }
             }
+            "linux" | "native" => choose_driver(&argument, verb == "linux"),
             "remove" => self.remove_package(&argument),
             "check" => {
                 println("drvd: asked to check the driver catalogue");
@@ -1087,7 +1132,7 @@ fn ask(verb: &str, argument: Option<&str>) -> i64 {
 }
 
 /// Which package would serve a device (`drvd which`), without the device:
-/// installed (driver program or firmware), on `/media`, in the catalogue kept
+/// installed (driver program or firmware), on the medium, in the catalogue kept
 /// on disk. 3 — none.
 fn which(id: &str) -> i64 {
     let Some((vendor, device)) = parse_drive(id) else {
@@ -1104,7 +1149,7 @@ fn which(id: &str) -> i64 {
         any = true;
     }
     if let Some(file) = on_media(vendor, device) {
-        println(&format!("drvd: {id}: on the medium {MEDIA}/{file}"));
+        println(&format!("drvd: {id}: on the medium {file}"));
         any = true;
     }
     if let Some((package, version)) = catalogue_entry(vendor, device) {
@@ -1112,7 +1157,10 @@ fn which(id: &str) -> i64 {
         any = true;
     }
     if !any {
-        println(&format!("drvd: {id}: no package for it here (installed, {MEDIA}, the catalogue on disk)"));
+        println(&format!(
+            "drvd: {id}: no package for it here (installed, the medium {}, the catalogue on disk)",
+            user_progs::medium::WHERE
+        ));
         return 3;
     }
     0
@@ -1313,45 +1361,13 @@ fn catalogue_entry(vendor: u16, device: u16) -> Option<(String, String)> {
     Some((record.package.to_string(), record.version.to_string()))
 }
 
-/// Пакет на `/media`, который обслуживает устройство, — имя файла.
+/// Пакет на носителе, который обслуживает устройство, - полный путь файла
+/// (`/media/ldhost-net-1.0.fpk`, в Live - `/iso-usb/FREEOS/PKG/LDHOSTNT.FPK`).
+/// Места и выбор из одинаковых - `user_progs::medium` (13.12).
 fn on_media(vendor: u16, device: u16) -> Option<String> {
-    let dir = open(MEDIA);
-    if dir < 0 {
-        return None;
-    }
-    let mut entry = Dirent::default();
-    let mut result = None;
     // SAFETY: см. `MANIFEST`.
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
-    while readdir(dir, &mut entry) {
-        let Some(file) = entry.name() else { continue };
-        if !file.ends_with(".fpk") {
-            continue;
-        }
-        let fd = open(&format!("{MEDIA}/{file}"));
-        if fd < 0 {
-            continue;
-        }
-        let mut head = [0u8; fpk::HEADER_SIZE];
-        let ok = read_at(fd, 0, &mut head) == fpk::HEADER_SIZE as i64;
-        let header = if ok { Header::parse(&head).ok() } else { None };
-        let mut matched = false;
-        if let Some(header) = header.filter(|header| header.kind == Kind::Package) {
-            let len = (header.manifest_len as usize).min(buffer.len());
-            if read_at(fd, header.manifest_offset(), &mut buffer[..len]) == len as i64 {
-                if let Ok(manifest) = Manifest::parse(&header, &buffer[..len]) {
-                    matched = manifest.drives().any(|drive| drive == Some((vendor, device)));
-                }
-            }
-        }
-        close(fd);
-        if matched {
-            result = Some(file.to_string());
-            break;
-        }
-    }
-    close(dir);
-    result
+    user_progs::medium::driving(vendor, device, buffer).map(|package| package.path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1360,6 +1376,39 @@ fn on_media(vendor: u16, device: u16) -> Option<String> {
 
 fn hex_id(vendor: u16, device: u16) -> String {
     format!("{vendor:04x}:{device:04x}")
+}
+
+/// `linux-vvvv_dddd` / `native-vvvv_dddd` (13.12): which driver takes a card
+/// that has both - the built-in one of the kernel or the Linux one of an
+/// installed package (`ldhost`). Kept in `/etc/drivers.cfg`
+/// (`devnames::choice`); the kernel reads it at boot, so it takes effect
+/// after a restart.
+fn choose_driver(argument: &str, linux: bool) {
+    let Some((vendor, device)) = parse_drive(argument) else {
+        println(&format!("drvd: '{argument}' is not vendor:device"));
+        return;
+    };
+    let id = hex_id(vendor, device);
+    // The package may still be on the medium (13.12: `ldhost-net` lies in
+    // `/media` or on the Live medium until the card first needs it).
+    if linux && installed(vendor, device).is_none() && on_media(vendor, device).is_none() {
+        println(&format!(
+            "drvd: no driver package for {id}, neither installed nor on the medium; the built-in driver stays"
+        ));
+        return;
+    }
+    let old = read_text(devnames::choice::PATH, 16 * 1024).unwrap_or_default();
+    let mut text = String::new();
+    let _ = devnames::choice::set(&old, (vendor, device), linux, &mut text);
+    if write_text(devnames::choice::PATH, &text) {
+        println(&format!(
+            "drvd: {id} takes the {} driver after a restart ({})",
+            if linux { "Linux" } else { "built-in" },
+            devnames::choice::PATH
+        ));
+    } else {
+        println(&format!("drvd: cannot write {}", devnames::choice::PATH));
+    }
 }
 
 /// «3 min», «2 h» — для строк журнала.

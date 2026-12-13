@@ -707,3 +707,56 @@ fn licensing_proprietary_certificate_key() {
     license_blob(&mut cert, 0x0008, &[0; 72]);
     assert_eq!(crate::licensing::server_key(&cert), Some((n, e)));
 }
+
+/// 13.12: the graphics pipeline end to end against our server — the client
+/// offers GFX, the server opens the channel, confirms 10.7 and draws with
+/// each of its codecs; the client's picture follows.
+#[test]
+fn graphics_pipeline_against_our_server() {
+    for codec in [rdp::server::GfxCodec::Progressive, rdp::server::GfxCodec::RemoteFx, rdp::server::GfxCodec::Planar] {
+        let mut host = TestHost { nla: false, counter: 1 };
+        let mut server = Server::new(HostKey::from_secret(&[0x42; 32], "fossai-test").unwrap(), 800, 600);
+        server.gfx_wanted = true;
+        server.gfx_codec = codec;
+        let mut client = Client::new(config(Wrap::Spnego, Security::Auto), &entropy(9));
+        let (events, server_events) = pump(&mut client, &mut server, &mut host);
+        assert!(client.is_active(), "{}", logged(&events));
+        assert!(server.gfx_ready(), "{server_events:?}\n{}", logged(&events));
+        assert!(client.gfx_active(), "{}", logged(&events));
+        assert_eq!(client.graphics_summary(), "GFX 10.7");
+        let frame = crate::rfx::tests_support::picture(800, 600);
+        let rects = crate::rfx::tests_support::tiles_of(800, 600);
+        let id = server.send_frame(&rects, &frame, 800, 1000).expect("a frame");
+        let (events, server_events) = pump(&mut client, &mut server, &mut host);
+        assert!(events.iter().any(|e| matches!(e, Event::GfxFrame { server_ms: 1000 })), "{}", logged(&events));
+        assert!(events.iter().any(|e| matches!(e, Event::Update { .. })), "{}", logged(&events));
+        assert!(server_events.iter().any(|e| matches!(e, ServerEvent::FrameAck { frame_id } if *frame_id == id)), "{server_events:?}");
+        let got: Vec<u32> = client.frame().iter().map(|p| p & 0x00FF_FFFF).collect();
+        let mut same = 0usize;
+        for (a, b) in got.iter().zip(&frame) {
+            let close = [0, 8, 16].iter().all(|s| (((a >> s) & 0xFF) as i32 - ((b >> s) & 0xFF) as i32).abs() <= 24);
+            same += usize::from(close);
+        }
+        std::println!("{codec:?}: {same} of {} points close", frame.len());
+        if codec == rdp::server::GfxCodec::Planar {
+            assert_eq!(got, frame);
+        } else {
+            assert!(same > frame.len() * 97 / 100, "{codec:?}: {same}");
+        }
+        assert!(client.gfx_stats().unwrap().frames >= 1);
+    }
+}
+
+/// Without GFX in the config the client asks for no `drdynvc` and the
+/// server stays with bitmap updates (the old path still works).
+#[test]
+fn bitmap_updates_when_gfx_is_off() {
+    let mut host = TestHost { nla: false, counter: 1 };
+    let mut server = Server::new(HostKey::from_secret(&[0x42; 32], "fossai-test").unwrap(), 800, 600);
+    server.gfx_wanted = true;
+    let mut client = Client::new(Config { gfx: false, ..config(Wrap::Spnego, Security::Auto) }, &entropy(9));
+    let (events, _) = pump(&mut client, &mut server, &mut host);
+    assert!(client.is_active(), "{}", logged(&events));
+    assert!(!server.gfx_ready());
+    assert_eq!(client.graphics_summary(), "bitmap updates");
+}

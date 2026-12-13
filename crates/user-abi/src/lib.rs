@@ -1401,6 +1401,11 @@ pub const SYS_DEVICE_WAIT: usize = 70;
 /// Возвращает адрес в памяти программы. Память физически непрерывна,
 /// некешируема и обнулена; всего у программы её не больше [`MAX_DMA_BYTES`].
 /// Требует права `devices`.
+///
+/// `arg2` (13.12, `dma_set_mask` драйверов Linux) — наибольший физический
+/// адрес, до которого устройство дотягивается (`0` — любой). Память выше
+/// порога не отдаётся: ответ [`ERR_NO_SPACE`], а не буфер, по которому
+/// устройство с 32-битным адресом писало бы мимо.
 pub const SYS_DMA_ALLOC: usize = 71;
 
 /// Поменять права страниц своей безымянной памяти (фаза 56).
@@ -2179,6 +2184,237 @@ pub const NETDEV_DRIVER_IGB: u32 = 3;
 pub const NETDEV_DRIVER_IGC: u32 = 4;
 /// Driver id: Realtek r8169 of Linux in the host, `r8169 (linux)`.
 pub const NETDEV_DRIVER_R8169: u32 = 5;
+/// Driver id (13.12): the name of the driver is in the header, at
+/// [`NETRING_NAME_AT`] - ASCII letters, digits, `_` and `-`, up to
+/// [`NETRING_NAME_BYTES`] - 1 bytes, zero-terminated. The interface is shown
+/// as `<name> (linux)`. Any driver of the host gets a name this way, without a
+/// number of its own in the kernel.
+pub const NETDEV_DRIVER_NAMED: u32 = 0xFFFF;
+/// Header: the driver's name for [`NETDEV_DRIVER_NAMED`].
+pub const NETRING_NAME_AT: usize = 32;
+/// Header: room for the name, the terminating zero included.
+pub const NETRING_NAME_BYTES: usize = 24;
+
+/// Port I/O of the held device (13.12, `ldhost`: `inb`/`outl` of drivers of
+/// Linux). `(device number, port | width << 16 | write << 24, value) ->
+/// value`.
+///
+/// `a0` - the device number from [`SYS_DEVICE_OPEN`]; `a1` - the port number
+/// (0-0xFFFF), the width (1, 2, 4) in bits 16-23 ([`DEVICE_PORT_WIDTH_SHIFT`])
+/// and [`DEVICE_PORT_WRITE`]; `a2` - the value to write. Returns what was read
+/// (zero-extended) or, for a write, the value written. The whole access must
+/// lie inside an I/O BAR of the held device, the port aligned to the width:
+/// any other port is [`ERR_PERMISSION`] (the kernel's own ports - the PCI
+/// configuration, the timer, the serial port - are never a BAR of a card).
+/// The first access turns on I/O decoding of the device. [`ERR_UNSUPPORTED`]
+/// - no port I/O on this architecture (AArch64) or a bad width; [`ERR_BAD_FD`]
+/// - no such device number. Needs the `devices` right.
+///
+/// [`SYS_DEVICE_MAP`] with [`DEVICE_MAP_SIZE`] gives the size of an I/O BAR
+/// too (13.12).
+pub const SYS_DEVICE_PORT: usize = 107;
+/// [`SYS_DEVICE_PORT`]: write (bit 24 of `a1`); without it - read.
+pub const DEVICE_PORT_WRITE: usize = 1 << 24;
+/// [`SYS_DEVICE_PORT`]: the width sits in bits 16-23 of `a1`.
+pub const DEVICE_PORT_WIDTH_SHIFT: usize = 16;
+
+// ---------------------------------------------------------------------------
+// Wi-Fi of the Linux driver host (13.12): the ring `LDW1`
+// ---------------------------------------------------------------------------
+
+/// [`SYS_NETDEV`]: register a **Wi-Fi** card of the held device `a1` (13.12):
+/// `a2` is the physical address of a ring of at least [`WIFIRING_BYTES`]
+/// (from [`SYS_DMA_ALLOC`]). Same rules as [`NETDEV_REGISTER`]: root with the
+/// `devices` right, the program holds the device, the kernel finds its own
+/// mapping of that buffer. The card becomes the machine's Wi-Fi adapter
+/// (`wifi::pc`: the same tray, «Параметры» and scan list as a built-in driver)
+/// in the *fullmac* form: the host (cfg80211/mac80211 and a Linux driver)
+/// scans, authenticates and associates by itself; the kernel's supplicant runs
+/// the WPA2 4-way handshake over EAPOL frames that travel as Ethernet frames
+/// (`EtherType 0x888e`) in the data slots, and installs the keys with
+/// [`WIFI_CMD_ADD_KEY`].
+///
+/// [`ERR_EXISTS`] - a built-in driver of the kernel holds the machine's Wi-Fi
+/// slot already, or a live ring is registered; [`ERR_UNSUPPORTED`] - a wrong
+/// header (magic, driver id, address). [`NETDEV_UNREGISTER`] and
+/// [`NETDEV_DOORBELL`] serve this ring too; the ring dies with the program
+/// (as the network ring). A restarted host registers a new ring and it
+/// **replaces** the dead one under the same adapter (the station hears
+/// "disconnected" and joins again by itself).
+///
+/// # The ring
+///
+/// A page of header ([`WIFIRING_HEADER_BYTES`]), then slots of
+/// [`WIFIRING_SLOT_BYTES`]: [`WIFIRING_DATA_SLOTS`] data rx (host -> kernel,
+/// Ethernet frames), as many data tx (kernel -> host), [`WIFIRING_EVT_SLOTS`]
+/// events (host -> kernel) and [`WIFIRING_CMD_SLOTS`] commands (kernel ->
+/// host). A data slot: `u16` length at 0, the Ethernet frame from 4 (as
+/// [`NETRING_SLOTS`]). An event or command slot: `u16` payload length at 0,
+/// `u16` type at 2 (`WIFI_EVT_*`, `WIFI_CMD_*`), the payload from 4. All
+/// numbers little-endian. The eight indexes are free-running `u32` (slot =
+/// index modulo the count), each written by one side only; a slot is
+/// published by writing it first and moving the head after it (release).
+/// The kernel rings the host's doorbell (wakes [`SYS_DEVICE_WAIT`]) after
+/// every command and every tx frame; the host rings [`NETDEV_DOORBELL`] after
+/// it published frames or events (the kernel also looks every millisecond
+/// while a connection is up or being made, every 10 ms when idle).
+///
+/// # Commands (kernel -> host), payload offsets in bytes
+///
+/// * [`WIFI_CMD_SCAN`]: `u8 ssid_len` @0, `ssid[32]` @1 (empty - wildcard).
+///   33 bytes. Answer: [`WIFI_EVT_BSS`] for every BSS, then
+///   [`WIFI_EVT_SCAN_DONE`].
+/// * [`WIFI_CMD_CONNECT`]: `bssid[6]` @0, `u16 freq_mhz` @6, `u8 ssid_len` @8,
+///   `ssid[32]` @9, `u8 auth` @41 ([`WIFI_AUTH_OPEN`]; [`WIFI_AUTH_SAE`] is
+///   never sent yet), `u32 pairwise_suite` @42 ([`WIFI_SUITE_CCMP`], 0 -
+///   open), `u32 group_suite` @46, `u32 akm_suite` @50 ([`WIFI_AKM_PSK`],
+///   [`WIFI_AKM_PSK_SHA256`], 0 - open), `u16 ie_len` @54, `ie[ie_len]` @56
+///   (our RSN element for the association request, PMF bits in its
+///   capabilities). Answer: [`WIFI_EVT_CONNECTED`] (associated; the port
+///   stays closed until [`WIFI_CMD_AUTHORIZE`] for a protected network) or
+///   [`WIFI_EVT_CONNECT_FAILED`].
+/// * [`WIFI_CMD_DISCONNECT`]: `u16 reason` @0. Answer (if connected):
+///   [`WIFI_EVT_DISCONNECTED`] with `locally_generated = 1`.
+/// * [`WIFI_CMD_ADD_KEY`]: `u8 pairwise` @0, `u8 index` @1, `u32 cipher_suite`
+///   @2 ([`WIFI_SUITE_CCMP`], [`WIFI_SUITE_TKIP`], [`WIFI_SUITE_BIP_CMAC`]),
+///   `peer[6]` @6 (the access point; `ff:ff:ff:ff:ff:ff` for a group key),
+///   `u8 key_len` @12, `key[32]` @13, `u8 seq_len` @45, `seq[8]` @46 (the
+///   receive sequence counter of a group key, little-endian; 0 bytes for a
+///   pairwise key). 54 bytes.
+/// * [`WIFI_CMD_AUTHORIZE`]: `peer[6]` @0 - the 4-way handshake is done, open
+///   the port (`NL80211_STA_FLAG_AUTHORIZED`). Also sent for open networks.
+/// * [`WIFI_CMD_POWER`]: `u8 on` @0 (the Wi-Fi switch, «В самолёте»).
+/// * [`WIFI_CMD_DEL_KEYS`]: no payload - remove every key.
+///
+/// # Events (host -> kernel)
+///
+/// * [`WIFI_EVT_BSS`]: `bssid[6]` @0, `u16 freq_mhz` @6, `i8 signal_dbm` @8,
+///   `u8 0` @9, `u16 capability` @10, `u16 beacon_interval` @12, `u64 tsf`
+///   @14, `u16 ie_len` @22, `ie[ie_len]` @24 (elements of the beacon or the
+///   probe response, cut to the slot).
+/// * [`WIFI_EVT_SCAN_DONE`]: `u8 aborted` @0.
+/// * [`WIFI_EVT_CONNECTED`]: `bssid[6]` @0, `u16 freq_mhz` @6, `u16 aid` @8.
+/// * [`WIFI_EVT_CONNECT_FAILED`]: `u16 status` @0 (802.11 status code),
+///   `u8 timed_out` @2.
+/// * [`WIFI_EVT_DISCONNECTED`]: `u16 reason` @0 (802.11 reason code),
+///   `u8 locally_generated` @2.
+pub const NETDEV_WIFI_REGISTER: usize = 4;
+/// First word of the Wi-Fi ring's header: `LDW1`.
+pub const WIFIRING_MAGIC: u32 = 0x3157_444C;
+/// The header takes one page.
+pub const WIFIRING_HEADER_BYTES: usize = 4096;
+/// Bytes of one slot (data, event or command).
+pub const WIFIRING_SLOT_BYTES: usize = 2048;
+/// Data slots in each direction.
+pub const WIFIRING_DATA_SLOTS: usize = 32;
+/// Event slots (host -> kernel).
+pub const WIFIRING_EVT_SLOTS: usize = 32;
+/// Command slots (kernel -> host).
+pub const WIFIRING_CMD_SLOTS: usize = 16;
+/// Where the data rx slots begin (host -> kernel).
+pub const WIFIRING_RX_AT: usize = WIFIRING_HEADER_BYTES;
+/// Where the data tx slots begin (kernel -> host).
+pub const WIFIRING_TX_AT: usize = WIFIRING_RX_AT + WIFIRING_DATA_SLOTS * WIFIRING_SLOT_BYTES;
+/// Where the event slots begin.
+pub const WIFIRING_EVT_AT: usize = WIFIRING_TX_AT + WIFIRING_DATA_SLOTS * WIFIRING_SLOT_BYTES;
+/// Where the command slots begin.
+pub const WIFIRING_CMD_AT: usize = WIFIRING_EVT_AT + WIFIRING_EVT_SLOTS * WIFIRING_SLOT_BYTES;
+/// The whole ring: 4096 + 112 * 2048 = 233472 bytes.
+pub const WIFIRING_BYTES: usize = WIFIRING_CMD_AT + WIFIRING_CMD_SLOTS * WIFIRING_SLOT_BYTES;
+/// Header: `u32` [`WIFIRING_MAGIC`].
+pub const WIFIRING_MAGIC_AT: usize = 0;
+/// Header: `u32` driver id, `WIFIDEV_DRIVER_*`.
+pub const WIFIRING_DRIVER_AT: usize = 4;
+/// Header: six bytes of the card's address.
+pub const WIFIRING_MAC_AT: usize = 8;
+/// Header: `u32` flags, `WIFIRING_FLAG_*`; the host keeps them current.
+pub const WIFIRING_FLAGS_AT: usize = 16;
+/// Header: the card's name for «Диспетчер устройств», UTF-8 ending with NUL.
+pub const WIFIRING_PRODUCT_AT: usize = 32;
+/// Header: room for the name, the NUL included.
+pub const WIFIRING_PRODUCT_BYTES: usize = 64;
+/// Header: data rx head (the host writes); each index has a cache line.
+pub const WIFIRING_RX_HEAD_AT: usize = 256;
+/// Header: data rx tail (the kernel writes).
+pub const WIFIRING_RX_TAIL_AT: usize = 320;
+/// Header: data tx head (the kernel writes).
+pub const WIFIRING_TX_HEAD_AT: usize = 384;
+/// Header: data tx tail (the host writes).
+pub const WIFIRING_TX_TAIL_AT: usize = 448;
+/// Header: event head (the host writes).
+pub const WIFIRING_EVT_HEAD_AT: usize = 512;
+/// Header: event tail (the kernel writes).
+pub const WIFIRING_EVT_TAIL_AT: usize = 576;
+/// Header: command head (the kernel writes).
+pub const WIFIRING_CMD_HEAD_AT: usize = 640;
+/// Header: command tail (the host writes).
+pub const WIFIRING_CMD_TAIL_AT: usize = 704;
+/// Flag: the card is up and answers commands.
+pub const WIFIRING_FLAG_READY: u32 = 1 << 0;
+/// Flag: the card works in 2.4 GHz.
+pub const WIFIRING_FLAG_2GHZ: u32 = 1 << 1;
+/// Flag: the card works in 5 GHz.
+pub const WIFIRING_FLAG_5GHZ: u32 = 1 << 2;
+/// Flag: the card works in 6 GHz.
+pub const WIFIRING_FLAG_6GHZ: u32 = 1 << 3;
+/// Flag: the radio is off by rfkill (the switch of the laptop).
+pub const WIFIRING_FLAG_RFKILL: u32 = 1 << 4;
+/// Driver id: `mac80211_hwsim (linux)` - the virtual radio of the tests.
+pub const WIFIDEV_DRIVER_HWSIM: u32 = 1;
+/// Driver id: `iwlwifi (linux)`.
+pub const WIFIDEV_DRIVER_IWLWIFI: u32 = 2;
+/// Driver id: `ath9k (linux)`.
+pub const WIFIDEV_DRIVER_ATH9K: u32 = 3;
+/// Driver id: `ath10k (linux)`.
+pub const WIFIDEV_DRIVER_ATH10K: u32 = 4;
+/// Driver id: `ath11k (linux)`.
+pub const WIFIDEV_DRIVER_ATH11K: u32 = 5;
+/// Driver id: `rtw88 (linux)`.
+pub const WIFIDEV_DRIVER_RTW88: u32 = 6;
+/// Driver id: `rtw89 (linux)`.
+pub const WIFIDEV_DRIVER_RTW89: u32 = 7;
+/// Driver id: `mt76 (linux)`.
+pub const WIFIDEV_DRIVER_MT76: u32 = 8;
+/// Driver id: `brcmfmac (linux)`.
+pub const WIFIDEV_DRIVER_BRCMFMAC: u32 = 9;
+/// Command: scan (see [`NETDEV_WIFI_REGISTER`] for the payloads).
+pub const WIFI_CMD_SCAN: u16 = 1;
+/// Command: authenticate and associate.
+pub const WIFI_CMD_CONNECT: u16 = 2;
+/// Command: leave the access point.
+pub const WIFI_CMD_DISCONNECT: u16 = 3;
+/// Command: install a key.
+pub const WIFI_CMD_ADD_KEY: u16 = 4;
+/// Command: open the port (the station is authorized).
+pub const WIFI_CMD_AUTHORIZE: u16 = 5;
+/// Command: radio on or off.
+pub const WIFI_CMD_POWER: u16 = 6;
+/// Command: remove every key.
+pub const WIFI_CMD_DEL_KEYS: u16 = 7;
+/// Event: a BSS heard (beacon or probe response).
+pub const WIFI_EVT_BSS: u16 = 1;
+/// Event: the scan is over.
+pub const WIFI_EVT_SCAN_DONE: u16 = 2;
+/// Event: associated.
+pub const WIFI_EVT_CONNECTED: u16 = 3;
+/// Event: the connection did not happen.
+pub const WIFI_EVT_CONNECT_FAILED: u16 = 4;
+/// Event: the connection ended.
+pub const WIFI_EVT_DISCONNECTED: u16 = 5;
+/// [`WIFI_CMD_CONNECT`] `auth`: open system authentication.
+pub const WIFI_AUTH_OPEN: u8 = 0;
+/// [`WIFI_CMD_CONNECT`] `auth`: SAE (WPA3) - reserved, the host refuses it.
+pub const WIFI_AUTH_SAE: u8 = 1;
+/// Suite selector `00-0F-AC:4`, CCMP-128.
+pub const WIFI_SUITE_CCMP: u32 = 0x000F_AC04;
+/// Suite selector `00-0F-AC:2`, TKIP (group keys of mixed routers).
+pub const WIFI_SUITE_TKIP: u32 = 0x000F_AC02;
+/// Suite selector `00-0F-AC:6`, BIP-CMAC-128 (management group key, PMF).
+pub const WIFI_SUITE_BIP_CMAC: u32 = 0x000F_AC06;
+/// AKM `00-0F-AC:2`, PSK.
+pub const WIFI_AKM_PSK: u32 = 0x000F_AC02;
+/// AKM `00-0F-AC:6`, PSK-SHA256.
+pub const WIFI_AKM_PSK_SHA256: u32 = 0x000F_AC06;
 
 /// [`SYS_PRIORITY`] operations.
 pub const PRIO_GET: usize = 0;
@@ -2606,6 +2842,12 @@ pub const WIN_STYLE_RAW_KEYS: u32 = 32;
 /// too — as mstsc takes them in full screen. Needs [`WIN_STYLE_RAW_KEYS`].
 pub const WIN_STYLE_GRAB_KEYS: u32 = 64;
 
+/// [`SYS_WINSTYLE`] (13.12, the bar of a full-screen remote session): minimize
+/// the window now, as its «свернуть» button would. Acts once, at the call;
+/// the other flags of the call apply as usual (a full-screen window stays
+/// full-screen when it comes back).
+pub const WIN_STYLE_MINIMIZE: u32 = 128;
+
 /// [`WinEvent::kind`] (03.12): a key as its evdev code, for windows with
 /// [`WIN_STYLE_RAW_KEYS`]: `code` — the code, `x` — 1 pressed, 0 released.
 pub const WIN_RAWKEY: u32 = 0x100;
@@ -2650,7 +2892,12 @@ pub const DEVICE_OPEN_INDEX_MASK: usize = 0xFFFF;
 /// общего со встроенными драйверами, поэтому помалу. 11.12: с 512 КиБ до
 /// 1 МиБ — настоящий драйвер Linux в драйвер-хосте держит 256 буферов приёма
 /// по 2 КиБ (кольцо `e1000` по умолчанию) плюс кольцо сети ядра (132 КиБ).
-pub const MAX_DMA_BYTES: usize = 1024 * 1024;
+/// 13.12: до 16 МиБ - `iwlwifi` в драйвер-хосте держит кольца приёма и
+/// передачи, образы прошивки и paging (у Linux 4-6 МиБ на карту), плюс кольцо
+/// Wi-Fi ядра (`WIFIRING_BYTES`, 228 КиБ). Окно DMA ядра (`mm::DMA_SIZE`) на
+/// x86-64 для этого выросло до 24 МиБ; на aarch64 оно 4 МиБ, и там больше окна
+/// программа не получит (`ERR_NO_SPACE`).
+pub const MAX_DMA_BYTES: usize = 16 * 1024 * 1024;
 
 /// [`SYS_FUTEX_WAIT`]: по адресу лежало не то, чего ждали, — спать не о чем.
 ///

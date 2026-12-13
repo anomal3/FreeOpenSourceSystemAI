@@ -8499,6 +8499,13 @@ fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32) -> Re
                 desktop.repaint_all();
             }
         }
+        // 13.12: «свернуть» asked by the program (the bar of a full-screen
+        // remote session has its own button).
+        if flags & user_abi::WIN_STYLE_MINIMIZE != 0 && desktop.minimize(app) {
+            kprintln!("  desktop     : minimized '{}' at its request", name_of(desktop, app));
+            log_focus(desktop);
+            desktop.refresh_panel(&status_now());
+        }
         Ok(())
     }
 }

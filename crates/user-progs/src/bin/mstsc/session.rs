@@ -1,5 +1,11 @@
 //! The session window: the socket, the protocol, the remote picture, input,
-//! the certificate question, the full-screen bar and the sound thread.
+//! the certificate question, the full-screen connection bar and the sound
+//! thread.
+//!
+//! 13.12: the picture is drawn straight from the client's frame (with the
+//! graphics pipeline — the server's surface itself) into the window, only
+//! the rectangles that changed, row copies when not scaled; `mstsc: stats`
+//! every 5 s (frames per second, KB per frame, decode/present time, delay).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -109,6 +115,8 @@ fn play(pcm: &[u8]) {
 struct Net {
     fd: i64,
     pending: Vec<u8>,
+    /// Bytes read from the socket (statistics).
+    received: u64,
 }
 
 enum Io {
@@ -138,6 +146,7 @@ impl Net {
             }
             let got = read(self.fd, buffer);
             if got > 0 {
+                self.received += got as u64;
                 client.feed(&buffer[..got as usize]);
                 continue;
             }
@@ -202,13 +211,28 @@ struct Session {
     prompt: Option<Prompt>,
     status: Option<String>,
     remote: (u16, u16),
+    /// The last picture after the session was cut (while connected the
+    /// client's frame is drawn directly).
     frame: Vec<u32>,
     have_frame: bool,
-    dirty: Option<Rect>,
+    /// Remote rectangles changed and not yet in the window.
+    dirty: Vec<Rect>,
     full_redraw: bool,
     fullscreen: bool,
-    bar_shown_until: u64,
-    bar_hover: bool,
+    bar: Bar,
+    /// Redraw the bar (a button lit, the pin turned).
+    bar_dirty: bool,
+    /// The bar's buttons were logged (for the test stand) since it last
+    /// came out.
+    bar_logged: core::cell::Cell<bool>,
+    /// Where the picture lies in the window (logged when it changes: the
+    /// test stand compares it with the screen).
+    last_view: Rect,
+    meter: Meter,
+    /// When this turn first read bytes that changed the picture (µs).
+    turn_started: u64,
+    /// The server's time of day of each pipeline frame decoded this turn.
+    stamps: Vec<u32>,
     mouse: (i32, i32),
     buttons: u32,
     pressed: Vec<(u8, bool)>,
@@ -224,11 +248,230 @@ struct Session {
     cert_sha: String,
 }
 
-fn rect_union(a: Option<Rect>, b: Rect) -> Rect {
-    match a {
-        Some(a) => a.union(&b),
-        None => b,
+/// Add a changed rectangle; many of them become their bounding box.
+fn add_dirty(list: &mut Vec<Rect>, r: Rect) {
+    if r.is_empty() {
+        return;
     }
+    for d in list.iter_mut() {
+        if d.intersect(&r) == r {
+            return;
+        }
+        // Overlapping or close: one rectangle if it wastes little.
+        let u = d.union(&r);
+        if !d.intersect(&r).is_empty() || u64::from(u.w) * u64::from(u.h) <= u64::from(d.w) * u64::from(d.h) + u64::from(r.w) * u64::from(r.h) + 4096 {
+            *d = u;
+            return;
+        }
+    }
+    list.push(r);
+    if list.len() > 12 {
+        let b = list.iter().fold(Rect::EMPTY, |a, d| a.union(d));
+        list.clear();
+        list.push(b);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statistics
+// ---------------------------------------------------------------------------
+
+/// Microseconds of the monotonic clock.
+fn now_us() -> u64 {
+    user_progs::clock(user_abi::CLOCK_MONOTONIC).map_or(0, |t| t.seconds * 1_000_000 + u64::from(t.nanos) / 1_000)
+}
+
+/// Milliseconds since midnight UTC (what the server stamps frames with).
+fn ms_of_day() -> u32 {
+    user_progs::clock(user_abi::CLOCK_REALTIME).map_or(0, |t| ((t.seconds % 86_400) * 1_000 + u64::from(t.nanos) / 1_000_000) as u32)
+}
+
+#[derive(Clone, Copy, Default)]
+struct Counts {
+    /// Pictures shown (window commits with remote changes).
+    shown: u64,
+    /// Frames of the graphics pipeline.
+    gfx_frames: u64,
+    bytes: u64,
+    /// Time in the protocol (TLS, parsing, decoding), µs.
+    decode_us: u64,
+    /// Time copying into the window and committing, µs.
+    present_us: u64,
+    /// Bytes read → picture shown, µs.
+    delay_sum: u64,
+    delay_max: u64,
+    delay_n: u64,
+    /// Server's Start Frame → shown, ms (meaningful on the same clock).
+    e2e_sum: u64,
+    e2e_max: u64,
+    e2e_n: u64,
+}
+
+impl Counts {
+    fn add(&mut self, o: &Self) {
+        self.shown += o.shown;
+        self.gfx_frames += o.gfx_frames;
+        self.bytes += o.bytes;
+        self.decode_us += o.decode_us;
+        self.present_us += o.present_us;
+        self.delay_sum += o.delay_sum;
+        self.delay_max = self.delay_max.max(o.delay_max);
+        self.delay_n += o.delay_n;
+        self.e2e_sum += o.e2e_sum;
+        self.e2e_max = self.e2e_max.max(o.e2e_max);
+        self.e2e_n += o.e2e_n;
+    }
+
+    fn line(&self, ms: u64, graphics: &str) -> String {
+        let secs = (ms as f32 / 1000.0).max(0.001);
+        let frames = self.shown.max(1) as f32;
+        let mut text = format!(
+            "{:.1} fps, {:.1} KB/frame, {:.1} Mbit/s, decode {:.1} ms/frame, present {:.1} ms/frame",
+            self.shown as f32 / secs,
+            self.bytes as f32 / 1024.0 / frames,
+            self.bytes as f32 * 8.0 / 1_000_000.0 / secs,
+            self.decode_us as f32 / 1000.0 / frames,
+            self.present_us as f32 / 1000.0 / frames,
+        );
+        if self.delay_n > 0 {
+            text.push_str(&format!(", delay {} ms avg {} max", self.delay_sum / self.delay_n / 1000, self.delay_max / 1000));
+        }
+        if self.gfx_frames > 0 {
+            text.push_str(&format!(", gfx {:.1} frames/s", self.gfx_frames as f32 / secs));
+        }
+        if self.e2e_n > 0 {
+            text.push_str(&format!(", server->screen {} ms avg {} max", self.e2e_sum / self.e2e_n, self.e2e_max));
+        }
+        text.push_str(&format!("; {graphics}"));
+        text
+    }
+}
+
+#[derive(Default)]
+struct Meter {
+    started: u64,
+    period_start: u64,
+    period: Counts,
+    total: Counts,
+    /// For the connection bar: the last period's numbers.
+    last_fps: f32,
+    /// Bytes read → picture shown (this computer's part of the delay).
+    last_delay_ms: u64,
+    /// The server's Start Frame → shown: only as good as the two clocks.
+    last_e2e_ms: Option<u64>,
+    last_kbps: f32,
+}
+
+impl Meter {
+    /// A period of 5 s is over: print it, start the next.
+    fn tick(&mut self, now: u64, graphics: &str) {
+        if self.period_start == 0 {
+            self.period_start = now;
+            self.started = now;
+            return;
+        }
+        let ms = now.saturating_sub(self.period_start);
+        if ms < 5_000 {
+            return;
+        }
+        if self.period.shown > 0 || self.period.bytes > 0 {
+            println(&format!("mstsc: stats {}", self.period.line(ms, graphics)));
+        }
+        let secs = (ms as f32 / 1000.0).max(0.001);
+        self.last_fps = self.period.shown as f32 / secs;
+        self.last_kbps = self.period.bytes as f32 * 8.0 / 1000.0 / secs;
+        if self.period.delay_n > 0 {
+            self.last_delay_ms = self.period.delay_sum / self.period.delay_n / 1000;
+        }
+        self.last_e2e_ms = (self.period.e2e_n > 0).then(|| self.period.e2e_sum / self.period.e2e_n);
+        self.total.add(&self.period);
+        self.period = Counts::default();
+        self.period_start = now;
+    }
+
+    fn session_line(&mut self, now: u64, graphics: &str) {
+        let mut total = self.total;
+        total.add(&self.period);
+        if self.started != 0 && (total.shown > 0 || total.bytes > 0) {
+            println(&format!("mstsc: stats session {}", total.line(now.saturating_sub(self.started), graphics)));
+        }
+        *self = Self::default();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The connection bar of the full-screen mode (as Windows mstsc)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct Bar {
+    /// «Закрепить» off: the bar slides up and comes back when the mouse
+    /// touches the top edge of the screen.
+    unpinned: bool,
+    /// How much of the bar shows: 0 hidden … its height (pixels).
+    shown: i32,
+    /// Keep it shown until then (a fresh session, Ctrl+Alt+Home, the mouse
+    /// just left it).
+    wanted_until: u64,
+    /// The mouse is over it (or at the top edge).
+    hover: bool,
+    /// The connection quality panel under the signal button is open.
+    info: bool,
+    /// The button under the mouse (index in [`BarPlan::buttons`]).
+    hot: Option<usize>,
+}
+
+/// Where the bar and its parts are.
+struct BarPlan {
+    bar: Rect,
+    pin: Rect,
+    signal: Rect,
+    minimize: Rect,
+    restore: Rect,
+    close: Rect,
+    info: Rect,
+}
+
+impl BarPlan {
+    fn buttons(&self) -> [Rect; 5] {
+        [self.pin, self.signal, self.minimize, self.restore, self.close]
+    }
+}
+
+fn bar_height(ctx: Ctx) -> i32 {
+    ctx.px(32) as i32
+}
+
+fn bar_plan(ctx: Ctx, area: Rect, shown: i32) -> BarPlan {
+    let w = ctx.px(560).min(area.w);
+    let h = bar_height(ctx);
+    let y = area.y - (h - shown.clamp(0, h));
+    let bar = Rect::new(area.x + (area.w as i32 - w as i32) / 2, y, w, h as u32);
+    let b = ctx.px(30);
+    let pad = ctx.px(3) as i32;
+    let by = bar.y + (h - b as i32) / 2;
+    let pin = Rect::new(bar.x + pad * 2, by, b, b);
+    let signal = Rect::new(pin.right() + pad, by, b, b);
+    let close = Rect::new(bar.right() - pad * 2 - b as i32, by, b, b);
+    let restore = Rect::new(close.x - pad - b as i32, by, b, b);
+    let minimize = Rect::new(restore.x - pad - b as i32, by, b, b);
+    let info = Rect::new(signal.x, bar.bottom() + ctx.px(4) as i32, ctx.px(360), ctx.px(128));
+    BarPlan { bar, pin, signal, minimize, restore, close, info }
+}
+
+/// 1–4 bars of the signal button and the word: from the delay of showing
+/// what came and the frame rate (there is no round-trip time to measure:
+/// mstsc's network detection is not here).
+fn quality(meter: &Meter) -> (u32, &'static str) {
+    let by_delay = match meter.last_delay_ms {
+        0..=30 => 4,
+        31..=80 => 3,
+        81..=200 => 2,
+        _ => 1,
+    };
+    let by_fps = if meter.last_fps == 0.0 || meter.last_fps >= 15.0 { 4 } else if meter.last_fps >= 8.0 { 3 } else if meter.last_fps >= 3.0 { 2 } else { 1 };
+    let level = by_delay.min(by_fps);
+    (level, ["плохое", "плохое", "среднее", "хорошее", "отличное"][level as usize])
 }
 
 impl Session {
@@ -262,6 +505,7 @@ impl Session {
             performance,
             bias: -user_progs::tz_offset_minutes(),
             filetime: (now + 11_644_473_600) * 10_000_000,
+            gfx: self.file.gfx,
         }
     }
 
@@ -293,9 +537,7 @@ impl Session {
 
     fn lost(&mut self, text: String, reconnect: bool) {
         println(&format!("mstsc: session lost: {text}"));
-        if let Stage::Rdp { net, .. } = core::mem::replace(&mut self.stage, Stage::Lost) {
-            net.close();
-        }
+        self.end_stage();
         self.status = None;
         if self.have_frame {
             self.prompt = Some(Prompt::Lost { text, reconnect });
@@ -317,7 +559,7 @@ impl Session {
                     let mut client = Client::new(self.config(), &entropy());
                     println(&format!("mstsc: TCP connected to {}:{}, {}", self.host, self.port, if self.wrap == Wrap::Raw { "raw NTLM" } else { "SPNEGO" }));
                     self.status = Some(String::from("Установка защищённого соединения…"));
-                    let mut net = Net { fd, pending: Vec::new() };
+                    let mut net = Net { fd, pending: Vec::new(), received: 0 };
                     net.pump(&mut client, buffer);
                     self.stage = Stage::Rdp { net, client };
                 } else if !known || info.reset != 0 || monotonic_ms() > *deadline {
@@ -328,13 +570,66 @@ impl Session {
                 }
             }
             Stage::Rdp { net, client } => {
+                let before = net.received;
+                let started = now_us();
                 net.pump(client, buffer);
+                let took = now_us().saturating_sub(started);
+                let got = net.received - before;
+                self.meter.period.bytes += got;
+                if got > 0 {
+                    self.meter.period.decode_us += took;
+                    if self.turn_started == 0 {
+                        self.turn_started = started;
+                    }
+                }
                 let events = client.take_events();
                 for event in events {
                     self.event(event);
                 }
             }
             Stage::Lost => {}
+        }
+    }
+
+    /// Close the connection, keeping its last picture for the window.
+    fn end_stage(&mut self) {
+        if let Stage::Rdp { net, mut client } = core::mem::replace(&mut self.stage, Stage::Lost) {
+            let frame = client.take_frame();
+            if !frame.is_empty() && frame.len() == usize::from(self.remote.0) * usize::from(self.remote.1) {
+                self.frame = frame;
+            }
+            let graphics = client.graphics_summary();
+            self.meter.session_line(monotonic_ms(), &graphics);
+            net.close();
+        }
+    }
+
+    /// «GFX 10.7 (progressive 80%, clear 15%, …)» or «bitmap updates».
+    fn graphics(&self) -> String {
+        match &self.stage {
+            Stage::Rdp { client, .. } => match client.gfx_stats() {
+                Some(stats) => format!("{}: {}", client.graphics_summary(), stats.mix()),
+                None => client.graphics_summary(),
+            },
+            _ => String::new(),
+        }
+    }
+
+    /// The client is in the middle of a frame of the graphics pipeline.
+    fn in_frame(&self) -> bool {
+        matches!(&self.stage, Stage::Rdp { client, .. } if client.gfx_in_frame())
+    }
+
+    /// The bar should be out (see the paint step).
+    fn bar_wanted(&self, now: u64) -> bool {
+        self.fullscreen && self.have_frame && (!self.bar.unpinned || self.bar.hover || self.bar.info || now < self.bar.wanted_until)
+    }
+
+    /// The remote picture now: the client's while connected.
+    fn picture(&self) -> &[u32] {
+        match &self.stage {
+            Stage::Rdp { client, .. } => client.frame(),
+            _ => &self.frame,
         }
     }
 
@@ -368,11 +663,12 @@ impl Session {
                 let channels = self.client().map(|c| c.channel_names()).unwrap_or_default();
                 println(&format!("mstsc: connected {width}x{height} at {bpp} bits ({summary}); channels: {channels}"));
                 self.remote = (width, height);
-                self.frame = vec![0xFF10_1010; usize::from(width) * usize::from(height)];
+                self.frame = Vec::new();
                 self.have_frame = true;
+                self.dirty.clear();
                 self.status = None;
                 self.full_redraw = true;
-                self.bar_shown_until = monotonic_ms() + 3_000;
+                self.bar.wanted_until = monotonic_ms() + 3_000;
                 self.clip_seq = user_progs::clipboard_seq();
                 if let Some(client) = self.client() {
                     client.input(&[Input::Sync { toggles: 0 }]);
@@ -383,8 +679,11 @@ impl Session {
                 if self.updates == 1 || self.updates % 500 == 0 {
                     println(&format!("mstsc: frame update {}: {w}x{h} at {x},{y}", self.updates));
                 }
-                self.copy_frame(x, y, w, h);
-                self.dirty = Some(rect_union(self.dirty, Rect::new(i32::from(x), i32::from(y), u32::from(w), u32::from(h))));
+                add_dirty(&mut self.dirty, Rect::new(i32::from(x), i32::from(y), u32::from(w), u32::from(h)));
+            }
+            Event::GfxFrame { server_ms } => {
+                self.meter.period.gfx_frames += 1;
+                self.stamps.push(server_ms);
             }
             Event::Pointer(Some(shape)) => set_cursor_image(&shape),
             Event::Pointer(None) => {
@@ -412,28 +711,6 @@ impl Session {
         }
     }
 
-    fn copy_frame(&mut self, x: u16, y: u16, w: u16, h: u16) {
-        let Some(client) = (match &self.stage {
-            Stage::Rdp { client, .. } => Some(client),
-            _ => None,
-        }) else {
-            return;
-        };
-        let (fw, _) = client.size();
-        let fw = usize::from(fw);
-        let src = client.frame();
-        if src.len() != self.frame.len() {
-            return;
-        }
-        for row in usize::from(y)..usize::from(y) + usize::from(h) {
-            let at = row * fw + usize::from(x);
-            let end = (at + usize::from(w)).min(src.len());
-            if at < end {
-                self.frame[at..end].copy_from_slice(&src[at..end]);
-            }
-        }
-    }
-
     fn trust(&mut self, yes: bool) {
         if let Some(client) = self.client() {
             client.trust_certificate(yes);
@@ -450,28 +727,20 @@ impl Session {
             }
             Closed::RetryRawNtlm => {
                 println("mstsc: the server takes no SPNEGO; again with raw NTLM");
-                if let Stage::Rdp { net, .. } = core::mem::replace(&mut self.stage, Stage::Lost) {
-                    net.close();
-                }
+                self.end_stage();
                 self.wrap = Wrap::Raw;
                 self.start();
             }
             Closed::LogonFailed(text) => {
-                if let Stage::Rdp { net, .. } = core::mem::replace(&mut self.stage, Stage::Lost) {
-                    net.close();
-                }
+                self.end_stage();
                 self.ended = Some(Ended::Error(format!("Не удалось войти: {text}")));
             }
             Closed::CertificateRefused => {
-                if let Stage::Rdp { net, .. } = core::mem::replace(&mut self.stage, Stage::Lost) {
-                    net.close();
-                }
+                self.end_stage();
                 self.ended = Some(Ended::Error(String::from("Подключение отменено: сертификат удалённого компьютера не принят.")));
             }
             Closed::Unanswered(text) => {
-                if let Stage::Rdp { net, .. } = core::mem::replace(&mut self.stage, Stage::Lost) {
-                    net.close();
-                }
+                self.end_stage();
                 if self.unanswered_retries > 0 {
                     self.unanswered_retries -= 1;
                     println("mstsc: the server closed without an answer; one more try in a second");
@@ -494,6 +763,9 @@ impl Session {
     }
 
     fn send(&mut self, events: &[Input]) {
+        if self.file.view_only && !events.iter().all(|e| matches!(e, Input::Sync { .. })) {
+            return;
+        }
         if let Some(client) = self.client() {
             if client.is_active() {
                 client.input(events);
@@ -555,7 +827,7 @@ impl Session {
             return Action::ToggleFullscreen;
         }
         if down && self.ctrl && self.alt && code == keys::code::HOME {
-            self.bar_shown_until = monotonic_ms() + 4_000;
+            self.bar.wanted_until = monotonic_ms() + 4_000;
             return Action::Redraw;
         }
         if let Some(scancode) = keys::evdev(code) {
@@ -598,6 +870,7 @@ enum Action {
     Reconnect,
     Close,
     ToggleFullscreen,
+    Minimize,
 }
 
 fn entropy() -> Vec<u8> {
@@ -654,26 +927,54 @@ fn view(window: (u32, u32), remote: (u16, u16)) -> Rect {
     Rect::new(((ww - sw) / 2) as i32, ((wh - sh) / 2) as i32, sw.max(1), sh.max(1))
 }
 
-/// Copy the part `src` of the remote frame into the window at `view`.
+/// Copy the part `src` of the remote frame into the window at `view`:
+/// whole rows when the picture is not scaled (the frame is already
+/// `0xFFRRGGBB`, the window's own order on a BGR screen), nearest points
+/// when it is.
 fn blit(s: &mut Surface, height: u32, frame: &[u32], remote: (u16, u16), view: Rect, src: Rect, bgr: bool) {
     let (rw, rh) = (usize::from(remote.0), usize::from(remote.1));
     if frame.len() < rw * rh || rw == 0 || rh == 0 {
         return;
     }
     let scaled = view.w as usize != rw || view.h as usize != rh;
+    if !scaled {
+        let x0 = src.x.max(0) as usize;
+        let x1 = (src.right().max(0) as usize).min(rw);
+        let y0 = src.y.max(0) as usize;
+        let y1 = (src.bottom().max(0) as usize).min(rh);
+        if x0 >= x1 {
+            return;
+        }
+        for y in y0..y1 {
+            let wy = view.y + y as i32;
+            if wy < 0 || wy as u32 >= height {
+                continue;
+            }
+            let row = s.row_mut(wy as u32);
+            let wx0 = view.x + x0 as i32;
+            if wx0 < 0 || wx0 as usize + (x1 - x0) > row.len() {
+                continue;
+            }
+            let dst = &mut row[wx0 as usize..wx0 as usize + (x1 - x0)];
+            let from = &frame[y * rw + x0..y * rw + x1];
+            if bgr {
+                dst.copy_from_slice(from);
+            } else {
+                for (d, &p) in dst.iter_mut().zip(from) {
+                    *d = native(p, false);
+                }
+            }
+        }
+        return;
+    }
     // Destination rows/columns that show `src`.
-    let (dx0, dx1, dy0, dy1) = if scaled {
-        let x0 = (src.x.max(0) as usize * view.w as usize) / rw;
-        let x1 = ((src.right().max(0) as usize * view.w as usize).div_ceil(rw)).min(view.w as usize);
-        let y0 = (src.y.max(0) as usize * view.h as usize) / rh;
-        let y1 = ((src.bottom().max(0) as usize * view.h as usize).div_ceil(rh)).min(view.h as usize);
-        (x0, x1, y0, y1)
-    } else {
-        (src.x.max(0) as usize, (src.right().max(0) as usize).min(rw), src.y.max(0) as usize, (src.bottom().max(0) as usize).min(rh))
-    };
-    let columns: Vec<usize> = (dx0..dx1).map(|dx| if scaled { (dx * rw / view.w as usize).min(rw - 1) } else { dx }).collect();
-    for dy in dy0..dy1 {
-        let sy = if scaled { (dy * rh / view.h as usize).min(rh - 1) } else { dy };
+    let x0 = (src.x.max(0) as usize * view.w as usize) / rw;
+    let x1 = ((src.right().max(0) as usize * view.w as usize).div_ceil(rw)).min(view.w as usize);
+    let y0 = (src.y.max(0) as usize * view.h as usize) / rh;
+    let y1 = ((src.bottom().max(0) as usize * view.h as usize).div_ceil(rh)).min(view.h as usize);
+    let columns: Vec<usize> = (x0..x1).map(|dx| (dx * rw / view.w as usize).min(rw - 1)).collect();
+    for dy in y0..y1 {
+        let sy = (dy * rh / view.h as usize).min(rh - 1);
         let wy = view.y + dy as i32;
         if wy < 0 || wy as u32 >= height {
             continue;
@@ -681,7 +982,7 @@ fn blit(s: &mut Surface, height: u32, frame: &[u32], remote: (u16, u16), view: R
         let row = s.row_mut(wy as u32);
         let src_row = &frame[sy * rw..(sy + 1) * rw];
         for (i, &sx) in columns.iter().enumerate() {
-            let wx = view.x + (dx0 + i) as i32;
+            let wx = view.x + (x0 + i) as i32;
             if wx >= 0 && (wx as usize) < row.len() {
                 row[wx as usize] = native(src_row[sx], bgr);
             }
@@ -689,14 +990,14 @@ fn blit(s: &mut Surface, height: u32, frame: &[u32], remote: (u16, u16), view: R
     }
 }
 
-/// The bar of the full-screen mode (as mstsc's): where it is and its buttons.
-fn bar(ctx: Ctx, area: Rect) -> (Rect, Rect, Rect) {
-    let w = ctx.px(520).min(area.w);
-    let h = ctx.px(34);
-    let bar = Rect::new(area.x + (area.w as i32 - w as i32) / 2, area.y, w, h);
-    let close = Rect::new(bar.right() - ctx.px(40) as i32, bar.y + ctx.px(3) as i32, ctx.px(36), h - ctx.px(6));
-    let restore = Rect::new(close.x - ctx.px(110) as i32, close.y, ctx.px(104), close.h);
-    (bar, restore, close)
+/// The window rectangle that shows the remote rectangle `r`.
+fn window_rect(view: Rect, remote: (u16, u16), r: Rect) -> Rect {
+    let (rw, rh) = (u64::from(remote.0).max(1), u64::from(remote.1).max(1));
+    let x0 = view.x + (r.x.max(0) as u64 * u64::from(view.w) / rw) as i32;
+    let y0 = view.y + (r.y.max(0) as u64 * u64::from(view.h) / rh) as i32;
+    let x1 = view.x + (u64::from(r.right().max(0) as u32) * u64::from(view.w)).div_ceil(rw) as i32;
+    let y1 = view.y + (u64::from(r.bottom().max(0) as u32) * u64::from(view.h)).div_ceil(rh) as i32;
+    Rect::new(x0, y0, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
 }
 
 fn panel(ctx: Ctx, area: Rect, height: u32) -> Rect {
@@ -803,16 +1104,90 @@ impl Session {
         }
     }
 
-    fn draw_bar(&self, s: &mut Surface, area: Rect, ctx: Ctx) {
+    /// The connection bar (as Windows mstsc in full screen): pin, signal,
+    /// the computer's name, minimize, restore, close; the quality panel.
+    fn draw_bar(&self, s: &mut Surface, area: Rect, ctx: Ctx, graphics: &str) {
         let p = ctx.palette;
-        let (bar, restore, close) = bar(ctx, area);
-        let fill = Color::rgb(0x1F, 0x4E, 0x8C);
-        draw::rounded(s, Rect::new(bar.x, bar.y - ctx.px(8) as i32, bar.w, bar.h + ctx.px(8)), ctx.px(8), fill, 255);
-        let white = Color::rgb(255, 255, 255);
-        paint::text_clipped(ctx, s, Role::Body, bar.x + ctx.px(16) as i32, paint::baseline(ctx, Role::Body, bar), restore.x.saturating_sub(bar.x + ctx.px(24) as i32) as u32, &self.host, white);
-        paint::button(ctx, s, restore, Weight::Normal, "В окне", false);
-        paint::button(ctx, s, close, Weight::Normal, "✕", false);
-        let _ = p;
+        let plan = bar_plan(ctx, area, self.bar.shown);
+        if plan.bar.bottom() <= area.y {
+            return;
+        }
+        if self.bar.shown >= bar_height(ctx) && !self.bar_logged.replace(true) {
+            // Where the buttons are (window points; the window is the whole
+            // monitor): the test stand aims at them.
+            let named = [("pin", plan.pin), ("signal", plan.signal), ("minimize", plan.minimize), ("restore", plan.restore), ("close", plan.close)];
+            for (name, r) in named {
+                println(&format!("mstsc spot {name} at {},{} {}x{}", r.x, r.y, r.w, r.h));
+            }
+        }
+        let fill = Color::rgb(0xDC, 0xE6, 0xF4);
+        let edge = Color::rgb(0x8C, 0xA3, 0xC4);
+        let ink = Color::rgb(0x10, 0x20, 0x38);
+        let radius = ctx.px(6);
+        let r = Rect::new(plan.bar.x, plan.bar.y - radius as i32, plan.bar.w, plan.bar.h + radius);
+        draw::rounded(s, r, radius, fill, 255);
+        draw::rounded_stroke(s, r, radius, edge, 255);
+        for (i, b) in plan.buttons().iter().enumerate() {
+            if self.bar.hot == Some(i) || (i == 1 && self.bar.info) {
+                draw::rounded(s, *b, ctx.px(4), Color::rgb(0xBC, 0xCF, 0xEA), 255);
+            }
+        }
+        let g = ctx.px(16);
+        let icon = |s: &mut Surface, b: Rect, fi: Fi, color: Color| {
+            iconset::draw(s, fi, b.x + (b.w as i32 - g as i32) / 2, b.y + (b.h as i32 - g as i32) / 2, g, color, 255);
+        };
+        // The pin: upright when pinned, tilted (drawn lighter) when not.
+        icon(s, plan.pin, Fi::Pin, if self.bar.unpinned { Color::rgb(0x6A, 0x7C, 0x96) } else { ink });
+        if self.bar.unpinned {
+            let (cx, cy) = (plan.pin.x + plan.pin.w as i32 / 2, plan.pin.y + plan.pin.h as i32 / 2);
+            let d = g as i32 / 2;
+            draw::line(s, (cx - d, cy + d), (cx + d, cy - d), ctx.px(2).max(1), Color::rgb(0x6A, 0x7C, 0x96), 255);
+        }
+        // Signal: four rising bars, as many filled as the quality says.
+        let (level, _) = quality(&self.meter);
+        let bw = ctx.px(3).max(2);
+        let gap = ctx.px(2).max(1);
+        let base = plan.signal.y + plan.signal.h as i32 - ctx.px(8) as i32;
+        let x0 = plan.signal.x + (plan.signal.w as i32 - (4 * bw + 3 * gap) as i32) / 2;
+        for i in 0..4u32 {
+            let h = ctx.px(4 + 3 * i);
+            let bar = Rect::new(x0 + (i * (bw + gap)) as i32, base - h as i32, bw, h);
+            let on = i < level;
+            s.fill(bar, if on { Color::rgb(0x1F, 0x7A, 0x3A) } else { Color::rgb(0xA8, 0xB4, 0xC4) });
+        }
+        // The name in the middle.
+        let left = plan.signal.right() + ctx.px(8) as i32;
+        let room = (plan.minimize.x - ctx.px(8) as i32 - left).max(0) as u32;
+        let face = ctx.face(Role::Body);
+        let width = face.width(&self.host).min(room);
+        let tx = left + (room as i32 - width as i32) / 2;
+        paint::text_clipped(ctx, s, Role::Body, tx, paint::baseline(ctx, Role::Body, plan.bar), room, &self.host, ink);
+        icon(s, plan.minimize, Fi::Minimize, ink);
+        icon(s, plan.restore, Fi::Restore, ink);
+        icon(s, plan.close, Fi::X, ink);
+        if self.bar.info && self.bar.shown > 0 {
+            let box_ = plan.info;
+            draw::rounded(s, box_, ctx.px(8), theme::window_bg(), 255);
+            draw::rounded_stroke(s, box_, ctx.px(8), p.ink4, 255);
+            let (_, word) = quality(&self.meter);
+            let lines = [
+                format!("Качество подключения: {word}"),
+                match self.meter.last_e2e_ms {
+                    Some(e2e) => format!("Задержка: {} мс (от сервера {e2e} мс)", self.meter.last_delay_ms),
+                    None => format!("Задержка: {} мс", self.meter.last_delay_ms),
+                },
+                format!("Кадров в секунду: {:.0}", self.meter.last_fps),
+                format!("Поток: {:.1} Мбит/с", self.meter.last_kbps / 1000.0),
+                format!("Графика: {graphics}"),
+            ];
+            let line = i32::from(ctx.face(Role::Body).line);
+            let mut y = box_.y + ctx.px(10) as i32;
+            for (i, text) in lines.iter().enumerate() {
+                let role = if i == 0 { Role::Title } else { Role::Body };
+                paint::text_clipped(ctx, s, role, box_.x + ctx.px(14) as i32, y, box_.w.saturating_sub(ctx.px(28)), text, if i == 0 { p.ink } else { p.ink2 });
+                y += if i == 0 { i32::from(ctx.face(Role::Title).line) + ctx.px(4) as i32 } else { line };
+            }
+        }
     }
 }
 
@@ -875,11 +1250,16 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
         remote,
         frame: Vec::new(),
         have_frame: false,
-        dirty: None,
+        dirty: Vec::new(),
         full_redraw: true,
         fullscreen,
-        bar_shown_until: 0,
-        bar_hover: false,
+        bar: Bar::default(),
+        bar_dirty: false,
+        last_view: Rect::EMPTY,
+        bar_logged: core::cell::Cell::new(false),
+        meter: Meter::default(),
+        turn_started: 0,
+        stamps: Vec::new(),
         mouse: (0, 0),
         buttons: 0,
         pressed: Vec::new(),
@@ -925,12 +1305,17 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
     let Some(mut surface) = surface_of(&mut window, w, h) else {
         return Ended::Error(String::from("Окно сеанса не открылось."));
     };
-    println(&format!("mstsc: session window {w}x{h}, remote {}x{}, {}", remote.0, remote.1, if fullscreen { "full screen" } else { "windowed" }));
+    println(&format!(
+        "mstsc: session window {w}x{h}, remote {}x{}, {}{}",
+        remote.0,
+        remote.1,
+        if fullscreen { "full screen" } else { "windowed" },
+        if file.view_only { ", view only" } else { "" }
+    ));
     session.start();
 
     let bgr = mini_ui::format_code() == mini_ui::PIXEL_BGR;
     let mut buffer = vec![0u8; 64 * 1024];
-    let mut bar_was_visible = false;
     loop {
         session.step(&mut buffer);
         // Input and window events.
@@ -985,7 +1370,7 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
                     session.pointer_button(ctx, area, event.x, event.y, event.code, down)
                 }
                 user_abi::WIN_WHEEL => {
-                    if session.prompt.is_none() {
+                    if session.prompt.is_none() && !session.file.view_only {
                         if let Some(client) = session.client() {
                             if client.is_active() {
                                 client.wheel(event.x, false);
@@ -1028,6 +1413,19 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
                     let flags = style | if session.fullscreen { user_abi::WIN_STYLE_FULLSCREEN } else { 0 };
                     let _ = window.set_style(flags);
                     println(&format!("mstsc: full screen {}", if session.fullscreen { "on" } else { "off" }));
+                    session.bar.shown = 0;
+                    session.bar_logged.set(false);
+                    session.bar.info = false;
+                    session.bar.hot = None;
+                    session.bar.wanted_until = monotonic_ms() + 3_000;
+                    session.full_redraw = true;
+                }
+                Action::Minimize => {
+                    let flags = style | user_abi::WIN_STYLE_MINIMIZE | if session.fullscreen { user_abi::WIN_STYLE_FULLSCREEN } else { 0 };
+                    let answer = window.set_style(flags);
+                    println(&format!("mstsc: minimized ({answer})"));
+                    session.bar.hover = false;
+                    session.bar.hot = None;
                     session.full_redraw = true;
                 }
             }
@@ -1049,9 +1447,7 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
         }
         if let Some(ended) = session.ended.take() {
             release_cursor();
-            if let Stage::Rdp { net, .. } = core::mem::replace(&mut session.stage, Stage::Lost) {
-                net.close();
-            }
+            session.end_stage();
             window.close();
             return ended;
         }
@@ -1060,49 +1456,119 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
         let ctx = Ctx::scaled(scale);
         let area = Rect::new(0, 0, w, h);
         let now = monotonic_ms();
-        let bar_visible = session.fullscreen && session.have_frame && (now < session.bar_shown_until || session.bar_hover);
-        if bar_visible != bar_was_visible {
-            session.full_redraw = true;
-            bar_was_visible = bar_visible;
+        // The connection bar slides in and out (unpinned) or stays.
+        let bar_h = bar_height(ctx);
+        let want_bar = session.fullscreen
+            && session.have_frame
+            && (!session.bar.unpinned || session.bar.hover || session.bar.info || now < session.bar.wanted_until);
+        let target = if want_bar { bar_h } else { 0 };
+        let mut bar_moved = core::mem::take(&mut session.bar_dirty);
+        if session.bar.shown != target {
+            let step = (bar_h / 4).max(2);
+            session.bar.shown = if target > session.bar.shown { (session.bar.shown + step).min(target) } else { (session.bar.shown - step).max(target) };
+            bar_moved = true;
         }
+        let bar_on = session.fullscreen && session.bar.shown > 0;
+        let graphics = session.graphics();
         let overlay = session.prompt.is_some() || session.status.is_some();
         let v = view((w, h), session.remote);
-        if session.full_redraw || (overlay && session.dirty.is_some()) {
+        if session.have_frame && v != session.last_view {
+            session.last_view = v;
+            println(&format!("mstsc: picture at {},{} {}x{} of the window {w}x{h} (remote {}x{})", v.x, v.y, v.w, v.h, session.remote.0, session.remote.1));
+        }
+        let remote_all = Rect::new(0, 0, u32::from(session.remote.0), u32::from(session.remote.1));
+        let had_dirty = !session.dirty.is_empty();
+        let present_start = now_us();
+        let mut shown = false;
+        if session.full_redraw || (overlay && had_dirty) {
             surface.fill(area, Color::rgb(0x10, 0x10, 0x10));
             if session.have_frame {
-                blit(&mut surface, h, &session.frame, session.remote, v, Rect::new(0, 0, u32::from(session.remote.0), u32::from(session.remote.1)), bgr);
+                blit(&mut surface, h, session.picture(), session.remote, v, remote_all, bgr);
             }
             if overlay && session.have_frame {
                 dim(&mut surface, area);
             }
             session.draw_overlay(&mut surface, area, ctx);
-            if bar_visible {
-                session.draw_bar(&mut surface, area, ctx);
+            if bar_on {
+                session.draw_bar(&mut surface, area, ctx, &graphics);
             }
             if window.commit() >= 0 {
                 session.full_redraw = false;
-                session.dirty = None;
+                shown = had_dirty;
+                session.dirty.clear();
             }
-        } else if let Some(dirty) = session.dirty {
-            blit(&mut surface, h, &session.frame, session.remote, v, dirty, bgr);
-            if bar_visible {
-                session.draw_bar(&mut surface, area, ctx);
+        } else if had_dirty || bar_moved {
+            let dirty = core::mem::take(&mut session.dirty);
+            for r in &dirty {
+                blit(&mut surface, h, session.picture(), session.remote, v, *r, bgr);
             }
-            // The window rectangle the update covers.
-            let (rw, rh) = (u32::from(session.remote.0).max(1), u32::from(session.remote.1).max(1));
-            let x0 = v.x + (dirty.x.max(0) as u64 * u64::from(v.w) / u64::from(rw)) as i32;
-            let y0 = v.y + (dirty.y.max(0) as u64 * u64::from(v.h) / u64::from(rh)) as i32;
-            let x1 = v.x + (u64::from(dirty.right().max(0) as u32) * u64::from(v.w)).div_ceil(u64::from(rw)) as i32;
-            let y1 = v.y + (u64::from(dirty.bottom().max(0) as u32) * u64::from(v.h)).div_ceil(u64::from(rh)) as i32;
-            let committed = if bar_visible {
-                window.commit()
+            // The strip under the bar (and its panel): the picture again,
+            // then the bar over it.
+            let plan = bar_plan(ctx, area, bar_h);
+            let strip_h = if session.bar.info { plan.info.bottom() + ctx.px(2) as i32 } else { bar_h + ctx.px(2) as i32 };
+            let strip = Rect::new(0, 0, w, strip_h.max(0) as u32).intersect(&area);
+            let windows: Vec<Rect> = dirty.iter().map(|r| window_rect(v, session.remote, *r)).collect();
+            let under_bar = session.fullscreen && (bar_moved || (bar_on && windows.iter().any(|r| !r.intersect(&strip).is_empty())));
+            if under_bar {
+                surface.fill(strip, Color::rgb(0x10, 0x10, 0x10));
+                if let Some(r) = remote_of(v, session.remote, strip) {
+                    blit(&mut surface, h, session.picture(), session.remote, v, r, bgr);
+                }
+                if bar_on {
+                    session.draw_bar(&mut surface, area, ctx, &graphics);
+                }
+            }
+            let mut committed = 0;
+            if windows.len() > 6 {
+                let b = windows.iter().fold(if under_bar { strip } else { Rect::EMPTY }, |a, r| a.union(r)).intersect(&area);
+                committed = window.commit_area(b.x.max(0) as u32, b.y.max(0) as u32, b.w.max(1), b.h.max(1));
             } else {
-                window.commit_area(x0.max(0) as u32, y0.max(0) as u32, (x1 - x0).max(1) as u32, (y1 - y0).max(1) as u32)
-            };
-            if committed >= 0 {
-                session.dirty = None;
+                for r in windows.iter().chain(under_bar.then_some(&strip)) {
+                    let r = r.intersect(&area);
+                    if r.is_empty() {
+                        continue;
+                    }
+                    let c = window.commit_area(r.x as u32, r.y as u32, r.w, r.h);
+                    if c < 0 {
+                        committed = c;
+                    }
+                }
+            }
+            if committed < 0 {
+                // Not shown (the desktop is busy): again next turn, whole.
+                session.full_redraw = true;
+            } else {
+                shown = had_dirty;
             }
         }
+        if shown {
+            let end = now_us();
+            let m = &mut session.meter.period;
+            m.shown += 1;
+            m.present_us += end.saturating_sub(present_start);
+            if session.turn_started != 0 {
+                let delay = end.saturating_sub(session.turn_started);
+                m.delay_sum += delay;
+                m.delay_max = m.delay_max.max(delay);
+                m.delay_n += 1;
+            }
+            session.turn_started = 0;
+            let today = ms_of_day();
+            for stamp in session.stamps.drain(..) {
+                let e2e = u64::from(today.wrapping_sub(stamp));
+                if e2e < 10_000 {
+                    m.e2e_sum += e2e;
+                    m.e2e_max = m.e2e_max.max(e2e);
+                    m.e2e_n += 1;
+                }
+            }
+        } else if session.dirty.is_empty() && !session.in_frame() {
+            // Bytes that changed nothing on the screen (sound, pointer,
+            // acknowledgements) do not start a delay.
+            session.turn_started = 0;
+            session.stamps.clear();
+        }
+        session.meter.tick(monotonic_ms(), &graphics);
 
         // Wait for the network (or 15 ms for the window).
         let fd = match &session.stage {
@@ -1113,11 +1579,27 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
         if fd >= 0 {
             let wanted = if matches!(session.stage, Stage::Connecting { .. }) { POLL_OUT } else { POLL_IN };
             let mut entry = [PollFd { fd, wanted, ready: 0 }];
-            poll(&mut entry, 15);
+            // The bar sliding needs turns of its own.
+            let sliding = session.fullscreen && session.have_frame && session.bar.shown != if session.bar_wanted(monotonic_ms()) { bar_height(Ctx::scaled(scale)) } else { 0 };
+            poll(&mut entry, if sliding { 8 } else { 15 });
         } else {
             user_progs::nanosleep(0, 20_000_000);
         }
     }
+}
+
+/// The remote rectangle a window rectangle shows (clipped to the picture).
+fn remote_of(view: Rect, remote: (u16, u16), r: Rect) -> Option<Rect> {
+    let c = r.intersect(&view);
+    if c.is_empty() {
+        return None;
+    }
+    let (rw, rh) = (u64::from(remote.0), u64::from(remote.1));
+    let x0 = ((c.x - view.x) as u64 * rw / u64::from(view.w)) as i32;
+    let y0 = ((c.y - view.y) as u64 * rh / u64::from(view.h)) as i32;
+    let x1 = ((c.right() - view.x) as u64 * rw).div_ceil(u64::from(view.w)).min(rw) as i32;
+    let y1 = ((c.bottom() - view.y) as u64 * rh).div_ceil(u64::from(view.h)).min(rh) as i32;
+    (x1 > x0 && y1 > y0).then(|| Rect::new(x0, y0, (x1 - x0) as u32, (y1 - y0) as u32))
 }
 
 /// Darken what lies under a question.
@@ -1144,16 +1626,22 @@ impl Session {
     fn pointer_move(&mut self, ctx: Ctx, area: Rect, x: i32, y: i32) {
         self.mouse = (x, y);
         if self.fullscreen && self.have_frame {
-            let (bar_rect, ..) = bar(ctx, area);
-            let near = y <= 2 || (self.bar_hover && y <= bar_rect.bottom() + ctx.px(12) as i32 && x >= bar_rect.x && x < bar_rect.right());
-            if near != self.bar_hover {
-                self.bar_hover = near;
-                if !near {
-                    self.bar_shown_until = monotonic_ms() + 600;
+            let plan = bar_plan(ctx, area, self.bar.shown);
+            let over_bar = self.bar.shown > 0 && (plan.bar.contains(x, y) || (self.bar.info && plan.info.contains(x, y)));
+            // The top edge of the screen calls an unpinned bar back.
+            let hover = over_bar || (y <= 1 && x >= plan.bar.x - ctx.px(40) as i32 && x < plan.bar.right() + ctx.px(40) as i32);
+            if hover != self.bar.hover {
+                self.bar.hover = hover;
+                if !hover {
+                    self.bar.wanted_until = monotonic_ms() + 700;
                 }
-                self.full_redraw = true;
             }
-            if self.bar_hover {
+            let hot = if over_bar { plan.buttons().iter().position(|b| b.contains(x, y)) } else { None };
+            if hot != self.bar.hot {
+                self.bar.hot = hot;
+                self.bar_dirty = true;
+            }
+            if over_bar {
                 return;
             }
         }
@@ -1198,18 +1686,39 @@ impl Session {
                 }
             };
         }
-        if self.fullscreen && self.bar_hover {
-            let (_, restore, close) = bar(ctx, area);
-            if down && button == 1 {
-                if restore.contains(x, y) {
-                    self.bar_hover = false;
-                    return Action::ToggleFullscreen;
+        if self.fullscreen && self.bar.shown > 0 {
+            let plan = bar_plan(ctx, area, self.bar.shown);
+            let on_bar = plan.bar.contains(x, y);
+            let on_info = self.bar.info && plan.info.contains(x, y);
+            if on_bar || on_info {
+                if down && button == 1 && on_bar {
+                    if plan.pin.contains(x, y) {
+                        self.bar.unpinned = !self.bar.unpinned;
+                        self.bar_dirty = true;
+                        println(&format!("mstsc: connection bar {}", if self.bar.unpinned { "unpinned" } else { "pinned" }));
+                    } else if plan.signal.contains(x, y) {
+                        self.bar.info = !self.bar.info;
+                        self.full_redraw = true;
+                        if self.bar.info {
+                            println(&format!("mstsc: connection info: delay {} ms, {:.1} fps, quality {}", self.meter.last_delay_ms, self.meter.last_fps, quality(&self.meter).1));
+                        }
+                    } else if plan.minimize.contains(x, y) {
+                        return Action::Minimize;
+                    } else if plan.restore.contains(x, y) {
+                        self.bar.hover = false;
+                        return Action::ToggleFullscreen;
+                    } else if plan.close.contains(x, y) {
+                        return Action::Close;
+                    }
                 }
-                if close.contains(x, y) {
-                    return Action::Close;
-                }
+                return Action::None;
             }
-            return Action::None;
+            if self.bar.info && down {
+                // A click elsewhere closes the panel (and goes no further).
+                self.bar.info = false;
+                self.full_redraw = true;
+                return Action::None;
+            }
         }
         let flag = match button {
             1 => PTR_BUTTON1,

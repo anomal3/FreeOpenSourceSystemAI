@@ -199,6 +199,10 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
                 if crate::package::GAMES.contains(&package.file_name.as_str())
                     || crate::craft::is_package_file(&package.file_name)
                     || package.file_name == crate::iwlfw::file_name()
+                    // The Linux driver host and its firmware (13.12): packages
+                    // of the medium only (`\FREEOS\PKG\LDHOSTNT.FPK`, `LDHNETFW.FPK`).
+                    || package.file_name == crate::package::LDHOST_NET_FILE
+                    || package.file_name == crate::ldnetfw::file_name()
                 {
                     continue;
                 }

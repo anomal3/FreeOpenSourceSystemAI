@@ -1,0 +1,35 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Wi-Fi modules of the driver host (13.12), the syntax of MODULES. Built only
+# into the Wi-Fi host (FOSSAI_LDHOST_WIFI=1 for xtask; package ldhost-wifi):
+# the wired host ldhost-net stays small, it rides in every initrd.
+#   FOSSAI_LDHOST_WIFI=hwsim - only cfg80211, mac80211, mac80211_hwsim (the test).
+# Wi-Fi (13.12): cfg80211 and mac80211 of the same tag, without nl80211's
+# netlink sockets (netlink inside the process: compat/src/netlink.c), and the
+# test radio mac80211_hwsim. A word +file.o adds an object the Makefile names
+# through a variable, -file.o drops one.
+cfg80211 net/wireless -extra-certs.o
+mac80211 net/mac80211 +rc80211_minstrel_ht.o
+mac80211_hwsim drivers/net/wireless/virtual
+
+# Intel Wi-Fi (13.12): the PCIe transport and firmware loader (iwlwifi) and
+# the MVM op mode (iwlmvm: 7260 ... AX211, the 9560 of the ThinkPad P52). The
+# op mode's directory is mvm/, its headers are found from iwlwifi/ (as
+# `subdir-ccflags-y += -I $(src)/../` of its Makefile), so its objects are
+# named from there.
+iwlwifi drivers/net/wireless/intel/iwlwifi CONFIG_IWLMVM
+iwlmvm drivers/net/wireless/intel/iwlwifi mvm/fw.o mvm/mac80211.o mvm/nvm.o mvm/ops.o mvm/phy-ctxt.o mvm/mac-ctxt.o mvm/utils.o mvm/rx.o mvm/rxmq.o mvm/tx.o mvm/binding.o mvm/quota.o mvm/sta.o mvm/sf.o mvm/scan.o mvm/time-event.o mvm/rs.o mvm/rs-fw.o mvm/power.o mvm/coex.o mvm/tt.o mvm/offloading.o mvm/tdls.o mvm/ftm-responder.o mvm/ftm-initiator.o mvm/rfi.o mvm/mld-key.o mvm/mld-mac.o mvm/link.o mvm/mld-sta.o mvm/mld-mac80211.o mvm/ptp.o mvm/time-sync.o
+# Realtek 802.11ac PCIe (13.12): rtw88 core, its PCIe bus and the chips
+# RTL8822BE, RTL8822CE, RTL8821CE, RTL8723DE (firmware: rtw88/*.bin of
+# linux-firmware, licence LICENCE.rtlwifi_firmware.txt).
+rtw88_core drivers/net/wireless/realtek/rtw88
+rtw88_pci drivers/net/wireless/realtek/rtw88
+rtw88_8822b drivers/net/wireless/realtek/rtw88
+rtw88_8822be drivers/net/wireless/realtek/rtw88
+rtw88_8822c drivers/net/wireless/realtek/rtw88
+rtw88_8822ce drivers/net/wireless/realtek/rtw88
+rtw88_8821c drivers/net/wireless/realtek/rtw88
+rtw88_8821ce drivers/net/wireless/realtek/rtw88
+rtw88_8723x drivers/net/wireless/realtek/rtw88
+rtw88_8723d drivers/net/wireless/realtek/rtw88
+rtw88_8723de drivers/net/wireless/realtek/rtw88

@@ -214,6 +214,8 @@ pub struct ClientData<'a> {
     pub client_name: &'a str,
     pub selected: u32,
     pub channels: &'a [ChannelDef],
+    /// Offer the graphics pipeline (RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL).
+    pub gfx: bool,
 }
 
 /// MCS Connect-Initial with the GCC Conference Create Request inside.
@@ -230,6 +232,9 @@ pub fn connect_initial(data: &ClientData<'_>) -> Vec<u8> {
         early |= 0x0002; // RNS_UD_CS_WANT_32BPP_SESSION
     }
     early |= 0x0020; // RNS_UD_CS_VALID_CONNECTION_TYPE
+    if data.gfx {
+        early |= 0x0100; // RNS_UD_CS_SUPPORT_DYNVC_GFX_PROTOCOL
+    }
     blocks.u16(0xC001).u16(216);
     blocks.u32(0x0008_0004).u16(data.width).u16(data.height).u16(0xCA01).u16(0xAA03);
     blocks.u32(data.keyboard_layout).u32(2600).utf16_fixed(data.client_name, 32);

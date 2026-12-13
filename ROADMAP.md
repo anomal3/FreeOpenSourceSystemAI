@@ -42,10 +42,12 @@
 - Слой совместимости для драйверов Linux (по образцу LinuxKPI FreeBSD, только MIT/ISC-драйверы; первый кандидат ath9k); Nova — только как справочник (GPL-2.0-only) — [09.12](docs/roadmap/2026-12-09.md).
 
 ### Драйверы: LAN, Wi-Fi, USB
+- Драйвер-хост Linux, проводные (13.12): r8169/tg3/bnx2/alx/atl1c/sky2 проверить на железе, igc (XSK/LED/PTM), ixgbe, USB-Ethernet (нужен USB-хост в ldhost) - [13.12](docs/roadmap/2026-12-13.md).
 - Wi-Fi и новые LAN-драйверы (Intel igc, Killer/Atheros, Broadcom tg3, Marvell sky2, Aquantia) на железе не проверены — [04.12](docs/roadmap/2026-12-04.md).
 - Wi-Fi ПК: роуминг, энергосбережение, 802.1X, WEP/OWE, SAE H2E, пункт «Скрытая сеть», несколько интерфейсов сразу, шифрование паролей ключом машины, ANI в ath9k — [03.12](docs/roadmap/2026-12-03.md).
 - Qualcomm WCN7850 (ath12k): написан по Linux, нужен `LOG.TXT` с железа — [03.12](docs/roadmap/2026-12-03.md).
 - Wi-Fi Intel 9560 (P52) и gen2: код влит в рабочее дерево 11.12, на железе не запускался; на P52 снять LOG.TXT (строки `iwlwifi`), дальше NVM-секции, `LQ_CMD`, time events, ключи в прошивке; установщик ещё не кладёт `IWLWIFI.FPK` в `/media` (два хунка), сценарий `iwlwifi-package` на установленной системе от них зависит - [11.12](docs/roadmap/2026-12-11.md).
+- P52 (13.12): кабель на ходу (DHCP при появлении линка, адрес снимается без кабеля) и Wi-Fi 9560 - прислать фото `wifi` и `wifi log` (теперь видно, где iwlwifi останавливается), при проблеме с кабелем - `nic` и `ip` - [13.12](docs/roadmap/2026-12-13.md).
 - Драйвер-хост Linux, дальше (этап 3 - `linux-compat` и настоящий `e1000` - сделан 11.12): следующие драйверы через слой (`e1000e`/`igb`: PTP, rxnfc, XDP-структуры; `r8169`: phylib из `drivers/net/phy`), порты ввода-вывода (сброс 8254x), `request_firmware`, MSI-X/порог адреса DMA/IOMMU, блочные и звук, Wi-Fi `mac80211` (`cfg80211`-мост к `wifi::pc`), видео; установщик не кладёт `LDHOST.FPK` в `/media` - [11.12](docs/roadmap/2026-12-11.md), [docs/LINUX_DRIVER_HOST.md](docs/LINUX_DRIVER_HOST.md) (разделы 6-7).
 - Realtek r8169 (прошивки PHY, DASH, jumbo, разгрузки) и HDA (headset mode, светодиоды mute, unsolicited, второй кодек) — [30.11](docs/roadmap/2026-11-30.md).
 - USB: составные устройства и подключение на ходу сделаны в QEMU; проверить на железе — [03.12](docs/roadmap/2026-12-03.md).

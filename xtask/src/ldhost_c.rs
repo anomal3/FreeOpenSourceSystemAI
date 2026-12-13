@@ -4,10 +4,18 @@
 //! `tools/ldhost/build.rs` links into `ldhost` (`LDHOST_LINUX_LIB`).
 //!
 //! Which drivers: `tools/ldhost/linux/MODULES`, a line per module -
-//! `<module> <directory> [CONFIG_X ...]`. The sources of a module are read from
-//! the Makefile of its directory, as Kbuild has them (`<module>-objs :=`,
-//! `<module>-y +=`, `<module>-$(CONFIG_X) +=` when `CONFIG_X` is listed on the
-//! line). Adding a driver of Linux is: its directory from the same tag, a line
+//! `<module> <directory> [CONFIG_X ...] [file.o ...]`. The sources of a module
+//! are read from the Makefile of its directory, as Kbuild has them
+//! (`<module>-objs :=`, `<module>-y +=`, `<module>-$(CONFIG_X) +=` when
+//! `CONFIG_X` is listed on the line); a module of one file (`obj-$(CONFIG_X)
+//! += tg3.o`) is that file (13.12); objects named on the line (13.12) replace
+//! the Makefile - for a directory whose Makefile builds one module out of
+//! variables (`libphy-y += $(mdio-bus-y)`) or two initcalls into one module.
+//!
+//! The PCI ids each module claims (13.12) are read back from its compiled
+//! objects: `MODULE_DEVICE_TABLE(pci, table)` of the layer names the table
+//! `__ldh_devtable_pci_<table>` ([`pci_ids`]), as `modpost` of Linux reads
+//! `__mod_pci__<table>_device_table`. They become `drives` of the package. Adding a driver of Linux is: its directory from the same tag, a line
 //! in `MODULES`, and whatever functions of the kernel it calls that the layer
 //! does not have yet (`tools/ldhost/README.md`).
 //!
@@ -29,6 +37,13 @@ fn host_dir() -> PathBuf {
     paths::workspace_root().join("tools/ldhost")
 }
 
+/// The Wi-Fi modules (`linux/MODULES.wifi`, 13.12) go into the host only when
+/// asked: `FOSSAI_LDHOST_WIFI=1` - all of them, `=hwsim` - cfg80211, mac80211
+/// and mac80211_hwsim (the scenario `ldhost-wifi-hwsim`). The wired host
+/// rides in every initrd and stays small without them.
+fn wifi_mode() -> Option<String> {
+    std::env::var("FOSSAI_LDHOST_WIFI").ok().filter(|v| !v.is_empty() && v != "0")
+}
 /// One module of Linux: its name (`KBUILD_MODNAME`), directory, sources.
 struct Module {
     name: String,
@@ -38,6 +53,10 @@ struct Module {
 
 /// `<module>-objs`/`<module>-y`/`<module>-$(CONFIG_X)` of a Kbuild Makefile.
 fn makefile_sources(makefile: &Path, module: &str, configs: &[String]) -> Result<Vec<String>> {
+    makefile_sources_of(makefile, module, configs, true)
+}
+
+fn makefile_sources_of(makefile: &Path, module: &str, configs: &[String], single: bool) -> Result<Vec<String>> {
     let text =
         std::fs::read_to_string(makefile).with_context(|| format!("нет {}", makefile.display()))?;
     // Lines continued with a backslash are one line.
@@ -63,6 +82,21 @@ fn makefile_sources(makefile: &Path, module: &str, configs: &[String]) -> Result
             }
         }
     }
+    if objects.is_empty() && single {
+        // A module of one file: `obj-$(CONFIG_TIGON3) += tg3.o`.
+        let wanted = format!("{module}.o");
+        let one = joined.lines().any(|line| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            line.starts_with("obj-")
+                && line
+                    .split_once("+=")
+                    .or_else(|| line.split_once(":="))
+                    .is_some_and(|(_, right)| right.split_whitespace().any(|word| word == wanted))
+        });
+        if one {
+            objects.push(format!("{module}.c"));
+        }
+    }
     if objects.is_empty() {
         bail!(
             "{}: модуль {module} не перечисляет ни одного объектника",
@@ -76,7 +110,17 @@ fn makefile_sources(makefile: &Path, module: &str, configs: &[String]) -> Result
 fn modules() -> Result<Vec<Module>> {
     let linux = host_dir().join("linux");
     let list = linux.join("MODULES");
-    let text = std::fs::read_to_string(&list).with_context(|| format!("нет {}", list.display()))?;
+    let mut text = std::fs::read_to_string(&list).with_context(|| format!("нет {}", list.display()))?;
+    if let Some(mode) = wifi_mode() {
+        let wifi = std::fs::read_to_string(linux.join("MODULES.wifi")).context("нет MODULES.wifi")?;
+        for line in wifi.lines() {
+            let name = line.split_whitespace().next().unwrap_or("");
+            if mode != "hwsim" || line.starts_with('#') || ["cfg80211", "mac80211", "mac80211_hwsim"].contains(&name) {
+                text.push('\n');
+                text.push_str(line);
+            }
+        }
+    }
     let mut modules = Vec::new();
     for line in text.lines() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -90,12 +134,32 @@ fn modules() -> Result<Vec<Module>> {
                 list.display()
             );
         }
-        let configs: Vec<String> = words.map(str::to_string).collect();
-        let dir = linux.join(dir);
-        let sources = makefile_sources(&dir.join("Makefile"), name, &configs)?
+        // `+file.o` adds to the Makefile's list, `-file.o` drops from it
+        // (13.12, Wi-Fi: mac80211 names minstrel through a variable).
+        let words: Vec<String> = words.map(str::to_string).collect();
+        let added: Vec<String> = words.iter().filter_map(|w| w.strip_prefix('+')).map(str::to_string).collect();
+        let dropped: Vec<String> = words.iter().filter_map(|w| w.strip_prefix('-')).map(str::to_string).collect();
+        let (objects, configs): (Vec<String>, Vec<String>) = words
             .into_iter()
-            .map(|file| dir.join(file))
-            .collect();
+            .filter(|w| !w.starts_with('+') && !w.starts_with('-'))
+            .partition(|word| word.ends_with(".o"));
+        // `LDHOST_ONLY=drivers/net/ethernet,...` (13.12): build only the modules
+        // under these directories - one family of drivers can be built and
+        // tested while another is half-way through.
+        if let Ok(only) = std::env::var("LDHOST_ONLY") {
+            if !only.split(',').any(|prefix| !prefix.is_empty() && dir.starts_with(prefix)) {
+                continue;
+            }
+        }
+        let dir = linux.join(dir);
+        let mut files: Vec<String> = if objects.is_empty() {
+            makefile_sources(&dir.join("Makefile"), name, &configs)?
+        } else {
+            objects.iter().map(|object| format!("{}.c", object.trim_end_matches(".o"))).collect()
+        };
+        files.retain(|file| !dropped.iter().any(|d| format!("{}.c", d.trim_end_matches(".o")) == *file));
+        files.extend(added.iter().map(|a| format!("{}.c", a.trim_end_matches(".o"))));
+        let sources = files.into_iter().map(|file| dir.join(file)).collect();
         modules.push(Module {
             name: name.to_string(),
             dir,
@@ -158,18 +222,135 @@ fn common_flags(arch: Arch, release: bool) -> Vec<String> {
         .map(String::from),
     );
     flags.push(if release { "-O2" } else { "-O1" }.to_string());
+    // The bridge of compat/src/wifi.c is real only with cfg80211 linked in.
+    if wifi_mode().is_some() {
+        flags.push("-DLDH_WIFI=1".to_string());
+    }
     let include = host_dir().join("compat/include");
     flags.push(format!("-I{}", include.display()));
+    // After the layer: the headers of the subsystems taken from the tag as
+    // they are (13.12, Wi-Fi: net/cfg80211.h, net/mac80211.h,
+    // linux/ieee80211.h, uapi linux/nl80211.h) - the layer has no file of
+    // these names, the kernel's own headers are not here.
+    let linux = host_dir().join("linux/include");
+    flags.push(format!("-I{}", linux.display()));
+    flags.push(format!("-I{}", linux.join("uapi").display()));
     flags
+}
+
+/// Where the objects and the archive for `arch` go.
+fn out_dir(arch: Arch, release: bool) -> PathBuf {
+    let triple = freeos_cc::triple(cbuild::c_target(arch));
+    paths::target_dir()
+        .join(if wifi_mode().is_some() { "ldhost/c-wifi" } else { "ldhost/c" })
+        .join(triple)
+        .join(paths::profile_dir_name(release))
+}
+
+/// One module's PCI ids: `(module, directory under tools/ldhost/linux, ids)`;
+/// an id is `(vendor, device)` (`PCI_ANY_ID` entries - class matches - are
+/// left out: `drives` names cards).
+pub struct ModuleIds {
+    pub module: String,
+    pub dir: String,
+    pub ids: Vec<(u16, u16)>,
+}
+
+/// The PCI ids of every module, read from its objects of the last build
+/// ([`build`] first). `struct pci_device_id` of the layer: six `u32`
+/// (vendor, device, subvendor, subdevice, class, class_mask), `driver_data`
+/// (`u64`), `override_only` (`u32`) - 40 bytes on both targets; the table ends
+/// with an all-zero entry.
+pub fn pci_ids(arch: Arch, release: bool) -> Result<Vec<ModuleIds>> {
+    const ENTRY: usize = 40;
+    const PREFIX: &[u8] = b"__ldh_devtable_pci_";
+    let out = out_dir(arch, release);
+    let linux = host_dir().join("linux");
+    let mut all = Vec::new();
+    for module in modules()? {
+        let mut ids = Vec::new();
+        for source in &module.sources {
+            let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("x");
+            let object = out.join(format!("{}-{stem}.o", module.name));
+            let bytes = std::fs::read(&object).with_context(|| format!("нет {} (сначала сборка)", object.display()))?;
+            for table in elf_symbols(&bytes, PREFIX)? {
+                for entry in table.chunks_exact(ENTRY) {
+                    let word = |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]);
+                    let (vendor, device, class) = (word(0), word(4), word(16));
+                    if vendor == 0 && device == 0 && class == 0 {
+                        break;
+                    }
+                    if vendor > 0xFFFF || device > 0xFFFF {
+                        continue;
+                    }
+                    let id = (vendor as u16, device as u16);
+                    if !ids.contains(&id) {
+                        ids.push(id);
+                    }
+                }
+            }
+        }
+        let dir = module.dir.strip_prefix(&linux).unwrap_or(&module.dir).to_string_lossy().replace('\\', "/");
+        all.push(ModuleIds { module: module.name, dir, ids });
+    }
+    Ok(all)
+}
+
+/// The contents of the symbols of an ELF64 little-endian object whose names
+/// start with `prefix` (their section bytes at the symbol's value, its size).
+fn elf_symbols(bytes: &[u8], prefix: &[u8]) -> Result<Vec<Vec<u8>>> {
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes(b.try_into().unwrap_or([0; 8])));
+    if bytes.get(0..4) != Some(b"\x7fELF".as_slice()) || bytes.get(4) != Some(&2) || bytes.get(5) != Some(&1) {
+        bail!("не ELF64 LE");
+    }
+    let bad = || anyhow::anyhow!("испорченный ELF");
+    let shoff = u64_at(0x28).ok_or_else(bad)? as usize;
+    let shentsize = usize::from(u16_at(0x3A).ok_or_else(bad)?);
+    let shnum = usize::from(u16_at(0x3C).ok_or_else(bad)?);
+    let section = |index: usize| -> Option<(u32, u64, u64, u32, u64)> {
+        let at = shoff + index * shentsize;
+        // (type, offset, size, link, entsize)
+        Some((u32_at(at + 4)?, u64_at(at + 0x18)?, u64_at(at + 0x20)?, u32_at(at + 0x28)?, u64_at(at + 0x38)?))
+    };
+    let mut found = Vec::new();
+    for index in 0..shnum {
+        let Some((kind, offset, size, link, entsize)) = section(index) else { continue };
+        if kind != 2 || entsize == 0 {
+            continue; // SHT_SYMTAB only
+        }
+        let (_, str_off, str_size, _, _) = section(link as usize).ok_or_else(bad)?;
+        let strings = bytes.get(str_off as usize..(str_off + str_size) as usize).ok_or_else(bad)?;
+        for sym in 0..(size / entsize) as usize {
+            let at = offset as usize + sym * entsize as usize;
+            let (Some(name), Some(shndx), Some(value), Some(len)) =
+                (u32_at(at), u16_at(at + 6), u64_at(at + 8), u64_at(at + 16))
+            else {
+                continue;
+            };
+            let name = &strings[(name as usize).min(strings.len())..];
+            let name = &name[..name.iter().position(|&b| b == 0).unwrap_or(name.len())];
+            if !name.starts_with(prefix) || shndx == 0 || shndx >= 0xFF00 {
+                continue;
+            }
+            let Some((_, sec_off, sec_size, _, _)) = section(usize::from(shndx)) else { continue };
+            if value + len > sec_size {
+                continue;
+            }
+            let start = (sec_off + value) as usize;
+            if let Some(data) = bytes.get(start..start + len as usize) {
+                found.push(data.to_vec());
+            }
+        }
+    }
+    Ok(found)
 }
 
 /// Build the archive for `arch`; its path (`.../libldhost_linux.a`).
 pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
     let triple = freeos_cc::triple(cbuild::c_target(arch));
-    let out = paths::target_dir()
-        .join("ldhost/c")
-        .join(triple)
-        .join(paths::profile_dir_name(release));
+    let out = out_dir(arch, release);
     std::fs::create_dir_all(&out).with_context(|| format!("не создать {}", out.display()))?;
     let clang = cbuild::llvm_tool("clang")?;
     let ar = cbuild::llvm_tool("llvm-ar")?;
@@ -178,6 +359,7 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
 
     let mut newest = None;
     newest_header(&host_dir().join("compat/include"), &mut newest);
+    newest_header(&host_dir().join("linux/include"), &mut newest);
     for module in &modules {
         newest_header(&module.dir, &mut newest);
     }
@@ -234,7 +416,8 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
         "// Generated by xtask from tools/ldhost/linux/MODULES. SPDX-License-Identifier: GPL-2.0-only\n",
     );
     for module in &modules {
-        text.push_str(&format!("int ldh_module_init_{}(void);\n", module.name));
+        // A module without module_init (a library: rtw88_core, mt76) gets an empty one (weak: the module's own wins).
+        text.push_str(&format!("__attribute__((weak)) int ldh_module_init_{}(void) {{ return 0; }}\n", module.name));
     }
     text.push_str("int (*const ldh_module_inits[])(void) = {\n");
     for module in &modules {
@@ -245,6 +428,16 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
         text.push_str(&format!("\t\"{}\",\n", module.name));
     }
     text.push_str("\t0\n};\n");
+    // late_initcall() of a module (cfg80211: regulatory.db), if it has one.
+    for module in &modules {
+        text.push_str(&format!("int ldh_late_init_{}(void) __attribute__((weak));\n", module.name));
+    }
+    text.push_str("int (*const ldh_module_late_inits[])(void) = {\n");
+    for module in &modules {
+        text.push_str(&format!("\tldh_late_init_{},\n", module.name));
+    }
+    // Weak and absent is null: counted, not terminated.
+    text.push_str(&format!("\t0\n}};\nconst int ldh_module_late_count = {};\n", modules.len()));
     if std::fs::read_to_string(&table).ok().as_deref() != Some(text.as_str()) {
         std::fs::write(&table, &text)
             .with_context(|| format!("не записать {}", table.display()))?;

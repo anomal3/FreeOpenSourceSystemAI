@@ -156,7 +156,7 @@ pub unsafe fn probe(root: &pci::Root) -> Option<Box<dyn Radio>> {
     // SAFETY: contract of the function.
     unsafe {
         pci::for_each(root, |device| {
-            if ids::is_ath9k(device.vendor, device.device) {
+            if ids::is_ath9k(device.vendor, device.device) && !crate::net::ldhost::reserved(device) {
                 found = Some(*device);
                 return false;
             }

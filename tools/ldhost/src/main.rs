@@ -52,12 +52,13 @@ extern crate alloc;
 mod clock;
 mod dma;
 mod linux;
+mod wifi;
 
 use core::sync::atomic::{Ordering, fence};
 
 use ldhost_rt::abi::{
     NETDEV_DRIVER_E1000, NETDEV_DRIVER_E1000E, NETDEV_DRIVER_IGB, NETDEV_DRIVER_IGC,
-    NETDEV_DRIVER_R8169, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_HEADER_BYTES, NETRING_LINK_AT,
+    NETDEV_DRIVER_NAMED, NETDEV_DRIVER_R8169, NETRING_BYTES, NETRING_NAME_AT, NETRING_NAME_BYTES, NETRING_DRIVER_AT, NETRING_HEADER_BYTES, NETRING_LINK_AT,
     NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT, NETRING_RX_HEAD_AT, NETRING_RX_TAIL_AT,
     NETRING_SLOT_BYTES, NETRING_SLOTS, NETRING_SPEED_AT, NETRING_TX_HEAD_AT, NETRING_TX_TAIL_AT,
 };
@@ -70,8 +71,9 @@ ldhost_rt::entry!(main);
 
 /// The interface name the kernel gives a Linux driver: its id in the ring
 /// header (`NETDEV_DRIVER_*`, the kernel's table in `user/driver.rs` names it
-/// `<driver> (linux)`). A driver not listed cannot be a network interface of
-/// the system yet: one line here and one in the kernel.
+/// `<driver> (linux)`). Any other driver (13.12) goes by name:
+/// `NETDEV_DRIVER_NAMED` and the name in the header - nothing to add here or
+/// in the kernel for a new driver.
 const RING_DRIVERS: [(&str, u32); 5] = [
     ("e1000", NETDEV_DRIVER_E1000),
     ("e1000e", NETDEV_DRIVER_E1000E),
@@ -79,6 +81,9 @@ const RING_DRIVERS: [(&str, u32); 5] = [
     ("igc", NETDEV_DRIVER_IGC),
     ("r8169", NETDEV_DRIVER_R8169),
 ];
+
+/// The MAC prefix of the harness's air card ("WA").
+const AIR_PREFIX: [u8; 3] = [0x02, 0x57, 0x41];
 
 /// The ring that the kernel's network stack reads and writes (`NETRING_*`).
 pub struct Ring {
@@ -98,13 +103,15 @@ impl Ring {
         unsafe { ((self.base + at) as *mut u32).write_volatile(value) }
     }
 
-    /// Allocate the ring and write the header.
-    fn create(mac: [u8; 6], driver: u32) -> Result<Self, i64> {
+    /// Allocate the ring and write the header; `name` - the driver's name for
+    /// [`NETDEV_DRIVER_NAMED`].
+    fn create(mac: [u8; 6], driver: u32, name: &str) -> Result<Self, i64> {
         let mut phys = 0u64;
         let base = dma_alloc(NETRING_BYTES, &mut phys);
         if base < 0 {
             return Err(base);
         }
+        dma::note_outside(NETRING_BYTES.next_multiple_of(4096));
         let ring = Self {
             base: base as usize,
             phys,
@@ -112,6 +119,10 @@ impl Ring {
         for (at, byte) in mac.iter().enumerate() {
             // SAFETY: inside the header.
             unsafe { ((ring.base + NETRING_MAC_AT + at) as *mut u8).write_volatile(*byte) };
+        }
+        for (at, byte) in name.bytes().take(NETRING_NAME_BYTES - 1).enumerate() {
+            // SAFETY: inside the header; the rest of the field stays zero.
+            unsafe { ((ring.base + NETRING_NAME_AT + at) as *mut u8).write_volatile(byte) };
         }
         ring.w32(NETRING_DRIVER_AT, driver);
         ring.w32(NETRING_MAGIC_AT, NETRING_MAGIC);
@@ -208,7 +219,7 @@ pub fn mac_text<'a>(mac: &[u8; 6], buf: &'a mut [u8; 17]) -> &'a str {
     core::str::from_utf8(&buf[..]).unwrap_or("?")
 }
 
-fn fail(what: &str, code: i64) -> ! {
+pub fn fail(what: &str, code: i64) -> ! {
     Line::new()
         .str("ldhost: ")
         .str(what)
@@ -248,9 +259,22 @@ fn main(args: Args) -> ! {
         .end();
 
     clock::calibrate();
+    // The device first (13.12): DMA memory is the held device's, and
+    // module_init of the wireless stack (mac80211_hwsim makes its radios
+    // there) already allocates sk_buffs. If no driver claims it, exit lets it go.
+    let handle = device_open(vendor, device, 0);
+    if handle < 0 {
+        fail("cannot take the device", handle);
+    }
+    let handle = handle as usize;
+    linux::set_handle(handle);
+
+    // Netlink messages of cfg80211 and mac80211_hwsim come to the Wi-Fi bridge.
+    wifi::bridge_init();
     // Every module linked in registers its pci_driver (module_init), as at
     // boot of Linux; the id tables decide who gets the device.
     let drivers = linux::modules_init();
+    wifi::late_init();
     let Some(driver) = linux::claims(vendor, device) else {
         Line::new()
             .str("ldhost: no Linux driver in this host claims the device (")
@@ -259,25 +283,6 @@ fn main(args: Args) -> ! {
             .end();
         exit(2)
     };
-    let Some(ring_id) = RING_DRIVERS
-        .iter()
-        .find(|(name, _)| *name == driver)
-        .map(|(_, id)| *id)
-    else {
-        Line::new()
-            .str("ldhost: Linux driver ")
-            .str(driver)
-            .str(" has no network ring name in the kernel yet")
-            .end();
-        exit(2)
-    };
-
-    let handle = device_open(vendor, device, 0);
-    if handle < 0 {
-        fail("cannot take the device", handle);
-    }
-    let handle = handle as usize;
-    linux::set_handle(handle);
 
     let id = device_config_read(handle, 0x00, 4);
     let sub = device_config_read(handle, 0x2C, 4);
@@ -308,10 +313,30 @@ fn main(args: Args) -> ! {
     if code < 0 {
         fail("the Linux driver did not take the device", i64::from(code));
     }
+    // A wireless card: cfg80211 has its station interface now.
+    if let Some(wdev) = wifi::find() {
+        if linux::NetDev::first().is_none_or(|eth| eth.mac()[..3] != AIR_PREFIX) {
+            wifi::run(handle, wdev, None);
+        }
+    }
     let Some(netdev) = linux::NetDev::first() else {
         fail("the Linux driver registered no network interface", -1)
     };
     let mac = netdev.mac();
+    // The air card of the harness (MAC prefix 02:57:41): the medium of
+    // mac80211_hwsim, whose radio 0 becomes the Wi-Fi card of the system.
+    if mac[..3] == AIR_PREFIX {
+        match wifi::find() {
+            Some(wdev) => wifi::run(handle, wdev, Some(netdev)),
+            None => fail("the air card came, but there is no mac80211_hwsim radio", -1),
+        }
+    }
+    let ring_id = RING_DRIVERS
+        .iter()
+        .find(|(name, _)| *name == driver)
+        .map_or(NETDEV_DRIVER_NAMED, |(_, id)| *id);
+
+
     let mut text = [0u8; 17];
     Line::new()
         .str("ldhost: linux driver ")
@@ -322,7 +347,7 @@ fn main(args: Args) -> ! {
         .str(mac_text(&mac, &mut text))
         .end();
 
-    let ring = match Ring::create(mac, ring_id) {
+    let ring = match Ring::create(mac, ring_id, driver) {
         Ok(ring) => ring,
         Err(code) => fail("no DMA memory for the network ring", code),
     };

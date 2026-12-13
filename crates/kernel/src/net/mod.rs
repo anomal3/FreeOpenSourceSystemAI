@@ -865,9 +865,16 @@ fn priority_check() {
 static LINK_SEEN: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 /// The cable of the card in use (04.12, Roman: «выключен, потом включаю —
-/// адрес не назначается»): when the link comes back, the address of an adapter
-/// on DHCP is dropped (it may be another network) and `/bin/dhcp` is asked for
-/// a lease at once. Called by the network task about once a second.
+/// адрес не назначается»; 13.12, ThinkPad P52: booted without the cable,
+/// plugged in later - no address ever). As Windows: the cable out - an
+/// address that came by DHCP is released (`ip`, `netcfg` and «Параметры» do
+/// not show the address of a network that is gone); the cable in - the
+/// address is asked for at once. Also when frames were dropped for lack of a
+/// link ([`card::take_no_link`]) and the link is up now: `/bin/dhcp` may be
+/// sleeping 10 s after a round whose frames never left. Common to every
+/// wired card that reports its link (`Card::link`: e1000, e1000e/igb,
+/// virtio-net with VIRTIO_NET_F_STATUS, Realtek, ...). Called by the network
+/// task about once a second.
 fn link_watch() {
     use core::sync::atomic::Ordering;
     let renew = {
@@ -879,18 +886,22 @@ fn link_watch() {
         }
         let Some((up, _)) = iface.device.link() else { return };
         let before = LINK_SEEN.swap(if up { 2 } else { 1 }, Ordering::Relaxed);
+        let name = iface.device.name();
+        let on_dhcp = iface.cfg.enabled && iface.cfg.dhcp;
         if before == 2 && !up {
-            crate::kprintln!("  network     : {}: cable out", iface.device.name());
+            crate::kprintln!("  network     : {name}: cable out");
+            if on_dhcp && !iface.address.is_unspecified() {
+                crate::kprintln!("  network     : {name}: address {} released (no cable)", iface.address);
+                forget_address(iface);
+            }
         }
-        let back = before == 1 && up;
-        if back && iface.cfg.enabled && iface.cfg.dhcp {
-            crate::kprintln!("  network     : {}: cable in, asking for an address", iface.device.name());
-            iface.address = Ipv4::UNSPECIFIED;
-            iface.netmask = Ipv4::UNSPECIFIED;
-            iface.gateway = Ipv4::UNSPECIFIED;
-            iface.table = arp::Table::new();
-            iface.cfg.lease = None;
-            HAS_ADDRESS.store(false, Ordering::Release);
+        let starved = up && card::take_no_link();
+        if before == 1 && up && on_dhcp {
+            crate::kprintln!("  network     : {name}: cable in, asking for an address");
+            forget_address(iface);
+            true
+        } else if starved && on_dhcp && iface.address.is_unspecified() {
+            crate::kprintln!("  network     : {name}: link up, asking for an address now");
             true
         } else {
             false
@@ -899,6 +910,16 @@ fn link_watch() {
     if renew {
         adapter::renew_now();
     }
+}
+
+/// The interface without an address: the network it was on may be gone.
+fn forget_address(iface: &mut Interface) {
+    iface.address = Ipv4::UNSPECIFIED;
+    iface.netmask = Ipv4::UNSPECIFIED;
+    iface.gateway = Ipv4::UNSPECIFIED;
+    iface.table = arp::Table::new();
+    iface.cfg.lease = None;
+    HAS_ADDRESS.store(false, core::sync::atomic::Ordering::Release);
 }
 
 /// When the priority was last looked at.

@@ -12,9 +12,11 @@
 //!   told about the access point and the association ([`Radio::join`]):
 //!   that is where iwlwifi adds its MAC context and station.
 //!
-//! A true fullmac card (brcmfmac: the firmware associates by itself) is not
-//! a [`Radio`]; its driver uses [`crate::supplicant`] for the keys and hands
-//! Ethernet frames to the kernel directly. None exists yet.
+//! * **fullmac** (13.12, [`Radio::mlme`]): the driver scans, authenticates
+//!   and associates by itself - the Linux driver host with cfg80211/mac80211
+//!   (any Linux Wi-Fi driver, brcmfmac too). The station keeps the 4-way
+//!   handshake ([`crate::supplicant`] over EAPOL in Ethernet frames), the
+//!   keys, the table of networks and the events; data is Ethernet both ways.
 //!
 //! Every method is called from one kernel task under one lock; nothing here
 //! may block for long (a transmit queue that is full is `Busy`, not a wait).
@@ -200,6 +202,49 @@ pub struct ScanRequest {
     pub ssid: Vec<u8>,
 }
 
+/// Authentication a fullmac card is asked for ([`MlmeConnect`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlmeAuth {
+    /// Open system (open networks, WPA2-Personal).
+    Open,
+    /// SAE (WPA3-Personal) done by the card - not used yet.
+    Sae,
+}
+
+/// Join an access point - for a card that authenticates and associates by
+/// itself ([`Radio::mlme`]).
+#[derive(Clone, Debug)]
+pub struct MlmeConnect {
+    pub bssid: [u8; 6],
+    pub channel: Channel,
+    pub ssid: Vec<u8>,
+    pub auth: MlmeAuth,
+    /// Pairwise cipher suite (`ie::suite::CCMP`), 0 - an open network.
+    pub pairwise: u32,
+    /// Group cipher suite, 0 - an open network.
+    pub group: u32,
+    /// AKM suite (`ie::suite::AKM_PSK`, `AKM_PSK_SHA256`), 0 - open.
+    pub akm: u32,
+    /// Our RSN element for the association request.
+    pub ie: Vec<u8>,
+}
+
+/// What a fullmac card reports ([`Radio::mlme_event`]).
+#[derive(Clone, Debug)]
+pub enum MlmeEvent {
+    /// A beacon or probe response heard during a scan (or while connected).
+    Bss { bssid: [u8; 6], channel: Channel, signal_dbm: i8, capability: u16, interval: u16, tsf: u64, ies: Vec<u8> },
+    /// The scan is over.
+    ScanDone { aborted: bool },
+    /// Associated (the port is still closed for a protected network).
+    Connected { bssid: [u8; 6], channel: Option<Channel>, aid: u16 },
+    /// The connection did not happen: 802.11 status, or no answer.
+    ConnectFailed { status: u16, timed_out: bool },
+    /// The connection ended: 802.11 reason; `local` - the card (or we) ended
+    /// it, not the access point.
+    Disconnected { reason: u16, local: bool },
+}
+
 /// The driver side of the contract.
 pub trait Radio: Send {
     /// Driver name for the log and the device list (`ath9k`, `iwlwifi`,
@@ -253,5 +298,50 @@ pub trait Radio: Send {
     /// Lines for the log and `wifi status` (registers, counters).
     fn report(&self) -> Vec<alloc::string::String> {
         Vec::new()
+    }
+
+    // -- Fullmac (MLME offload, 13.12) ---------------------------------------
+    //
+    // A card whose driver scans, authenticates and associates by itself - the
+    // Linux driver host with cfg80211/mac80211 (`kernel::wifi::ldhost`). The
+    // station then never sends a management frame: it asks for a scan and a
+    // connection, runs the 4-way handshake over EAPOL in Ethernet frames
+    // (`send_eth`/`receive_eth`), installs the keys ([`Radio::set_key`],
+    // [`Radio::set_key_rsc`]) and opens the port ([`Join::Authorized`]).
+    // Data goes as Ethernet frames both ways. Softmac drivers keep the
+    // defaults and nothing changes for them.
+
+    /// The card does the MLME (scan, authentication, association) itself.
+    fn mlme(&self) -> bool {
+        false
+    }
+    /// Start a scan (`ssid` empty - wildcard only); [`MlmeEvent::Bss`] and
+    /// [`MlmeEvent::ScanDone`] follow.
+    fn mlme_scan(&mut self, _ssid: &[u8]) -> Result<(), RadioError> {
+        Err(RadioError::Unsupported)
+    }
+    /// Authenticate and associate; [`MlmeEvent::Connected`] or
+    /// [`MlmeEvent::ConnectFailed`] follows.
+    fn mlme_connect(&mut self, _request: &MlmeConnect) -> Result<(), RadioError> {
+        Err(RadioError::Unsupported)
+    }
+    /// Leave the access point.
+    fn mlme_disconnect(&mut self, _reason: u16) {}
+    /// Next event of the card; `None` - nothing is waiting.
+    fn mlme_event(&mut self) -> Option<MlmeEvent> {
+        None
+    }
+    /// Send an Ethernet frame (data, or EAPOL before the port is open).
+    fn send_eth(&mut self, _frame: &[u8]) -> Result<(), RadioError> {
+        Err(RadioError::Unsupported)
+    }
+    /// Take one received Ethernet frame into `buf`; its length.
+    fn receive_eth(&mut self, _buf: &mut [u8]) -> Option<usize> {
+        None
+    }
+    /// [`Radio::set_key`] with the receive sequence counter of a group key
+    /// (a fullmac card needs it; softmac drivers count by themselves).
+    fn set_key_rsc(&mut self, key: &Key<'_>, _rsc: u64) -> Result<(), RadioError> {
+        self.set_key(key)
     }
 }

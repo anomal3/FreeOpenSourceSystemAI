@@ -35,6 +35,25 @@
 //! kernel then leaves such a card to the host ([`reserved`]), the census says
 //! "no driver", and `drvd` starts the package's program for it. A real machine
 //! has no such string, so nothing changes for it.
+//!
+//! # The setting `/etc/drivers.cfg` (13.12)
+//!
+//! The person's choice on a real machine: `linux=vvvv:dddd` gives the card to
+//! the Linux driver of the host ([`linux_chosen`], format in
+//! `devnames::choice`). Every built-in driver with a Linux twin asks
+//! [`reserved`] before it takes its card (`e1000`, `iwlwifi`, `ath9k`,
+//! `ath12k`). The device manager writes the file through `drvd`; it is read
+//! once at boot, so a change takes effect after a restart.
+//!
+//! The SMBIOS string may name any card the host carries a driver for (13.12:
+//! `8086:10d3` for `ldhost-e1000e`, `8086:10c9` for `ldhost-igb`), one string
+//! per card.
+//!
+//! # More than one card (13.12)
+//!
+//! Every driver program has a place (`user::driver::SLOTS`); the ring of each
+//! place is a link of its own, so two cards driven by two hosts are two
+//! interfaces.
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicU32, Ordering, fence};
@@ -52,15 +71,11 @@ use crate::sync::SpinLock;
 /// `vvvv:dddd` (lower case hex).
 pub const OEM_PREFIX: &str = "fossai.linux-layer=";
 
-/// Cards the host carries a driver for (one line per card of the layer); the
-/// kernel leaves one of them to the host only if the setting asks for it.
-const HOSTED: &[(u16, u16)] = &[(0x8086, 0x100E)];
-
 /// Is this PCI function reserved for the driver host (the test setting)?
 #[must_use]
 pub fn reserved(device: &pci::Device) -> bool {
-    if !HOSTED.contains(&(device.vendor, device.device)) {
-        return false;
+    if linux_chosen(device.vendor, device.device) {
+        return true;
     }
     let Some((_, strings)) = crate::hwprofile::structure(11) else {
         return false;
@@ -75,36 +90,67 @@ pub fn reserved(device: &pci::Device) -> bool {
 
 static SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Where the ring is, and whose place it belongs to.
+/// Cards `/etc/drivers.cfg` gives to the Linux driver (13.12,
+/// `devnames::choice`), read once: when the first driver asks at boot
+/// (`net::init` - the root and `/etc` are mounted by then; the census at the
+/// end of the boot asks at the latest). A change takes effect after a
+/// restart.
+static CHOSEN: SpinLock<Option<alloc::vec::Vec<(u16, u16)>>> = SpinLock::new(None);
+
+/// Does `/etc/drivers.cfg` give this card to the Linux driver: the built-in
+/// driver (`e1000`, `iwlwifi`, `ath9k`, `ath12k` - each asks [`reserved`])
+/// then leaves it, the census says "no driver", and `drvd` starts the
+/// package's host for it.
+#[must_use]
+pub fn linux_chosen(vendor: u16, device: u16) -> bool {
+    if let Some(list) = CHOSEN.lock().as_ref() {
+        return list.contains(&(vendor, device));
+    }
+    let text = crate::config::text(devnames::choice::NAME, 4096);
+    let list: alloc::vec::Vec<(u16, u16)> = devnames::choice::linux_ids(&text).collect();
+    for (v, d) in &list {
+        crate::kprintln!("  ldhost      : /etc/drivers.cfg gives {v:04x}:{d:04x} to the Linux driver; the built-in one leaves it to the host");
+    }
+    let hit = list.contains(&(vendor, device));
+    *CHOSEN.lock() = Some(list);
+    hit
+}
+
+/// Where the ring is.
 struct Link {
     /// The kernel's address of the ring (the DMA window).
     base: usize,
-    /// The place of the program's device (for the doorbell).
-    slot: usize,
 }
 
-static LINK: SpinLock<Option<Link>> = SpinLock::new(None);
+/// The ring of each place (`user::driver::SLOTS`, 13.12: one per card).
+static LINKS: [SpinLock<Option<Link>>; crate::user::driver::SLOTS] =
+    [const { SpinLock::new(None) }; crate::user::driver::SLOTS];
 
 /// The card the stack holds.
 struct HostedNic {
     name: &'static str,
     mac: [u8; 6],
     stats: Stats,
+    /// The place of the program's device (its ring, its doorbell).
+    slot: usize,
 }
 
-/// Put the ring in place and hand the card to the stack. `false` - a ring is
-/// already registered.
+/// Put the ring in place and hand the card to the stack. `false` - the place
+/// has a ring already.
 pub fn attach(base: usize, slot: usize, mac: [u8; 6], name: &'static str) -> bool {
+    let Some(link) = LINKS.get(slot) else {
+        return false;
+    };
     {
-        let mut link = LINK.lock();
+        let mut link = link.lock();
         if link.is_some() {
             return false;
         }
-        *link = Some(Link { base, slot });
+        *link = Some(Link { base });
     }
     // The header words the program shares are read in place; the indexes the
     // kernel owns start where the program left them (zero).
-    super::attach_usb(Box::new(HostedNic { name, mac, stats: Stats::default() }));
+    super::attach_usb(Box::new(HostedNic { name, mac, stats: Stats::default(), slot }));
     true
 }
 
@@ -115,8 +161,11 @@ pub fn doorbell() {
 
 /// The program's ring is going away: the card stops answering.
 pub fn detach(slot: usize) {
-    let mut link = LINK.lock();
-    if link.as_ref().is_some_and(|link| link.slot == slot) {
+    let Some(link) = LINKS.get(slot) else {
+        return;
+    };
+    let mut link = link.lock();
+    if link.is_some() {
         *link = None;
         crate::kprintln!("  ldhost      : the interface of place {slot} is gone with its program");
     }
@@ -152,7 +201,7 @@ impl Card for HostedNic {
             return Err(CardError::TooLong(frame.len()));
         }
         let slot = {
-            let guard = LINK.lock();
+            let guard = LINKS[self.slot].lock();
             let Some(link) = guard.as_ref() else {
                 self.stats.tx_dropped += 1;
                 return Err(CardError::Stopped);
@@ -172,7 +221,7 @@ impl Card for HostedNic {
             }
             fence(Ordering::Release);
             word(link.base, NETRING_TX_HEAD_AT).store(head.wrapping_add(1), Ordering::Release);
-            link.slot
+            self.slot
         };
         self.stats.tx_frames += 1;
         self.stats.tx_bytes += frame.len() as u64;
@@ -182,7 +231,7 @@ impl Card for HostedNic {
     }
 
     fn receive(&mut self, frame: &mut [u8; FRAME_MAX]) -> Option<usize> {
-        let guard = LINK.lock();
+        let guard = LINKS[self.slot].lock();
         let link = guard.as_ref()?;
         loop {
             let tail = word(link.base, NETRING_RX_TAIL_AT).load(Ordering::Relaxed);
@@ -220,7 +269,7 @@ impl Card for HostedNic {
     }
 
     fn link(&self) -> Option<(bool, u32)> {
-        let guard = LINK.lock();
+        let guard = LINKS[self.slot].lock();
         let Some(link) = guard.as_ref() else {
             return Some((false, 0));
         };

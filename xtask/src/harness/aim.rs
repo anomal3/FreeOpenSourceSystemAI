@@ -412,6 +412,15 @@ fn parse_origin(text: &str) -> Option<(i32, i32)> {
     Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
 }
 
+/// 13.12: the top left point of the content (under the title bar) of the
+/// window `title`, in screen points.
+pub fn content_origin(log: &str, title: &str) -> Result<(i32, i32)> {
+    let rect = window(log, title)?;
+    let scale = ui_scale(log)?;
+    let frame = if classic(log) { 4 * scale } else { 0 };
+    Ok((rect.x + frame, rect.y + title_h(log) * scale))
+}
+
 /// Куда именно везти указатель.
 ///
 /// Числа-отступы подобраны так, чтобы попадать при **любом** масштабе шрифта.
@@ -614,10 +623,13 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
             // fields `host`/`user`/`fullname`/`password`/`repeat`/`hint`/
             // `pin`/`pin-repeat`, `diag-on`/`diag-off`, `zoneN`, `keys-ru`.
             // `lock:` - the sign-in card: `options`, `pin`, `password`.
+            // `mstsc:` - the connection bar of a full-screen remote session
+            // (13.12): `pin`, `signal`, `minimize`, `restore`, `close`.
             let key = match (name.strip_prefix("snap:"), name.strip_prefix("share:"), name.strip_prefix("snip:")) {
                 (Some(zone), _, _) => format!("snap spot {zone} at "),
                 (_, Some(spot), _) => format!("share spot {spot} at "),
                 (_, _, Some(spot)) => format!("snip spot {spot} at "),
+                _ if name.starts_with("mstsc:") => format!("mstsc spot {} at ", &name[6..]),
                 _ => match (name.strip_prefix("oobe:"), name.strip_prefix("lock:")) {
                     (Some(spot), _) => format!("oobe spot {spot} at "),
                     (_, Some(spot)) => format!("lock spot {spot} at "),

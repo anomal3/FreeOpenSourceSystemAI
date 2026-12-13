@@ -50,10 +50,14 @@ use trans::{ImageInfo, Mem, PacketQueue, Regs, RxQueue, TxQueue};
 use trans1::Gen1;
 
 /// `iwlwifi     : …` in the log.
+/// 13.12: the line is also kept for `wifi log` (the screen of a Live stick
+/// without LOG.TXT).
 macro_rules! log {
-    ($($arg:tt)*) => {
-        crate::kprintln!("  iwlwifi     : {}", format_args!($($arg)*))
-    };
+    ($($arg:tt)*) => {{
+        let line = alloc::format!($($arg)*);
+        crate::kprintln!("  iwlwifi     : {}", line);
+        crate::wifi::pc::note_line("iwlwifi", &line);
+    }};
 }
 pub(crate) use log;
 
@@ -211,6 +215,10 @@ pub unsafe fn probe(root: &pci::Root) -> bool {
     // SAFETY: the caller's contract; the walk only reads configuration space.
     unsafe {
         pci::for_each(root, |device| {
+            // `/etc/drivers.cfg` gave the card to the Linux driver (13.12).
+            if crate::net::ldhost::reserved(device) {
+                return true;
+            }
             if let Some(model) = ids::lookup(device.vendor, device.device) {
                 if supports(device.vendor, device.device) {
                     found = Some((*device, model));
@@ -230,6 +238,8 @@ pub unsafe fn probe(root: &pci::Root) -> bool {
                 model.product,
                 model.family.name()
             );
+            let why = alloc::format!("семейство {} этим драйвером пока не ведётся", model.family.name());
+            crate::wifi::pc::note_card("iwlwifi", model.product, crate::wifi::pc::CardStage::Unsupported, &why);
         }
         return false;
     };
@@ -238,6 +248,10 @@ pub unsafe fn probe(root: &pci::Root) -> bool {
         Ok(card) => {
             *ADDRESS.lock() = Some(device.address);
             set_state(State::Probed);
+            // 13.12: the desktop shows the card from now on, not only when
+            // it runs; «Повторить» / `wifi retry` start it again.
+            crate::wifi::pc::note_card("iwlwifi", card.product, crate::wifi::pc::CardStage::Found, "");
+            crate::wifi::pc::set_retry(retry);
             *PENDING.lock() = Some(card);
             match crate::sched::spawn_daemon("iwlwifi", boot_task) {
                 Ok(_) => true,
@@ -250,6 +264,7 @@ pub unsafe fn probe(root: &pci::Root) -> bool {
         }
         Err(err) => {
             log!("{} 8086:{:04x}: {err}", device.address, device.device);
+            crate::wifi::pc::note_card("iwlwifi", model.product, crate::wifi::pc::CardStage::Failed, &err);
             false
         }
     }
@@ -426,7 +441,9 @@ fn from_stick(name: &str) -> Option<(Vec<u8>, String)> {
     None
 }
 
-/// The task: wait for the firmware, boot it, hand the card over.
+/// The task: wait for the firmware, boot it, hand the card over. A card that
+/// failed stays in [`PENDING`] (13.12): «Параметры › Wi-Fi» and `wifi retry`
+/// start it again ([`retry`]).
 fn boot_task() {
     let Some(mut card) = PENDING.lock().take() else { return };
     let mut said = false;
@@ -440,6 +457,11 @@ fn boot_task() {
                 "{} is not on this system yet; waiting for the package wifi-iwlwifi (drvd installs it from /media or the driver catalogue)",
                 card.fw_file.name
             );
+            let why = alloc::format!(
+                "нет файла {} (пакет wifi-iwlwifi; Live берёт его из \\FREEOS\\PKG\\IWLWIFI.FPK на флешке)",
+                card.fw_file.name
+            );
+            crate::wifi::pc::note_card("iwlwifi", card.product, crate::wifi::pc::CardStage::NoFirmware, &why);
             said = true;
         }
         set_state(State::NoFirmware);
@@ -450,6 +472,8 @@ fn boot_task() {
     }
     let pnvm = ids::pnvm_file(&card.prefix).and_then(|f| find_file(f.name)).map(|(data, _)| data);
     set_state(State::Starting);
+    crate::wifi::pc::note_card("iwlwifi", card.product, crate::wifi::pc::CardStage::Starting, "");
+    let mut last = String::new();
     for attempt in 1..=3 {
         match card.boot(&file, pnvm.as_deref()) {
             Ok(()) => {
@@ -461,13 +485,34 @@ fn boot_task() {
             }
             Err(err) => {
                 log!("start {attempt} of 3 failed: {err}");
+                last = err;
                 card.stop_device();
                 crate::sched::sleep_ms(500);
             }
         }
     }
     set_state(State::Failed);
-    log!("the card stays off; send LOG.TXT (lines 'iwlwifi')");
+    log!("the card stays off; send LOG.TXT (lines 'iwlwifi') or a photo of `wifi`");
+    crate::wifi::pc::note_card("iwlwifi", card.product, crate::wifi::pc::CardStage::Failed, &last);
+    *PENDING.lock() = Some(card);
+}
+
+/// Start a card that failed again (13.12: «Повторить» / the switch of
+/// «Параметры › Wi-Fi», `wifi retry`). `false` - it is not a failed card.
+fn retry() -> bool {
+    if state() != State::Failed as u8 || PENDING.lock().is_none() {
+        return false;
+    }
+    set_state(State::Probed);
+    log!("starting the card again (asked from the desktop or the shell)");
+    match crate::sched::spawn_daemon("iwlwifi", boot_task) {
+        Ok(_) => true,
+        Err(err) => {
+            log!("the boot task did not start: {err}");
+            set_state(State::Failed);
+            false
+        }
+    }
 }
 
 /// The card once its firmware runs, until the PC Wi-Fi layer takes it.

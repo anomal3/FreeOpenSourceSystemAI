@@ -32,6 +32,13 @@ pub struct RdpFile {
     /// Keys go as characters (Unicode input) instead of scancodes: the
     /// layout of this computer, not of the remote one (a FossAi line).
     pub unicode_input: bool,
+    /// The graphics pipeline (13.12, a FossAi line; `0` — bitmap updates
+    /// only, as before, for comparison).
+    pub gfx: bool,
+    /// Show only, send no keys and no mouse (13.12, `mstsc /viewonly`; not
+    /// saved): the test stand connects to the computer itself, where every
+    /// input sent would come back to the window.
+    pub view_only: bool,
     /// Lines we do not interpret.
     pub other: Vec<String>,
 }
@@ -54,6 +61,8 @@ impl Default for RdpFile {
             smart_sizing: true,
             slow_network: false,
             unicode_input: false,
+            gfx: true,
+            view_only: false,
             other: Vec::new(),
         }
     }
@@ -113,6 +122,7 @@ impl RdpFile {
                 ("smart sizing", "i") => file.smart_sizing = number() != Some(0),
                 ("disable wallpaper", "i") => file.slow_network = number() == Some(1),
                 ("fossai unicode input", "i") => file.unicode_input = number() == Some(1),
+                ("fossai graphics pipeline", "i") => file.gfx = number() != Some(0),
                 // Written by us every time.
                 ("use multimon", _) | ("prompt for credentials", _) => {}
                 _ => file.other.push(line.to_string()),
@@ -151,6 +161,9 @@ impl RdpFile {
         line(String::from("prompt for credentials:i:0"));
         if self.unicode_input {
             line(String::from("fossai unicode input:i:1"));
+        }
+        if !self.gfx {
+            line(String::from("fossai graphics pipeline:i:0"));
         }
         if !self.user.is_empty() {
             let user = if self.domain.is_empty() { self.user.clone() } else { format!("{}\\{}", self.domain, self.user) };

@@ -266,10 +266,12 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         user_abi::SYS_DEVICE_OPEN => device_open(a0, a1),
         user_abi::SYS_DEVICE_MAP => device_map(a0, a1),
         user_abi::SYS_DEVICE_WAIT => device_wait(a0, a1 as u64),
-        user_abi::SYS_DMA_ALLOC => dma_alloc(a0, a1),
+        user_abi::SYS_DMA_ALLOC => dma_alloc(a0, a1, a2 as u64),
         // 11.12.2026: the Linux driver host (`ldhost`).
         user_abi::SYS_DEVICE_CONFIG => device_config(a0, a1, a2),
         user_abi::SYS_NETDEV => netdev(a0, a1, a2),
+        // 13.12: port I/O of the held device (`inb`/`outl` of the host).
+        user_abi::SYS_DEVICE_PORT => device_port(a0, a1, a2),
         _ => ERR_NO_SYSCALL,
     }
 }
@@ -2759,6 +2761,19 @@ fn device_config(handle: usize, arg: usize, value: usize) -> i64 {
     }
 }
 
+/// `device_port(номер, порт | ширина | запись, значение)`: см.
+/// [`user_abi::SYS_DEVICE_PORT`] (13.12).
+fn device_port(handle: usize, arg: usize, value: usize) -> i64 {
+    if !super::allow(Rights::DEVICES) {
+        return user_abi::ERR_PERMISSION;
+    }
+    match super::with_current(|program| program.device_port(handle, arg, value as u32)) {
+        Some(Ok(word)) => i64::from(word),
+        Some(Err(err)) => driver_error(err),
+        None => user_abi::ERR_NO_PROGRAM,
+    }
+}
+
 /// `netdev(действие, номер устройства, физический адрес кольца)`: см.
 /// [`user_abi::SYS_NETDEV`]. Только root.
 fn netdev(op: usize, handle: usize, ring_phys: usize) -> i64 {
@@ -2779,6 +2794,7 @@ fn netdev(op: usize, handle: usize, ring_phys: usize) -> i64 {
         user_abi::NETDEV_UNREGISTER => match super::with_current(|program| program.netdev_slot(handle)) {
             Some(Some(slot)) => {
                 crate::net::ldhost::detach(slot);
+                crate::wifi::ldhost::detach(slot);
                 0
             }
             Some(None) => user_abi::ERR_BAD_FD,
@@ -2786,7 +2802,24 @@ fn netdev(op: usize, handle: usize, ring_phys: usize) -> i64 {
         },
         user_abi::NETDEV_DOORBELL => {
             crate::net::ldhost::doorbell();
+            crate::wifi::ldhost::doorbell();
             0
+        }
+        // 13.12: the Wi-Fi ring `LDW1` (`wifi::ldhost`).
+        user_abi::NETDEV_WIFI_REGISTER => {
+            match super::with_current(|program| program.netdev_wifi_register(handle, ring_phys as u64)) {
+                Some(Ok((name, radio))) => {
+                    // Outside the program's lock: the Wi-Fi layer starts its task.
+                    if let Some(radio) = radio {
+                        crate::wifi::pc::register(radio);
+                    }
+                    crate::kprintln!("  ldhost      : {name} is a Wi-Fi adapter now (ring of the program)");
+                    crate::devices::changed();
+                    0
+                }
+                Some(Err(err)) => driver_error(err),
+                None => user_abi::ERR_NO_PROGRAM,
+            }
         }
         _ => user_abi::ERR_UNSUPPORTED,
     }
@@ -2846,14 +2879,14 @@ fn device_wait(handle: usize, ms: u64) -> i64 {
 
 /// `dma_alloc(len, куда физический адрес) -> адрес`: см.
 /// [`user_abi::SYS_DMA_ALLOC`].
-fn dma_alloc(len: usize, out: usize) -> i64 {
+fn dma_alloc(len: usize, out: usize, limit: u64) -> i64 {
     if !super::allow(Rights::DEVICES) {
         return user_abi::ERR_PERMISSION;
     }
     if !space::user_can(out, 8, PageFlags::WRITE) {
         return ERR_BAD_ADDRESS;
     }
-    match super::with_current(|program| program.dma_alloc(len)) {
+    match super::with_current(|program| program.dma_alloc(len, limit)) {
         Some(Ok((base, phys))) => {
             // SAFETY: восемь байт по `out` проверены по таблицам программы.
             unsafe { (out as *mut u64).write_unaligned(phys) };
@@ -3118,7 +3151,7 @@ fn winstyle(id: i64, flags: usize) -> i64 {
     // Незнакомый флаг — отказ целиком, а не выполненная знакомая часть:
     // программа, попросившая больше, чем ядро умеет, должна узнать об этом
     // сразу, а не по окну, которое ведёт себя не так, как она рассчитывала.
-    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS;
+    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS | user_abi::WIN_STYLE_MINIMIZE;
     if flags & !(known as usize) != 0 {
         return ERR_UNSUPPORTED;
     }

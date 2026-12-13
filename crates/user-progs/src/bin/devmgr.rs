@@ -40,6 +40,17 @@
 //! «Обновить» на панели заодно просит службу обойти шину заново — как
 //! «Обновить конфигурацию оборудования» у Windows.
 
+//!
+//! # Встроенный драйвер или драйвер Linux (13.12)
+//!
+//! У некоторых карт есть оба: драйвер ядра FossAi (`iwlwifi`, `ath9k`,
+//! `ath12k`, `e1000`) и драйвер Linux из пакета драйвер-хоста `ldhost`. Если
+//! установленный пакет-программа называет карту в `drives`, на вкладке
+//! «Драйвер» есть кнопка «Использовать драйвер Linux» (или обратная -
+//! «Использовать встроенный драйвер»). Просьба уходит службе `drvd`, та
+//! пишет `/etc/drivers.cfg` (`devnames::choice`); ядро читает его при
+//! загрузке - изменения вступают в силу после перезагрузки.
+
 #![no_std]
 #![no_main]
 
@@ -591,6 +602,8 @@ struct DriverPackage {
     version: String,
     program: String,
     drives: Vec<String>,
+    /// Пакет несёт программу-драйвер, а не только прошивку.
+    has_program: bool,
 }
 
 #[derive(Default)]
@@ -599,6 +612,8 @@ struct DrvView {
     offers: Vec<Offered>,
     packages: Vec<DriverPackage>,
     catalogue_time: u64,
+    /// `/etc/drivers.cfg` (13.12): карты, отданные драйверу Linux.
+    choice: String,
 }
 
 impl DrvView {
@@ -657,6 +672,8 @@ fn read_drv_view() -> DrvView {
         }
     }
     view.packages = driver_packages();
+    view.choice =
+        read_bytes(devnames::choice::PATH, 16 * 1024).and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
     view
 }
 
@@ -706,6 +723,7 @@ fn driver_packages() -> Vec<DriverPackage> {
         }
         out.push(DriverPackage {
             version: manifest.version().unwrap_or("?").to_string(),
+            has_program: manifest.field("driver").is_some(),
             program: format!("/opt/{name}/{}", manifest.field("driver").unwrap_or("?")),
             name,
             drives,
@@ -759,6 +777,10 @@ enum Act {
     Update,
     Remove,
     Report,
+    /// Отдать карту драйверу Linux из пакета (13.12).
+    UseLinux,
+    /// Вернуть карту встроенному драйверу.
+    UseNative,
 }
 
 impl Act {
@@ -769,6 +791,8 @@ impl Act {
             Act::Update => "update",
             Act::Remove => "remove",
             Act::Report => "report",
+            Act::UseLinux => "linux",
+            Act::UseNative => "native",
         }
     }
 }
@@ -1281,7 +1305,9 @@ impl Manager {
     /// Кнопки вкладки «Драйвер» для устройства.
     fn actions(&self, device: &Device) -> Vec<(Act, &'static str, Weight)> {
         let mut out = Vec::new();
+        let switch = self.driver_switch(device);
         if !Self::package_side(device) {
+            out.extend(switch);
             return out;
         }
         let package = self.drv.package(&device.id).is_some();
@@ -1296,7 +1322,32 @@ impl Manager {
             let armed = self.remove_armed == Some(self.selected);
             out.push((Act::Remove, if armed { "Подтвердить удаление" } else { "Удалить пакет" }, Weight::Normal));
         }
+        out.extend(switch);
         out
+    }
+
+    /// Кнопка «встроенный / Linux» (13.12): у карты PCI, которую называет
+    /// установленный пакет-программа (драйвер-хост `ldhost`), если у неё есть
+    /// встроенный драйвер или она уже отдана драйверу Linux в
+    /// `/etc/drivers.cfg`.
+    fn driver_switch(&self, device: &Device) -> Option<(Act, &'static str, Weight)> {
+        if device.bus != Bus::Pci {
+            return None;
+        }
+        let (vendor, model) = devnames::parse_id(&device.id)?;
+        let packaged = self
+            .drv
+            .packages
+            .iter()
+            .any(|package| package.has_program && package.drives.iter().any(|drive| *drive == device.id));
+        if !packaged {
+            return None;
+        }
+        if devnames::choice::wants_linux(&self.drv.choice, vendor, model) {
+            return Some((Act::UseNative, "Использовать встроенный драйвер", Weight::Normal));
+        }
+        let builtin = device.driver.as_deref().is_some_and(|driver| driver != PROGRAM_DRIVER && !driver.ends_with("(linux)"));
+        builtin.then_some((Act::UseLinux, "Использовать драйвер Linux", Weight::Normal))
     }
 
     fn action_rects(&self, ctx: Ctx, plan: &Plan, device: &Device) -> Vec<(Act, Rect, &'static str, Weight)> {
@@ -1407,6 +1458,19 @@ impl Manager {
                 self.notice = Some(if ask_drvd("remove", &package) {
                     println(&format!("devmgr: asked drvd to remove {package}"));
                     format!("Пакет {package} удаляется; служба не будет искать драйвер этому устройству сама")
+                } else {
+                    refused
+                });
+            }
+            Act::UseLinux | Act::UseNative => {
+                let linux = act == Act::UseLinux;
+                self.notice = Some(if ask_drvd(if linux { "linux" } else { "native" }, &id) {
+                    println(&format!("devmgr: asked drvd to use the {} driver for {id}", if linux { "linux" } else { "built-in" }));
+                    String::from(if linux {
+                        "Карта перейдёт на драйвер Linux. Изменения вступят в силу после перезагрузки"
+                    } else {
+                        "Карта вернётся на встроенный драйвер. Изменения вступят в силу после перезагрузки"
+                    })
                 } else {
                     refused
                 });

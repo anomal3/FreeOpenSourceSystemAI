@@ -43,6 +43,15 @@ void *ldh_host_map_bar(long handle, u32 bar);
 long ldh_host_bar_size(long handle, u32 bar);
 /* Wait at most `ms` for the interrupt of the held function; how many came. */
 long ldh_host_wait_irq(u32 ms);
+/* 13.12: the DMA mask of the device (0 - fine, -1 - memory already given lies
+ * above it); DMA memory still to be had; port I/O inside an I/O BAR of the
+ * held function (the answer < 0 - refused); files for request_firmware. */
+int ldh_host_dma_limit(u64 mask);
+size_t ldh_host_dma_left(void);
+s64 ldh_host_port(u32 port, u32 width, int write, u32 value);
+long ldh_host_file_open(const char *path);
+long ldh_host_file_read(long fd, void *buf, size_t len);
+void ldh_host_file_close(long fd);
 u64 ldh_host_uptime_ms(void);
 u64 ldh_host_uptime_ns(void);
 void ldh_host_sleep_ms(u32 ms);

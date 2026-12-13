@@ -164,7 +164,7 @@ pub unsafe fn note_at_boot(rsdp: u64) {
     // SAFETY: see above; only configuration reads.
     unsafe {
         pci::for_each(&root, |device| {
-            if supports(device.vendor, device.device) && found.is_none() {
+            if supports(device.vendor, device.device) && found.is_none() && !crate::net::ldhost::reserved(device) {
                 found = Some(*device);
             } else if ATH11K_IDS.contains(&(device.vendor, device.device)) {
                 cousin = Some(*device);

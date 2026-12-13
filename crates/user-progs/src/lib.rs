@@ -34,6 +34,8 @@ pub mod app;
 pub mod filedlg;
 /// Значки темы из `/usr/share/icons` (22.11).
 pub mod icons;
+/// Packages on the medium: `/media` and the tree of the Live medium (13.12).
+pub mod medium;
 /// Стартовый код позиционно-независимой программы: перемещения до `_start`.
 mod start;
 

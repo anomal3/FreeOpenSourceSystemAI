@@ -215,7 +215,7 @@ enum {
 	SKB_GSO_SCTP = 1 << 14, SKB_GSO_ESP = 1 << 15, SKB_GSO_UDP = 1 << 16, SKB_GSO_UDP_L4 = 1 << 17,
 	SKB_GSO_FRAGLIST = 1 << 18,
 };
-enum { SKBTX_HW_TSTAMP = 1 << 0, SKBTX_SW_TSTAMP = 1 << 1, SKBTX_IN_PROGRESS = 1 << 2 };
+enum { SKBTX_HW_TSTAMP = 1 << 0, SKBTX_SW_TSTAMP = 1 << 1, SKBTX_IN_PROGRESS = 1 << 2, SKBTX_WIFI_STATUS = 1 << 4 };
 #define GSO_MAX_SIZE 65536
 #define GSO_MAX_SEGS 65535
 #define GSO_LEGACY_MAX_SIZE 65536u
@@ -246,8 +246,13 @@ struct skb_shared_info {
 
 struct net_device;
 struct sk_buff {
-	struct sk_buff *next;
-	struct sk_buff *prev;
+	union {
+		struct {
+			struct sk_buff *next;
+			struct sk_buff *prev;
+		};
+		struct list_head list;
+	};
 	struct net_device *dev;
 	struct sock *sk;
 	ktime_t tstamp;
@@ -285,6 +290,7 @@ struct sk_buff {
 	unsigned char *data;
 	unsigned int truesize;
 	refcount_t users;
+	void (*destructor)(struct sk_buff *skb);
 	u8 ldh_host_tx;
 };
 struct sk_buff_head { struct sk_buff *next; struct sk_buff *prev; u32 qlen; spinlock_t lock; };
@@ -729,6 +735,8 @@ struct netdev_queue {
 	unsigned long trans_start;
 	unsigned long ldh_stopped_at;
 	unsigned int ldh_inflight;
+	spinlock_t _xmit_lock;
+	int xmit_lock_owner;
 };
 
 struct napi_struct {
@@ -759,15 +767,25 @@ struct bpf_prog;
 struct netdev_bpf;
 struct xdp_frame;
 struct ifla_vf_info;
+struct ndmsg;
+struct nlattr;
 struct ifla_vf_stats;
 struct kernel_hwtstamp_config;
 struct netdev_phys_item_id;
 struct tc_to_netdev;
-enum tc_setup_type { TC_SETUP_QDISC_MQPRIO, TC_SETUP_BLOCK, TC_SETUP_QDISC_TAPRIO, TC_SETUP_QDISC_CBS, TC_SETUP_QDISC_ETF };
+enum tc_setup_type {
+	TC_QUERY_CAPS, TC_SETUP_QDISC_MQPRIO, TC_SETUP_CLSU32, TC_SETUP_CLSFLOWER, TC_SETUP_CLSMATCHALL,
+	TC_SETUP_CLSBPF, TC_SETUP_BLOCK, TC_SETUP_QDISC_CBS, TC_SETUP_QDISC_RED, TC_SETUP_QDISC_PRIO,
+	TC_SETUP_QDISC_MQ, TC_SETUP_QDISC_ETF, TC_SETUP_ROOT_QDISC, TC_SETUP_QDISC_GRED, TC_SETUP_QDISC_TAPRIO,
+	TC_SETUP_FT, TC_SETUP_QDISC_ETS, TC_SETUP_QDISC_TBF, TC_SETUP_QDISC_FIFO, TC_SETUP_QDISC_HTB, TC_SETUP_ACT,
+};
 
 enum netdev_reg_state { NETREG_UNINITIALIZED = 0, NETREG_REGISTERED, NETREG_UNREGISTERING, NETREG_UNREGISTERED, NETREG_RELEASED, NETREG_DUMMY };
 enum netdev_state_t { __LINK_STATE_START, __LINK_STATE_PRESENT, __LINK_STATE_NOCARRIER, __LINK_STATE_LINKWATCH_PENDING, __LINK_STATE_DORMANT, __LINK_STATE_TESTING };
 
+/* ethtool state of an interface (13.12, r8169: dev->ethtool->wol_enabled). An
+ * array of one inside net_device, so it needs no allocation. */
+struct ethtool_netdev_state { unsigned wol_enabled:1; unsigned module_fw_flash_in_progress:1; };
 struct net_device {
 	char name[IFNAMSIZ];
 	unsigned long state;
@@ -835,6 +853,16 @@ struct net_device {
 	const struct attribute_group *sysfs_groups[4];
 	u32 xdp_features;
 	struct net_device_core_stats __percpu *core_stats;
+	/* Wireless (13.12): the wireless_dev of cfg80211, and what it looks at. */
+	struct wireless_dev *ieee80211_ptr;
+	bool netns_local;
+	void *ml_priv;
+	unsigned int min_mtu_wireless;
+	struct list_head ldh_wlist;
+	u8 pcpu_stat_type;
+	struct pcpu_sw_netstats *tstats;
+	bool dismantle;
+	struct ethtool_netdev_state ethtool[1];
 	/* The host's own. */
 	unsigned char ldh_dev_addr[MAX_ADDR_LEN];
 	void *ldh_priv;
@@ -865,6 +893,8 @@ static inline void *netdev_priv(const struct net_device *dev) { return dev->ldh_
 #define dev_fetch_sw_netstats(s, stats) do { } while (0)
 #define netdev_stats_to_stats64(s64, s) do { (void)(s64); (void)(s); } while (0)
 
+struct net_device_path_ctx;
+struct net_device_path;
 struct net_device_ops {
 	int (*ndo_init)(struct net_device *dev);
 	void (*ndo_uninit)(struct net_device *dev);
@@ -884,6 +914,7 @@ struct net_device_ops {
 	int (*ndo_change_mtu)(struct net_device *dev, int new_mtu);
 	void (*ndo_tx_timeout)(struct net_device *dev, unsigned int txqueue);
 	void (*ndo_get_stats64)(struct net_device *dev, struct rtnl_link_stats64 *storage);
+	int (*ndo_fill_forward_path)(struct net_device_path_ctx *ctx, struct net_device_path *path);
 	bool (*ndo_has_offload_stats)(const struct net_device *dev, int attr_id);
 	struct net_device_stats *(*ndo_get_stats)(struct net_device *dev);
 	int (*ndo_vlan_rx_add_vid)(struct net_device *dev, __be16 proto, u16 vid);
@@ -897,6 +928,10 @@ struct net_device_ops {
 	int (*ndo_get_vf_config)(struct net_device *dev, int vf, struct ifla_vf_info *ivf);
 	int (*ndo_set_vf_link_state)(struct net_device *dev, int vf, int link_state);
 	int (*ndo_get_vf_stats)(struct net_device *dev, int vf, struct ifla_vf_stats *vf_stats);
+	int (*ndo_fdb_add)(struct ndmsg *ndm, struct nlattr *tb[], struct net_device *dev, const unsigned char *addr,
+			   u16 vid, u16 flags, struct netlink_ext_ack *extack);
+	int (*ndo_fdb_del)(struct ndmsg *ndm, struct nlattr *tb[], struct net_device *dev, const unsigned char *addr,
+			   u16 vid, struct netlink_ext_ack *extack);
 	int (*ndo_setup_tc)(struct net_device *dev, enum tc_setup_type type, void *type_data);
 	netdev_features_t (*ndo_fix_features)(struct net_device *dev, netdev_features_t features);
 	int (*ndo_set_features)(struct net_device *dev, netdev_features_t features);

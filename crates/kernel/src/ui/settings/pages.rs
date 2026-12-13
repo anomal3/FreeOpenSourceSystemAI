@@ -487,23 +487,14 @@ impl SettingsView {
         let Some(now) = crate::net::adapter::snapshot() else {
             return;
         };
-        // «Свойства: IP версии 4 (TCP/IPv4)» (11.12) — те же переключатели
-        // и поля из четырёх ячеек; применяет «Применить» внизу окна. Первым,
-        // как «Назначение IP» в «Ethernet» Windows 11; состояние — под ним.
-        y = pass.group(x, y, w, "Параметры IPv4");
-        let draft = &self.net;
-        y = row(pass, x, y, w, None, "Получить IP-адрес автоматически", "Адрес, маску и шлюз раздаёт сервер DHCP", Ctl::Radio(draft.auto_ip), Some(Deed::NetDhcp));
-        y = row(pass, x, y, w, None, "Использовать следующий IP-адрес", "", Ctl::Radio(!draft.auto_ip), Some(Deed::NetStatic));
-        for index in [super::IP_ADDRESS, super::IP_MASK, super::IP_GATEWAY] {
-            y = self.ip_row(pass, x, y, w, index);
-        }
-        let dns_auto_deed = draft.auto_ip.then_some(Deed::NetDnsAuto);
-        let dns_note = if draft.auto_ip { "" } else { "При адресе вручную — только вручную" };
-        y = row(pass, x, y, w, None, "Получить адрес DNS-сервера автоматически", dns_note, Ctl::Radio(draft.auto_dns), dns_auto_deed);
-        y = row(pass, x, y, w, None, "Использовать следующие адреса DNS-серверов", "", Ctl::Radio(!draft.auto_dns), Some(Deed::NetDnsManual));
-        for index in [super::IP_DNS1, super::IP_DNS2] {
-            y = self.ip_row(pass, x, y, w, index);
-        }
+        // «Назначение IP» (13.12, Роман: IP правят не в «Параметрах», а в
+        // «Сетевых подключениях», как в Windows): что действует сейчас, а
+        // «Изменить» открывает «Свойства: IP версии 4 (TCP/IPv4)» адаптера.
+        y = pass.group(x, y, w, "Параметры IP");
+        let ip_how = if now.dhcp { "Автоматически (DHCP)" } else { "Вручную" };
+        let dns_how = if now.dns_manual { "вручную" } else { "автоматически" };
+        let ip_desc = format!("{ip_how} · DNS-серверы {dns_how} · меняется в «Сетевых подключениях»");
+        y = row(pass, x, y, w, Some(Fi::NetworkWired), "Назначение IP", &ip_desc, Ctl::Button("Изменить", Weight::Normal), Some(Deed::Launch("/bin/ncpa --ipv4")));
 
         // «Состояние» (11.12), как окно состояния адаптера Windows: связь,
         // адрес и откуда он, счётчики, и словами — что не так.
@@ -547,47 +538,12 @@ impl SettingsView {
         let title = if fine { "Сеть работает" } else { "Что не так" };
         y = row(pass, x, y, w, Some(if fine { Fi::Check } else { Fi::Warning }), title, &why, Ctl::Button("Диагностика", Weight::Normal), Some(Deed::NetDiag));
 
-        // The classic window, per adapter (25.11, `/bin/ncpa`, «ncpa.cpl»):
-        // last on the page, so the keyboard order above stays as it was.
-        y = pass.group(x, y, w, "Дополнительно");
-        row(pass, x, y, w, Some(Fi::NetworkWired), "Настройка параметров адаптера", "Сетевые подключения: IP и DNS вручную, отключение, состояние", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/ncpa")));
-    }
-
-    /// Строка с полем адреса IPv4 справа (11.12): четыре ячейки 0–255,
-    /// точки нарисованы ([`mini_ui::ipfield`]). При «автоматически» — серая
-    /// и не нажимается.
-    fn ip_row(&self, pass: &mut Pass, x: i32, y: i32, w: u32, index: usize) -> i32 {
-        let ctx = pass.ctx;
-        let p = ctx.palette;
-        let h = ctx.px(50);
-        let rect = Rect::new(x, y, w, h);
-        let fw = ctx.px(220).min(w / 2);
-        let slot = Rect::new(rect.right() - ctx.px(18) as i32 - fw as i32, rect.y + (h as i32 - ctx.px(32) as i32) / 2, fw, ctx.px(32));
-        let enabled = self.net.ip_enabled(index);
-        let field = Field::Ip(index);
-        let focused = if enabled { pass.deed_in(slot, rect, Deed::NetEdit(field)) } else { false };
-        let next = y + (h + ctx.px(4)) as i32;
-        if !kit::hero_card(pass, rect) {
-            return next;
-        }
-        let tx = rect.x + ctx.px(36) as i32;
-        let room = (slot.x - tx - ctx.px(12) as i32).max(0) as u32;
-        let label = format!("{}:", super::IP_LABELS[index]);
-        pass.text(Role::Body, tx, paint::baseline(ctx, Role::Body, rect), room, &label, if enabled { p.ink } else { p.ink5 });
-        let editing = self.net.editing == Some(field);
-        pass.on(|s| {
-            if enabled {
-                paint::sunk(ctx, s, slot, ctx.px(theme::R_TAB));
-            } else {
-                draw::rounded_stroke(s, slot, ctx.px(theme::R_TAB), p.line3.color, p.line3.alpha);
-            }
-            if editing || focused {
-                draw::rounded_stroke(s, slot, ctx.px(theme::R_TAB), if editing { p.acc } else { p.ink4 }, 255);
-            }
-            let ink = if enabled { p.ink } else { p.ink5 };
-            self.net.ip[index].draw(ctx, s, ip_inner(ctx, slot), Role::Mono, editing, ink, if enabled { p.ink3 } else { p.ink5 }, p.acc);
-        });
-        next
+        // «Дополнительные сетевые параметры» Windows 11 (13.12): окно
+        // адаптеров - включение, отключение, свойства, IP и DNS вручную.
+        // Последними на странице: порядок клавиатуры выше не меняется.
+        y = pass.group(x, y, w, "Дополнительные сетевые параметры");
+        y = row(pass, x, y, w, Some(Fi::NetworkWired), "Дополнительные параметры сетевого адаптера", "Сетевые подключения: адаптеры, состояние, отключение, IP и DNS", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/ncpa")));
+        row(pass, x, y, w, Some(Fi::Info), "Свойства адаптера", "Компоненты и IP версии 4 (TCP/IPv4)", Ctl::Button("Свойства", Weight::Normal), Some(Deed::Launch("/bin/ncpa --props")));
     }
 
     /// Строка с полем ввода справа.
@@ -2280,12 +2236,6 @@ fn depth_rows(pass: &mut Pass, x: i32, y: i32, w: u32) {
         y = row(pass, x, y, w, None, look::depth_title(bits), "", Ctl::Radio(current == bits), Some(Deed::Look(LookDeed::Depth(bits))));
     }
     pass.note(x, y + ctx.px(4) as i32, w, "Меняется сразу. Кадр собирается в 32 битах и сводится к выбранной палитре при выводе на экран.");
-}
-
-/// Где внутри рамки поля адреса лежат ячейки (11.12): и для рисования, и для
-/// щелчка.
-pub(super) fn ip_inner(ctx: mini_ui::paint::Ctx, slot: Rect) -> Rect {
-    Rect::new(slot.x + ctx.px(8) as i32, slot.y, slot.w.saturating_sub(ctx.px(16)), slot.h)
 }
 
 /// «12,3 МБ» — байты счётчиков «Сети».

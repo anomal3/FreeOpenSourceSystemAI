@@ -16,11 +16,15 @@
 
 int dma_set_mask(struct device *dev, u64 mask)
 {
+	if (mask < DMA_BIT_MASK(24))
+		return -EIO;
+	/* New DMA memory of the host comes from below the mask (13.12,
+	 * SYS_DMA_ALLOC with a limit); memory already given above it - no. */
+	if (ldh_host_dma_limit(mask))
+		return -EIO;
 	dev->ldh_dma_mask = mask;
 	dev->dma_mask = &dev->ldh_dma_mask;
-	/* The DMA window of the kernel of FossAi lies low in memory; a mask of
-	 * 32 bits is good while it does (checked on every mapping below). */
-	return mask < DMA_BIT_MASK(24) ? -EIO : 0;
+	return 0;
 }
 
 int dma_set_coherent_mask(struct device *dev, u64 mask)

@@ -146,6 +146,11 @@ pub struct Held {
     msi_on: bool,
     /// Прерывает линией INTx (см. заголовок модуля), а не MSI.
     intx: bool,
+    /// The I/O BARs of the device - first port and length (13.12,
+    /// `SYS_DEVICE_PORT`), sized once when the program took the device.
+    io: [Option<(u16, u32)>; 6],
+    /// I/O decoding was turned on for the program.
+    io_on: bool,
 }
 
 /// Почему не вышло.
@@ -226,7 +231,10 @@ impl Program {
             device,
             sched::current()
         );
-        self.devices[handle] = Some(Held { device: found, slot, msi_on: false, intx: false });
+        // The I/O BARs are sized now, before the program touches the device
+        // (sizing turns decoding off for a moment).
+        let io = core::array::from_fn(|bar| found.io_bar(bar));
+        self.devices[handle] = Some(Held { device: found, slot, msi_on: false, intx: false, io, io_on: false });
 
         // Линия INTx (03.12): у устройства нет MSI, или программа попросила
         // линию сама. Обработчик места встаёт на линию до того, как устройству
@@ -302,13 +310,54 @@ impl Program {
         Ok(value & mask)
     }
 
+    /// Port I/O of the held device `handle` (`SYS_DEVICE_PORT`, 13.12): only
+    /// inside one of its I/O BARs.
+    pub fn device_port(&mut self, handle: usize, arg: usize, value: u32) -> Result<u32, DriverError> {
+        let held = self.devices.get_mut(handle).and_then(Option::as_mut).ok_or(DriverError::BadHandle)?;
+        let port = arg & 0xFFFF;
+        let width = (arg >> user_abi::DEVICE_PORT_WIDTH_SHIFT) & 0xFF;
+        if !matches!(width, 1 | 2 | 4) || port % width != 0 {
+            return Err(DriverError::Invalid);
+        }
+        let inside = held.io.iter().flatten().any(|&(base, len)| {
+            let (base, len) = (usize::from(base), len as usize);
+            port >= base && port + width <= base + len
+        });
+        if !inside {
+            return Err(DriverError::Refused);
+        }
+        #[cfg(target_arch = "x86_64")]
+        {
+            if !held.io_on {
+                // SAFETY: the device is the program's own; the BAR was given
+                // out by the firmware or the kernel.
+                unsafe { held.device.enable_io_space() };
+                held.io_on = true;
+            }
+            // SAFETY: the port lies inside an I/O BAR of the device the
+            // program holds (checked above), the width is 1, 2 or 4.
+            if arg & user_abi::DEVICE_PORT_WRITE != 0 {
+                unsafe { crate::arch::port_write(port as u16, width, value) };
+                Ok(value)
+            } else {
+                Ok(unsafe { crate::arch::port_read(port as u16, width) })
+            }
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            let _ = value;
+            Err(DriverError::Invalid)
+        }
+    }
+
     /// Make the held device `handle` a network interface of the system: the
     /// ring is the buffer whose physical address is `ring_phys`
     /// (`SYS_NETDEV`).
     pub fn netdev_register(&mut self, handle: usize, ring_phys: u64) -> Result<&'static str, DriverError> {
         use user_abi::{
-            NETDEV_DRIVER_E1000, NETDEV_DRIVER_E1000E, NETDEV_DRIVER_IGB, NETDEV_DRIVER_IGC, NETDEV_DRIVER_R8169,
-            NETRING_BYTES, NETRING_DRIVER_AT, NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT,
+            NETDEV_DRIVER_E1000, NETDEV_DRIVER_E1000E, NETDEV_DRIVER_IGB, NETDEV_DRIVER_IGC, NETDEV_DRIVER_NAMED,
+            NETDEV_DRIVER_R8169, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT,
+            NETRING_NAME_AT, NETRING_NAME_BYTES,
         };
         let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
         let (slot, address) = (held.slot, held.device.address);
@@ -339,6 +388,20 @@ impl Program {
             NETDEV_DRIVER_IGB => "igb (linux)",
             NETDEV_DRIVER_IGC => "igc (linux)",
             NETDEV_DRIVER_R8169 => "r8169 (linux)",
+            NETDEV_DRIVER_NAMED => {
+                // SAFETY: the header is inside the buffer checked above.
+                let raw: [u8; NETRING_NAME_BYTES] = unsafe {
+                    core::array::from_fn(|at| ((base + NETRING_NAME_AT + at) as *const u8).read_volatile())
+                };
+                let len = raw.iter().position(|&byte| byte == 0).ok_or(DriverError::Invalid)?;
+                let name = &raw[..len];
+                if name.is_empty()
+                    || !name.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+                {
+                    return Err(DriverError::Invalid);
+                }
+                hosted_name(core::str::from_utf8(name).map_err(|_| DriverError::Invalid)?)
+            }
             _ => return Err(DriverError::Invalid),
         };
         if !crate::net::ldhost::attach(base, slot, mac, name) {
@@ -346,6 +409,56 @@ impl Program {
         }
         crate::devices::reclaim(address, name);
         Ok(name)
+    }
+
+    /// Make the held device `handle` the machine's Wi-Fi adapter through the
+    /// ring `LDW1` at `ring_phys` (`SYS_NETDEV`, `NETDEV_WIFI_REGISTER`,
+    /// 13.12; see `wifi::ldhost`). A new adapter comes back for
+    /// `wifi::pc::register`, which the caller does without this lock.
+    pub fn netdev_wifi_register(
+        &mut self,
+        handle: usize,
+        ring_phys: u64,
+    ) -> Result<(&'static str, Option<alloc::boxed::Box<dyn wifi::radio::Radio>>), DriverError> {
+        use user_abi::{
+            WIFIRING_BYTES, WIFIRING_DRIVER_AT, WIFIRING_MAC_AT, WIFIRING_MAGIC, WIFIRING_MAGIC_AT, WIFIRING_PRODUCT_AT,
+            WIFIRING_PRODUCT_BYTES,
+        };
+        let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
+        let (slot, address) = (held.slot, held.device.address);
+        let buffer = self.dma.iter().find(|buffer| buffer.phys().as_u64() == ring_phys).ok_or(DriverError::NotFound)?;
+        if buffer.len() < WIFIRING_BYTES {
+            return Err(DriverError::Invalid);
+        }
+        let base = buffer.virt().as_usize();
+        // SAFETY: the buffer is the caller's own, mapped for the kernel, and
+        // at least `WIFIRING_BYTES` long (checked above).
+        let (magic, driver, mac, product) = unsafe {
+            let mut mac = [0u8; 6];
+            for (at, byte) in mac.iter_mut().enumerate() {
+                *byte = ((base + WIFIRING_MAC_AT + at) as *const u8).read_volatile();
+            }
+            let mut product = [0u8; WIFIRING_PRODUCT_BYTES];
+            for (at, byte) in product.iter_mut().enumerate() {
+                *byte = ((base + WIFIRING_PRODUCT_AT + at) as *const u8).read_volatile();
+            }
+            (
+                ((base + WIFIRING_MAGIC_AT) as *const u32).read_volatile(),
+                ((base + WIFIRING_DRIVER_AT) as *const u32).read_volatile(),
+                mac,
+                product,
+            )
+        };
+        if magic != WIFIRING_MAGIC || mac == [0; 6] || mac[0] & 1 != 0 {
+            return Err(DriverError::Invalid);
+        }
+        let name = crate::wifi::ldhost::driver_name(driver).ok_or(DriverError::Invalid)?;
+        let end = product.iter().position(|byte| *byte == 0).unwrap_or(product.len());
+        let product = alloc::string::String::from(alloc::string::String::from_utf8_lossy(&product[..end]).trim());
+        let product = if product.is_empty() { alloc::format!("Беспроводной адаптер ({name})") } else { product };
+        let radio = crate::wifi::ldhost::attach(base, slot, name, mac, product).map_err(|_| DriverError::Taken)?;
+        crate::devices::reclaim(address, name);
+        Ok((name, radio))
     }
 
     /// The place of the held device `handle` (for `NETDEV_UNREGISTER`).
@@ -382,9 +495,13 @@ impl Program {
     }
 
     /// Размер BAR `bar` устройства `handle` в байтах, без отображения
-    /// (`SYS_DEVICE_MAP` с `DEVICE_MAP_SIZE`, 11.12). Только BAR памяти.
+    /// (`SYS_DEVICE_MAP` с `DEVICE_MAP_SIZE`, 11.12). BAR памяти, а с 13.12 и
+    /// BAR портов (число портов).
     pub fn device_bar_size(&self, handle: usize, bar: usize) -> Result<u64, DriverError> {
         let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
+        if let Some((_, ports)) = held.io.get(bar).copied().flatten() {
+            return Ok(u64::from(ports));
+        }
         held.device.memory_bar(bar).ok_or(DriverError::NotFound)?;
         held.device.memory_bar_size(bar).ok_or(DriverError::NotFound)
     }
@@ -420,7 +537,9 @@ impl Program {
     }
 
     /// Выделить память для DMA; вернуть адрес в программе и физический.
-    pub fn dma_alloc(&mut self, len: usize) -> Result<(usize, u64), DriverError> {
+    /// `limit` - the highest physical address the device reaches (0 - any,
+    /// 13.12): a buffer above it is given back and refused.
+    pub fn dma_alloc(&mut self, len: usize, limit: u64) -> Result<(usize, u64), DriverError> {
         if self.devices.iter().all(Option::is_none) {
             // Без устройства память для DMA незачем: отдавать её некому.
             return Err(DriverError::BadHandle);
@@ -431,6 +550,11 @@ impl Program {
             return Err(DriverError::Limit);
         }
         let buffer = crate::mm::dma::alloc(len).map_err(|_| DriverError::NoMemory)?;
+        if limit != 0 && buffer.phys().as_u64() + len as u64 - 1 > limit {
+            // SAFETY: the buffer was not told to anyone yet.
+            unsafe { crate::mm::dma::free(&buffer) };
+            return Err(DriverError::NoMemory);
+        }
         let pages = len / PAGE_SIZE;
         let base = match self.reserve_device(pages) {
             Ok(base) => base,
@@ -481,6 +605,7 @@ impl Program {
             // The program's network interface goes first: its ring is about to
             // be given back, and the stack must not touch it any more.
             crate::net::ldhost::detach(held.slot);
+            crate::wifi::ldhost::detach(held.slot);
             // SAFETY: устройство принадлежало программе, и она кончилась.
             unsafe { held.device.quiesce() };
             // Линия гаснет со стороны устройства (`quiesce` ставит `Interrupt
@@ -514,6 +639,22 @@ impl Program {
         }
         released > 0
     }
+}
+
+/// `<name> (linux)` of a driver of the host that came by name
+/// (`NETDEV_DRIVER_NAMED`, 13.12), kept for the life of the kernel: the card,
+/// the census and the report hold `&'static str`. One string per driver name,
+/// so a host that restarts does not leak.
+fn hosted_name(driver: &str) -> &'static str {
+    static NAMES: crate::sync::SpinLock<Vec<&'static str>> = crate::sync::SpinLock::new(Vec::new());
+    let wanted = alloc::format!("{driver} (linux)");
+    let mut names = NAMES.lock();
+    if let Some(known) = names.iter().find(|known| **known == wanted) {
+        return known;
+    }
+    let leaked: &'static str = alloc::boxed::Box::leak(wanted.into_boxed_str());
+    names.push(leaked);
+    leaked
 }
 
 /// Ждать прерывания места `slot` не дольше `ms`; вернуть, сколько пришло.

@@ -1,6 +1,7 @@
 //! The station against the test access point on a simulated air: scan,
 //! join (open, WPA2, WPA2 with a TKIP group, WPA3-SAE), wrong passwords,
-//! DHCP through the group key, ping, beacon loss.
+//! DHCP through the group key, ping, beacon loss; and (13.12) the same through
+//! a fullmac card - the shape of the Linux driver host.
 
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
@@ -306,4 +307,426 @@ fn leaving_sends_deauthentication() {
     w.tick();
     assert!(w.ap.log.iter().any(|l| l.contains("station left")));
     assert!(w.events.iter().any(|e| matches!(e, Event::Disconnected { lost: false, .. })));
+}
+
+// ---------------------------------------------------------------------------
+// Fullmac (13.12): a card that scans and associates by itself - as the Linux
+// driver host with mac80211 does. The mock plays mac80211 against the same
+// test access point: probe, open authentication, association with our RSN
+// element, CCMP with the keys the station installs; the station keeps the
+// 4-way handshake over EAPOL in Ethernet frames.
+// ---------------------------------------------------------------------------
+
+use crate::radio::{Cipher, Join, Key, MlmeAuth, MlmeConnect, MlmeEvent};
+
+#[derive(Default)]
+struct Fullmac {
+    mac: [u8; 6],
+    /// 802.11 frames for the access point.
+    out: Vec<Vec<u8>>,
+    events: VecDeque<MlmeEvent>,
+    eth_in: VecDeque<Vec<u8>>,
+    scan_until: Option<u64>,
+    now: u64,
+    target: Option<MlmeConnect>,
+    associated: bool,
+    seq: u16,
+    tk: Option<crate::crypto::Aes128>,
+    pn: u64,
+    gtk: Option<(u8, crate::crypto::Aes128)>,
+    authorized: bool,
+    /// (pairwise, index, cipher, rsc) of every key installed.
+    keys: Vec<(bool, u8, Cipher, u64)>,
+    /// Raw 802.11 frames the station tried to send (must stay 0).
+    raw_tx: usize,
+    disconnects: usize,
+    /// Hold "connected" back a few ms (as cfg80211's workqueue does), so
+    /// message 1 comes first.
+    late_connect: bool,
+    late: Vec<(u64, MlmeEvent)>,
+}
+
+impl Fullmac {
+    fn next_seq(&mut self) -> u16 {
+        self.seq = (self.seq + 1) & 0xfff;
+        self.seq
+    }
+
+    /// A frame from the access point (what the card's firmware hears).
+    fn hear(&mut self, data: &[u8], channel: Channel) {
+        let Some(f) = crate::frame::Frame::parse(data) else { return };
+        let mgmt = f.kind() == crate::frame::kind::MGMT;
+        if mgmt && matches!(f.subtype(), crate::frame::kind::BEACON | crate::frame::kind::PROBE_RESP) {
+            if self.scan_until.is_some() {
+                if let Some(b) = crate::frame::parse_beacon(data) {
+                    self.events.push_back(MlmeEvent::Bss {
+                        bssid: b.bssid,
+                        channel,
+                        signal_dbm: -50,
+                        capability: b.capability,
+                        interval: b.interval,
+                        tsf: b.tsf,
+                        ies: b.ies.to_vec(),
+                    });
+                }
+            }
+            return;
+        }
+        if f.addr1() != self.mac && f.addr1() != crate::frame::BROADCAST {
+            return;
+        }
+        let Some(target) = self.target.clone() else { return };
+        if f.addr2() != target.bssid {
+            return;
+        }
+        if mgmt {
+            match f.subtype() {
+                crate::frame::kind::AUTH => {
+                    let Some(auth) = crate::frame::parse_auth(data) else { return };
+                    if auth.status != 0 {
+                        self.target = None;
+                        self.events.push_back(MlmeEvent::ConnectFailed { status: auth.status, timed_out: false });
+                        return;
+                    }
+                    let seq = self.next_seq();
+                    let mut req = crate::frame::mgmt_header(crate::frame::kind::ASSOC_REQ, &target.bssid, &self.mac, &target.bssid, seq);
+                    let cap = crate::frame::CAP_ESS | if target.pairwise != 0 { crate::frame::CAP_PRIVACY } else { 0 };
+                    req.extend_from_slice(&cap.to_le_bytes());
+                    req.extend_from_slice(&10u16.to_le_bytes());
+                    crate::ie::push(&mut req, crate::ie::id::SSID, &target.ssid);
+                    crate::ie::push(&mut req, crate::ie::id::RATES, &[0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24]);
+                    req.extend_from_slice(&target.ie);
+                    self.out.push(req);
+                }
+                crate::frame::kind::ASSOC_RESP => {
+                    let Some(answer) = crate::frame::parse_assoc_response(data) else { return };
+                    if answer.status != 0 {
+                        self.target = None;
+                        self.events.push_back(MlmeEvent::ConnectFailed { status: answer.status, timed_out: false });
+                        return;
+                    }
+                    self.associated = true;
+                    let event = MlmeEvent::Connected { bssid: target.bssid, channel: Some(target.channel), aid: answer.aid };
+                    if self.late_connect {
+                        self.late.push((self.now + 3, event));
+                    } else {
+                        self.events.push_back(event);
+                    }
+                }
+                crate::frame::kind::DEAUTH | crate::frame::kind::DISASSOC => {
+                    let reason = f.body().get(..2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
+                    self.drop_link();
+                    self.events.push_back(MlmeEvent::Disconnected { reason, local: false });
+                }
+                _ => {}
+            }
+            return;
+        }
+        if f.kind() != crate::frame::kind::DATA || !self.associated {
+            return;
+        }
+        let hdr_len = f.header_len();
+        let body = if f.protected() {
+            let opened = if f.addr1() == self.mac {
+                self.tk.as_ref().and_then(|tk| crate::crypto::ccmp_decrypt(tk, data, hdr_len))
+            } else {
+                let index = data.get(hdr_len + 3).map_or(0, |b| b >> 6);
+                self.gtk.as_ref().filter(|(i, _)| *i == index).and_then(|(_, k)| crate::crypto::ccmp_decrypt(k, data, hdr_len))
+            };
+            let Some((body, _)) = opened else { return };
+            body
+        } else {
+            data[hdr_len..].to_vec()
+        };
+        let mut frames = Vec::new();
+        crate::data::to_ethernet(&data[..hdr_len], &body, &mut frames);
+        self.eth_in.extend(frames);
+    }
+
+    fn drop_link(&mut self) {
+        self.target = None;
+        self.associated = false;
+        self.tk = None;
+        self.gtk = None;
+        self.authorized = false;
+    }
+}
+
+impl Radio for Fullmac {
+    fn name(&self) -> &'static str {
+        "fullmac"
+    }
+    fn product(&self) -> &'static str {
+        "Fake fullmac card"
+    }
+    fn address(&self) -> [u8; 6] {
+        self.mac
+    }
+    fn caps(&self) -> Caps {
+        Caps { band_2ghz: true, band_5ghz: true, hw_scan: true, ht_caps: Some(crate::ie::default_ht_caps(1)), max_power_dbm: 20 }
+    }
+    fn set_channel(&mut self, _channel: Channel) -> Result<(), RadioError> {
+        Ok(())
+    }
+    fn transmit(&mut self, _frame: &[u8], _opts: TxOpts) -> Result<(), RadioError> {
+        self.raw_tx += 1;
+        Err(RadioError::Unsupported)
+    }
+    fn receive(&mut self, _buf: &mut [u8]) -> Option<RxInfo> {
+        None
+    }
+    fn tick(&mut self, now_ms: u64) {
+        self.now = now_ms;
+        while let Some(at) = self.late.iter().position(|(due, _)| *due <= now_ms) {
+            let (_, event) = self.late.remove(at);
+            self.events.push_back(event);
+        }
+        if self.scan_until.is_some_and(|until| now_ms >= until) {
+            self.scan_until = None;
+            self.events.push_back(MlmeEvent::ScanDone { aborted: false });
+        }
+    }
+    fn join(&mut self, join: &Join) -> Result<(), RadioError> {
+        if matches!(join, Join::Authorized(..)) {
+            self.authorized = true;
+        }
+        Ok(())
+    }
+    fn set_key(&mut self, key: &Key<'_>) -> Result<(), RadioError> {
+        self.set_key_rsc(key, 0)
+    }
+    fn set_key_rsc(&mut self, key: &Key<'_>, rsc: u64) -> Result<(), RadioError> {
+        self.keys.push((key.pairwise, key.index, key.cipher, rsc));
+        if key.cipher == Cipher::Ccmp && key.key.len() >= 16 {
+            let mut k = [0u8; 16];
+            k.copy_from_slice(&key.key[..16]);
+            let aes = crate::crypto::Aes128::new(&k);
+            if key.pairwise {
+                self.tk = Some(aes);
+                self.pn = 0;
+            } else {
+                self.gtk = Some((key.index, aes));
+            }
+        }
+        Ok(())
+    }
+    fn clear_keys(&mut self) {
+        self.tk = None;
+        self.gtk = None;
+    }
+    fn mlme(&self) -> bool {
+        true
+    }
+    fn mlme_scan(&mut self, ssid: &[u8]) -> Result<(), RadioError> {
+        let seq = self.next_seq();
+        let probe = crate::frame::probe_request(&self.mac, ssid, false, None, seq);
+        self.out.push(probe);
+        self.scan_until = Some(self.now + 300);
+        Ok(())
+    }
+    fn mlme_connect(&mut self, request: &MlmeConnect) -> Result<(), RadioError> {
+        if request.auth != MlmeAuth::Open {
+            return Err(RadioError::Failed("SAE"));
+        }
+        self.target = Some(request.clone());
+        self.associated = false;
+        let seq = self.next_seq();
+        self.out.push(crate::frame::auth(&self.mac, &request.bssid, crate::frame::AUTH_OPEN, 1, 0, &[], seq));
+        Ok(())
+    }
+    fn mlme_disconnect(&mut self, reason: u16) {
+        self.disconnects += 1;
+        if let Some(target) = self.target.clone() {
+            let seq = self.next_seq();
+            self.out.push(crate::frame::deauth(crate::frame::kind::DEAUTH, &self.mac, &target.bssid, &target.bssid, reason, seq));
+            self.drop_link();
+            // cfg80211 reports our own disconnect too, as locally generated.
+            self.events.push_back(MlmeEvent::Disconnected { reason, local: true });
+        }
+    }
+    fn mlme_event(&mut self) -> Option<MlmeEvent> {
+        self.events.pop_front()
+    }
+    fn send_eth(&mut self, eth: &[u8]) -> Result<(), RadioError> {
+        let Some(target) = self.target.clone().filter(|_| self.associated) else { return Err(RadioError::Failed("not associated")) };
+        let seq = self.next_seq();
+        let frame = crate::data::from_ethernet(eth, &self.mac, &target.bssid, false, 0, seq).ok_or(RadioError::Failed("short"))?;
+        let frame = match self.tk.as_ref() {
+            Some(tk) => {
+                self.pn += 1;
+                crate::crypto::ccmp_encrypt(tk, &frame, 24, self.pn, 0)
+            }
+            None => frame,
+        };
+        self.out.push(frame);
+        Ok(())
+    }
+    fn receive_eth(&mut self, buf: &mut [u8]) -> Option<usize> {
+        let frame = self.eth_in.pop_front()?;
+        let len = frame.len().min(buf.len());
+        buf[..len].copy_from_slice(&frame[..len]);
+        Some(len)
+    }
+}
+
+struct FullWorld {
+    now: u64,
+    sta: Station,
+    radio: Fullmac,
+    ap: AccessPoint,
+    net: Services,
+    events: Vec<Event>,
+    eth: Vec<Vec<u8>>,
+}
+
+fn full_world(security: ApSecurity, channel: u8) -> FullWorld {
+    let radio = Fullmac { mac: STA, now: 1_000, ..Fullmac::default() };
+    let sta = Station::new(&radio, rng);
+    let cfg = ApConfig { ssid: b"FossAiTest".to_vec(), bssid: BSSID, channel: Channel::new(channel), security, country: Some(*b"RU") };
+    FullWorld { now: 1_000, sta, radio, ap: AccessPoint::new(cfg, rng), net: Services::new(BSSID), events: Vec::new(), eth: Vec::new() }
+}
+
+impl FullWorld {
+    fn tick(&mut self) {
+        self.now += 1;
+        self.sta.poll(self.now, &mut self.radio);
+        self.radio.tick(self.now);
+        self.sta.poll_mlme(self.now, &mut self.radio, &mut self.eth);
+        let channel = self.ap.cfg.channel;
+        let sent = core::mem::take(&mut self.radio.out);
+        for frame in sent {
+            let (air, up) = self.ap.on_frame(self.now, &frame, channel);
+            for f in air {
+                self.radio.hear(&f, channel);
+            }
+            for eth in up {
+                for reply in self.net.handle(&eth) {
+                    for f in self.ap.send_ethernet(&reply) {
+                        self.radio.hear(&f, channel);
+                    }
+                }
+            }
+        }
+        for f in self.ap.poll(self.now) {
+            self.radio.hear(&f, channel);
+        }
+        while let Some(event) = self.sta.next_event() {
+            self.events.push(event);
+        }
+    }
+
+    fn run_until(&mut self, max_ms: u64, done: impl Fn(&FullWorld) -> bool) -> bool {
+        for _ in 0..max_ms {
+            self.tick();
+            if done(self) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn connect(&mut self, password: &[u8]) -> Option<Event> {
+        let req = ConnectRequest { ssid: b"FossAiTest".to_vec(), password: password.to_vec(), bssid: None };
+        self.sta.connect(self.now, &mut self.radio, req);
+        self.run_until(20_000, |w| w.events.iter().any(|e| matches!(e, Event::Connected(_) | Event::Failed(_))));
+        self.events.iter().find(|e| matches!(e, Event::Connected(_) | Event::Failed(_))).cloned()
+    }
+
+    fn traffic(&mut self) {
+        self.sta.send(&mut self.radio, &arp_request()).unwrap();
+        assert!(self.run_until(200, |w| w.eth.iter().any(|f| f[12..14] == [0x08, 0x06] && f[20..22] == [0, 2])), "no ARP reply");
+        self.sta.send(&mut self.radio, &ping()).unwrap();
+        assert!(self.run_until(200, |w| w.eth.iter().any(|f| f.len() > 34 && f[23] == 1 && f[34] == 0)), "no echo reply");
+        self.sta.send(&mut self.radio, &dhcp_discover()).unwrap();
+        assert!(
+            self.run_until(200, |w| w.eth.iter().any(|f| f[0] == 0xff && f.len() > 42 && f[34..38] == [0, 67, 0, 68])),
+            "no DHCP offer"
+        );
+    }
+}
+
+#[test]
+fn fullmac_scan_fills_the_table() {
+    let mut w = full_world(ApSecurity::Wpa2(b"fossai-password".to_vec()), 6);
+    w.sta.scan(w.now, &mut w.radio, &[]);
+    assert!(w.run_until(2_000, |w| w.events.iter().any(|e| matches!(e, Event::ScanDone))));
+    let nets = w.sta.table.networks();
+    assert_eq!(nets.len(), 1);
+    assert_eq!(nets[0].name(), "FossAiTest");
+    assert_eq!(nets[0].channel.number, 6);
+    assert_eq!(nets[0].security(), crate::bss::Security::Wpa2Personal);
+    assert_eq!(w.sta.phase(), Phase::Idle);
+    assert_eq!(w.radio.raw_tx, 0);
+}
+
+#[test]
+fn fullmac_wpa2_four_way_by_the_station() {
+    let mut w = full_world(ApSecurity::Wpa2(b"fossai-password".to_vec()), 1);
+    let Some(Event::Connected(info)) = w.connect(b"fossai-password") else { panic!("{:?} {:?}", w.events, w.ap.log) };
+    assert_eq!(info.security, crate::bss::Security::Wpa2Personal);
+    assert_eq!(info.aid, 1);
+    // The port was opened after the keys: pairwise, then the group key of
+    // index 1 from message 3.
+    assert!(w.radio.authorized);
+    assert!(w.radio.keys.iter().any(|k| k.0 && k.2 == Cipher::Ccmp));
+    assert!(w.radio.keys.iter().any(|k| !k.0 && k.1 == 1 && k.2 == Cipher::Ccmp));
+    w.traffic();
+    // Message 4 reached the access point; data went under CCMP both ways.
+    assert_eq!(w.ap.keyed(), 1);
+    assert_eq!(w.radio.raw_tx, 0);
+}
+
+#[test]
+fn fullmac_message1_before_connected() {
+    let mut w = full_world(ApSecurity::Wpa2(b"fossai-password".to_vec()), 1);
+    w.radio.late_connect = true;
+    let Some(Event::Connected(_)) = w.connect(b"fossai-password") else { panic!("{:?} {:?}", w.events, w.ap.log) };
+    // Message 1 was not lost waiting for "connected": one round, no retry.
+    assert!(!w.ap.log.iter().any(|l| l.contains("timed out")));
+    w.traffic();
+}
+
+#[test]
+fn fullmac_open_network() {
+    let mut w = full_world(ApSecurity::Open, 11);
+    let Some(Event::Connected(info)) = w.connect(b"") else { panic!("{:?}", w.events) };
+    assert_eq!(info.channel.number, 11);
+    assert!(w.radio.authorized);
+    w.traffic();
+}
+
+#[test]
+fn fullmac_wrong_password() {
+    let mut w = full_world(ApSecurity::Wpa2(b"fossai-password".to_vec()), 1);
+    let Some(Event::Failed(failure)) = w.connect(b"not-the-password") else { panic!("{:?}", w.events) };
+    assert_eq!(failure, Failure::WrongPassword);
+    assert_eq!(w.sta.phase(), Phase::Idle);
+}
+
+#[test]
+fn fullmac_wpa3_is_refused_in_words() {
+    let mut w = full_world(ApSecurity::Wpa3(b"wpa3 pass".to_vec()), 6);
+    let Some(Event::Failed(failure)) = w.connect(b"wpa3 pass") else { panic!("{:?}", w.events) };
+    assert!(matches!(failure, Failure::Sae(_)), "{failure:?}");
+    assert!(w.radio.target.is_none());
+}
+
+#[test]
+fn fullmac_leave_and_access_point_deauth() {
+    let mut w = full_world(ApSecurity::Wpa2(b"fossai-password".to_vec()), 1);
+    assert!(matches!(w.connect(b"fossai-password"), Some(Event::Connected(_))));
+    w.sta.disconnect(w.now, &mut w.radio);
+    w.run_until(50, |_| false);
+    assert!(w.ap.log.iter().any(|l| l.contains("station left")));
+    // Ours, once: the card's late "disconnected" is not a second one.
+    assert_eq!(w.events.iter().filter(|e| matches!(e, Event::Disconnected { .. })).count(), 1);
+    assert_eq!(w.radio.disconnects, 1);
+    // Join again; the access point drops us: the station hears it.
+    w.events.clear();
+    assert!(matches!(w.connect(b"fossai-password"), Some(Event::Connected(_))));
+    w.radio.drop_link();
+    w.radio.events.push_back(MlmeEvent::Disconnected { reason: 7, local: false });
+    w.run_until(5, |_| false);
+    assert!(w.events.iter().any(|e| matches!(e, Event::Disconnected { reason: 7, lost: false })));
+    assert_eq!(w.sta.phase(), Phase::Idle);
 }

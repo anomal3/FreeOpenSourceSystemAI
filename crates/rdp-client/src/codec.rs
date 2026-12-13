@@ -296,8 +296,18 @@ fn rle_plane(data: &[u8], width: usize, height: usize, out: &mut [u8]) -> Result
     Ok(at)
 }
 
-/// Planar bitmap to `0xAARRGGBB`, rows top-down (the stream is bottom-up).
+/// Planar bitmap to `0xAARRGGBB`, rows top-down (the stream of a bitmap
+/// update is bottom-up).
 pub fn planar(data: &[u8], width: usize, height: usize) -> Result<Vec<u32>, CodecError> {
+    planar_rows(data, width, height, true)
+}
+
+/// Planar of the graphics pipeline (13.12): the stream is top-down.
+pub fn planar_top_down(data: &[u8], width: usize, height: usize) -> Result<Vec<u32>, CodecError> {
+    planar_rows(data, width, height, false)
+}
+
+fn planar_rows(data: &[u8], width: usize, height: usize, bottom_up: bool) -> Result<Vec<u32>, CodecError> {
     let header = *data.first().ok_or(CodecError::Truncated)?;
     let cll = header & 0x07;
     let cs = header & 0x08 != 0;
@@ -323,7 +333,7 @@ pub fn planar(data: &[u8], width: usize, height: usize) -> Result<Vec<u32>, Code
     }
     let mut out = vec![0u32; width * height];
     for y in 0..height {
-        let src_row = height - 1 - y;
+        let src_row = if bottom_up { height - 1 - y } else { y };
         for x in 0..width {
             let i = src_row * width + x;
             let a = u32::from(planes[0][i]);

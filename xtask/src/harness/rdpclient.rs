@@ -157,13 +157,37 @@ pub fn colors(path: &Path) -> Result<usize> {
     Ok(seen.len())
 }
 
-fn load(path: &Path) -> Result<(u32, u32, usize, Vec<u8>)> {
+pub fn load(path: &Path) -> Result<(u32, u32, usize, Vec<u8>)> {
     let decoder = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(path).with_context(|| format!("{}", path.display()))?));
     let mut reader = decoder.read_info()?;
     let mut buf = vec![0; reader.output_buffer_size().unwrap_or(0)];
     let info = reader.next_frame(&mut buf)?;
     buf.truncate(info.buffer_size());
     Ok((info.width, info.height, info.color_type.samples(), buf))
+}
+
+/// 13.12: the part `(x, y, w, h)` of a shot against the whole shot scaled
+/// to `w`×`h` by nearest points (as `mstsc` scales a remote picture that does
+/// not fit its window): `(points within ±24 per channel, points)`.
+pub fn mirror(shot: &Path, part: (i32, i32, u32, u32)) -> Result<(usize, usize)> {
+    let (sw, sh, n, buf) = load(shot)?;
+    let (px, py, pw, ph) = part;
+    if px < 0 || py < 0 || pw == 0 || ph == 0 || px as u32 + pw > sw || py as u32 + ph > sh {
+        anyhow::bail!("picture {part:?} is not inside the shot {sw}x{sh}");
+    }
+    let mut same = 0;
+    for dy in 0..ph as usize {
+        let sy = (dy * sh as usize / ph as usize).min(sh as usize - 1);
+        for dx in 0..pw as usize {
+            let sx = (dx * sw as usize / pw as usize).min(sw as usize - 1);
+            let a = &buf[((py as usize + dy) * sw as usize + px as usize + dx) * n..][..3];
+            let b = &buf[(sy * sw as usize + sx) * n..][..3];
+            if a.iter().zip(b).all(|(x, y)| x.abs_diff(*y) <= 24) {
+                same += 1;
+            }
+        }
+    }
+    Ok((same, pw as usize * ph as usize))
 }
 
 /// Compare the client's shot (window at 0,0) with the guest's own shot over

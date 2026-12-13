@@ -116,6 +116,22 @@ static const char *pointer(struct out *o, const char *fmt, const void *p, int wi
 	int i;
 
 	switch (*fmt) {
+	case 'V': {
+		/* %pV: a struct va_format (iwlwifi's messages, 13.12). */
+		const struct va_format *vaf = p;
+		char tmp[512];
+		va_list va;
+		int n;
+
+		fmt++;
+		if (!vaf)
+			return fmt;
+		va_copy(va, *vaf->va);
+		n = vsnprintf(tmp, sizeof(tmp), vaf->fmt, va);
+		va_end(va);
+		puts_n(o, tmp, min_t(size_t, (size_t)max(n, 0), sizeof(tmp) - 1));
+		return fmt;
+	}
 	case 'M':
 	case 'm': {
 		bool colons = *fmt == 'M';

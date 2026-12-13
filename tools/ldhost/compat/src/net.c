@@ -479,7 +479,13 @@ int ldh_netdev_xmit(void *netdev, const u8 *frame, u32 len)
 
 void *ldh_netdev_first(void)
 {
-	return list_first_entry_or_null(&netdevs, struct net_device, dev_list);
+	struct net_device *dev;
+
+	/* The card of the driver, not a radiotap monitor of mac80211_hwsim. */
+	list_for_each_entry(dev, &netdevs, dev_list)
+		if (dev->type == ARPHRD_ETHER)
+			return dev;
+	return NULL;
 }
 
 const char *ldh_netdev_name(void *netdev)

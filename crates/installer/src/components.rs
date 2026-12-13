@@ -69,15 +69,20 @@ const HIDDEN: [(&str, &[&str]); 2] = [("debian", &["debian-12.fpk"]), ("craftupd
 
 /// Small packages every system gets: sample packages and the edu driver
 /// (`drvd` looks for drivers in `/media`).
-const ALWAYS: [&str; 7] = [
+const ALWAYS: [&str; 10] = [
     "hello-1.0.fpk",
     "extra-1.0.fpk",
+    "orphan-1.0.fpk",
     "winforms-1.0.fpk",
     "edu-1.0.fpk",
     "edu-nodev-1.0.fpk",
     "edu-raw-1.0.fpk",
     // Qualcomm WCN7850 Wi-Fi firmware for `drvd` (03.12).
     "wifi-ath12k-1.0.fpk",
+    // The Linux driver host with wired network drivers and their firmware
+    // (13.12): for a network card without a native driver.
+    "ldhost-net-1.0.fpk",
+    "ldhost-net-firmware-20261124.fpk",
 ];
 
 /// Index of the component with this id.

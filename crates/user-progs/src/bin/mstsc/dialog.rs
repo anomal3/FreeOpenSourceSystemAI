@@ -11,7 +11,7 @@ use mini_ui::draw;
 use mini_ui::iconset::{self, Fi};
 use mini_ui::paint::{self, Ctx, Weight};
 use mini_ui::typeface::Role;
-use mini_ui::{Rect, Scale, Surface, theme};
+use mini_ui::{Color, Rect, Scale, Surface, theme};
 use rdp_client::rdpfile::{self, RdpFile};
 use user_progs::app;
 use user_progs::filedlg::{Dialog as FileDialog, Filter, Options, Outcome};
@@ -28,8 +28,49 @@ const SPACE: u32 = ' ' as u32;
 const CTRL_V: u32 = 0x16;
 const MAX_FIELD: usize = 200;
 
-/// Screen sizes offered (0×0 — full screen).
-const SCREENS: [(u32, u32); 8] = [(0, 0), (1024, 768), (1280, 720), (1280, 1024), (1366, 768), (1600, 900), (1920, 1080), (2560, 1440)];
+/// Screen sizes of the list (as mstsc's «Параметры экрана»); the
+/// monitor's own size is added, sizes bigger than it are left out.
+const SIZES: [(u32, u32); 18] = [
+    (640, 480),
+    (800, 600),
+    (1024, 768),
+    (1152, 864),
+    (1280, 720),
+    (1280, 768),
+    (1280, 800),
+    (1280, 1024),
+    (1360, 768),
+    (1366, 768),
+    (1440, 900),
+    (1600, 900),
+    (1600, 1200),
+    (1680, 1050),
+    (1920, 1080),
+    (1920, 1200),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+/// The entries of the screen list: (0, 0) — full screen first, then the
+/// sizes up to the monitor's (and the monitor's own one), small to big.
+fn screen_entries(monitor: (u32, u32)) -> Vec<(u32, u32)> {
+    let (mw, mh) = (monitor.0.max(1024), monitor.1.max(768));
+    let mut list: Vec<(u32, u32)> = SIZES.iter().copied().filter(|&(w, h)| w <= mw && h <= mh).collect();
+    if monitor.0 >= 640 && monitor.1 >= 480 && !list.contains(&monitor) {
+        list.push(monitor);
+    }
+    list.sort_by_key(|&(w, h)| (u64::from(w) * u64::from(h), w));
+    list.insert(0, (0, 0));
+    list
+}
+
+fn screen_label(entry: (u32, u32), monitor: (u32, u32)) -> String {
+    match entry {
+        (0, 0) => format!("Во весь экран ({} × {})", monitor.0, monitor.1),
+        e if e == monitor => format!("{} × {} — как этот экран", e.0, e.1),
+        (w, h) => format!("{w} × {h}"),
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -127,6 +168,13 @@ struct State {
     message: Option<String>,
     recent: Vec<String>,
     recent_open: bool,
+    /// The monitor's size (the «как этот экран» entry and the full screen).
+    monitor: (u32, u32),
+    /// The screen size list is open: the entry under the mouse or the
+    /// arrows, and the first entry shown.
+    screens_open: bool,
+    screens_hot: usize,
+    screens_top: usize,
     file_dialog: Option<(FileDialog, bool)>,
     done: Option<Choice>,
 }
@@ -206,23 +254,19 @@ impl State {
     }
 
     fn cycle(&mut self, opt: Opt, step: i32) {
+        if opt == Opt::Screen {
+            // The list opens instead (see `open_screens`); this steps
+            // through its entries.
+            let entries = screen_entries(self.monitor);
+            let now = self.screen_index(&entries);
+            let next = ((now as i32 + step).rem_euclid(entries.len() as i32)) as usize;
+            self.choose_screen(entries[next]);
+            return;
+        }
         let f = &mut self.file;
         let turn = |value: usize, len: usize| ((value as i32 + step).rem_euclid(len as i32)) as usize;
         match opt {
-            Opt::Screen => {
-                let now = if f.screen_mode == 2 {
-                    0
-                } else {
-                    SCREENS.iter().position(|&(w, h)| w == f.width && h == f.height).unwrap_or(2)
-                };
-                let next = turn(now, SCREENS.len());
-                if next == 0 {
-                    f.screen_mode = 2;
-                } else {
-                    f.screen_mode = 1;
-                    (f.width, f.height) = SCREENS[next];
-                }
-            }
+            Opt::Screen => {}
             Opt::Colors => f.bpp = if f.bpp == 16 { 32 } else { 16 },
             Opt::Sound => f.audio_mode = turn(f.audio_mode as usize, 3) as u32,
             Opt::Keys => f.keyboard_hook = if f.keyboard_hook == 0 { 2 } else { 0 },
@@ -235,6 +279,65 @@ impl State {
                     _ => (f.credssp, f.authentication_level) = (false, 2),
                 }
             }
+        }
+    }
+
+    /// Where the current choice is in `entries`.
+    fn screen_index(&self, entries: &[(u32, u32)]) -> usize {
+        let f = &self.file;
+        if f.screen_mode == 2 {
+            return 0;
+        }
+        entries.iter().position(|&(w, h)| w == f.width && h == f.height).unwrap_or(0)
+    }
+
+    fn choose_screen(&mut self, entry: (u32, u32)) {
+        let f = &mut self.file;
+        if entry == (0, 0) {
+            f.screen_mode = 2;
+        } else {
+            f.screen_mode = 1;
+            (f.width, f.height) = entry;
+        }
+        println(&format!("mstsc: screen size {}", if entry == (0, 0) { String::from("full screen") } else { format!("{}x{}", entry.0, entry.1) }));
+    }
+
+    fn open_screens(&mut self, ctx: Ctx, area: Rect) {
+        let entries = screen_entries(self.monitor);
+        self.screens_hot = self.screen_index(&entries);
+        self.screens_top = 0;
+        self.screens_open = true;
+        let p = plan(ctx, area, self.expanded, self.page);
+        let (list, row_h, rows) = self.screens_plan(ctx, area, p.rows[0]);
+        self.scroll_to_hot(rows);
+        println(&format!("mstsc: screen size list opened, {} entries, {rows} shown", entries.len()));
+        // Where the entries are (content points): the test stand aims at them.
+        for i in 0..rows {
+            let index = self.screens_top + i;
+            println(&format!("mstsc: screens entry {index} at {},{}", list.x + list.w as i32 / 2, list.y + i as i32 * row_h + row_h / 2));
+        }
+    }
+
+    /// The open list: its rectangle, row height, rows that fit and where.
+    fn screens_plan(&self, ctx: Ctx, area: Rect, row: Rect) -> (Rect, i32, usize) {
+        let count = screen_entries(self.monitor).len();
+        let row_h = ctx.px(28) as i32;
+        let below = (area.bottom() - row.bottom() - ctx.px(8) as i32).max(0);
+        let above = (row.y - area.y - ctx.px(8) as i32).max(0);
+        let fit_below = (below / row_h) as usize;
+        let fit_above = (above / row_h) as usize;
+        let (rows, down) = if fit_below >= count.min(8) || fit_below >= fit_above { (count.min(fit_below.max(1)), true) } else { (count.min(fit_above.max(1)), false) };
+        let h = rows as i32 * row_h;
+        let y = if down { row.bottom() } else { row.y - h };
+        (Rect::new(row.x, y, row.w, h as u32), row_h, rows)
+    }
+
+    /// Keep the highlighted entry inside the shown rows.
+    fn scroll_to_hot(&mut self, rows: usize) {
+        if self.screens_hot < self.screens_top {
+            self.screens_top = self.screens_hot;
+        } else if self.screens_hot >= self.screens_top + rows {
+            self.screens_top = self.screens_hot + 1 - rows;
         }
     }
 
@@ -276,6 +379,22 @@ impl State {
     fn key(&mut self, code: u32, mods: i32, latin: u32) {
         let ctrl = mods & user_abi::WIN_MOD_CTRL != 0;
         let shift = mods & user_abi::WIN_MOD_SHIFT != 0;
+        if self.screens_open {
+            let count = screen_entries(self.monitor).len();
+            match code {
+                user_abi::WIN_KEY_DOWN => self.screens_hot = (self.screens_hot + 1).min(count - 1),
+                user_abi::WIN_KEY_UP => self.screens_hot = self.screens_hot.saturating_sub(1),
+                user_abi::WIN_KEY_HOME => self.screens_hot = 0,
+                user_abi::WIN_KEY_END => self.screens_hot = count - 1,
+                ENTER | RETURN | SPACE => {
+                    let entry = screen_entries(self.monitor)[self.screens_hot];
+                    self.choose_screen(entry);
+                    self.screens_open = false;
+                }
+                _ => self.screens_open = false,
+            }
+            return;
+        }
         if self.recent_open && code != user_abi::WIN_KEY_DOWN {
             self.recent_open = false;
             if code == ESCAPE {
@@ -339,6 +458,18 @@ impl State {
 
     fn click(&mut self, ctx: Ctx, area: Rect, x: i32, y: i32) {
         let p = plan(ctx, area, self.expanded, self.page);
+        if self.screens_open {
+            self.screens_open = false;
+            let (list, row_h, rows) = self.screens_plan(ctx, area, p.rows[0]);
+            if list.contains(x, y) {
+                let index = self.screens_top + ((y - list.y) / row_h) as usize;
+                if index < (self.screens_top + rows).min(screen_entries(self.monitor).len()) {
+                    let entry = screen_entries(self.monitor)[index];
+                    self.choose_screen(entry);
+                }
+            }
+            return;
+        }
         if self.recent_open {
             self.recent_open = false;
             let row_h = ctx.px(30) as i32;
@@ -365,9 +496,17 @@ impl State {
                 } else if p.toggle.contains(x, y) {
                     self.expanded = !self.expanded;
                     println(&format!("mstsc: options {}", if self.expanded { "shown" } else { "hidden" }));
+                    if self.expanded {
+                        let row = plan(ctx, area, true, self.page).rows[0];
+                        println(&format!("mstsc: screens row at {},{}", row.x + row.w as i32 / 2, row.y + row.h as i32 / 2));
+                    }
                 } else if self.expanded {
                     for (i, row) in p.rows.iter().enumerate() {
                         if row.contains(x, y) {
+                            if OPTS[i] == Opt::Screen {
+                                self.open_screens(ctx, area);
+                                continue;
+                            }
                             let step = if x < row.x + ctx.px(36) as i32 { -1 } else { 1 };
                             self.cycle(OPTS[i], step);
                         }
@@ -398,6 +537,36 @@ impl State {
                 }
             }
         }
+    }
+
+    /// The mouse moved: light the entry of the open list under it.
+    fn hover(&mut self, ctx: Ctx, area: Rect, x: i32, y: i32) -> bool {
+        if !self.screens_open {
+            return false;
+        }
+        let p = plan(ctx, area, self.expanded, self.page);
+        let (list, row_h, _) = self.screens_plan(ctx, area, p.rows[0]);
+        if !list.contains(x, y) {
+            return false;
+        }
+        let index = (self.screens_top + ((y - list.y) / row_h) as usize).min(screen_entries(self.monitor).len() - 1);
+        let changed = index != self.screens_hot;
+        self.screens_hot = index;
+        changed
+    }
+
+    /// The wheel over the open list scrolls it.
+    fn wheel(&mut self, ctx: Ctx, area: Rect, clicks: i32) -> bool {
+        if !self.screens_open {
+            return false;
+        }
+        let p = plan(ctx, area, self.expanded, self.page);
+        let (_, _, rows) = self.screens_plan(ctx, area, p.rows[0]);
+        let count = screen_entries(self.monitor).len();
+        let top = (self.screens_top as i32 - clicks).clamp(0, count.saturating_sub(rows) as i32) as usize;
+        let changed = top != self.screens_top;
+        self.screens_top = top;
+        changed
     }
 
     fn draw(&self, s: &mut Surface, area: Rect, ctx: Ctx) {
@@ -447,6 +616,9 @@ impl State {
                 let toggle = if self.expanded { "▴ Скрыть параметры" } else { "▾ Показать параметры" };
                 paint::button(ctx, s, pl.toggle, Weight::Normal, toggle, false);
                 paint::button(ctx, s, pl.connect, Weight::Primary, "Подключить", false);
+                if self.expanded && self.screens_open {
+                    self.draw_screens(s, ctx, area, pl.rows[0]);
+                }
                 if self.recent_open {
                     let row_h = ctx.px(30);
                     let list = Rect::new(pl.host.x, pl.host.bottom(), pl.host.w, row_h * self.recent.len() as u32);
@@ -497,6 +669,37 @@ impl State {
         }
     }
 
+    /// The open list of screen sizes, as a drop-down under (or over) its row.
+    fn draw_screens(&self, s: &mut Surface, ctx: Ctx, area: Rect, row: Rect) {
+        let p = ctx.palette;
+        let (list, row_h, rows) = self.screens_plan(ctx, area, row);
+        let entries = screen_entries(self.monitor);
+        draw::shadow(s, list, ctx.px(6), ctx.px(10), Color::rgb(0, 0, 0), 60);
+        draw::rounded(s, list, ctx.px(6), theme::window_bg(), 255);
+        draw::rounded_stroke(s, list, ctx.px(6), p.ink4, 255);
+        let current = self.screen_index(&entries);
+        for i in 0..rows {
+            let index = self.screens_top + i;
+            let Some(&entry) = entries.get(index) else { break };
+            let r = Rect::new(list.x, list.y + i as i32 * row_h, list.w, row_h as u32);
+            if index == self.screens_hot {
+                draw::rounded(s, r.shrink(ctx.px(3)), ctx.px(4), ctx.flat(p.acctint), 255);
+            }
+            if index == current {
+                iconset::draw(s, Fi::Check, r.x + ctx.px(8) as i32, r.y + (row_h - ctx.px(14) as i32) / 2, ctx.px(14), p.acc, 255);
+            }
+            let label = screen_label(entry, self.monitor);
+            paint::text_clipped(ctx, s, Role::Body, r.x + ctx.px(30) as i32, paint::baseline(ctx, Role::Body, r), r.w.saturating_sub(ctx.px(40)), &label, p.ink);
+        }
+        // More above or below: a small arrow at the edge.
+        if self.screens_top > 0 {
+            paint::text_clipped(ctx, s, Role::Caption, list.right() - ctx.px(20) as i32, list.y + ctx.px(2) as i32, ctx.px(16), "▴", p.ink3);
+        }
+        if self.screens_top + rows < entries.len() {
+            paint::text_clipped(ctx, s, Role::Caption, list.right() - ctx.px(20) as i32, list.bottom() - ctx.px(18) as i32, ctx.px(16), "▾", p.ink3);
+        }
+    }
+
     fn draw_options(&self, s: &mut Surface, ctx: Ctx, area: Rect, pl: &Plan) {
         let p = ctx.palette;
         s.fill(Rect::new(area.x + ctx.px(24) as i32, pl.options.y, area.w.saturating_sub(ctx.px(48)), 1), p.ink4);
@@ -504,7 +707,10 @@ impl State {
         for (i, opt) in OPTS.iter().enumerate() {
             let row = pl.rows[i];
             let (name, value) = match opt {
-                Opt::Screen => ("Экран:", if f.screen_mode == 2 { String::from("Во весь экран") } else { format!("{} × {}", f.width, f.height) }),
+                Opt::Screen => (
+                    "Экран:",
+                    if f.screen_mode == 2 { screen_label((0, 0), self.monitor) } else { screen_label((f.width, f.height), self.monitor) },
+                ),
                 Opt::Colors => ("Цвета:", String::from(if f.bpp == 16 { "Среднее качество (16 бит)" } else { "Наилучшее качество (32 бит)" })),
                 Opt::Sound => (
                     "Звук:",
@@ -528,6 +734,13 @@ impl State {
             paint::text_clipped(ctx, s, Role::Body, area.x + ctx.px(24) as i32, paint::baseline(ctx, Role::Body, row), ctx.px(136), name, p.ink2);
             paint::sunk(ctx, s, row, ctx.px(6));
             let arrow = ctx.px(30);
+            if *opt == Opt::Screen {
+                // A drop-down list, as in mstsc.
+                draw::rounded_stroke(s, row, ctx.px(6), if self.screens_open { p.acc } else { p.ink4 }, 255);
+                paint::text_clipped(ctx, s, Role::Body, row.x + ctx.px(12) as i32, paint::baseline(ctx, Role::Body, row), row.w.saturating_sub(ctx.px(48)), &value, p.ink);
+                iconset::draw(s, Fi::ChevronDown, row.right() - ctx.px(26) as i32, row.y + (row.h as i32 - ctx.px(14) as i32) / 2, ctx.px(14), p.ink2, 255);
+                continue;
+            }
             paint::text_clipped(ctx, s, Role::Body, row.x + ctx.px(10) as i32, paint::baseline(ctx, Role::Body, row), arrow, "◀", p.acc);
             paint::text_clipped(ctx, s, Role::Body, row.right() - ctx.px(22) as i32, paint::baseline(ctx, Role::Body, row), arrow, "▶", p.acc);
             paint::text_clipped(ctx, s, Role::Body, row.x + ctx.px(36) as i32, paint::baseline(ctx, Role::Body, row), row.w.saturating_sub(ctx.px(72)), &value, p.ink);
@@ -593,6 +806,10 @@ pub fn run(file: &mut RdpFile, message: Option<String>, direct: bool) -> Choice 
         message,
         recent: crate::recent(),
         recent_open: false,
+        monitor: (info.screen_w, info.screen_h),
+        screens_open: false,
+        screens_hot: 0,
+        screens_top: 0,
         file_dialog: None,
         done: None,
     };
@@ -613,6 +830,11 @@ pub fn run(file: &mut RdpFile, message: Option<String>, direct: bool) -> Choice 
             let ctx = Ctx::scaled(scale);
             let area = Rect::new(0, 0, w, h);
             dirty |= handle(&mut state, event, ctx, area);
+            if state.screens_open {
+                let p = plan(ctx, area, state.expanded, state.page);
+                let (_, _, rows) = state.screens_plan(ctx, area, p.rows[0]);
+                state.scroll_to_hot(rows);
+            }
         }
         if state.poll_file_dialog() {
             dirty = true;
@@ -672,6 +894,8 @@ fn handle(state: &mut State, event: WinEvent, ctx: Ctx, area: Rect) -> bool {
             state.click(ctx, area, event.x, event.y);
             true
         }
+        user_abi::WIN_MOVE => state.hover(ctx, area, event.x, event.y),
+        user_abi::WIN_WHEEL => state.wheel(ctx, area, event.x),
         user_abi::WIN_FOCUS => true,
         _ => false,
     }

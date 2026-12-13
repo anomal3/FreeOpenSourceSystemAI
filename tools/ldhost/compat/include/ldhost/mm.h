@@ -115,6 +115,10 @@ struct page {
 	void *pp;
 };
 typedef struct page *netmem_ref;
+/* DMA memory alloc_pages leaves for sk_buffs and the driver (13.12). */
+#define LDH_DMA_RESERVE (192 * 1024)
+/* The biggest firmware file request_firmware reads (13.12). */
+#define LDH_FIRMWARE_MAX (4u * 1024 * 1024)
 struct page *ldh_alloc_pages(gfp_t gfp, unsigned int order);
 void ldh_free_pages(struct page *page);
 #define alloc_pages(gfp, order) ldh_alloc_pages(gfp, order)

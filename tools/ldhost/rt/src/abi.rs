@@ -21,6 +21,12 @@ pub const SYS_EXIT: usize = 2;
 pub const SYS_YIELD: usize = 3;
 /// `() -> milliseconds since boot`.
 pub const SYS_UPTIME: usize = 4;
+/// `(ptr, len, flags) -> descriptor`: open a file (flags 0 - for reading).
+pub const SYS_OPEN: usize = 5;
+/// `(fd, ptr, len) -> bytes read` (0 - the end of the file).
+pub const SYS_READ: usize = 6;
+/// `(fd) -> 0`.
+pub const SYS_CLOSE: usize = 7;
 /// `(ms) -> 0`.
 pub const SYS_SLEEP: usize = 12;
 /// `(len, flags, hint) -> address`: anonymous memory, zeroed.
@@ -33,13 +39,18 @@ pub const SYS_DEVICE_OPEN: usize = 68;
 pub const SYS_DEVICE_MAP: usize = 69;
 /// `(handle, ms) -> interrupts since the last call` (0 - the time ran out).
 pub const SYS_DEVICE_WAIT: usize = 70;
-/// `(len, &mut phys) -> address`: physically contiguous, uncached, zeroed.
+/// `(len, &mut phys, limit) -> address`: physically contiguous, uncached,
+/// zeroed. `limit` (13.12) - the highest physical address the device reaches,
+/// 0 - any; memory above it is refused.
 pub const SYS_DMA_ALLOC: usize = 71;
 /// `(handle, offset | width << 16 | write << 24, value) -> value`: the PCI
 /// configuration space of the held device (legacy 256 bytes).
 pub const SYS_DEVICE_CONFIG: usize = 105;
 /// `(op, handle, ring phys)`: a network interface that lives in a program.
 pub const SYS_NETDEV: usize = 106;
+/// `(handle, port | width << 16 | write << 24, value) -> value` (13.12): port
+/// I/O inside an I/O BAR of the held device.
+pub const SYS_DEVICE_PORT: usize = 107;
 
 // --- Arguments ------------------------------------------------------------------
 
@@ -52,6 +63,11 @@ pub const FD_STDERR: usize = 2;
 pub const DEVICE_CONFIG_WRITE: usize = 1 << 24;
 /// [`SYS_DEVICE_CONFIG`]: the width (1, 2, 4) sits in bits 16-23.
 pub const DEVICE_CONFIG_WIDTH_SHIFT: usize = 16;
+
+/// [`SYS_DEVICE_PORT`]: write (bit 24 of the second argument).
+pub const DEVICE_PORT_WRITE: usize = 1 << 24;
+/// [`SYS_DEVICE_PORT`]: the width (1, 2, 4) sits in bits 16-23.
+pub const DEVICE_PORT_WIDTH_SHIFT: usize = 16;
 
 /// [`SYS_DEVICE_MAP`]: only say how big the memory BAR is (bit 16 of the
 /// second argument).
@@ -74,6 +90,9 @@ pub const NETDEV_DRIVER_IGB: u32 = 3;
 pub const NETDEV_DRIVER_IGC: u32 = 4;
 /// Realtek r8169: `r8169 (linux)`.
 pub const NETDEV_DRIVER_R8169: u32 = 5;
+/// The name of the driver is in the header at [`NETRING_NAME_AT`] (13.12):
+/// any driver of the host, shown as `<name> (linux)`.
+pub const NETDEV_DRIVER_NAMED: u32 = 0xFFFF;
 
 // --- The network ring (SYS_NETDEV) ------------------------------------------------
 //
@@ -103,6 +122,10 @@ pub const NETRING_MAC_AT: usize = 8;
 pub const NETRING_LINK_AT: usize = 16;
 /// Header: `u32`, Mbit/s (0 - unknown).
 pub const NETRING_SPEED_AT: usize = 20;
+/// Header: the driver's name for [`NETDEV_DRIVER_NAMED`], zero-terminated.
+pub const NETRING_NAME_AT: usize = 32;
+/// Header: room for the name with its zero.
+pub const NETRING_NAME_BYTES: usize = 24;
 /// Header: `u32` rx head (the program writes).
 pub const NETRING_RX_HEAD_AT: usize = 64;
 /// Header: `u32` rx tail (the kernel writes).
@@ -111,6 +134,66 @@ pub const NETRING_RX_TAIL_AT: usize = 128;
 pub const NETRING_TX_HEAD_AT: usize = 192;
 /// Header: `u32` tx tail (the program writes).
 pub const NETRING_TX_TAIL_AT: usize = 256;
+
+// --- The Wi-Fi ring (SYS_NETDEV, NETDEV_WIFI_REGISTER; 13.12) ---------------------
+//
+// The host is a "fullmac" card for the kernel: scan, connect (mac80211 inside
+// the host authenticates and associates), keys, authorize; the 4-way
+// handshake is the kernel's supplicant over EAPOL frames of the data ring. A
+// page of header, then slots of 2048 bytes: data rx (host -> kernel, Ethernet
+// frames), data tx (kernel -> host), events (host -> kernel), commands
+// (kernel -> host). A data slot: `u16` length, the frame from 4. An event or
+// command slot: `u16` payload length, `u16` type, the payload from 4. Indexes
+// are free-running `u32`, each written by one side.
+
+/// [`SYS_NETDEV`]: register the Wi-Fi ring of the held device.
+pub const NETDEV_WIFI_REGISTER: usize = 4;
+/// First word of the header: `LDW1`.
+pub const WIFIRING_MAGIC: u32 = 0x3157_444C;
+pub const WIFIRING_MAGIC_AT: usize = 0;
+/// `u32` driver id, `WIFIDEV_DRIVER_*`.
+pub const WIFIRING_DRIVER_AT: usize = 4;
+/// Six bytes of the hardware address.
+pub const WIFIRING_MAC_AT: usize = 8;
+/// `u32`: bit 0 ready, bit 1 2.4 GHz, bit 2 5 GHz, bit 3 6 GHz, bit 4 radio off.
+pub const WIFIRING_FLAGS_AT: usize = 16;
+/// 64 bytes of UTF-8, zero-terminated: the product.
+pub const WIFIRING_PRODUCT_AT: usize = 32;
+pub const WIFIRING_PRODUCT_BYTES: usize = 64;
+pub const WIFIRING_RX_HEAD_AT: usize = 256;
+pub const WIFIRING_RX_TAIL_AT: usize = 320;
+pub const WIFIRING_TX_HEAD_AT: usize = 384;
+pub const WIFIRING_TX_TAIL_AT: usize = 448;
+pub const WIFIRING_EVT_HEAD_AT: usize = 512;
+pub const WIFIRING_EVT_TAIL_AT: usize = 576;
+pub const WIFIRING_CMD_HEAD_AT: usize = 640;
+pub const WIFIRING_CMD_TAIL_AT: usize = 704;
+pub const WIFIRING_HEADER_BYTES: usize = 4096;
+pub const WIFIRING_SLOT_BYTES: usize = 2048;
+pub const WIFIRING_DATA_SLOTS: usize = 32;
+pub const WIFIRING_EVT_SLOTS: usize = 32;
+pub const WIFIRING_CMD_SLOTS: usize = 16;
+/// The whole ring: 4096 + 112 slots.
+pub const WIFIRING_BYTES: usize = WIFIRING_HEADER_BYTES
+    + (2 * WIFIRING_DATA_SLOTS + WIFIRING_EVT_SLOTS + WIFIRING_CMD_SLOTS) * WIFIRING_SLOT_BYTES;
+/// Commands.
+pub const WIFI_CMD_SCAN: u16 = 1;
+pub const WIFI_CMD_CONNECT: u16 = 2;
+pub const WIFI_CMD_DISCONNECT: u16 = 3;
+pub const WIFI_CMD_ADD_KEY: u16 = 4;
+pub const WIFI_CMD_AUTHORIZE: u16 = 5;
+pub const WIFI_CMD_POWER: u16 = 6;
+pub const WIFI_CMD_DEL_KEYS: u16 = 7;
+/// Driver ids: the kernel names the card `<driver> (linux)`.
+pub const WIFIDEV_DRIVER_HWSIM: u32 = 1;
+pub const WIFIDEV_DRIVER_IWLWIFI: u32 = 2;
+pub const WIFIDEV_DRIVER_ATH9K: u32 = 3;
+pub const WIFIDEV_DRIVER_ATH10K: u32 = 4;
+pub const WIFIDEV_DRIVER_ATH11K: u32 = 5;
+pub const WIFIDEV_DRIVER_RTW88: u32 = 6;
+pub const WIFIDEV_DRIVER_RTW89: u32 = 7;
+pub const WIFIDEV_DRIVER_MT76: u32 = 8;
+pub const WIFIDEV_DRIVER_BRCMFMAC: u32 = 9;
 
 // --- Errors (negative answers) --------------------------------------------------
 

@@ -5,7 +5,7 @@
 //! mstsc                         the connection window
 //! mstsc файл.rdp                connect with a saved connection
 //! mstsc /edit файл.rdp          open it in the connection window
-//! mstsc /v:host[:port] [/f] [/w:1280 /h:720] [/u:user]
+//! mstsc /v:host[:port] [/f] [/w:1280 /h:720] [/u:user] [/gfx:0]
 //! ```
 //!
 //! The protocol is `rdp_client` (no I/O); here are the windows, the socket,
@@ -111,6 +111,9 @@ pub fn last_settings() -> RdpFile {
 pub fn save_last(file: &RdpFile) {
     let mut copy = file.clone();
     copy.other.clear();
+    // `/gfx:0` is for one comparison, not for every next connection.
+    copy.gfx = true;
+    copy.view_only = false;
     let text: String = copy.to_text().replace("\r\n", "|");
     let _ = user_progs::reg_set("user", LAST, text.trim_end_matches('|'));
 }
@@ -238,7 +241,7 @@ fn take_heap() {
 }
 
 fn usage() -> ! {
-    println("usage: mstsc [file.rdp] [/edit file.rdp] [/v:host[:port]] [/u:user] [/f] [/w:width /h:height]");
+    println("usage: mstsc [file.rdp] [/edit file.rdp] [/v:host[:port]] [/u:user] [/f] [/w:width /h:height] [/gfx:0] [/viewonly]");
     user_progs::exit(2)
 }
 
@@ -258,6 +261,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     let mut full_screen = false;
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
+    // 13.12: `/gfx:0` — bitmap updates instead of the graphics pipeline
+    // (for comparison; `/gfx:1` — the pipeline, the default).
+    let mut gfx: Option<bool> = None;
+    let mut view_only = false;
     for index in 1..args.len() {
         let Some(arg) = args.get(index) else { continue };
         let lower = arg.to_ascii_lowercase();
@@ -271,6 +278,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
             width = w.parse().ok();
         } else if let Some(h) = lower.strip_prefix("/h:") {
             height = h.parse().ok();
+        } else if let Some(g) = lower.strip_prefix("/gfx:") {
+            gfx = Some(g != "0");
+        } else if lower == "/viewonly" {
+            view_only = true;
         } else if lower == "/edit" {
             edit = true;
         } else if lower == "/?" || lower == "--help" {
@@ -314,6 +325,10 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     if full_screen {
         file.screen_mode = 2;
     }
+    if let Some(gfx) = gfx {
+        file.gfx = gfx;
+    }
+    file.view_only = view_only;
     if file.user.is_empty() && !file.address.is_empty() {
         file.user = remembered_user(&file.address).unwrap_or_default();
     }

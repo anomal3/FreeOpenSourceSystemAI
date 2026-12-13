@@ -39,7 +39,9 @@ fn wifi_address() -> Option<crate::net::Status> {
 impl SettingsView {
     /// The «Wi-Fi» row of «Сеть»: state and the way to its page.
     pub(super) fn wifi_entry(&self, pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
-        let desc = if !crate::wifi::enabled() {
+        let desc = if let Some(card) = crate::wifi::pc::pending_card() {
+            crate::wifi::pending_words(&card)
+        } else if !crate::wifi::enabled() {
             String::from("Выключен")
         } else if let Some(ssid) = crate::wifi::connected() {
             format!("Подключено к «{ssid}»")
@@ -68,11 +70,17 @@ impl SettingsView {
             crate::wifi::State::Off => "Включите, чтобы видеть сети поблизости",
             crate::wifi::State::Scanning => "Ищет сети поблизости…",
             crate::wifi::State::Failed => "Включить не вышло",
+            crate::wifi::State::Starting => "Адаптер запускается…",
             _ => "Сети поблизости и подключение",
         };
         let deed = if on { Deed::WifiOff } else { Deed::WifiOn };
         let mut y = row(pass, x, y, w, Some(Fi::Wifi), "Wi-Fi", desc, Ctl::Toggle(on), Some(deed));
-        if on {
+        // A card that is there and does not run (13.12): what and why.
+        let pending = crate::wifi::pc::pending_card();
+        if let Some(card) = &pending {
+            y = self.wifi_pending(pass, x, y, w, card);
+        }
+        if on && pending.is_none() {
             let nets = crate::wifi::available();
             let count = match nets.len() {
                 0 => String::from("Сетей пока не найдено"),
@@ -92,6 +100,24 @@ impl SettingsView {
             None => String::from("Адаптер, драйвер и физический адрес"),
         };
         row(pass, x, y, w, Some(Fi::Info), "Свойства оборудования", &props, Ctl::Nav, Some(Deed::Open(Section::WifiProps)));
+    }
+
+    /// A Wi-Fi card that is there and does not run (13.12, the owner's P52):
+    /// what it is, how far it got and why, «Повторить», where the details are.
+    fn wifi_pending(&self, pass: &mut Pass, x: i32, y: i32, w: u32, card: &crate::wifi::pc::Pending) -> i32 {
+        let ctx = pass.ctx;
+        let desc = if card.reason.is_empty() { format!("Драйвер {}", card.driver) } else { card.reason.clone() };
+        let icon = if card.stage.busy() { Fi::Wifi } else { Fi::Warning };
+        let mut y = row(pass, x, y, w, Some(icon), &card.product, &desc, Ctl::Value(card.stage.words()), None);
+        if card.stage == crate::wifi::pc::CardStage::Failed {
+            y = row(pass, x, y, w, None, "Запустить адаптер ещё раз", "Прошивка загрузится заново", Ctl::Button("Повторить", Weight::Normal), Some(Deed::WifiOn));
+        }
+        pass.note(
+            x,
+            y + ctx.px(4) as i32,
+            w,
+            "Подробности: команда wifi в терминале - что с адаптером и последние строки драйвера (все - wifi log). Сфотографируйте её вывод для отчёта.",
+        )
     }
 
     /// The networks of «Показать доступные сети», the chosen one opened.
@@ -226,7 +252,15 @@ impl SettingsView {
                 ("Драйвер", String::from(driver)),
                 ("Физический адрес (MAC)", mac_text(mac)),
             ],
-            None => alloc::vec![("Описание", String::from("Встроенный модуль Wi-Fi"))],
+            None => match crate::wifi::pc::pending_card() {
+                Some(card) => alloc::vec![
+                    ("Описание", card.product.clone()),
+                    ("Драйвер", String::from(card.driver)),
+                    ("Состояние", String::from(card.stage.words())),
+                    ("Причина", if card.reason.is_empty() { String::from("-") } else { card.reason.clone() }),
+                ],
+                None => alloc::vec![("Описание", String::from("Встроенный модуль Wi-Fi"))],
+            },
         };
         info_card(pass, x, y, w, &lines);
     }

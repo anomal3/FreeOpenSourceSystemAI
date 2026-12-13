@@ -886,7 +886,13 @@ fn wifi_list(ctx: Ctx, s: &mut Surface, part: &WifiPart, (ox, oy): (i32, i32), r
         paint::text_clipped(ctx, s, Role::Body, left, y + px(6) as i32, inner_w, title, p.ink2);
         paint::text_clipped(ctx, s, Role::Caption, left, y + px(28) as i32, inner_w, note, p.ink4);
     };
-    if !on {
+    if let Some(card) = crate::wifi::pc::pending_card() {
+        // 13.12: a card that is there and does not run says so here, not an
+        // empty list (the owner's P52 had no Wi-Fi anywhere on the desktop).
+        let title = if card.stage.busy() { "Адаптер Wi-Fi запускается" } else { "Wi-Fi не работает" };
+        let note = if card.reason.is_empty() { alloc::format!("{}: {}", card.product, card.stage.words()) } else { card.reason.clone() };
+        message(s, y, title, note.as_str());
+    } else if !on {
         message(s, y, "Wi-Fi выключен", "Включите его, чтобы увидеть сети поблизости");
     } else if part.nets.is_empty() {
         if scanning {

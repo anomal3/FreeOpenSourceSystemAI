@@ -246,7 +246,7 @@ enum pci_ers_result {
 	PCI_ERS_RESULT_DISCONNECT = 4, PCI_ERS_RESULT_RECOVERED = 5, PCI_ERS_RESULT_NO_AER_DRIVER = 6,
 };
 
-struct pci_bus { unsigned char number; struct pci_dev *self; struct pci_bus *parent; unsigned int bus_flags; };
+struct pci_bus { unsigned char number; struct pci_dev *self; struct pci_bus *parent; unsigned int bus_flags; struct resource busn_res; };
 struct pci_driver;
 struct pci_dev {
 	struct list_head bus_list;
@@ -281,6 +281,13 @@ struct pci_dev {
 	unsigned int is_physfn:1;
 	unsigned int broken_intx_masking:1;
 	unsigned int current_state;
+	/* Fields drivers set or read that mean nothing here (13.12). */
+	unsigned int pme_poll:1;
+	unsigned int state_saved:1;
+	unsigned int needs_freset:1;
+	unsigned int dev_flags;
+	unsigned int d3hot_delay;
+	unsigned int multifunction:1;
 	/* The host's own: the handle of SYS_DEVICE_OPEN and the mapped BARs. */
 	long ldh_handle;
 	void __iomem *ldh_bar[PCI_STD_NUM_BARS];
