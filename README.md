@@ -25,24 +25,13 @@ Proton и Wine. Архитектуры — x86-64 и aarch64, загрузка �
 
 ## Скачать
 
-Образы для флешки — в релизе **[v0.9.1168](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1168)** (предрелиз, x86-64):
+Один образ для флешки, Live и установка в одном файле — в релизе **[v0.9.1251](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1251)** (предрелиз, x86-64):
 
 | Образ | Что делает | Размер |
 |---|---|---|
-| **[FossAi_0.9.1168_x86_64_release.img.7z](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/v0.9.1168/FossAi_0.9.1168_x86_64_release.img.7z)** | Live — запускает систему с флешки, диск не трогает | 1,2 ГБ |
-| **[FossAi-Installer_0.9.1168_x86_64_release.img.7z](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/v0.9.1168/FossAi-Installer_0.9.1168_x86_64_release.img.7z)** | Установка на диск | 1,4 ГБ |
+| **[FossAi_0.9.1251_x86_64_release.iso](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/v0.9.1251/FossAi_0.9.1251_x86_64_release.iso)** | Live (запуск с флешки, диск не трогает) или установка на диск — на выбор при загрузке | 1,7 ГБ |
 
-1. Распакуйте `.7z` (7-Zip).
-2. Запишите `.img` на флешку: [Rufus](https://rufus.ie) (режим DD) или [balenaEtcher](https://etcher.balena.io).
-3. Загрузитесь с флешки (UEFI; Secure Boot выключить).
-
-Уже установленная система обновляется сама: **Параметры → Обновление системы** или команда `sysupdate`.
-Последний выпуск — [v0.9.1168](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1168): образы и обновление для установленных систем.
-Все выпуски — на [странице релизов](https://github.com/anomal3/FreeOpenSourceSystemAI/releases).
-Виртуальные машины и подробности — в [docs/LIVE.md](docs/LIVE.md).
-
-**Со следующего выпуска - один образ, и только ISO** (пока не опубликован; ссылки выше ведут на v0.9.1168):
-`FossAi_<версия>_x86_64_release.iso` (меньше 2 ГиБ), распаковывать не нужно. После загрузки открывается окно: выберите **Запустить FossAi без установки** (система работает с флешки, диск не меняется) или **Установить FossAi** (мастер установки). Стрелки и Enter или мышь; язык окна переключается кнопкой внизу.
+Распаковывать не нужно. После загрузки открывается окно: выберите **Запустить FossAi без установки** (система работает с флешки, диск не меняется) или **Установить FossAi** (мастер установки). Стрелки и Enter или мышь; язык окна переключается кнопкой внизу.
 
 - **Ventoy** - скопировать `.iso` на флешку с Ventoy и выбрать его в меню (обычный режим; если не грузится - Memdisk).
 - **Rufus** — только режим **«DD-образ» (DD Image)**. Режим «ISO-образ» распаковывает файлы на FAT32, и тяжёлые пакеты (Proton, OBS, VLC) на флешку не попадут.
@@ -50,6 +39,11 @@ Proton и Wine. Архитектуры — x86-64 и aarch64, загрузка �
 - **Виртуальная машина** — подключить `.iso` как CD/DVD (EFI включён).
 
 Только UEFI, Secure Boot выключить.
+
+Уже установленная система обновляется сама: **Параметры → Обновление системы** или команда `sysupdate`.
+Последний выпуск — [v0.9.1251](https://github.com/anomal3/FreeOpenSourceSystemAI/releases/tag/v0.9.1251): образ ISO и обновление для установленных систем (контрольные суммы — `SHA256SUMS.txt`).
+Все выпуски — на [странице релизов](https://github.com/anomal3/FreeOpenSourceSystemAI/releases).
+Виртуальные машины и подробности — в [docs/LIVE.md](docs/LIVE.md).
 
 ---
 
