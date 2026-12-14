@@ -1930,18 +1930,8 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     if !super::credentials().is_root() && !open_window && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
         // 04.12: a change of the network adapter is asked of the person at the
         // desktop (`ui::uac`); everything else stays root's.
-        // 14.12: so is an update from a file (`update-file`, «Файлы»), and
-        // only of a file the program itself may read.
-        let update_file = text.trim().strip_prefix("update-file ").map(crate::shell::update_file_path);
-        match update_file {
-            Some(Some(path)) => {
-                if !matches!(crate::fs::resolve_as(super::credentials(), path, crate::vfs::perm::Access::READ), Some(Ok(_))) {
-                    return ERR_PERMISSION;
-                }
-            }
-            Some(None) => return ERR_PERMISSION,
-            None if !crate::net::adapter::is_change(text) => return ERR_PERMISSION,
-            None => {}
+        if !crate::net::adapter::is_change(text) {
+            return ERR_PERMISSION;
         }
         match crate::ui::uac::gate(crate::sched::current().as_u32(), text.trim()) {
             crate::ui::uac::Verdict::Run => {}

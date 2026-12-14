@@ -3402,8 +3402,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await("attempt 2/4 failed while addressing the device", 20_000),
             Step::Await("two-step addressing (BSR=1)", 20_000),
             Step::Await("BSR=1 step read", 20_000),
-            Step::Await("came up on attempt 3 of 4", 20_000),
+            // The bus event is recorded inside the bring-up, the summary
+            // line after it.
             Step::Await("arrived xhci keyboard", 20_000),
+            Step::Await("came up on attempt 3 of 4", 20_000),
             // Four failures: one bus event and one card after the whole
             // sequence, then the retry timer on a quiet bus.
             Step::Line("usb fault 4"),
@@ -23932,6 +23934,66 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // Роман, 14.12 (0.9.1251 на железе): 231 МБ со своего сервера вставали на
+    // 10-22 % («сервер замолчал»), и каждый повтор начинался с нуля. Сервер
+    // стенда здесь один раз отдаёт половину образа и замолкает дольше срока
+    // гостя (30 с) - загрузка обязана продолжиться запросом `Range` с того же
+    // байта, а не с начала, и сойтись с SHA-256 подписанного индекса.
+    Scenario {
+        name: "update-resume",
+        about: "Докачка обновления (14.12): сервер обрывает образ на середине и молчит, sysupdate get пишет в журнал, где и почему прервалось, и продолжает с того же байта (Range, 206) - файл сходится с подписанным индексом.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        // Репозиторий на хосте и `/etc/update.cfg` гостя - как у `update-net`;
+        // обычный HTTP-сервер стенда знает этот сценарий по имени
+        // (`start_host_repo`, обрыв один раз).
+        host_repo: true,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::Wait(2_000),
+            Step::Line("sysupdate get"),
+            Step::Await("подпись индекса верна", 90_000),
+            Step::Await("sysupdate: скачивание", 120_000),
+            // Обрыв на середине: сервер замолчал, недокачанное осталось.
+            Step::Await("sysupdate: загрузка прервалась на ", 600_000),
+            Step::Await("сервер замолчал", 15_000),
+            // Повтор - с того же места и с того же зеркала (оно двигалось).
+            Step::Await("sysupdate: повтор через 1 с: докачка с ", 15_000),
+            Step::Await("http://10.0.2.2:{repo}/", 15_000),
+            Step::Await("скачано и проверено: FossAi 0.11", 2_400_000),
+            // Ни разу с нуля и без порчи.
+            Step::Absent("не умеет докачку"),
+            Step::Absent("недокачанная часть оказалась испорчена"),
+            Step::Absent("не сходится с SHA-256"),
+            Step::Await("tty         : foreground released", 120_000),
+            // Готовый файл на месте, части и записки больше нет.
+            Step::Line("ls /var/cache/updates"),
+            Step::Await("system.fpk", 15_000),
+            Step::Absent("system.fpk.part"),
+            Step::Absent("system.fpk.want"),
+            Step::Shot("update-resume"),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 15_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
     // Роман (03.12, 0.9.1155 -> 0.9.1160 на железе): «О системе» — только
     // «0.9», «Проверить обновления» отсылало в терминал, `sysupdate apply`
     // вешал экран. Теперь путь как у Windows Update — целиком в «Параметрах»,
@@ -24138,7 +24200,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "update-domain",
-        about: "Настоящий сервер обновлений по имени (29.11): эталонный update.cfg ведёт на https://game.blueboxproduction.ru/freeos/, сертификат Let's Encrypt проверяется по ca.pem образа, подписанный каталог драйверов и пакет edu скачиваются и сходятся с /os-keys. Нужен интернет на хосте.",
+        about: "Настоящие серверы обновлений (29.11, 14.12): эталонный update.cfg - сначала GitHub Releases, запасной https://game.blueboxproduction.ru/freeos/, сертификат Let's Encrypt проверяется по ca.pem образа, подписанный каталог драйверов и пакет edu скачиваются и сходятся с /os-keys. Нужен интернет на хосте.",
         target: Target::Live,
         usb_only: false,
         tablet: false,
@@ -24169,13 +24231,14 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers.sig -"),
             Step::Await(" bytes in ", 120_000),
             Step::Wait(1_000),
-            // The order of the defaults: the name over HTTPS, then over HTTP,
-            // then GitHub. The index may be absent (nothing published yet) or
-            // signed (after a release): either is an answer from our server.
+            // The order of the defaults (14.12): GitHub Releases first, then
+            // our server by name over HTTPS and over HTTP as the spare. The
+            // index may be absent (nothing published yet) or signed (after a
+            // release): either is an answer.
             Step::Line("sysupdate check"),
+            Step::Await("репозиторий https://github.com/", 30_000),
             Step::Await("репозиторий https://game.blueboxproduction.ru/freeos/", 30_000),
             Step::Await("репозиторий http://game.blueboxproduction.ru/freeos/", 30_000),
-            Step::Await("репозиторий https://github.com/", 30_000),
             Step::AwaitOneOf(
                 &["index: сервер отказал в запросе (404)", "подпись индекса верна"],
                 120_000,

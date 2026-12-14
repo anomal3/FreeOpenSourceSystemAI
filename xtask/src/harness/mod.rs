@@ -813,7 +813,7 @@ fn execute(
     let _host_repo = if scenario.host_repo {
         let root = paths::test_repo_dir(arch, built.release);
         Some((
-            start_host_repo(root.clone(), ports.repo)?,
+            start_host_repo(root.clone(), ports.repo, scenario.name == "update-resume")?,
             start_host_tls_repo(root.clone(), ports.tls, tlskeys::trusted()?)?,
             start_host_tls_repo(root, ports.stranger, tlskeys::stranger()?)?,
         ))
@@ -2661,18 +2661,11 @@ fn start_host_tls(root: PathBuf, port: u16, material: tlskeys::Material, tls12: 
             let target = fields.next().unwrap_or("/");
             let body = if method == "GET" { file_for(&root, target) } else { None };
 
-            let response = match &body {
-                Some(data) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-                    data.len()
-                ),
-                None => String::from(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-            };
+            // `Range` as on the plain server (14.12): a mirror that resumes.
+            let (response, part) = repo_answer(body.as_deref(), range_start(&request));
             let mut answer = response.into_bytes();
             if let Some(data) = body {
-                answer.extend_from_slice(&data);
+                answer.extend_from_slice(&data[part]);
             }
             let mut sent = 0usize;
             let mut failed = false;
@@ -2736,10 +2729,13 @@ fn bind_with_patience(port: u16, what: &str) -> Result<std::net::TcpListener> {
 /// ответ по букве RFC 9112 — со строкой состояния, `Content-Length` и
 /// `Connection: close`, — и отвечает `404` на то, чего нет: отказ гость обязан
 /// понимать так же уверенно, как успех.
-fn start_host_repo(root: PathBuf, port: u16) -> Result<HostServer> {
+fn start_host_repo(root: PathBuf, port: u16, stall_once: bool) -> Result<HostServer> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     // Порт может ещё держаться в `TIME_WAIT` после прошлого прогона — ждём и
     // повторяем, а не падаем.
     let listener = bind_with_patience(port, "сервер обновлений")?;
+    // Оборвать образ один раз (14.12, сценарий `update-resume`).
+    let stall_once = AtomicBool::new(stall_once);
     let server = serve(listener, move |stream| {
         use std::io::{BufRead, BufReader, Write};
 
@@ -2767,14 +2763,15 @@ fn start_host_repo(root: PathBuf, port: u16) -> Result<HostServer> {
             if reader.read_line(&mut request).is_err() {
                 return;
             }
-            // Остаток заголовка вычитывается и выбрасывается: тела у GET нет, а
-            // непрочитанные байты в сокете мешают закрытию.
+            // Остаток заголовка вычитывается: тела у GET нет, а непрочитанные
+            // байты в сокете мешают закрытию. Из него нужен только `Range`.
+            let mut head = String::new();
             loop {
                 let mut line = String::new();
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) if line == "\r\n" || line == "\n" => break,
-                    Ok(_) => {}
+                    Ok(_) => head.push_str(&line),
                     Err(_) => break,
                 }
             }
@@ -2783,21 +2780,41 @@ fn start_host_repo(root: PathBuf, port: u16) -> Result<HostServer> {
             let method = fields.next().unwrap_or("");
             let target = fields.next().unwrap_or("/");
             let body = if method == "GET" { file_for(&root, target) } else { None };
+            let start = range_start(&head);
 
-            let response = match &body {
-                Some(data) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-                    data.len()
-                ),
-                None => String::from(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-            };
+            // `update-resume` (14.12): the image is cut off once in the middle
+            // as on the real server - half the body, then silence longer than
+            // the guest's 30 s body timeout, then the connection is closed.
+            if let Some(data) = body.as_deref() {
+                if start.is_none() && target.ends_with(".fpk") && data.len() > 1 << 20 && stall_once.swap(false, Ordering::Relaxed) {
+                    let (response, _) = repo_answer(Some(data), None);
+                    let half = data.len() / 2;
+                    say!("стенд: сервер обновлений отдаёт {target} до {half} байт и замолкает (update-resume)");
+                    if stream.write_all(response.as_bytes()).is_ok() && stream.write_all(&data[..half]).is_ok() {
+                        stream.flush().ok();
+                        // Not a fixed pause: the half sits in socket buffers
+                        // and the guest reads it for a while yet. Silence until
+                        // the guest gives up on its own (its body timeout) and
+                        // closes - at most two minutes.
+                        use std::io::Read;
+                        stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+                        let mut scratch = [0u8; 256];
+                        while matches!(stream.read(&mut scratch), Ok(got) if got > 0) {}
+                    }
+                    stream.shutdown(std::net::Shutdown::Both).ok();
+                    return;
+                }
+            }
+            if let Some(start) = start {
+                say!("стенд: сервер обновлений: {target} с байта {start} (Range)");
+            }
+
+            let (response, part) = repo_answer(body.as_deref(), start);
             if stream.write_all(response.as_bytes()).is_err() {
                 return;
             }
             if let Some(data) = body {
-                if stream.write_all(&data).is_err() {
+                if stream.write_all(&data[part]).is_err() {
                     return;
                 }
             }
@@ -2833,6 +2850,49 @@ fn file_for(root: &std::path::Path, target: &str) -> Option<Vec<u8>> {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+/// `Range: bytes=N-` в голове запроса (14.12, докачка `sysupdate`): с какого
+/// байта гость просит файл. Другие формы диапазона гость не шлёт.
+fn range_start(head: &str) -> Option<u64> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("range") {
+            return None;
+        }
+        value.trim().strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()
+    })
+}
+
+/// Голова ответа репозитория и какой кусок файла за ней отдать: `200` целиком,
+/// `206` с `Content-Range` по `Range` (как у GitHub и nginx), `416` за концом
+/// файла, `404` без файла.
+fn repo_answer(body: Option<&[u8]>, start: Option<u64>) -> (String, std::ops::Range<usize>) {
+    let Some(data) = body else {
+        return (String::from("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), 0..0);
+    };
+    let len = data.len();
+    match start {
+        None => (
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"),
+            0..len,
+        ),
+        Some(start) if (start as usize) < len => {
+            let start = start as usize;
+            (
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{len}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                    len - start,
+                    len - 1
+                ),
+                start..len,
+            )
+        }
+        Some(_) => (
+            format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            0..0,
+        ),
+    }
 }
 
 /// Ответ гостя, разобранный ровно настолько, насколько нужно проверке.

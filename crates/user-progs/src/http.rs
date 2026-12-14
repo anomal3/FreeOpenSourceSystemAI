@@ -576,14 +576,6 @@ fn decimal(mut value: u64, out: &mut [u8; 20]) -> &str {
     unsafe { core::str::from_utf8_unchecked(&out[at..]) }
 }
 
-/// `bytes S-E/T` -> (S, E, T).
-fn content_range(value: &str) -> Option<(u64, u64, u64)> {
-    let rest = value.trim().strip_prefix("bytes")?.trim_start();
-    let (span, total) = rest.split_once('/')?;
-    let (first, last) = span.split_once('-')?;
-    Some((first.trim().parse().ok()?, last.trim().parse().ok()?, total.trim().parse().ok()?))
-}
-
 #[allow(clippy::too_many_arguments)]
 fn exchange(
     socket: &Socket,
@@ -671,7 +663,7 @@ fn exchange(
             200 => return Err(Error::RangeIgnored),
             206 => {
                 let (first, last, whole) =
-                    answer.head.value("content-range").and_then(content_range).ok_or(Error::BadRange)?;
+                    answer.head.value("content-range").and_then(http::content_range).ok_or(Error::BadRange)?;
                 if first != range.start || last.checked_add(1) != Some(whole) || (range.total != 0 && whole != range.total) {
                     return Err(Error::BadRange);
                 }

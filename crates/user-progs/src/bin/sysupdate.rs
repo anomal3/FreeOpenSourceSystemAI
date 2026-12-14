@@ -10,12 +10,9 @@
 //!                            скачать драйвер устройства из каталога
 //!   sysupdate drivers [путь] скачать каталог драйверов, проверить подпись и
 //!                            положить в /var/cache/drivers/catalogue (03.12)
-//!   sysupdate file <файл.fpk> обновление без сети (14.12): файл с флешки
-//!                            проверяется, копируется в /var/cache/updates и
-//!                            ставится при перезагрузке, как скачанный
 //! ```
 //!
-//! # GitHub основным, докачка, обновление из файла (14.12)
+//! # GitHub основным, докачка (14.12)
 //!
 //! Роман: «качает freeos-0.9.1251-x86_64.fpk (231 МБ) со своего сервера и
 //! встаёт на 10–22 % — "сервер замолчал", каждый повтор с нуля». Теперь:
@@ -32,7 +29,6 @@
 //!   зеркало не двигается, с другого зеркала. Каждый обрыв — строкой в
 //!   журнале: где, почему и откуда дальше. Зеркало, отдавшее индекс, но не
 //!   файл, не держит машину: пробуется следующее предложение.
-//! * `sysupdate file` — то же самое с флешки, без сети.
 //!
 //! # Драйверы (веха «драйверы по VID:PID», Д4)
 //!
@@ -214,13 +210,6 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "install" => exit(install(argument)),
         "driver" => exit(driver(argument, args.get(3))),
         "drivers" => exit(keep_catalogue(argument)),
-        "file" => exit(match argument {
-            Some(path) => from_file(path),
-            None => {
-                usage();
-                2
-            }
-        }),
         _ => {
             usage();
             exit(2);
@@ -233,7 +222,6 @@ fn usage() {
     println("               sysupdate apply [файл]");
     println("               sysupdate driver vvvv:dddd [путь в репозитории]");
     println("               sysupdate drivers [путь в репозитории]");
-    println("               sysupdate file <файл.fpk>   обновление без сети (с флешки)");
     println("  check — есть ли обновление; install — скачать и установить;");
     println("  серверы перечислены в /etc/update.cfg или в умолчаниях образа");
 }
@@ -1199,7 +1187,7 @@ fn download_once(
         return Err(Failure::Fatal("Не удалось записать файл на диск (/var)").into());
     };
     let resumed = have > 0;
-    let fd = user_progs::open_write(target.part, true, false);
+    let mut fd = user_progs::open_write(target.part, true, false);
     if fd < 0 || user_progs::seek(fd, have as i64, user_progs::SEEK_SET) != have as i64 {
         close(fd);
         Line::to_log().str("sysupdate: не записать ").str(target.part).end();
@@ -1234,6 +1222,9 @@ fn download_once(
     let mut output = FileWriter::new(fd, unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) });
     let mut at = 0usize;
     let mut dead = [false; MAX_SERVERS];
+    // Зеркала, ответившие на `Range` целым файлом: пока есть часть, они идут
+    // последними — иначе каждый обрыв у них опять начинал бы с нуля.
+    let mut no_range = [false; MAX_SERVERS];
     let mut idle = 0u32;
     let mut attempts = 0u32;
     let mut last: &'static str = "Загрузка оборвалась: сервер обновлений не отвечает";
@@ -1242,7 +1233,10 @@ fn download_once(
     let mut shown = u64::MAX;
 
     while have < size {
-        let Some(pos) = (0..mirrors.len()).map(|step| (at + step) % mirrors.len()).find(|pos| !dead[*pos]) else {
+        let alive = |pos: &usize| !dead[*pos];
+        let resumable = |pos: &usize| !dead[*pos] && (have == 0 || !no_range[*pos]);
+        let ring = || (0..mirrors.len()).map(|step| (at + step) % mirrors.len());
+        let Some(pos) = ring().find(resumable).or_else(|| ring().find(alive)) else {
             close(fd);
             return Err(Failure::Mirrors(last).into());
         };
@@ -1257,8 +1251,15 @@ fn download_once(
         attempts += 1;
         let from = have;
         let mut sink_failed = false;
+        let mut too_long = false;
         let result = with_buffers(|io| {
             http::get_from(url.as_str(), from, size, trust.as_mut(), io, &mut |chunk: &[u8]| {
+                // Больше, чем обещал подписанный индекс, — не тот файл; лишнее
+                // не пишется, и часть остаётся ровно `have` байт.
+                if chunk.len() as u64 > size - have {
+                    too_long = true;
+                    return false;
+                }
                 // Хеш считается **по дороге**, а не по записанному файлу:
                 // второй проход означал бы прочитать сотни мегабайт ещё раз.
                 hasher.update(chunk);
@@ -1301,6 +1302,7 @@ fn download_once(
             return Err(Failure::Fatal("Не хватает места на диске для загрузки").into());
         }
         let err = match result {
+            _ if too_long => http::Error::BadRange,
             Ok(_) if have == size => break,
             // The server's whole answer ended before the file did.
             Ok(_) => http::Error::Short { got: have, want: size },
@@ -1315,10 +1317,17 @@ fn download_once(
                 .str(server.base.as_str())
                 .str(" не умеет докачку (на Range ответил 200) — файл заново с начала")
                 .end();
-            if user_progs::seek(fd, 0, user_progs::SEEK_SET) != 0 {
-                close(fd);
+            no_range[pos] = true;
+            // The part starts over and is cut to nothing: a longer stale tail
+            // left behind would be taken for downloaded bytes next time.
+            close(fd);
+            fd = create_truncated(target.part);
+            if fd < 0 {
+                Line::to_log().str("sysupdate: не записать ").str(target.part).end();
                 return Err(Failure::Fatal("Не удалось записать файл на диск (/var)").into());
             }
+            // SAFETY: as above - the buffer belongs to this download.
+            output = FileWriter::new(fd, unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) });
             hasher = fpk::Hasher::new();
             have = 0;
             shown = u64::MAX;
@@ -1377,7 +1386,12 @@ fn download_once(
             return Err(Failure::Mirrors(last).into());
         }
         let wait = backoff_ms(idle);
-        let next = (0..mirrors.len()).map(|step| (at + step) % mirrors.len()).find(|pos| !dead[*pos]).unwrap_or(pos);
+        // The same choice the top of the loop makes, named in the log.
+        let ring = || (0..mirrors.len()).map(|step| (at + step) % mirrors.len());
+        let next = ring()
+            .find(|pos| !dead[*pos] && (have == 0 || !no_range[*pos]))
+            .or_else(|| ring().find(|pos| !dead[*pos]))
+            .unwrap_or(pos);
         Line::to_log()
             .str("sysupdate: повтор через ")
             .num(wait / 1000)
@@ -1692,23 +1706,6 @@ fn apply(path: &str) -> i64 {
             user_abi::UPDATE_PHASE_FAILED => {
                 println("");
                 Line::new().str("sysupdate: обновление не установлено: ").str(words).end();
-                // 14.12: what to do about it, in words (the file came by hand).
-                let hint = if words.contains("одпис") {
-                    "файл не подписан ключом FossAi или повреждён — скачайте его со страницы выпусков GitHub заново"
-                } else if words.contains("откат") {
-                    "эта версия не новее установленной — нужен файл более нового выпуска"
-                } else if words.contains("собрано для") {
-                    "файл для другой архитектуры компьютера"
-                } else if words.contains("овреждён") || words.contains("овреждена") || words.contains("не сходится") {
-                    "файл повреждён — скачайте его заново и сверьте с SHA256SUMS.txt выпуска"
-                } else if words.contains("пакет программы") {
-                    "это пакет программы — его ставит pkg install"
-                } else {
-                    ""
-                };
-                if !hint.is_empty() {
-                    Line::new().str("sysupdate: ").str(hint).end();
-                }
                 return 1;
             }
             user_abi::UPDATE_PHASE_WRITING => {
@@ -1740,364 +1737,6 @@ fn apply(path: &str) -> i64 {
         }
         sleep_ms(250);
     }
-}
-
-/// `file`: обновление без сети (14.12).
-///
-/// Роман: «скачать файл с GitHub на другом компьютере на флешку, открыть его в
-/// FossAi — проверилось, подготовилось и встало при перезагрузке, как по
-/// сети». Здесь — всё, что можно сказать о файле до ядра: обновление ли это
-/// системы (или пакет для `pkg`), для этой ли архитектуры, новее ли
-/// установленной, целый ли (длина по заголовку), отозван ли (если рядом
-/// лежат `index` и `index.sig` выпуска — подписанный индекс сверяется так же,
-/// как при загрузке по сети). Потом файл **копируется** в
-/// `/var/cache/updates/system.fpk` с ходом в процентах — флешку можно вынуть
-/// до перезагрузки — и отдаётся ядру (`apply`), которое проверяет подпись
-/// контейнера. Не root — просьба к ядру через «Контроль учётных записей»
-/// (`update-file`), как у прочих действий администратора.
-fn from_file(path: &str) -> i64 {
-    if uid() != 0 {
-        return ask_kernel(path);
-    }
-    let fd = open(path);
-    if fd < 0 {
-        Line::new().str("sysupdate: файл не открыть: ").str(path).end();
-        report("failed", "", 0, "Файл обновления не найден");
-        return 1;
-    }
-    let mut head = [0u8; fpk::HEADER_SIZE];
-    let header = if read(fd, &mut head) == fpk::HEADER_SIZE as i64 { fpk::Header::parse(&head).ok() } else { None };
-    let Some(header) = header else {
-        close(fd);
-        Line::new().str("sysupdate: это не файл обновления FossAi (.fpk): ").str(path).end();
-        report("failed", "", 0, "Это не файл обновления FossAi");
-        return 1;
-    };
-    if header.kind != fpk::Kind::System {
-        close(fd);
-        Line::new()
-            .str("sysupdate: ")
-            .str(path)
-            .str(" — пакет программы, а не обновление системы; поставить его: pkg install ")
-            .str(path)
-            .end();
-        report("failed", "", 0, "Это пакет программы, а не обновление системы");
-        return 1;
-    }
-
-    // Версия и архитектура — из манифеста (подпись его проверит ядро).
-    let mut version = Version { buffer: [0; 32], len: 0 };
-    let mut arch_ok = true;
-    // SAFETY: статик принадлежит этой задаче, см. пояснение в `servers`.
-    let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
-    let length = header.manifest_len as usize;
-    if length <= text.len() && user_progs::read_at(fd, header.manifest_offset(), &mut text[..length]) == length as i64 {
-        if let Ok(manifest) = fpk::Manifest::parse(&header, &text[..length]) {
-            if let Ok(found) = manifest.version() {
-                version.len = found.len().min(version.buffer.len());
-                version.buffer[..version.len].copy_from_slice(&found.as_bytes()[..version.len]);
-            }
-            if let Some(arch) = manifest.field("arch") {
-                if arch != ARCH {
-                    arch_ok = false;
-                    Line::new()
-                        .str("sysupdate: обновление собрано для ")
-                        .str(arch)
-                        .str(", а этот компьютер — ")
-                        .str(ARCH)
-                        .str(": нужен файл freeos-<версия>-")
-                        .str(ARCH)
-                        .str(".fpk")
-                        .end();
-                }
-            }
-        }
-    }
-    if !arch_ok {
-        close(fd);
-        report("failed", version.as_str(), 0, "Обновление собрано для другой архитектуры");
-        return 1;
-    }
-    if version.len == 0 {
-        close(fd);
-        println("sysupdate: в описании обновления нет версии — файл повреждён");
-        report("failed", "", 0, "Файл обновления повреждён");
-        return 1;
-    }
-    let total = header.total_len();
-    let mut info = user_abi::Stat::default();
-    let size = if user_progs::stat(path, &mut info) == 0 { info.size } else { 0 };
-    if size < total {
-        close(fd);
-        Line::new()
-            .str("sysupdate: файл неполный: ")
-            .num(size)
-            .str(" байт из ")
-            .num(total)
-            .str(" — скачайте его заново")
-            .end();
-        report("failed", version.as_str(), total, "Файл обновления неполный — скачайте его заново");
-        return 1;
-    }
-    match installed_version() {
-        Some(installed) if !osupdate::newer(version.as_str(), installed.as_str()) => {
-            close(fd);
-            Line::new()
-                .str("sysupdate: установлена FossAi ")
-                .str(installed.as_str())
-                .str(", а в файле ")
-                .str(version.as_str())
-                .str(" — откат на старую версию запрещён")
-                .end();
-            report("failed", version.as_str(), total, "Эта версия не новее установленной");
-            return 1;
-        }
-        Some(_) => {}
-        None => {
-            close(fd);
-            println("sysupdate: система не знает своей версии (/os-release) — отказ");
-            return 1;
-        }
-    }
-    Line::new()
-        .str("sysupdate: в файле FossAi ")
-        .str(version.as_str())
-        .str(" для ")
-        .str(ARCH)
-        .str(", ")
-        .num(mib(total))
-        .str(" МБ")
-        .end();
-
-    // Индекс выпуска рядом с файлом: отзыв и SHA-256 — как при загрузке.
-    let expected = match side_index(path, version.as_str()) {
-        Ok(expected) => expected,
-        Err(()) => {
-            close(fd);
-            report("failed", version.as_str(), total, "Эта версия отозвана — ставить её нельзя");
-            return 1;
-        }
-    };
-
-    let _ = user_progs::mkdir(CACHE_DIR, 0o755);
-    let _ = user_progs::mkdir(CACHE_UPDATES, 0o755);
-    report("downloading", version.as_str(), total, "");
-    let digest = if path == CACHE_FILE {
-        None
-    } else {
-        match copy_in(fd, total) {
-            Ok(digest) => Some(digest),
-            Err(reason) => {
-                close(fd);
-                report("failed", version.as_str(), total, reason);
-                return 1;
-            }
-        }
-    };
-    close(fd);
-    if let (Some(digest), Some((sha256, size))) = (digest, expected) {
-        if digest == sha256 && size == total {
-            println("sysupdate: SHA-256 файла сошёлся с подписанным индексом выпуска");
-        } else {
-            // The kernel still checks the signature; this only says the file
-            // is not the one the release published.
-            println("sysupdate: предупреждение: SHA-256 файла не совпал с индексом выпуска рядом с ним — подпись проверит ядро");
-        }
-    }
-    report("verifying", version.as_str(), total, "");
-    apply(CACHE_FILE)
-}
-
-/// Скопировать файл обновления в `/var/cache/updates/system.fpk` с ходом в
-/// процентах и вернуть его SHA-256.
-fn copy_in(fd: i64, total: u64) -> Result<[u8; 32], &'static str> {
-    if let Some(free) = free_bytes(CACHE_UPDATES) {
-        if free < total + 1024 * 1024 {
-            Line::new()
-                .str("sysupdate: на разделе состояния свободно ")
-                .num(mib(free))
-                .str(" МБ, а файлу нужно ")
-                .num(mib(total) + 1)
-                .end();
-            return Err("Не хватает места на диске для обновления");
-        }
-    }
-    let target = &SYSTEM_TARGET;
-    let _ = user_progs::remove(target.want);
-    let out = create_truncated(target.part);
-    if out < 0 || user_progs::seek(fd, 0, user_progs::SEEK_SET) != 0 {
-        close(out);
-        return Err("Не удалось записать файл на диск (/var)");
-    }
-    Line::new().str("sysupdate: копирование в ").str(CACHE_FILE).end();
-    let mut hasher = fpk::Hasher::new();
-    // SAFETY: статики принадлежат этой задаче; сети сейчас нет.
-    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) };
-    let mut done = 0u64;
-    let mut shown = u64::MAX;
-    let mut failed = false;
-    while done < total {
-        let want = (total - done).min(buffer.len() as u64) as usize;
-        let got = read(fd, &mut buffer[..want]);
-        if got <= 0 {
-            failed = true;
-            break;
-        }
-        let chunk = &buffer[..got as usize];
-        hasher.update(chunk);
-        let mut written = 0usize;
-        while written < chunk.len() {
-            let wrote = user_progs::write(out, &chunk[written..]);
-            if wrote <= 0 {
-                break;
-            }
-            written += wrote as usize;
-        }
-        if written != chunk.len() {
-            failed = true;
-            break;
-        }
-        done += chunk.len() as u64;
-        let percent = done * 100 / total.max(1);
-        if percent != shown {
-            shown = percent;
-            progress_line(
-                Line::new()
-                    .str("\rКопирование: ")
-                    .num(percent)
-                    .str("% (")
-                    .num(done / (1024 * 1024))
-                    .str(" из ")
-                    .num(mib(total))
-                    .str(" МБ)"),
-            );
-            report_bytes(done, total);
-        }
-    }
-    println("");
-    close(out);
-    if failed {
-        let _ = user_progs::remove(target.part);
-        println("sysupdate: копирование не удалось — файл не читается или на диске кончилось место");
-        return Err("Не удалось скопировать файл обновления");
-    }
-    let _ = user_progs::remove(CACHE_FILE);
-    if user_progs::rename(target.part, CACHE_FILE) < 0 {
-        return Err("Не удалось записать файл на диск (/var)");
-    }
-    Line::new().str("sysupdate: скопировано ").num(done).str(" байт; флешку можно вынуть").end();
-    Ok(hasher.finish())
-}
-
-/// `index` и `index.sig` выпуска рядом с файлом (14.12): подпись — теми же
-/// ключами, что по сети. `Ok(Some((sha256, size)))` — запись этой версии для
-/// этой архитектуры; `Ok(None)` — индекса нет или он о другом; `Err` — версия
-/// отозвана подписанным индексом.
-fn side_index(path: &str, version: &str) -> Result<Option<([u8; 32], u64)>, ()> {
-    let dir = match path.rfind('/') {
-        Some(0) => "/",
-        Some(at) => &path[..at],
-        None => ".",
-    };
-    let mut name = Text::new();
-    let mut signature_name = Text::new();
-    let separator = if dir.ends_with('/') { "" } else { "/" };
-    if !(name.push(dir) && name.push(separator) && name.push("index")) || !(signature_name.push(name.as_str()) && signature_name.push(".sig")) {
-        return Ok(None);
-    }
-    // SAFETY: статик принадлежит этой задаче; манифест из него уже прочитан.
-    let text = unsafe { &mut *core::ptr::addr_of_mut!(TEXT) };
-    let fd = open(name.as_str());
-    if fd < 0 {
-        return Ok(None);
-    }
-    let got = read(fd, text);
-    close(fd);
-    let mut signature_text = [0u8; 256];
-    let fd = open(signature_name.as_str());
-    if fd < 0 || got <= 0 {
-        close(fd);
-        println("sysupdate: рядом с файлом есть index, но нет index.sig — индекс не учитывается");
-        return Ok(None);
-    }
-    let signature_len = read(fd, &mut signature_text);
-    close(fd);
-    let (Ok(index_text), Some(signature)) = (
-        core::str::from_utf8(&text[..got as usize]),
-        core::str::from_utf8(&signature_text[..signature_len.max(0) as usize]).ok().and_then(index::parse_signature),
-    ) else {
-        println("sysupdate: index рядом с файлом не разбирается — не учитывается");
-        return Ok(None);
-    };
-    let Some(trusted) = trusted_keys() else { return Ok(None) };
-    if !trusted.verifies(&index::digest(index_text.as_bytes()), &signature) {
-        println("sysupdate: предупреждение: подпись index рядом с файлом не совпадает ни с одним доверенным ключом — не учитывается");
-        return Ok(None);
-    }
-    println("sysupdate: index рядом с файлом подписан доверенным ключом");
-    let Ok(parsed) = Index::parse(index_text) else { return Ok(None) };
-    if parsed.revoked(version) {
-        Line::new().str("sysupdate: версия ").str(version).str(" отозвана подписанным индексом — ставить её нельзя").end();
-        return Err(());
-    }
-    match parsed.image(ARCH) {
-        Ok(image) if image.version == version => Ok(Some((image.sha256, image.size))),
-        Ok(image) => {
-            Line::new().str("sysupdate: index рядом с файлом — о версии ").str(image.version).str(", сверка SHA-256 пропущена").end();
-            Ok(None)
-        }
-        Err(_) => Ok(None),
-    }
-}
-
-/// Буфер ответа ядра на `update-file`.
-static mut KERNEL_OUT: [u8; user_abi::KERNEL_COMMAND_OUT] = [0; user_abi::KERNEL_COMMAND_OUT];
-
-/// Не root (14.12, двойной щелчок в «Файлах»): попросить ядро запустить
-/// `sysupdate file` от root. Ядро спрашивает человека за столом («Контроль
-/// учётных записей») и открывает «Параметры › Обновление», где виден ход.
-fn ask_kernel(path: &str) -> i64 {
-    if !path.starts_with('/') {
-        println("sysupdate: нужен полный путь к файлу, например /usb/freeos-0.9.1260-x86_64.fpk");
-        return 2;
-    }
-    let mut line = Text::new();
-    let quoted = path.contains(char::is_whitespace);
-    let ok = line.push("update-file ")
-        && (!quoted || line.push("\""))
-        && line.push(path)
-        && (!quoted || line.push("\""));
-    if !ok {
-        println("sysupdate: путь слишком длинный");
-        return 2;
-    }
-    println("sysupdate: обновление ставит администратор — подтвердите в окне «Контроль учётных записей»");
-    // SAFETY: статик принадлежит этой задаче.
-    let out = unsafe { &mut *core::ptr::addr_of_mut!(KERNEL_OUT) };
-    // The question stays on the screen while the program keeps asking
-    // (`ui::uac`: a request nobody asked about for 3 s is dropped).
-    for _ in 0..3_000 {
-        let got = user_progs::kernel_command(line.as_str(), out);
-        if got == user_abi::ERR_AGAIN {
-            sleep_ms(200);
-            continue;
-        }
-        if got == user_abi::ERR_PERMISSION {
-            println("sysupdate: отменено — без подтверждения администратора обновление не ставится");
-            return 1;
-        }
-        if got < 0 {
-            Line::new().str("sysupdate: ядро не приняло просьбу (код ").signed(got).str(")").end();
-            return 1;
-        }
-        let said = core::str::from_utf8(&out[..(got as usize).min(out.len())]).unwrap_or("");
-        for text in said.lines() {
-            println(text.trim());
-        }
-        return 0;
-    }
-    println("sysupdate: подтверждения не дождались");
-    1
 }
 
 /// Версия установленной системы — из `/os-release` её образа.

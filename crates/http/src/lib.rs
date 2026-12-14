@@ -439,6 +439,30 @@ impl<'a> Response<'a> {
     }
 }
 
+/// Поле `Content-Range` ответа `206` (14.12, докачка `sysupdate`):
+/// `bytes S-E/T` -> `(S, E, T)`. Неизвестный общий размер (`*`), диапазон
+/// задом наперёд, конец за пределами файла — `None`: докачивать по такому
+/// ответу нельзя.
+#[must_use]
+pub fn content_range(value: &str) -> Option<(u64, u64, u64)> {
+    let rest = value.trim().strip_prefix("bytes")?;
+    // At least one space between the unit and the range (RFC 9110 14.4).
+    if !rest.starts_with([' ', '\t']) {
+        return None;
+    }
+    let (span, total) = rest.trim_start().split_once('/')?;
+    let (first, last) = span.split_once('-')?;
+    let digits = |text: &str| -> Option<u64> {
+        let text = text.trim();
+        if text.is_empty() || !text.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    };
+    let (first, last, total) = (digits(first)?, digits(last)?, digits(total)?);
+    (first <= last && last < total).then_some((first, last, total))
+}
+
 /// У этих кодов тела нет по определению, что бы ни было написано в полях.
 #[must_use]
 pub const fn no_body_status(status: u16) -> bool {

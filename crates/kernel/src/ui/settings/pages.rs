@@ -718,26 +718,6 @@ impl SettingsView {
             None => String::from("Живая система: обновляется установленная"),
         };
         y = row(pass, x, y, w, Some(Fi::Info), "Текущая версия", &booted, Ctl::Mono(&current), None);
-        // Обновление без сети (14.12): файл freeos-<версия>-<арх>.fpk со
-        // страницы выпусков GitHub, принесённый на флешке.
-        y = pass.group(x, y, w, "Обновление без сети");
-        match &self.update_files {
-            Some(found) => {
-                if found.is_empty() {
-                    y = pass.note(x, y, w, "Положите freeos-<версия>-x86_64.fpk со страницы выпусков GitHub на флешку и вставьте её.");
-                }
-                for path in found {
-                    let title = match crate::ui::uac::update_version(path) {
-                        Some(version) => format!("FossAi {version}"),
-                        None => short_name(path),
-                    };
-                    y = row(pass, x, y, w, Some(Fi::Download), &title, path, Ctl::Button("Установить", Weight::Primary), Some(Deed::UpdateFromFile(path.clone())));
-                }
-            }
-            None => {
-                y = row(pass, x, y, w, Some(Fi::Download), "Обновить из файла…", "Файл .fpk с флешки: проверяется, копируется и ставится при перезагрузке", Ctl::Button("Обзор…", Weight::Normal), Some(Deed::ChooseUpdateFile));
-            }
-        }
         // Необязательные обновления драйверов (03.12, как у Windows Update):
         // что каталог драйверов в сети предлагает устройствам этой машины —
         // по файлу службы `drvd`. Ставит служба от root, страница её просит.
@@ -1953,59 +1933,6 @@ pub(super) fn available() -> Vec<String> {
         }
     }
     found
-}
-
-/// Файлы обновления системы (14.12, «Обновить из файла…»): `.fpk` вида
-/// `system` на флешках (`/usb*`, `/iso-usb*`), в `/media`, дома, в
-/// «Загрузках» и на столе. Пакеты программ сюда не попадают.
-pub(super) fn available_updates() -> Vec<String> {
-    let home = super::super::context::home_dir();
-    let desktop = super::super::context::desktop_dir();
-    let mut places: Vec<String> = Vec::new();
-    if let Some(Ok(entries)) = fs::list("/") {
-        let mut roots: Vec<String> = entries
-            .into_iter()
-            .map(|entry| entry.name)
-            .filter(|name| name.starts_with("usb") || name.starts_with("iso-usb"))
-            .collect();
-        roots.sort();
-        places.extend(roots.into_iter().map(|name| format!("/{name}")));
-    }
-    places.push(String::from("/media"));
-    places.push(format!("{home}/Загрузки"));
-    places.push(format!("{home}/Downloads"));
-    places.push(home);
-    places.push(desktop);
-    let mut found = Vec::new();
-    for place in &places {
-        let Some(Ok(entries)) = fs::list(place) else {
-            continue;
-        };
-        let mut names: Vec<String> = entries
-            .into_iter()
-            .map(|entry| entry.name)
-            .filter(|name| name.to_ascii_lowercase().ends_with(".fpk"))
-            .collect();
-        names.sort();
-        for name in names {
-            if found.len() == MAX_FILES {
-                return found;
-            }
-            let path = format!("{place}/{name}");
-            if is_system_update(&path) && !found.contains(&path) {
-                found.push(path);
-            }
-        }
-    }
-    found
-}
-
-/// Образ системы (обновление), а не пакет программы.
-fn is_system_update(path: &str) -> bool {
-    let Some(Ok((bytes, _))) = fs::read(path, fpk::HEADER_SIZE) else {
-        return false;
-    };
-    matches!(fpk::Header::parse(&bytes), Ok(header) if header.kind == fpk::Kind::System)
 }
 
 /// Пакет ли это — или образ системы под тем же расширением.

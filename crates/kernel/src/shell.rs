@@ -1990,9 +1990,6 @@ fn run_builtin(line: &str) -> bool {
         #[cfg(target_arch = "x86_64")]
         "intel" => intel(argument),
         "sysupdate" => sysupdate(argument),
-        // 14.12: an update from a file (a double click in «Файлы»), asked by
-        // a program that is not root through the administrator prompt.
-        "update-file" => update_file(argument),
         "power" => power_settings(argument),
         "guard" => guard_command(argument),
         "shutdown" | "poweroff" => {
@@ -2521,42 +2518,6 @@ fn sysupdate(argument: &str) {
             sprintln!("  sysupdate: {SYSUPDATE}: {err}");
             sprintln!("  sysupdate: this system image has no update program");
         }
-    }
-}
-
-/// The path of `update-file`: one absolute path, quoted if it has spaces.
-#[must_use]
-pub fn update_file_path(argument: &str) -> Option<&str> {
-    let path = argument.trim();
-    let path = path.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(path);
-    let clean = !path.chars().any(|ch| ch.is_control() || matches!(ch, '"' | ';' | '|' | '&' | '>' | '<' | '$' | '`'));
-    (path.starts_with('/') && clean && path.len() < 240).then_some(path)
-}
-
-/// `update-file <файл.fpk>` (14.12): start `sysupdate file` as root - the
-/// update from a USB stick - and show its progress in «Параметры ›
-/// Обновление». Programs that are not root reach it through the
-/// administrator prompt (`SYS_KERNEL_COMMAND`, `ui::uac`), after the kernel
-/// checked they may read the file.
-fn update_file(argument: &str) {
-    let Some(path) = update_file_path(argument) else {
-        sprintln!("  использование: update-file /путь/к/freeos-<версия>-<арх>.fpk");
-        return;
-    };
-    let line = if path.contains(char::is_whitespace) {
-        alloc::format!("{SYSUPDATE} file \"{path}\"")
-    } else {
-        alloc::format!("{SYSUPDATE} file {path}")
-    };
-    match user::spawn(&line, crate::vfs::perm::Credentials::ROOT) {
-        Ok(id) => {
-            sprintln!("  update-file: '{line}' started as {id}; ход — в «Параметрах» › «Обновление»");
-            crate::slot::set_phase(user_abi::UPDATE_PHASE_VERIFYING, Some(""), None, "");
-            if let Err(err) = ui::open_command("settings update") {
-                sprintln!("  update-file: {err}");
-            }
-        }
-        Err(err) => sprintln!("  update-file: {SYSUPDATE}: {err}"),
     }
 }
 

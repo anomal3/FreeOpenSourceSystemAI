@@ -257,3 +257,22 @@ fn types_come_from_the_extension() {
     // Точка выше по пути расширением не считается.
     assert_eq!(mime::of("/dir.d/file"), mime::UNKNOWN);
 }
+
+/// `Content-Range` ответа `206` (14.12, докачка): годный кусок — и всё, по
+/// чему докачивать нельзя.
+#[test]
+fn content_range_is_parsed_strictly() {
+    use super::content_range;
+    assert_eq!(content_range("bytes 100-199/200"), Some((100, 199, 200)));
+    assert_eq!(content_range("  bytes 0-0/1 "), Some((0, 0, 1)));
+    assert_eq!(content_range("bytes 24117248-242221055/242221056"), Some((24_117_248, 242_221_055, 242_221_056)));
+    // Unknown total, unsatisfied range, garbage.
+    assert_eq!(content_range("bytes 0-99/*"), None);
+    assert_eq!(content_range("bytes */200"), None);
+    assert_eq!(content_range("bytes 200-100/300"), None);
+    assert_eq!(content_range("bytes 0-200/200"), None);
+    assert_eq!(content_range("bytes +1-5/9"), None);
+    assert_eq!(content_range("bytes0-5/9"), None);
+    assert_eq!(content_range("items 0-5/9"), None);
+    assert_eq!(content_range(""), None);
+}
