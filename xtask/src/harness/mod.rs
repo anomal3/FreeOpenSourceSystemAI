@@ -1833,7 +1833,16 @@ fn play(
                     if colors < 64 {
                         bail!("шаг {index}: в окне клиента {colors} цвет(ов) — стол не пришёл");
                     }
-                    if !run.same_as.is_empty() {
+                    // 14.12: `=NAME` — tile by tile: at most 3 tiles (caret,
+                    // clock, pointer) may differ.
+                    if let Some(name) = run.same_as.strip_prefix('=') {
+                        let guest = paths::shot_png(&paths::test_dir().join(format!("{prefix}-{name}.ppm")));
+                        let stale = rdpclient::stale_tiles(png, &guest)?;
+                        say!("             плиток 64x64, отличных от экрана гостя '{name}': {} {:?}", stale.len(), &stale[..stale.len().min(16)]);
+                        if stale.len() > 3 {
+                            bail!("шаг {index}: у клиента остались устаревшие плитки: {} шт.", stale.len());
+                        }
+                    } else if !run.same_as.is_empty() {
                         let guest = paths::shot_png(&paths::test_dir().join(format!("{prefix}-{}.ppm", run.same_as)));
                         let (same, total) = rdpclient::compare(png, &guest)?;
                         say!("             совпало {same} из {total} точек со снимком гостя '{}'", run.same_as);

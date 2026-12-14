@@ -179,6 +179,9 @@ enum Stage {
 struct Channel {
     name: &'static str,
     id: u16,
+    /// CHANNEL_DEF options the client declared (14.12: SHOW_PROTOCOL decides
+    /// the chunk flag).
+    options: u32,
     /// Message being put together from chunks.
     pending: Vec<u8>,
 }
@@ -615,7 +618,7 @@ impl Client {
 
     fn mcs_connect(&mut self) {
         let defs = channel_defs(&self.config);
-        self.channels = defs.iter().map(|d| Channel { name: d.name, id: 0, pending: Vec::new() }).collect();
+        self.channels = defs.iter().map(|d| Channel { name: d.name, id: 0, options: d.options, pending: Vec::new() }).collect();
         let data = pdu::ClientData {
             width: self.config.width,
             height: self.config.height,
@@ -1281,13 +1284,20 @@ impl Client {
     }
 
     fn send_virtual(&mut self, name: &str, data: &[u8]) {
-        let Some(id) = self.channels.iter().find(|c| c.name == name && c.id != 0).map(|c| c.id) else { return };
+        let Some((id, options)) = self.channels.iter().find(|c| c.name == name && c.id != 0).map(|c| (c.id, c.options)) else { return };
         let chunk = (self.caps.vc_chunk.max(64)) as usize;
         let total = data.len();
         let pieces: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(chunk).collect() };
         let last = pieces.len() - 1;
         for (i, piece) in pieces.iter().enumerate() {
-            let mut flags = 0x10u32; // CHANNEL_FLAG_SHOW_PROTOCOL
+            // 14.12: CHANNEL_FLAG_SHOW_PROTOCOL only on a channel declared
+            // with CHANNEL_OPTION_SHOW_PROTOCOL (cliprdr, as mstsc does).
+            // Windows hands the chunk header to the channel's endpoint when
+            // the flag is set: every message of drdynvc and rdpdr reached it
+            // with 8 bytes of garbage in front - the graphics pipeline never
+            // got the capabilities (black screen, disconnect after 60 s).
+            // xrdp and rdpd ignore the flag.
+            let mut flags = if options & 0x0020_0000 != 0 { 0x10u32 } else { 0 };
             if i == 0 {
                 flags |= 0x1;
             }

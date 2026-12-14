@@ -190,6 +190,35 @@ pub fn mirror(shot: &Path, part: (i32, i32, u32, u32)) -> Result<(usize, usize)>
     Ok((same, pw as usize * ph as usize))
 }
 
+/// 14.12: 64×64 tiles where the client's shot differs from the guest's
+/// (more than 2 % of the points off by more than ±24 per channel): stale
+/// tiles left on the client. Answer: the tiles' corners.
+pub fn stale_tiles(client: &Path, guest: &Path) -> Result<Vec<(u32, u32)>> {
+    let (cw, ch, cn, cbuf) = load(client)?;
+    let (gw, gh, gn, gbuf) = load(guest)?;
+    let (w, h) = (gw.min(cw), gh.min(ch));
+    let mut stale = Vec::new();
+    for ty in (0..h).step_by(64) {
+        for tx in (0..w).step_by(64) {
+            let (tw, th) = (64.min(w - tx), 64.min(h - ty));
+            let mut off = 0;
+            for y in ty..ty + th {
+                for x in tx..tx + tw {
+                    let c = &cbuf[(y as usize * cw as usize + x as usize) * cn..][..3];
+                    let g = &gbuf[(y as usize * gw as usize + x as usize) * gn..][..3];
+                    if !c.iter().zip(g).all(|(a, b)| a.abs_diff(*b) <= 24) {
+                        off += 1;
+                    }
+                }
+            }
+            if off * 50 > tw * th {
+                stale.push((tx, ty));
+            }
+        }
+    }
+    Ok(stale)
+}
+
 /// Compare the client's shot (window at 0,0) with the guest's own shot over
 /// the guest's size: `(points within ±12 per channel, points)`.
 pub fn compare(client: &Path, guest: &Path) -> Result<(usize, usize)> {

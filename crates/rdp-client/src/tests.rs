@@ -760,3 +760,56 @@ fn bitmap_updates_when_gfx_is_off() {
     assert!(!server.gfx_ready());
     assert_eq!(client.graphics_summary(), "bitmap updates");
 }
+
+/// 14.12: the first seven messages of the graphics pipeline a real Windows 11
+/// sent for its logon screen (1024x768; ZGFX, Caps Confirm, Reset Graphics,
+/// Create Surface, RemoteFX Progressive, ClearCodec, cache), captured with
+/// `mstsc /gfxdump` (scenario `rdpc-windows`). They decode without errors
+/// into a mostly dark picture with the light text of the logon screen;
+/// message 5 deletes its codec context and message 6 sends the password box
+/// as tile differences to the surface's tiles.
+/// `FOSSAI_GFX_PPM=path` writes the picture for a look.
+#[test]
+fn windows_logon_gfx_capture() {
+    use crate::gfx::Gfx;
+    const MESSAGES: [&[u8]; 7] = [
+        include_bytes!("testdata/winlogon/gfx-00.bin"),
+        include_bytes!("testdata/winlogon/gfx-01.bin"),
+        include_bytes!("testdata/winlogon/gfx-02.bin"),
+        include_bytes!("testdata/winlogon/gfx-03.bin"),
+        include_bytes!("testdata/winlogon/gfx-04.bin"),
+        include_bytes!("testdata/winlogon/gfx-05.bin"),
+        include_bytes!("testdata/winlogon/gfx-06.bin"),
+    ];
+    let mut g = Gfx::new();
+    for m in MESSAGES {
+        g.message(m);
+    }
+    let logs: Vec<String> = g.logs.drain(..).collect();
+    assert_eq!(g.stats.errors, 0, "{}", logs.join("\n"));
+    assert!(g.stats.drawn > 600, "{}", logs.join("\n"));
+    let (w, h) = (1024usize, 768usize);
+    let mut frame = std::vec![0u32; w * h];
+    match g.direct() {
+        Some(direct) if direct.len() == frame.len() => frame.copy_from_slice(direct),
+        _ => g.compose(&mut frame, w, h, &[(0, 0, w, h)]),
+    }
+    if let Ok(path) = std::env::var("FOSSAI_GFX_PPM") {
+        let mut ppm = std::format!("P6 {w} {h} 255\n").into_bytes();
+        for p in &frame {
+            ppm.extend_from_slice(&[(p >> 16) as u8, (p >> 8) as u8, *p as u8]);
+        }
+        std::fs::write(path, ppm).unwrap();
+    }
+    let luma = |p: u32| ((p >> 16) & 0xFF) * 3 + ((p >> 8) & 0xFF) * 6 + (p & 0xFF);
+    let dark = frame.iter().filter(|&&p| luma(p) < 10 * 64).count();
+    let light = frame.iter().filter(|&&p| luma(p) > 10 * 200).count();
+    assert!(dark * 10 > w * h * 8, "dark {dark} of {}", w * h);
+    assert!(light > 500, "light {light}");
+    // The password box (Wire To Surface 2 «tile difference» right after a
+    // Delete Encoding Context): dark like its frame, not grey.
+    for x in [440, 500, 600] {
+        let p = frame[445 * w + x];
+        assert!(luma(p) < 10 * 64, "password box at {x},445: {p:08x}");
+    }
+}

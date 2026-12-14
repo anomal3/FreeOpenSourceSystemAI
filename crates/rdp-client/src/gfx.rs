@@ -490,12 +490,12 @@ impl Gfx {
             }
             CMD_WIRE_TO_SURFACE_1 => self.wire_to_surface_1(b),
             CMD_WIRE_TO_SURFACE_2 => self.wire_to_surface_2(b),
-            CMD_DELETE_ENCODING_CONTEXT => {
-                // The progressive tiles of that surface are forgotten.
-                if let Some(i) = rd16(b, 0).and_then(|id| self.surface_index(id)) {
-                    self.surfaces[i].tiles = None;
-                }
-            }
+            // 14.12: nothing to do (as FreeRDP's gdi_DeleteEncodingContext).
+            // Windows deletes the codec context after every Wire To Surface 2
+            // and the next one sends tiles «as a difference» to the tiles of
+            // the surface: forgetting them here left them grey (the password
+            // box of the logon screen).
+            CMD_DELETE_ENCODING_CONTEXT => {}
             CMD_SOLID_FILL => self.solid_fill(b),
             CMD_SURFACE_TO_SURFACE => self.surface_to_surface(b),
             CMD_SURFACE_TO_CACHE => self.surface_to_cache(b),

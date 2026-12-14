@@ -107,6 +107,12 @@ const GFX_WAIT_MS: u64 = 5_000;
 /// (exact) where small, else RemoteFX with every band whole: text is sharp
 /// once the picture stops moving.
 const REFINE_MS: u64 = 300;
+/// 14.12: the whole frame is compared with what the client has this often
+/// (when the damage list is in use): a cheap check that nothing the desktop
+/// drew was missed; tiles it finds are logged (`audit:`).
+const AUDIT_MS: u64 = 2_000;
+/// Damage rectangles kept between frames before everything is compared.
+const PENDING_MAX: usize = 64;
 /// A `rdpd: stats` line this often during a session.
 const STATS_MS: u64 = 5_000;
 /// A client that says nothing during the handshake this long is dropped
@@ -725,6 +731,12 @@ fn serve(client: i64, listener: i64, config: Config) {
     let mut lossy_count = 0usize;
     let mut last_change_ms = 0u64;
     let mut refined_logged = false;
+    // 14.12: damage asked for but not compared yet (`pending_all` — compare
+    // every tile), and when the last whole-frame audit ran / what it found.
+    let mut pending: Vec<Rect> = Vec::new();
+    let mut pending_all = true;
+    let mut audit_ms = 0u64;
+    let mut audit_found = 0u64;
 
     loop {
         // Bytes from the client.
@@ -861,6 +873,8 @@ fn serve(client: i64, listener: i64, config: Config) {
                     lossy_count = 0;
                     full = true;
                     have_seq = 0;
+                    pending.clear();
+                    pending_all = true;
                     // A reactivation empties the client's pointer cache.
                     pointer = Pointer { serial: 0, visible: true, in_frame: false, image: core::mem::take(&mut pointer.image) };
                     sent_slots.clear();
@@ -953,28 +967,60 @@ fn serve(client: i64, listener: i64, config: Config) {
                     if r < 0 {
                         damage_ok = false;
                         log(&format!("the desktop gives no damage ({r}): whole frames are compared"));
+                    } else if damage.full != 0 {
+                        pending_all = true;
+                    } else {
+                        for &[x, y, rw, rh] in &damage.rects[..(damage.count as usize).min(user_abi::REMOTE_DAMAGE_RECTS)] {
+                            if rw > 0 && rh > 0 {
+                                pending.push(Rect { x: x.max(0) as u16, y: y.max(0) as u16, w: rw as u16, h: rh as u16 });
+                            }
+                        }
+                        if pending.len() > PENDING_MAX {
+                            pending_all = true;
+                        }
                     }
                 }
+                // 14.12: now and then every tile is compared, not only the
+                // damaged ones (a safety net; what it finds is logged).
+                let audit = damage_ok && !full && uptime_ms() - audit_ms >= AUDIT_MS;
                 // A refresh wants the whole frame now, also when it did not change.
                 let want = if full { 0 } else { have_seq };
                 // SAFETY: `frame` holds w*h points, the kernel writes at most that.
                 let seq = unsafe { user_progs::screencap(user_abi::CAP_REMOTE_GRAB, frame.as_mut_ptr() as usize, want as usize) };
                 let t1 = now_us();
-                if seq > 0 && (seq as u64 != have_seq || full) {
+                // 14.12: damage also counts when the grab found no new frame:
+                // the damage asked before the last grab may have come from a
+                // desktop frame drawn between that question and the grab —
+                // the grab already has its pixels, the damage arrives now
+                // (`frame` keeps the last grab, so it can still be compared).
+                let dirty = !pending.is_empty() || pending_all || audit;
+                if seq > 0 && (seq as u64 != have_seq || full || (dirty && have_seq != 0)) {
+                    let fresh = seq as u64 != have_seq || full;
                     have_seq = seq as u64;
-                    if rgb {
+                    if rgb && fresh {
                         for p in &mut frame {
                             let v = *p;
                             *p = ((v & 0xFF) << 16) | (v & 0xFF00) | ((v >> 16) & 0xFF);
                         }
                     }
-                    let areas: Option<Vec<Rect>> = (!full && damage_ok && damage.full == 0).then(|| {
-                        damage.rects[..damage.count as usize]
-                            .iter()
-                            .map(|&[x, y, rw, rh]| Rect { x: x.max(0) as u16, y: y.max(0) as u16, w: rw.max(0) as u16, h: rh.max(0) as u16 })
-                            .collect()
-                    });
-                    let rects = changed_tiles(&frame, &previous, w, h, full, areas.as_deref());
+                    if audit {
+                        audit_ms = uptime_ms();
+                    }
+                    let areas: Option<&[Rect]> = (!full && damage_ok && !pending_all && !audit).then_some(pending.as_slice());
+                    let rects = changed_tiles(&frame, &previous, w, h, full, areas);
+                    if audit && !pending_all && !rects.is_empty() {
+                        // Tiles that differ although no damage touched them.
+                        let missed = changed_tiles(&frame, &previous, w, h, false, Some(&pending)).len();
+                        let missed = rects.len().saturating_sub(missed);
+                        if missed > 0 {
+                            audit_found += missed as u64;
+                            if audit_found <= 64 || audit_found % 1000 < missed as u64 {
+                                log(&format!("audit: {missed} tile(s) changed without damage ({audit_found} so far)"));
+                            }
+                        }
+                    }
+                    pending.clear();
+                    pending_all = false;
                     let t2 = now_us();
                     full = false;
                     if !rects.is_empty() {
@@ -1007,7 +1053,18 @@ fn serve(client: i64, listener: i64, config: Config) {
                             log(&format!("frame {frames_sent}: {} tiles, {} bytes ({})", rects.len(), out.len(), server.codec_name()));
                         }
                     }
-                    core::mem::swap(&mut frame, &mut previous);
+                    // 14.12: `previous` is what the client has: only the tiles
+                    // just sent go into it. It used to become the whole
+                    // grabbed frame — then pixels the damage had not reported
+                    // yet (drawn between the damage question and the grab)
+                    // counted as sent, the next damage found them equal and
+                    // the client kept stale tiles after windows moved.
+                    for r in &rects {
+                        let (x, rw) = (usize::from(r.x), usize::from(r.w));
+                        for y in usize::from(r.y)..usize::from(r.y) + usize::from(r.h) {
+                            previous[y * w + x..y * w + x + rw].copy_from_slice(&frame[y * w + x..y * w + x + rw]);
+                        }
+                    }
                 }
             }
             // The picture stood still: RemoteFX tiles once more, lossless.
