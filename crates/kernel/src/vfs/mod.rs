@@ -412,4 +412,12 @@ pub trait FileSystem: Send + Sync {
     fn rename(&self, _old: &str, _new: &str) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }
+
+    /// Жёсткая ссылка (14.12): второе имя `new` того же файла `old`, счётчик
+    /// ссылок +1. Метод файловой системы по той же причине, что и
+    /// [`FileSystem::rename`]. Занятое имя — [`VfsError::Exists`], каталог —
+    /// [`VfsError::WrongKind`]; не умеет — [`VfsError::Unsupported`].
+    fn link(&self, _old: &str, _new: &str) -> VfsResult<()> {
+        Err(VfsError::Unsupported)
+    }
 }

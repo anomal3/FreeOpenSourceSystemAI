@@ -750,6 +750,29 @@ impl FileSystem for BtrfsMount {
         guard.commit()
     }
 
+    /// Жёсткая ссылка (14.12): номера — внутри правки, как у [`Self::rename`].
+    fn link(&self, old: &str, new: &str) -> VfsResult<()> {
+        let (new_parent, new_name) = split_parent(new)?;
+        let numbers = (|| -> VfsResult<(u64, u64)> {
+            let to = self.resolve(new_parent)?.file_id().ok_or(VfsError::NotFound)?.1;
+            let file = self.resolve(old)?.file_id().ok_or(VfsError::NotFound)?.1;
+            Ok((to, file))
+        })();
+        let touched_known;
+        let touched: &[Touched<'_>] = match numbers {
+            Ok((to, file)) => {
+                touched_known = [Touched::Entry(to, new_name), Touched::Inode(to), Touched::Inode(file)];
+                &touched_known
+            }
+            Err(_) => &[Touched::All],
+        };
+        self.0.change(touched, |disk, writer, time| {
+            let to = writer.resolve(disk, new_parent)?;
+            let file = writer.resolve(disk, old)?;
+            writer.hard_link(disk, file, to, new_name, time)
+        })
+    }
+
     /// Переименовать: то же содержимое под другим именем.
     ///
     /// Каталоги ищутся не заранее, как у ext2, а внутри правки: писатель

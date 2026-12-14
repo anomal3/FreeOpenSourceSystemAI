@@ -697,7 +697,9 @@ pub fn bind(fd: usize, addr: usize, len: usize) -> i64 {
             let cred = crate::user::credentials();
             let path = super::fsops::place(linux);
             let _ = crate::fs::remove_as(cred, &path);
-            match crate::fs::create_as(cred, &path, 0o755) {
+            // A socket file is 0777 less the umask, as on Linux (14.12: ssh
+            // makes its ControlMaster socket under `umask(0177)`).
+            match crate::fs::create_as(cred, &path, 0o777 & !super::current_umask()) {
                 Some(Ok(_)) => {}
                 Some(Err(crate::vfs::VfsError::PermissionDenied)) => return -e::EACCES,
                 Some(Err(crate::vfs::VfsError::NotFound)) | None => return -e::ENOENT,
@@ -721,6 +723,20 @@ pub fn unlink_socket(linux: &str) -> bool {
     // Заодно — записи слушателей, которых уже нет.
     names.retain(|(name, live)| live.strong_count() > 0 && name.as_slice() != linux.as_bytes());
     listened
+}
+
+/// `link` of a socket's file (14.12): the listener answers under the new
+/// name too, as on Linux, where both names are the same inode. OpenSSH's
+/// ControlMaster binds a temporary name, `link`s it to the control path and
+/// unlinks the temporary one.
+pub fn link_socket(old: &str, new: &str) {
+    let mut names = NAMES.lock();
+    let live = names.iter().find(|(name, live)| name.as_slice() == old.as_bytes() && live.strong_count() > 0).map(|(_, live)| live.clone());
+    if let Some(live) = live {
+        if names.try_reserve(1).is_ok() {
+            names.push((new.as_bytes().to_vec(), live));
+        }
+    }
 }
 
 /// Слушает ли живой сокет этот путь — `stat` называет его файл сокетом

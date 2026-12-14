@@ -162,6 +162,24 @@ pub fn follow(linux: &str) -> String {
     path
 }
 
+/// `link` of a link (14.12): `new` becomes a link with the same text as
+/// `old`, as a hard link to a symlink on Linux. `EEXIST` when `new` is taken.
+pub fn copy(old: &str, new: &str) -> i64 {
+    load();
+    {
+        let mut links = LINKS.lock();
+        let Some(text) = links.get(old).cloned() else {
+            return -e::ENOENT;
+        };
+        if links.contains_key(new) {
+            return -e::EEXIST;
+        }
+        links.insert(String::from(new), text);
+    }
+    save();
+    0
+}
+
 /// Убрать ссылку; `false` — по пути её нет.
 pub fn remove(linux: &str) -> bool {
     load();

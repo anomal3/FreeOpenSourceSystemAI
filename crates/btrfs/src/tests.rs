@@ -1125,6 +1125,38 @@ fn deleting_frees_data_and_checksums() {
     assert_eq!((report.files, report.directories, report.sectors), (0, 1, 0));
 }
 
+/// Жёсткая ссылка (14.12): имя в другом каталоге и в том же, файл живёт до
+/// последнего имени, проверка тома довольна.
+#[test]
+fn a_hard_link_keeps_the_file_until_its_last_name_goes() {
+    let mut disk = fresh_volume(128);
+    let mut writer = Writer::open(&mut disk, 0).unwrap();
+    let dir = writer.create_directory(&mut disk, 256, "ssh", &dir_attrs()).unwrap();
+    let file = writer.create_file(&mut disk, dir, "known_hosts", b"host key\n", &attrs()).unwrap();
+    writer.hard_link(&mut disk, file, 256, "known_hosts.old", LATER).unwrap();
+    writer.hard_link(&mut disk, file, dir, "second", LATER).unwrap();
+    assert_eq!(writer.hard_link(&mut disk, file, 256, "known_hosts.old", LATER).err(), Some(Error::Exists));
+    assert_eq!(writer.hard_link(&mut disk, dir, 256, "dir-link", LATER).err(), Some(Error::IsADirectory));
+    writer.commit(&mut disk).unwrap();
+    assert_clean(&mut disk);
+
+    writer.unlink(&mut disk, dir, "known_hosts", LATER).unwrap();
+    writer.unlink(&mut disk, dir, "second", LATER).unwrap();
+    writer.commit(&mut disk).unwrap();
+    {
+        let mut fs = Btrfs::mount(&mut disk, 0).unwrap();
+        let node = fs.resolve(&mut disk, "/known_hosts.old").unwrap();
+        assert_eq!(fs.read_file(&mut disk, &node).unwrap(), b"host key\n");
+    }
+    assert_clean(&mut disk);
+
+    writer.unlink(&mut disk, 256, "known_hosts.old", LATER).unwrap();
+    writer.remove_directory(&mut disk, 256, "ssh", LATER).unwrap();
+    writer.commit(&mut disk).unwrap();
+    let report = assert_clean(&mut disk);
+    assert_eq!((report.files, report.directories), (0, 1));
+}
+
 #[test]
 fn renames_within_and_across_directories() {
     let mut disk = fresh_volume(128);

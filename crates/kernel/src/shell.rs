@@ -79,6 +79,12 @@ fn cwd() -> String {
     if now.is_empty() { ui::context::home_dir() } else { now }
 }
 
+/// The current directory of the terminal tab of the calling task (14.12,
+/// `SYSTEXT_CWD`: `cd /opt/x && dotnet X.dll`).
+pub fn current_dir() -> String {
+    cwd()
+}
+
 /// Ширина окна оболочки в символах; ноль — окна нет (серийная консоль).
 fn shell_cols() -> usize {
     if ui::is_active() { ui::shell_size().0 as usize } else { 0 }
@@ -1649,11 +1655,22 @@ fn run_builtin(line: &str) -> bool {
                 sprintln!("  (no window to clear; output goes to the serial console)");
             }
         }
+        // 14.12: `ls -l` (also `-la`, `-al`, `-a`) - a long listing in the
+        // Unix form; before, `-l` was taken for a name.
         "ls" => {
-            let Some(path) = human_path(if argument.is_empty() { "." } else { argument }) else {
+            let (flags, rest) = split_flags(argument);
+            if let Some(bad) = flags.chars().find(|flag| !matches!(flag, 'l' | 'a' | 'h')) {
+                sprintln!("  ls: unknown option -{bad} (known: -l, -a, -h)");
+                return false;
+            }
+            let Some(path) = human_path(if rest.is_empty() { "." } else { rest }) else {
                 return false;
             };
-            list(&path);
+            if flags.contains('l') {
+                list_long(&path);
+            } else {
+                list(&path);
+            }
         }
         "stat" => {
             if argument.is_empty() {
@@ -1895,25 +1912,49 @@ fn run_builtin(line: &str) -> bool {
             }
             None => sprintln!("  {argument}"),
         },
+        // 14.12: `mkdir -p` and `rm -f`/`-r`/`-R`, several names, names in
+        // quotes; before, the flags were taken for names (`rm /home/x/-f`).
+        // Without flags and quotes the rest of the line is one name, as
+        // before (`mkdir /home/roman/My Videos`).
         "mkdir" => {
-            if argument.is_empty() {
-                sprintln!("  usage: mkdir <path>");
-            } else if let Some(argument) = human_path(argument) {
-                match fs::mkdir_as(user::session::credentials(), &argument, 0o755) {
-                    Some(Ok(())) => sprintln!("  created {argument}"),
-                    Some(Err(err)) => sprintln!("  mkdir {argument}: {err}"),
-                    None => sprintln!("  no filesystem is mounted"),
+            let (flags, names) = flags_and_names(argument);
+            if let Some(bad) = flags.chars().find(|flag| *flag != 'p') {
+                sprintln!("  mkdir: unknown option -{bad} (known: -p)");
+            } else if names.is_empty() {
+                sprintln!("  usage: mkdir [-p] <path>...");
+            } else {
+                for name in &names {
+                    if let Some(path) = human_path(name) {
+                        make_dir(&path, flags.contains('p'));
+                    }
                 }
             }
         }
         "rm" => {
-            if argument.is_empty() {
-                sprintln!("  usage: rm <path>");
-            } else if let Some(argument) = human_path(argument) {
-                match fs::remove_as(user::session::credentials(), &argument) {
-                    Some(Ok(())) => sprintln!("  removed {argument}"),
-                    Some(Err(err)) => sprintln!("  rm {argument}: {err}"),
-                    None => sprintln!("  no filesystem is mounted"),
+            let (flags, names) = flags_and_names(argument);
+            if let Some(bad) = flags.chars().find(|flag| !matches!(flag, 'f' | 'r' | 'R')) {
+                sprintln!("  rm: unknown option -{bad} (known: -f, -r, -R)");
+            } else if names.is_empty() {
+                if !flags.contains('f') {
+                    sprintln!("  usage: rm [-f] [-r] <path>...");
+                }
+            } else {
+                // `rm a b` without flags: one name with a space when there is
+                // such a file, else two names.
+                let names = if flags.is_empty() && names.len() == 1 && names[0].contains(' ') && !argument.contains('"') {
+                    match human_path(&names[0]) {
+                        Some(path) if !matches!(fs::resolve_as(user::session::credentials(), &path, Access::NONE), Some(Ok(_))) => {
+                            names[0].split_whitespace().map(String::from).collect()
+                        }
+                        _ => names,
+                    }
+                } else {
+                    names
+                };
+                for name in &names {
+                    if let Some(path) = human_path(name) {
+                        remove_path(&path, flags.contains('f'), flags.contains('r') || flags.contains('R'));
+                    }
                 }
             }
         }
@@ -2029,6 +2070,210 @@ fn run_builtin(line: &str) -> bool {
         }
     }
     false
+}
+
+/// Leading `-xyz` words of a builtin's argument (14.12): the letters, and
+/// the rest of the line. `--` ends the flags.
+fn split_flags(argument: &str) -> (String, &str) {
+    let mut flags = String::new();
+    let mut rest = argument.trim_start();
+    while let Some(word) = rest.strip_prefix('-') {
+        let (word, tail) = word.split_once(char::is_whitespace).unwrap_or((word, ""));
+        rest = tail.trim_start();
+        if word == "-" {
+            break;
+        }
+        if word.is_empty() {
+            // A lone `-` is a name.
+            return (flags, argument.trim_start());
+        }
+        flags.push_str(word);
+    }
+    (flags, rest)
+}
+
+/// Flags and names of `mkdir`/`rm` (14.12). Names: the rest of the line as
+/// one name when it has no flags and no quotes (as before), else words -
+/// `"…"` one word (empty kept), `~` expanded.
+fn flags_and_names(argument: &str) -> (String, alloc::vec::Vec<String>) {
+    let (flags, rest) = split_flags(argument);
+    if rest.is_empty() {
+        return (flags, alloc::vec::Vec::new());
+    }
+    if flags.is_empty() && !rest.contains('"') {
+        return (flags, alloc::vec![String::from(rest)]);
+    }
+    let names = shell_words(rest).into_iter().filter(|word| !word.is_empty()).collect();
+    (flags, names)
+}
+
+/// Words of a line as sh splits them (14.12): whitespace between words,
+/// `"…"` keeps spaces and may be empty (`-N ""`), an unquoted `~` or `~/…`
+/// at the start of a word is the home directory.
+fn shell_words(line: &str) -> alloc::vec::Vec<String> {
+    let mut words = alloc::vec::Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            ch if ch.is_whitespace() && !quoted => {
+                if in_word {
+                    words.push(core::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '~' if !quoted && !in_word && chars.peek().is_none_or(|next| *next == '/' || next.is_whitespace()) => {
+                let home = ui::context::home_dir();
+                let home = home.trim_end_matches('/');
+                word.push_str(if home.is_empty() { "/" } else { home });
+                in_word = true;
+            }
+            ch => {
+                word.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// The launch line with `~` expanded (14.12): an unquoted `~` or `~/…` at
+/// the start of a word becomes the home directory, as in sh. Before, a
+/// program got `~/.ssh/id_ed25519` as is (ssh-keygen: "Saving key
+/// "~/.ssh/id_ed25519" failed"). Quotes and spacing stay as they were:
+/// the line is still split by the task that runs the program.
+fn expand_tilde(line: &str) -> String {
+    let home = ui::context::home_dir();
+    let home = home.trim_end_matches('/');
+    let home = if home.is_empty() { "/" } else { home };
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut at_start = true;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                at_start = false;
+                out.push(ch);
+            }
+            '~' if !quoted && at_start && chars.peek().is_none_or(|next| *next == '/' || next.is_whitespace() || *next == '|') => {
+                out.push_str(home);
+                at_start = false;
+            }
+            ch => {
+                at_start = ch.is_whitespace() && !quoted || ch == '|' && !quoted || ch == '=' && !quoted && at_assignment(&out);
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Is the text after the last space a `NAME` of `NAME=value` (`VAR=~/x`)?
+fn at_assignment(out: &str) -> bool {
+    let word = out.rsplit(char::is_whitespace).next().unwrap_or("");
+    is_assignment(&alloc::format!("{word}="))
+}
+
+/// `mkdir [-p]` of one path (14.12).
+fn make_dir(path: &str, parents: bool) {
+    let cred = user::session::credentials();
+    if parents {
+        // Every missing directory from the root; an existing one is fine.
+        let mut done = String::new();
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            done.push('/');
+            done.push_str(part);
+            match fs::resolve_as(cred, &done, Access::NONE) {
+                Some(Ok(node)) if node.metadata().kind == NodeKind::Directory => continue,
+                Some(Ok(_)) => {
+                    sprintln!("  mkdir {done}: not a directory");
+                    return;
+                }
+                _ => {}
+            }
+            match fs::mkdir_as(cred, &done, 0o755) {
+                Some(Ok(())) | Some(Err(VfsError::Exists)) => {}
+                Some(Err(err)) => {
+                    sprintln!("  mkdir {done}: {err}");
+                    return;
+                }
+                None => {
+                    sprintln!("  no filesystem is mounted");
+                    return;
+                }
+            }
+        }
+        sprintln!("  created {path}");
+        return;
+    }
+    match fs::mkdir_as(cred, path, 0o755) {
+        Some(Ok(())) => sprintln!("  created {path}"),
+        Some(Err(err)) => sprintln!("  mkdir {path}: {err}"),
+        None => sprintln!("  no filesystem is mounted"),
+    }
+}
+
+/// `rm [-f] [-r]` of one path (14.12): `-f` - a missing name is not an
+/// error; `-r` - a directory with everything in it.
+fn remove_path(path: &str, force: bool, recursive: bool) {
+    let cred = user::session::credentials();
+    let kind = match fs::resolve_as(cred, path, Access::NONE) {
+        Some(Ok(node)) => node.metadata().kind,
+        Some(Err(VfsError::NotFound)) if force => return,
+        Some(Err(err)) => {
+            sprintln!("  rm {path}: {err}");
+            return;
+        }
+        None => {
+            sprintln!("  no filesystem is mounted");
+            return;
+        }
+    };
+    if kind == NodeKind::Directory && recursive {
+        if let Err(err) = remove_tree(cred, path, 0) {
+            sprintln!("  rm {path}: {err}");
+            return;
+        }
+        sprintln!("  removed {path}");
+        return;
+    }
+    match fs::remove_as(cred, path) {
+        Some(Ok(())) => sprintln!("  removed {path}"),
+        Some(Err(VfsError::NotFound)) if force => {}
+        Some(Err(err)) => sprintln!("  rm {path}: {err}"),
+        None => sprintln!("  no filesystem is mounted"),
+    }
+}
+
+/// A directory and everything in it, children first.
+fn remove_tree(cred: crate::vfs::perm::Credentials, path: &str, depth: usize) -> Result<(), VfsError> {
+    if depth > 64 {
+        return Err(VfsError::Unsupported);
+    }
+    let entries = fs::list(path).ok_or(VfsError::NotFound)??;
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let child = alloc::format!("{}/{}", path.trim_end_matches('/'), entry.name);
+        if entry.kind == NodeKind::Directory {
+            remove_tree(cred, &child, depth + 1)?;
+        } else {
+            fs::remove_as(cred, &child).ok_or(VfsError::NotFound)??;
+        }
+    }
+    fs::remove_as(cred, path).ok_or(VfsError::NotFound)?
 }
 
 /// Программа по имени (24.11): `/bin/<name>`, затем `bin` пакетов —
@@ -3644,6 +3889,8 @@ fn resolve_command(command: &str) -> String {
 /// Строку об окончании печатает сама задача программы, а не оболочка: у
 /// фоновой программы к тому моменту никакой оболочки может уже и не быть.
 fn run_program(argument: &str) {
+    let expanded = expand_tilde(argument);
+    let argument = expanded.as_str();
     let (line, background) = match argument.strip_prefix("-b ") {
         Some(rest) => (rest.trim(), true),
         None => (argument, false),
@@ -4175,6 +4422,60 @@ fn list(path: &str) {
         Some(Err(err)) => sprintln!("  {path}: {err}"),
         None => sprintln!("  no filesystem is mounted"),
     }
+}
+
+/// `ls -l` (14.12): type and permission letters, owner, size, date, name -
+/// the Unix long form.
+fn list_long(path: &str) {
+    match fs::list(path) {
+        Some(Ok(mut entries)) => {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            sprintln!("  total {}", entries.len());
+            for entry in entries {
+                sprintln!(
+                    "  {} {:>5} {:>5} {:>9} {} {}",
+                    mode_text(entry.kind, entry.mode),
+                    entry.uid,
+                    entry.gid,
+                    entry.size,
+                    time::stamp_text(entry.mtime),
+                    entry.name,
+                );
+            }
+        }
+        // A file, not a directory: its own line.
+        Some(Err(VfsError::WrongKind)) => match fs::resolve_as(user::session::credentials(), path, Access::NONE) {
+            Some(Ok(node)) => {
+                let meta = node.metadata();
+                let name = path.rsplit('/').next().unwrap_or(path);
+                sprintln!(
+                    "  {} {:>5} {:>5} {:>9} {} {}",
+                    mode_text(meta.kind, meta.mode),
+                    meta.uid,
+                    meta.gid,
+                    meta.size,
+                    time::stamp_text(meta.mtime),
+                    name,
+                );
+            }
+            Some(Err(err)) => sprintln!("  {path}: {err}"),
+            None => sprintln!("  no filesystem is mounted"),
+        },
+        Some(Err(err)) => sprintln!("  {path}: {err}"),
+        None => sprintln!("  no filesystem is mounted"),
+    }
+}
+
+/// `drwxr-xr-x` of a kind and mode.
+fn mode_text(kind: NodeKind, mode: u16) -> String {
+    let mut text = String::from(if kind == NodeKind::Directory { "d" } else { "-" });
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 7;
+        text.push(if bits & 4 != 0 { 'r' } else { '-' });
+        text.push(if bits & 2 != 0 { 'w' } else { '-' });
+        text.push(if bits & 1 != 0 { 'x' } else { '-' });
+    }
+    text
 }
 
 /// Напечатать файл.

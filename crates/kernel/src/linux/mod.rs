@@ -280,6 +280,12 @@ mod nr {
 /// `errno` Linux, которые здесь отдаются.
 mod e {
     pub const EPERM: i64 = 1;
+    /// `execve`: an argument or the whole vector is too long (14.12).
+    pub const E2BIG: i64 = 7;
+    /// `link` across mounts (14.12).
+    pub const EXDEV: i64 = 18;
+    /// `link`: too many links to the file (14.12).
+    pub const EMLINK: i64 = 31;
     /// Positional I/O on a terminal, pipe or socket (29.11).
     pub const ESPIPE: i64 = 29;
     pub const ENOENT: i64 = 2;
@@ -523,9 +529,10 @@ unsafe fn dispatch(number: usize, args: [usize; 6], frame: &mut crate::arch::Tra
             nr::CLOCK_GETRES => fsops::clock_getres(a0, a1),
             nr::GETRESUID => fsops::getres(a0, a1, a2, false),
             nr::GETRESGID => fsops::getres(a0, a1, a2, true),
-            // Жёстких ссылок файловая система не знает — ответ, как у FAT:
-            // «нельзя». Символические — в памяти слоя Linux (фаза 71i).
-            nr::LINK | nr::LINKAT => -e::EPERM,
+            // Жёсткие ссылки (14.12) — там, где их знает файловая система
+            // (ext2, btrfs). Символические — в памяти слоя Linux (фаза 71i).
+            nr::LINK => fsops::link(AT_FDCWD, a0, AT_FDCWD, a1, 0),
+            nr::LINKAT => fsops::link(a0, a1, a2, a3, a4),
             nr::SYMLINK => links::symlink(a0, AT_FDCWD, a1),
             nr::SYMLINKAT => links::symlink(a0, a1, a2),
             // Данные пишутся сразу, блокировок между процессами одного
@@ -582,7 +589,7 @@ unsafe fn dispatch(number: usize, args: [usize; 6], frame: &mut crate::arch::Tra
             nr::FORK => thread::clone(frame, SIGCHLD, 0, 0, 0, 0),
             nr::VFORK => thread::clone(frame, CLONE_VM | CLONE_VFORK | SIGCHLD, 0, 0, 0, 0),
             nr::EXECVE => process::execve(frame, a0, a1, a2),
-            nr::UMASK => 0o022,
+            nr::UMASK => umask(a0),
             nr::GETTIMEOFDAY => gettimeofday(a0),
             nr::TIME => time(a0),
             nr::GETRUSAGE => getrusage(a0 as i32, a1),
@@ -791,6 +798,21 @@ fn dup3(fd: usize, to: usize, flags: usize, dup2: bool) -> i64 {
     }
 }
 
+/// `umask(mask)` (14.12): поставить маску процесса, ответ — прежняя.
+fn umask(mask: usize) -> i64 {
+    crate::user::with_current(|program| {
+        let old = program.linux_umask;
+        program.linux_umask = (mask & 0o777) as u16;
+        i64::from(old)
+    })
+    .unwrap_or(0o022)
+}
+
+/// `umask` текущего процесса: что отнять от режима нового файла или каталога.
+fn current_umask() -> u16 {
+    crate::user::with_current(|program| program.linux_umask).unwrap_or(0o022)
+}
+
 /// Неизвестный вызов: `-ENOSYS` и строка в журнал — по ней видно, чего
 /// программе не хватило.
 fn unknown(number: usize) -> i64 {
@@ -832,6 +854,47 @@ fn user_string(ptr: usize) -> Result<String, i64> {
         bytes.push(unsafe { core::ptr::read_volatile((ptr + at) as *const u8) });
     }
     String::from_utf8(bytes).map_err(|_| -e::ENOENT)
+}
+
+/// Longest single `argv`/`envp` string `execve` takes, with its zero byte
+/// (Linux `MAX_ARG_STRLEN`, 32 pages).
+const MAX_ARG_STRLEN: usize = 128 * 1024;
+
+/// A string of `argv`/`envp` from the program's memory (14.12): bytes as
+/// they are (Linux allows any bytes but zero there, not only UTF-8), up to
+/// [`MAX_ARG_STRLEN`] - longer is `E2BIG`, an unreadable address `EFAULT`.
+/// Paths go on through [`user_string`] with its `PATH_MAX`: before, a
+/// 4096-byte argument (bluegent's `ssh host <10 KiB command>`) was refused
+/// with `EFAULT` and Node said `spawn EFAULT`. Read rights are checked once
+/// per page, not per byte.
+fn user_arg_string(ptr: usize) -> Result<Vec<u8>, i64> {
+    const PAGE: usize = 4096;
+    let mut bytes = Vec::new();
+    let mut at = ptr;
+    loop {
+        let page_end = (at | (PAGE - 1)) + 1;
+        let chunk = page_end - at;
+        if !space::user_can(at, chunk, PageFlags::READ) {
+            return Err(-e::EFAULT);
+        }
+        // SAFETY: `chunk` bytes from `at` (to the end of its page) were just
+        // checked readable; the program's space is the active one - we are
+        // in its system call.
+        let piece = unsafe { core::slice::from_raw_parts(at as *const u8, chunk) };
+        let (taken, done) = match piece.iter().position(|byte| *byte == 0) {
+            Some(end) => (&piece[..end], true),
+            None => (piece, false),
+        };
+        if bytes.len() + taken.len() + 1 > MAX_ARG_STRLEN {
+            return Err(-e::E2BIG);
+        }
+        bytes.try_reserve(taken.len()).map_err(|_| -e::ENOMEM)?;
+        bytes.extend_from_slice(taken);
+        if done {
+            return Ok(bytes);
+        }
+        at = page_end;
+    }
 }
 
 /// Свернуть `.` и `..` в абсолютном пути. Ссылок в системе нет, и путь по
@@ -1037,10 +1100,12 @@ fn open_at(dir: usize, ptr: usize, flags: usize, mode: usize) -> i64 {
     // A new file gets the asked mode less the umask (29.11): npm (node-tar)
     // unpacks programs with `open(O_CREAT, 0755)` and no chmod after - the
     // native Codex binary got no x bit, and its `execve` answered EACCES.
+    // 14.12: the umask is the program's own (`umask(077)` + `open(0644)` of
+    // ssh-keygen must give 0600; a fixed 022 gave 0644, and ssh refused the
+    // key as "UNPROTECTED PRIVATE KEY FILE").
     if flags & O_CREAT != 0 && !exists && !directory {
-        const UMASK: usize = 0o022;
         if let Some(Ok(node)) = crate::user::with_current(|program| program.files.file_or_dir(fd)) {
-            let _ = crate::fs::chmod_node(cred, &*node, (mode & 0o777 & !UMASK) as u16);
+            let _ = crate::fs::chmod_node(cred, &*node, (mode as u16) & 0o777 & !current_umask());
         }
     }
     // `O_APPEND` (фаза 74): запись — в конец файла.

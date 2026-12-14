@@ -634,6 +634,41 @@ fn deleting_a_file_frees_everything_it_held() {
     assert!(!fs.exists("/temp.bin").expect("вопрос допустим"));
 }
 
+/// Жёсткая ссылка (14.12): второе имя того же inode; удаление одного имени
+/// оставляет файл, удаление последнего освобождает место; проверка тома
+/// довольна на каждом шаге.
+#[test]
+fn a_hard_link_keeps_the_file_until_its_last_name_goes() {
+    let (mut dev, mut writer) = formatted(HALF_GIB_SECTORS, BlockSize::B1024);
+    writer.flush(&mut dev).expect("сброс");
+    let free_at_start = reopened(&mut dev).free_bytes();
+
+    let mut editor = reopened(&mut dev);
+    let dir = editor.mkdir(&mut dev, ROOT_INODE, "ssh", 0o700, 0, 0).expect("каталог");
+    let file = editor
+        .create_file(&mut dev, dir, "known_hosts", &vec![5u8; 20 * 1024], 0o644, 0, 0)
+        .expect("файл");
+    editor.link(&mut dev, file, ROOT_INODE, "known_hosts.old").expect("ссылка");
+    assert_eq!(editor.link(&mut dev, file, ROOT_INODE, "known_hosts.old").err(), Some(Error::Exists));
+    assert_eq!(editor.link(&mut dev, dir, ROOT_INODE, "dir-link").err(), Some(Error::IsADirectory));
+    editor.flush(&mut dev).expect("сброс");
+    assert!(crate::check(&mut dev, 0, crate::Fix::Nothing).expect("проверка").problems.is_empty());
+    assert_eq!(foreign(&dev).read("/known_hosts.old").expect("читается"), vec![5u8; 20 * 1024]);
+
+    let mut editor = reopened(&mut dev);
+    editor.unlink(&mut dev, dir, "known_hosts").expect("первое имя");
+    editor.flush(&mut dev).expect("сброс");
+    assert!(crate::check(&mut dev, 0, crate::Fix::Nothing).expect("проверка").problems.is_empty());
+    assert_eq!(foreign(&dev).read("/known_hosts.old").expect("второе имя живо"), vec![5u8; 20 * 1024]);
+
+    let mut editor = reopened(&mut dev);
+    editor.unlink(&mut dev, ROOT_INODE, "known_hosts.old").expect("последнее имя");
+    editor.rmdir(&mut dev, ROOT_INODE, "ssh").expect("каталог");
+    editor.flush(&mut dev).expect("сброс");
+    assert!(crate::check(&mut dev, 0, crate::Fix::Nothing).expect("проверка").problems.is_empty());
+    assert_eq!(reopened(&mut dev).free_bytes(), free_at_start);
+}
+
 #[test]
 fn directories_are_created_and_removed_only_when_empty() {
     let (mut dev, mut writer) = formatted(HALF_GIB_SECTORS, BlockSize::B1024);

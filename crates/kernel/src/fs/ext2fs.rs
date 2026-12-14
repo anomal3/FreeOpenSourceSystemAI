@@ -502,6 +502,18 @@ impl FileSystem for Ext2Mount {
         })
     }
 
+    /// Жёсткая ссылка (14.12): номера выясняются до захвата редактора, как
+    /// у [`Self::rename`].
+    fn link(&self, old: &str, new: &str) -> VfsResult<()> {
+        let (new_parent, new_name) = split_parent(new)?;
+        let new_dir = self.0.directory_number(new_parent)?;
+        let number = self.resolve(old)?.file_id().ok_or(VfsError::NotFound)?.1;
+        let number = u32::try_from(number).map_err(|_| VfsError::Corrupt)?;
+        self.0.change(&[Touched::Entry(new_dir, new_name), Touched::Inode(new_dir), Touched::Inode(number)], |disk, editor| {
+            editor.link(disk, number, new_dir, new_name).map_err(convert)
+        })
+    }
+
     fn sync(&self) -> VfsResult<()> {
         let mut guard = self.0.inner.lock();
         let Inner { disk, editor, .. } = &mut *guard;

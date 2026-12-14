@@ -1102,6 +1102,52 @@ impl Writer {
         Ok(())
     }
 
+    /// Жёсткая ссылка (14.12): ещё одно имя `name` в каталоге `parent` для
+    /// файла `number` — три элемента, как у нового файла, и `nlink` +1.
+    /// Каталогу второе имя не положено ([`Error::IsADirectory`]), занятое
+    /// имя — [`Error::Exists`]. Последнее имя уносит inode в
+    /// [`Writer::unlink`] (`drop_link`), как и раньше.
+    pub fn hard_link(&mut self, dev: &mut dyn BlockDevice, number: u64, parent: u64, name: &str, time: u64) -> Result<()> {
+        /// `BTRFS_LINK_MAX` Linux.
+        const LINK_MAX: u32 = 65535;
+        if self.broken {
+            return Err(Error::Aborted);
+        }
+        check_name(name)?;
+        self.ensure_objects(dev, &[parent, number])?;
+        if !self.is_directory(parent)? {
+            return Err(Error::NotADirectory);
+        }
+        if self.is_directory(number)? {
+            return Err(Error::IsADirectory);
+        }
+        if self.entry(parent, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let links = {
+            let fs = self.tree(objectid::FS_TREE)?;
+            let at = find(&fs.items, Key::new(number, item_type::INODE_ITEM, 0)).map_err(|_| Error::NotFound)?;
+            u32_at(&fs.items[at].1, INODE_NLINK)
+        };
+        if links == 0 {
+            return Err(Error::NotFound);
+        }
+        if links >= LINK_MAX {
+            return Err(Error::NoSpace);
+        }
+        self.broken = true;
+        self.link(parent, name.as_bytes(), number, FILE_TYPE_REGULAR, time)?;
+        let generation = self.generation + 1;
+        let raw = self.inode_mut(number)?;
+        put_u32(raw, INODE_NLINK, links + 1);
+        put_u64(raw, INODE_TRANSID, generation);
+        put_u64(raw, INODE_CTIME, time);
+        put_u32(raw, INODE_CTIME + 8, 0);
+        self.time = time;
+        self.broken = false;
+        Ok(())
+    }
+
     /// Удалить пустой каталог.
     pub fn remove_directory(&mut self, dev: &mut dyn BlockDevice, parent: u64, name: &str, time: u64) -> Result<()> {
         if self.broken {

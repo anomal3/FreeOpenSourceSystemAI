@@ -871,6 +871,9 @@ pub struct Program {
     /// Текущий каталог программы Linux (фаза 71b) — так, как его видит она;
     /// у родных программ текущий каталог держит libc.
     pub linux_cwd: alloc::string::String,
+    /// `umask` программы Linux (14.12): `open(O_CREAT)`/`mkdir` отнимают его
+    /// от режима. Переживает `execve` и наследуется при `fork`, как у Linux.
+    pub linux_umask: u16,
     /// Номер процесса Linux (фаза 71c) — задачи главного потока: `getpid` у
     /// всех потоков один, `gettid` — свой.
     pub linux_pid: u32,
@@ -3427,17 +3430,19 @@ fn default_path() -> alloc::string::String {
 ///
 /// Место — жадная часть стека (фаза 71d; до неё — одна верхняя страница):
 /// строкам — верхние [`LINUX_ARG_BYTES`], указателям — то, что под ними.
-/// Что не поместилось, отбрасывается. `env` — окружение от `execve`; `None` —
-/// запуск системой, окружение по умолчанию.
+/// Что не поместилось — `None` (14.12: `execve` отвечает `E2BIG`; раньше
+/// строка молча отбрасывалась, и программа получала урезанный `argv`).
+/// `env` — окружение от `execve`; `None` — запуск системой, окружение по
+/// умолчанию. Строки — байтами: в `argv` Linux бывает не только UTF-8.
 fn place_linux_args(
     frames: &[PhysAddr; STACK_PAGES],
     path: &str,
-    args: &[&str],
-    env: Option<&[&str]>,
+    args: &[&[u8]],
+    env: Option<&[&[u8]]>,
     layout: Layout,
     start: LinuxStart,
     cred: Credentials,
-) -> usize {
+) -> Option<usize> {
     // Ключи `auxv` (`<elf.h>` Linux).
     const AT_NULL: usize = 0;
     const AT_PHDR: usize = 3;
@@ -3508,14 +3513,14 @@ fn place_linux_args(
     // the top of the stack (SIGSEGV of every `npm`).
     let home = alloc::format!("HOME={}", crate::ui::context::home_dir());
     let path = default_path();
-    let defaults = [path.as_str(), home.as_str(), ENV[1], ENV[2]];
-    let mut strings: Vec<&str> = Vec::new();
+    let defaults: [&[u8]; 4] = [path.as_bytes(), home.as_bytes(), ENV[1].as_bytes(), ENV[2].as_bytes()];
+    let mut strings: Vec<&[u8]> = Vec::new();
     let mut argc = 0;
     let mut room = top - floor;
     for arg in args {
         let need = arg.len() + 1;
         if strings.len() >= MAX_POINTERS || need > room || strings.try_reserve(1).is_err() {
-            break;
+            return None;
         }
         room -= need;
         strings.push(arg);
@@ -3524,11 +3529,8 @@ fn place_linux_args(
     let mut envc = 0;
     for var in env.unwrap_or(&defaults) {
         let need = var.len() + 1;
-        if strings.len() >= MAX_POINTERS || strings.try_reserve(1).is_err() {
-            break;
-        }
-        if need > room {
-            continue;
+        if strings.len() >= MAX_POINTERS || need > room || strings.try_reserve(1).is_err() {
+            return None;
         }
         room -= need;
         strings.push(var);
@@ -3540,7 +3542,7 @@ fn place_linux_args(
     let _ = pointers.try_reserve(strings.len());
     let mut at = block;
     for text in &strings {
-        write(at, text.as_bytes());
+        write(at, text);
         write(at + text.len(), &[0]);
         pointers.push(at);
         at += text.len() + 1;
@@ -3602,7 +3604,7 @@ fn place_linux_args(
         push(key);
         push(value);
     }
-    stack
+    Some(stack)
 }
 
 /// Сколько байт жадной части стека программы Linux отдаётся строкам
@@ -4213,7 +4215,13 @@ fn run(
     // оба соглашения о вызовах, и невыровненный стек ломается не сразу, а на
     // первой же операции с вектором.
     let (argc, argv, stack) = match loaded.linux {
-        Some(start) => (0, 0, place_linux_args(&loaded.stack_frames, path, args, None, layout, start, cred)),
+        Some(start) => {
+            let bytes: Vec<&[u8]> = args.iter().map(|arg| arg.as_bytes()).collect();
+            // A launch line is at most [`MAX_LINE`] bytes, so it always fits;
+            // a refusal here would be memory for the vector itself.
+            let stack = place_linux_args(&loaded.stack_frames, path, &bytes, None, layout, start, cred).ok_or(Error::OutOfMemory)?;
+            (0, 0, stack)
+        }
         None => place_args(loaded.stack_top_frame, args, layout),
     };
     let linux = loaded.linux.is_some();
@@ -4265,6 +4273,7 @@ fn run(
             linux: loaded.linux.is_some(),
             brk: (0, 0, 0),
             linux_cwd: alloc::string::String::from("/"),
+            linux_umask: 0o022,
             linux_pid: sched::current().as_u32(),
             linux_ppid: 0,
             linux_job: 0,
@@ -5054,6 +5063,7 @@ impl Program {
             linux: self.linux,
             brk: self.brk,
             linux_cwd: self.linux_cwd.clone(),
+            linux_umask: self.linux_umask,
             linux_pid: 0,
             linux_ppid: self.linux_pid,
             linux_job: self.job(),
@@ -5200,6 +5210,9 @@ pub enum ExecError {
     Load(Error),
     /// Вызвал не главный поток, или остальные потоки не кончились вовремя.
     Busy,
+    /// Аргументы и окружение не помещаются в стек новой программы (14.12,
+    /// `E2BIG`).
+    TooBig,
 }
 
 /// `execve` программы Linux (фаза 71d): заменить образ текущего процесса
@@ -5211,7 +5224,7 @@ pub enum ExecError {
 /// При успехе `frame` — регистры входа в новую программу; при отказе процесс
 /// цел и продолжает, как был.
 #[cfg(target_arch = "x86_64")]
-pub fn exec(frame: &mut arch::TrapFrame, path: &str, args: &[&str], env: &[&str]) -> Result<(), ExecError> {
+pub fn exec(frame: &mut arch::TrapFrame, path: &str, args: &[&[u8]], env: &[&[u8]]) -> Result<(), ExecError> {
     let process = current_process().ok_or(ExecError::Busy)?;
     let slot = sched::current_slot();
     let (cred, pid) = {
@@ -5245,16 +5258,33 @@ pub fn exec(frame: &mut arch::TrapFrame, path: &str, args: &[&str], env: &[&str]
         None => probe_jit_path(path) || process.lock().jit_allowed,
     };
 
+    // Аргументы — в стек нового образа ещё до точки невозврата (14.12):
+    // не поместились — `E2BIG`, и процесс продолжает старую программу, как
+    // у Linux. Кадры стека принадлежат новому пространству, его потокам
+    // писать в них некому.
+    let (argc, argv, stack) = match loaded.linux {
+        Some(start) => match place_linux_args(&loaded.stack_frames, crate::linux_path::shown(path), args, Some(env), layout, start, cred) {
+            Some(stack) => (0, 0, stack),
+            None => return Err(ExecError::TooBig),
+        },
+        None => {
+            // A native program takes its arguments as text.
+            let mut text: Vec<&str> = Vec::new();
+            for arg in args {
+                let Ok(arg) = core::str::from_utf8(arg) else {
+                    return Err(ExecError::Load(Error::Read(crate::vfs::VfsError::BadPath)));
+                };
+                text.push(arg);
+            }
+            place_args(loaded.stack_top_frame, &text, layout)
+        }
+    };
+
     // Дальше пути назад нет — но сначала остальные потоки: их задачи стоят
     // на старом пространстве, и разобрать его можно только без них.
     if !stop_other_threads(slot, &process) {
         return Err(ExecError::Busy);
     }
-
-    let (argc, argv, stack) = match loaded.linux {
-        Some(start) => (0, 0, place_linux_args(&loaded.stack_frames, crate::linux_path::shown(path), args, Some(env), layout, start, cred)),
-        None => place_args(loaded.stack_top_frame, args, layout),
-    };
     let root = space.root();
     let (old_space, old_mappings) = {
         let mut program = process.lock();
