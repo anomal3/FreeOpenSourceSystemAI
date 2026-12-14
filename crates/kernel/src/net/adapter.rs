@@ -28,7 +28,10 @@
 //! [`command`]): `netcfg` prints the state as `key value` lines (allowed to
 //! every user), `netcfg ipv4 dhcp|static ADDR MASK [GW]`, `netcfg dns
 //! auto|DNS1 [DNS2]`, `netcfg enable|disable|renew`, `netcfg rename NAME`
-//! (root only). A refusal is one line `error <why, in Russian>`.
+//! (root only). A refusal is one line `error <why, in Russian>`. `netcfg
+//! list` (14.12) prints the adapters the stack does not use now (the waiting
+//! card, the Wi-Fi radio, a Wi-Fi card that did not start, hosted cards);
+//! `netcfg wifi on|off|retry` switches the Wi-Fi adapter.
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -704,6 +707,145 @@ fn show(out: &mut Vec<String>) {
     out.push(format!("saved_dns2 {}", ip(saved.dns2)));
 }
 
+/// `netcfg list` (14.12, the owner's laptop: AR8151 by cable and AR9285
+/// Wi-Fi, «Сетевые подключения» showed only the cable): every adapter the
+/// stack does not use right now, one block of `key value` lines each, blocks
+/// separated by `--`. The stack holds one card ([`show`]); the others are the
+/// card kept aside by priority (`STANDBY`), the PC's Wi-Fi radio while not
+/// in use (switched off, not connected, or connected and waiting because the
+/// cable is first), a Wi-Fi card that did not start (`wifi::pc::pending_card`)
+/// and the cards of the Linux driver hosts the stack does not use. `adapter`
+/// says which: `standby`, `wifi`, `wifi-pending`, `hosted`.
+fn list(out: &mut Vec<String>) {
+    let ip_mac = |m: [u8; 6]| format!("{:02X}-{:02X}-{:02X}-{:02X}-{:02X}-{:02X}", m[0], m[1], m[2], m[3], m[4], m[5]);
+    let media = |link: Option<(bool, u32)>| match link {
+        Some((true, _)) => "up",
+        Some((false, _)) => "down",
+        None => "unknown",
+    };
+    // What the stack holds, and what waits (two short locks, one at a time).
+    let (stack_name, stack_wireless) = INTERFACE
+        .lock()
+        .as_ref()
+        .filter(|iface| iface.device.name() != LOOPBACK_NAME)
+        .map_or(("", false), |iface| (iface.device.name(), iface.device.wireless()));
+    let standby = super::STANDBY.lock().as_ref().map(|card| (card.name(), card.mac(), card.wireless(), card.link()));
+    let mut blocks: Vec<Vec<String>> = Vec::new();
+    // A wired card aside: Wi-Fi carries the traffic while its cable is out.
+    if let Some((name, mac, false, link)) = standby {
+        let (default_name, kind, device) = describe(name);
+        blocks.push(alloc::vec![
+            String::from("adapter standby"),
+            format!("name {}", load(mac).name.as_deref().unwrap_or(default_name)),
+            format!("driver {name}"),
+            format!("device {device}"),
+            format!("kind {kind}"),
+            format!("mac {}", ip_mac(mac)),
+            String::from("enabled 1"),
+            format!("media {}", media(link)),
+            format!("speed {}", link.filter(|(up, _)| *up).map_or_else(|| String::from("-"), |(_, mbps)| mbps.to_string())),
+        ]);
+    }
+    // The PC's Wi-Fi radio, when it is not the stack's card.
+    if let Some(snap) = crate::wifi::pc::snapshot().filter(|_| !stack_wireless) {
+        let role = if standby.is_some_and(|(_, _, wireless, _)| wireless) { "standby" } else { "none" };
+        let mut block = alloc::vec![
+            String::from("adapter wifi"),
+            format!("name {}", load(snap.mac).name.as_deref().unwrap_or("Беспроводная сеть")),
+            format!("driver {}", snap.driver),
+            format!("device {}", snap.product),
+            String::from("kind wireless"),
+            format!("mac {}", ip_mac(snap.mac)),
+            format!("enabled {}", u8::from(snap.enabled)),
+            format!("role {role}"),
+            format!("phase {:?}", snap.phase),
+            format!("media {}", if snap.link.is_some() { "up" } else { "down" }),
+        ];
+        if let Some(link) = &snap.link {
+            block.push(format!("ssid {}", String::from_utf8_lossy(&link.ssid)));
+        }
+        if let Some(joining) = &snap.joining {
+            block.push(format!("joining {joining}"));
+        }
+        if let Some(error) = &snap.last_error {
+            block.push(format!("error {error}"));
+        }
+        blocks.push(block);
+    } else if let Some(card) = crate::wifi::pc::pending_card() {
+        use crate::wifi::pc::CardStage;
+        let stage = match card.stage {
+            CardStage::Found => "found",
+            CardStage::NoFirmware => "nofirmware",
+            CardStage::Starting => "starting",
+            CardStage::Failed => "failed",
+            CardStage::Unsupported => "unsupported",
+        };
+        let reason: String = card.reason.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        blocks.push(alloc::vec![
+            String::from("adapter wifi-pending"),
+            String::from("name Беспроводная сеть"),
+            format!("driver {}", card.driver),
+            format!("device {}", card.product),
+            String::from("kind wireless"),
+            String::from("enabled 1"),
+            format!("stage {stage}"),
+            format!("stage_words {}", card.stage.words()),
+            format!("reason {reason}"),
+        ]);
+    }
+    // Cards of the Linux driver hosts the stack does not hold (it keeps one).
+    for (name, mac, up, mbps) in super::ldhost::hosted() {
+        if name == stack_name || standby.is_some_and(|(other, ..)| other == name) {
+            continue;
+        }
+        let (default_name, kind, device) = describe(name);
+        blocks.push(alloc::vec![
+            String::from("adapter hosted"),
+            format!("name {}", load(mac).name.as_deref().unwrap_or(default_name)),
+            format!("driver {name}"),
+            format!("device {device}"),
+            format!("kind {kind}"),
+            format!("mac {}", ip_mac(mac)),
+            String::from("enabled 1"),
+            format!("media {}", if up { "up" } else { "down" }),
+            format!("speed {}", if up && mbps > 0 { mbps.to_string() } else { String::from("-") }),
+        ]);
+    }
+    if blocks.is_empty() {
+        out.push(String::from("none"));
+    }
+    for (n, block) in blocks.into_iter().enumerate() {
+        if n > 0 {
+            out.push(String::from("--"));
+        }
+        out.extend(block);
+    }
+}
+
+/// `netcfg wifi on|off|retry` (14.12, «Сетевые подключения»): the Wi-Fi
+/// adapter switched as in «Параметры», a card that did not start asked to
+/// start again.
+fn wifi_change(word: Option<&str>) -> Outcome {
+    match word {
+        Some("on") => {
+            crate::wifi::set_enabled(true);
+            Ok(String::from("Беспроводная сеть включена"))
+        }
+        Some("off") => {
+            crate::wifi::set_enabled(false);
+            Ok(String::from("Беспроводная сеть отключена"))
+        }
+        Some("retry") => {
+            if crate::wifi::pc::retry_card() {
+                Ok(String::from("Адаптер Wi-Fi запускается заново"))
+            } else {
+                Err(String::from("Запускать заново нечего: адаптер Wi-Fi работает или его нет"))
+            }
+        }
+        _ => Err(String::from("netcfg wifi on | off | retry")),
+    }
+}
+
 /// An address word: `-` and an empty word are «нет».
 fn ip_word(word: Option<&str>, what: &str) -> Result<Ipv4, String> {
     match word {
@@ -747,7 +889,8 @@ fn run(argument: &str) -> Outcome {
         "disable" | "off" => set_enabled(false),
         "renew" => renew(),
         "rename" => rename(argument.trim_start().strip_prefix("rename").unwrap_or("")),
-        _ => Err(String::from("netcfg [show] | ipv4 … | dns … | enable | disable | renew | rename NAME")),
+        "wifi" => wifi_change(words.next()),
+        _ => Err(String::from("netcfg [show] | list | ipv4 … | dns … | enable | disable | renew | rename NAME | wifi on|off|retry")),
     }
 }
 
@@ -758,6 +901,10 @@ pub fn command(argument: &str) -> Vec<String> {
     let mut out = Vec::new();
     if argument.is_empty() || argument == "show" {
         show(&mut out);
+        return out;
+    }
+    if argument == "list" {
+        list(&mut out);
         return out;
     }
     match run(argument) {
@@ -776,11 +923,11 @@ pub fn is_change(line: &str) -> bool {
         return false;
     }
     let mut words = line.split_whitespace();
-    words.next() == Some("netcfg") && matches!(words.next(), Some("ipv4" | "dns" | "enable" | "on" | "disable" | "off" | "renew" | "rename"))
+    words.next() == Some("netcfg") && matches!(words.next(), Some("ipv4" | "dns" | "enable" | "on" | "disable" | "off" | "renew" | "rename" | "wifi"))
 }
 
 /// Is the shell line a read-only `netcfg` (allowed to every user).
 #[must_use]
 pub fn is_read_only(line: &str) -> bool {
-    matches!(line.trim(), "netcfg" | "netcfg show")
+    matches!(line.trim(), "netcfg" | "netcfg show" | "netcfg list")
 }

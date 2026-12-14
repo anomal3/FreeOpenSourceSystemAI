@@ -103,7 +103,12 @@ pub struct Stats {
     pub cache_to_surface: CodecCount,
     pub other: CodecCount,
     pub frames: u64,
+    /// Pieces that could not be decoded (bad tiles of a progressive stream
+    /// count one each).
     pub errors: u64,
+    /// Pieces that put pixels onto a surface (any codec, fills and copies
+    /// included): zero while frames come means a black screen.
+    pub drawn: u64,
 }
 
 impl Stats {
@@ -161,7 +166,41 @@ pub struct Gfx {
     pub stats: Stats,
     /// The desktop changed size (Reset Graphics).
     pub resized: Option<(u16, u16)>,
+    /// Messages of the channel so far.
+    pub messages: u64,
     warned: u32,
+    /// Codec ids of Wire To Surface seen, with counts (diagnostics).
+    codecs: Vec<(u16, u64)>,
+    /// The last error in words.
+    pub last_error: String,
+}
+
+/// The name of a codec id.
+#[must_use]
+pub fn codec_name(id: u16) -> &'static str {
+    match id {
+        CODEC_UNCOMPRESSED => "uncompressed",
+        CODEC_CAVIDEO => "remotefx",
+        CODEC_CLEARCODEC => "clear",
+        CODEC_CAPROGRESSIVE => "progressive",
+        CODEC_PLANAR => "planar",
+        CODEC_AVC420 => "avc420",
+        CODEC_ALPHA => "alpha",
+        CODEC_AVC444 => "avc444",
+        CODEC_AVC444V2 => "avc444v2",
+        _ => "?",
+    }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 3);
+    for (i, b) in bytes.iter().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
 }
 
 /// The capability sets we offer, oldest first; H.264 off everywhere (10.1
@@ -243,7 +282,10 @@ impl Gfx {
             logs: Vec::new(),
             stats: Stats::default(),
             resized: None,
+            messages: 0,
             warned: 0,
+            codecs: Vec::new(),
+            last_error: String::new(),
         }
     }
 
@@ -257,7 +299,38 @@ impl Gfx {
         self.stats.errors += 1;
         if self.warned < 20 {
             self.warned += 1;
-            self.logs.push(text);
+            self.logs.push(text.clone());
+        } else if self.stats.errors % 100 == 0 {
+            // Past the first lines: a summary now and then, so a stream of
+            // errors still shows in the log.
+            self.logs.push(format!("GFX: {} errors so far ({} pieces drawn), the last: {text}", self.stats.errors, self.stats.drawn));
+        }
+        self.last_error = text;
+    }
+
+    /// «progressive(0x9) 120, clear(0x8) 30»: codec ids seen.
+    #[must_use]
+    pub fn codecs_seen(&self) -> String {
+        let words: Vec<String> = self.codecs.iter().map(|(id, n)| format!("{}({id:#x}) {n}", codec_name(*id))).collect();
+        if words.is_empty() { String::from("none") } else { words.join(", ") }
+    }
+
+    /// Count a codec id; the first three pieces of each go into the log
+    /// with the head of their data.
+    fn seen(&mut self, codec: u16, what: &str, data: &[u8]) {
+        let n = match self.codecs.iter_mut().find(|(id, _)| *id == codec) {
+            Some((_, n)) => {
+                *n += 1;
+                *n
+            }
+            None => {
+                self.codecs.push((codec, 1));
+                1
+            }
+        };
+        if n <= 3 {
+            let head = &data[..data.len().min(64)];
+            self.logs.push(format!("GFX: {what} #{n} codec {}({codec:#x}), {} bytes: {}", codec_name(codec), data.len(), hex(head)));
         }
     }
 
@@ -312,6 +385,7 @@ impl Gfx {
 
     /// A whole message of the channel.
     pub fn message(&mut self, data: &[u8]) {
+        self.messages += 1;
         let mut pdus = core::mem::take(&mut self.scratch);
         if let Err(e) = self.zgfx.decompress(data, &mut pdus) {
             self.warn(format!("GFX: bulk data does not decompress ({e:?}), {} bytes", data.len()));
@@ -361,10 +435,18 @@ impl Gfx {
             CMD_RESET_GRAPHICS => {
                 let (w, h) = (rd32(b, 0).unwrap_or(0) as usize, rd32(b, 4).unwrap_or(0) as usize);
                 let monitors = rd32(b, 8).unwrap_or(0);
-                self.logs.push(format!("GFX: Reset Graphics, desktop {w}x{h}, {monitors} monitor(s)"));
+                self.logs.push(format!("GFX: Reset Graphics, desktop {w}x{h}, {monitors} monitor(s), {} surface(s) kept", self.surfaces.len()));
                 if (w, h) != self.desktop && w > 0 && h > 0 && w <= 16384 && h <= 16384 {
                     self.desktop = (w, h);
                     self.resized = Some((w as u16, h as u16));
+                }
+                // As FreeRDP (gdi_ResetGraphics): the codecs start over —
+                // progressive tiles, ClearCodec's caches; the surfaces stay
+                // (Windows deletes and creates them with PDUs of their own).
+                self.clear = Clear::default();
+                self.progressive = Progressive::default();
+                for s in &mut self.surfaces {
+                    s.tiles = None;
                 }
             }
             CMD_CREATE_SURFACE => {
@@ -376,7 +458,7 @@ impl Gfx {
                 }
                 self.surfaces.retain(|s| s.id != id);
                 self.surfaces.push(Surface { id, width: w, height: h, pixels: vec![0xFF00_0000; w * h], output: None, tiles: None });
-                self.logs.push(format!("GFX: surface {id} created, {w}x{h}"));
+                self.logs.push(format!("GFX: surface {id} created, {w}x{h}, pixel format {:#x}", b.get(6).copied().unwrap_or(0)));
             }
             CMD_DELETE_SURFACE => {
                 if let Some(id) = rd16(b, 0) {
@@ -408,7 +490,12 @@ impl Gfx {
             }
             CMD_WIRE_TO_SURFACE_1 => self.wire_to_surface_1(b),
             CMD_WIRE_TO_SURFACE_2 => self.wire_to_surface_2(b),
-            CMD_DELETE_ENCODING_CONTEXT => {}
+            CMD_DELETE_ENCODING_CONTEXT => {
+                // The progressive tiles of that surface are forgotten.
+                if let Some(i) = rd16(b, 0).and_then(|id| self.surface_index(id)) {
+                    self.surfaces[i].tiles = None;
+                }
+            }
             CMD_SOLID_FILL => self.solid_fill(b),
             CMD_SURFACE_TO_SURFACE => self.surface_to_surface(b),
             CMD_SURFACE_TO_CACHE => self.surface_to_cache(b),
@@ -440,6 +527,7 @@ impl Gfx {
             return;
         };
         let (left, top, right, bottom) = (usize::from(left), usize::from(top), usize::from(right), usize::from(bottom));
+        self.seen(codec_id, &format!("Wire To Surface 1 to {id} at {left},{top}-{right},{bottom}"), data);
         let s = &mut self.surfaces[index];
         let (sw, sh) = (s.width, s.height);
         if right <= left || bottom <= top || right > sw || bottom > sh {
@@ -463,6 +551,7 @@ impl Gfx {
                         *p = 0xFF00_0000 | u32::from_le_bytes([q[0], q[1], q[2], 0]);
                     }
                 }
+                self.stats.drawn += 1;
                 self.touched(index, (left, top, right, bottom));
             }
             CODEC_PLANAR => {
@@ -476,6 +565,7 @@ impl Gfx {
                                 *d = p | 0xFF00_0000;
                             }
                         }
+                        self.stats.drawn += 1;
                         self.touched(index, (left, top, right, bottom));
                     }
                     Err(e) => self.warn(format!("GFX: planar {w}x{h}: {e:?}")),
@@ -486,7 +576,10 @@ impl Gfx {
                 self.stats.clear.bytes += bytes;
                 let mut t = Target { surface: &mut s.pixels, stride: sw, height: sh, x: left, y: top, w, h };
                 match self.clear.decode(data, &mut t) {
-                    Ok(()) => self.touched(index, (left, top, right, bottom)),
+                    Ok(()) => {
+                        self.stats.drawn += 1;
+                        self.touched(index, (left, top, right, bottom));
+                    }
                     Err(e) => {
                         self.warn(format!("GFX: ClearCodec {w}x{h} at {left},{top}: {e:?}"));
                         self.touched(index, (left, top, right, bottom));
@@ -497,7 +590,9 @@ impl Gfx {
                 self.stats.remotefx.pieces += 1;
                 self.stats.remotefx.bytes += bytes;
                 let mut damage = Vec::new();
-                if !self.rfx.message(data, &mut s.pixels, sw, sh, left, top, &mut damage) {
+                if self.rfx.message(data, &mut s.pixels, sw, sh, left, top, &mut damage) {
+                    self.stats.drawn += 1;
+                } else {
                     self.warn(format!("GFX: RemoteFX message of {} bytes does not parse", data.len()));
                 }
                 for r in damage {
@@ -528,6 +623,7 @@ impl Gfx {
             self.warn(format!("GFX: Wire To Surface 2 shorter than its {len} bytes"));
             return;
         };
+        self.seen(codec_id, &format!("Wire To Surface 2 to {id}, context {}", rd32(b, 4).unwrap_or(0)), data);
         if codec_id != CODEC_CAPROGRESSIVE {
             self.warn(format!("GFX: Wire To Surface 2 with codec {codec_id:#x}"));
             return;
@@ -542,8 +638,17 @@ impl Gfx {
         let (sw, sh) = (s.width, s.height);
         let tiles = s.tiles.get_or_insert_with(|| progressive::SurfaceTiles::new(sw, sh));
         let mut damage = Vec::new();
-        if let Err(e) = self.progressive.decode(data, tiles, &mut s.pixels, sw, sh, &mut damage) {
-            self.warn(format!("GFX: progressive stream of {} bytes: {e:?}", data.len()));
+        let (tiles_before, bad_before) = (self.progressive.tiles, self.progressive.bad_tiles);
+        let result = self.progressive.decode(data, tiles, &mut s.pixels, sw, sh, &mut damage);
+        let good = self.progressive.tiles - tiles_before;
+        let bad = self.progressive.bad_tiles - bad_before;
+        self.stats.drawn += good;
+        for _ in 0..bad.min(1000) {
+            let why = self.progressive.last_bad.clone();
+            self.warn(format!("GFX: progressive tile on surface {id}: {why}"));
+        }
+        if let Err(e) = result {
+            self.warn(format!("GFX: progressive stream of {} bytes: {e:?} ({good} tile(s) decoded before)", data.len()));
         }
         for r in damage {
             self.touched(index, r);
@@ -567,6 +672,7 @@ impl Gfx {
             for y in rect.1..rect.3 {
                 s.pixels[y * s.width + rect.0..y * s.width + rect.2].fill(color);
             }
+            self.stats.drawn += 1;
             self.touched(index, rect);
         }
     }
@@ -602,6 +708,7 @@ impl Gfx {
             for row in 0..h {
                 d.pixels[(y + row) * d.width + x..(y + row) * d.width + x + w].copy_from_slice(&piece[row * w..(row + 1) * w]);
             }
+            self.stats.drawn += 1;
             self.touched(di, (x, y, x + w, y + h));
         }
     }
@@ -652,6 +759,7 @@ impl Gfx {
             }
             rects.push((x, y, x + w, y + h));
         }
+        self.stats.drawn += rects.len() as u64;
         for r in rects {
             self.touched(index, r);
         }
@@ -722,5 +830,51 @@ mod tests {
         assert_eq!(acks, vec![rdp::gfx::ClientPdu::FrameAcknowledge { queue_depth: 0, frame_id: 1, decoded: 1 }]);
         assert_eq!(g.done[0].server_ms, 3_600_000 + 1234);
         assert!(!g.damage.is_empty());
+        assert_eq!(g.stats.drawn, 3, "fill, copy, cache: pieces drawn");
+        assert_eq!(g.stats.errors, 0);
+        assert_eq!(g.codecs_seen(), "none");
+    }
+
+    #[test]
+    fn reset_graphics_keeps_surfaces_and_errors_are_counted() {
+        let mut g = Gfx::new();
+        let mut m = Vec::new();
+        m.extend(rdp::gfx::reset_graphics(64, 32, &[(0, 0, 64, 32, true)]));
+        m.extend(rdp::gfx::create_surface(1, 64, 32));
+        m.extend(rdp::gfx::map_surface_to_output(1, 0, 0));
+        m.extend(rdp::gfx::start_frame(1, 0));
+        m.extend(rdp::gfx::solid_fill(1, 0x0011_2233, &[(0, 0, 64, 32)]));
+        m.extend(rdp::gfx::end_frame(1));
+        // Windows says Reset Graphics again (the logon screen → the desktop).
+        m.extend(rdp::gfx::reset_graphics(64, 32, &[(0, 0, 64, 32, true)]));
+        // A progressive piece that does not parse, and an unknown codec.
+        let mut w2s = Vec::new();
+        w2s.extend_from_slice(&1u16.to_le_bytes());
+        w2s.extend_from_slice(&CODEC_CAPROGRESSIVE.to_le_bytes());
+        w2s.extend_from_slice(&7u32.to_le_bytes());
+        w2s.push(0x20);
+        w2s.extend_from_slice(&3u32.to_le_bytes());
+        w2s.extend_from_slice(&[0xC4, 0xCC, 0x00]);
+        m.extend(pdu(CMD_WIRE_TO_SURFACE_2, &w2s));
+        let mut w1 = Vec::new();
+        for v in [1u16, 0x77] {
+            w1.extend_from_slice(&v.to_le_bytes());
+        }
+        w1.push(0x20);
+        for v in [0u16, 0, 8, 8] {
+            w1.extend_from_slice(&v.to_le_bytes());
+        }
+        w1.extend_from_slice(&2u32.to_le_bytes());
+        w1.extend_from_slice(&[1, 2]);
+        m.extend(pdu(CMD_WIRE_TO_SURFACE_1, &w1));
+        g.message(&rdp::gfx::segmented(&m));
+        let px = g.direct().expect("the surface outlived Reset Graphics");
+        assert_eq!(px[0], 0xFF11_2233);
+        assert_eq!(g.stats.drawn, 1);
+        assert_eq!(g.stats.errors, 2);
+        assert!(g.last_error.contains("unknown"), "{}", g.last_error);
+        assert_eq!(g.codecs_seen(), "progressive(0x9) 1, ?(0x77) 1");
+        assert_eq!(g.messages, 1);
+        assert!(g.logs.iter().any(|l| l.starts_with("GFX: Wire To Surface 2 to 1, context 7 #1 codec progressive(0x9), 3 bytes: c4 cc 00")), "{:?}", g.logs);
     }
 }

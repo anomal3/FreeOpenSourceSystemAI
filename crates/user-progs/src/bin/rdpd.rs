@@ -1163,6 +1163,9 @@ fn changed_tiles(frame: &[u32], previous: &[u32], w: usize, h: usize, full: bool
     rects
 }
 
+/// Последнее место указателя от клиента (x | y << 16) — для событий колеса.
+static LAST_POINTER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 fn apply_input(input: Input, w: usize, h: usize, buttons: &mut usize, wheel_rest: &mut i32, pressed: &mut Vec<usize>) {
     match input {
         Input::Key { code, extended, released } => {
@@ -1177,8 +1180,22 @@ fn apply_input(input: Input, w: usize, h: usize, buttons: &mut usize, wheel_rest
         Input::Unicode { code, released } => {
             user_progs::remote_input(user_abi::REMOTE_UNICODE, usize::from(code), usize::from(released));
         }
-        Input::Mouse { flags, x, y } => {
+        Input::Mouse { flags, mut x, mut y } => {
             let mut wheel = 0;
+            // Колесо (PTRFLAGS_WHEEL / PTRFLAGS_HWHEEL) не несёт места: mstsc и
+            // FreeRDP шлют в нём 0,0. Брать эти координаты — значит уводить
+            // указатель в левый верхний угол при каждой прокрутке (14.12).
+            if flags & (0x0200 | 0x0400) != 0 {
+                let last = LAST_POINTER.load(core::sync::atomic::Ordering::Relaxed);
+                x = last as u16;
+                y = (last >> 16) as u16;
+            } else {
+                LAST_POINTER.store(u32::from(x) | (u32::from(y) << 16), core::sync::atomic::Ordering::Relaxed);
+            }
+            if flags & 0x0400 != 0 {
+                // Горизонтальное колесо стол пока не принимает: не двигать и не жать.
+                return;
+            }
             if flags & 0x0200 != 0 {
                 // PTRFLAGS_WHEEL: 9-bit signed rotation, 120 per notch.
                 let mut rotation = i32::from(flags & 0x00FF);
@@ -1201,7 +1218,10 @@ fn apply_input(input: Input, w: usize, h: usize, buttons: &mut usize, wheel_rest
             }
             post_pointer(x, y, w, h, *buttons, wheel);
         }
-        Input::MouseX { x, y, .. } => post_pointer(x, y, w, h, *buttons, 0),
+        Input::MouseX { x, y, .. } => {
+            LAST_POINTER.store(u32::from(x) | (u32::from(y) << 16), core::sync::atomic::Ordering::Relaxed);
+            post_pointer(x, y, w, h, *buttons, 0);
+        }
         Input::Sync { toggles } => {
             user_progs::remote_input(user_abi::REMOTE_SYNC, toggles as usize, 0);
         }

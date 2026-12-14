@@ -80,6 +80,7 @@
 - Несколько мониторов, EDID — `kernel/src/display`, `crates/edid`.
 - Звук HDA и микрофон — `kernel/src/sound`, `crates/hda-quirks`.
 - USB xHCI/EHCI/OHCI: клавиатуры, мыши, флешки, геймпады — `kernel/src/usb`, `crates/usb-hid`.
+- **Подъём USB как в Linux и отчёт об ошибке USB** (14.12): дебаунс подключения, до 4 попыток с Disable Slot и новым сбросом, со 2-й - адрес в два шага (BSR=1), таймер повтора отказавшего порта, ложный `CSC` у включённого порта не отбирает устройство, «не опознано» - после всех попыток, без драйвера - раз за загрузку; подробности отказов `usb::events::note_failure` (`usb`, `dmesg usb [N]`), тест `usb fault N` - `usb/xhci/mod.rs`, `usb/events.rs`, `ui/usbnote.rs`; кнопка «Сохранить отчёт» -> `bugreport usb` (сеть + всегда .fbr на стол и флешку), ручные/аппаратные отчёты несут `log` (хвост журнала ядра) - `bin/bugreport.rs`; сценарий `usb-retry`, [14.12](docs/roadmap/2026-12-14.md).
 - **Полоса прокрутки и тачпад** (11.12): полоса «Параметров» - общая `mini_ui::kit::ScrollBar` (бегунок, дорожка, наведение); PS/2 Synaptics в абсолютном режиме с прокруткой двумя пальцами и касанием, колесо IntelliMouse - `crates/touchpad`, `kernel/src/arch/x86_64/i8042.rs`, «Параметры -> Клавиатура -> Тачпад», сценарий `settings-scrollbar`, [docs/roadmap/2026-12-11.md](docs/roadmap/2026-12-11.md).
 
 ### Программы Linux, Windows и .NET

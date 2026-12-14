@@ -523,6 +523,13 @@ enum Deed {
     DriversCheck,
     ChooseFile,
     Install(String),
+    /// «Обновить из файла…» (14.12): найти файлы обновления системы на
+    /// флешках, в /media, дома и на столе.
+    ChooseUpdateFile,
+    /// Поставить обновление из этого файла (`sysupdate file` от root).
+    UpdateFromFile(String),
+    /// Закрыть список файлов обновления.
+    UpdateFilesBack,
     AskRemove(String),
     Remove(String),
     BackToList,
@@ -755,6 +762,9 @@ pub struct SettingsView {
     /// получает фокус, когда в список заходят снова, - а не первая по
     /// алфавиту (чужой пакет под «Удалить»).
     fresh_package: Option<String>,
+    /// «Обновить из файла…» (14.12): найденные файлы обновления системы, пока
+    /// человек выбирает; `None` — страница «Обновление» как обычно.
+    update_files: Option<Vec<String>>,
 }
 
 /// Что вернул проход.
@@ -795,6 +805,7 @@ impl SettingsView {
             bar_view: Cell::new(None),
             bar_logged: Cell::new(None),
             fresh_package: None,
+            update_files: None,
         };
         view.refresh();
         view
@@ -851,6 +862,7 @@ impl SettingsView {
         self.scroll = 0;
         self.report = None;
         self.programs = Programs::List;
+        self.update_files = None;
         self.net.editing = None;
         // A sign-in form (29.11) does not follow to another page.
         self.net.sign = None;
@@ -1845,6 +1857,26 @@ impl SettingsView {
                     "Служба drvd спрашивает каталог драйверов; список обновится, когда он ответит",
                 ));
             }
+            Deed::ChooseUpdateFile => {
+                let found = pages::available_updates();
+                kprintln!("  settings    : update files found: {}", found.len());
+                self.report = found.is_empty().then(|| {
+                    Report::bad("файлов обновления FossAi (.fpk) не нашлось ни на флешках, ни в /media, ни дома".to_string())
+                });
+                self.update_files = Some(found);
+                self.action = 0;
+            }
+            Deed::UpdateFromFile(path) => {
+                self.update_files = None;
+                self.action = 0;
+                let verb = if path.contains(char::is_whitespace) { format!("file \"{path}\"") } else { format!("file {path}") };
+                self.report = pages::update_run(&verb, user_abi::UPDATE_PHASE_VERIFYING);
+            }
+            Deed::UpdateFilesBack => {
+                self.update_files = None;
+                self.action = 0;
+                self.report = None;
+            }
             Deed::ChooseFile => {
                 let found = pages::available();
                 let empty = found.is_empty();
@@ -2331,6 +2363,7 @@ impl SettingsView {
         match (self.page, &self.programs) {
             (Section::Packages, Programs::Choose(_)) => "Установка пакета".to_string(),
             (Section::Packages, Programs::Confirm(name)) => format!("Удалить {name}?"),
+            (Section::Update, _) if self.update_files.is_some() => "Обновление из файла".to_string(),
             (section, _) => section.heading().to_string(),
         }
     }
@@ -2366,6 +2399,10 @@ impl SettingsView {
     fn buttons(&self) -> Vec<(Deed, &'static str, Weight)> {
         let mut out = Vec::new();
         if !self.search.is_empty() {
+            return out;
+        }
+        if self.page == Section::Update && self.update_files.is_some() {
+            out.push((Deed::UpdateFilesBack, "Вернуться", Weight::Normal));
             return out;
         }
         if self.page != Section::Packages {

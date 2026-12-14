@@ -712,6 +712,7 @@ ORIGIN_CSS = {"native": "ok", "linux-port": "warn", "linux-layer": "warn"}
 STATE_TITLES = {
     "active": "работает", "idle": "драйвер есть, не занят этим устройством", "none": "нет драйвера",
     "firmware": "драйвер встроен, нет прошивки", "not-needed": "драйвер не нужен",
+    "failed": "драйвер есть, но устройство не запустил",
 }
 
 # The census words of the kernel (an old report has only these) and the class

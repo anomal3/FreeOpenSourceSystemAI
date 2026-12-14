@@ -76,6 +76,19 @@ static ERROR_BITS: AtomicU32 = AtomicU32::new(0);
 static OVERFLOWS: AtomicU32 = AtomicU32::new(0);
 /// Index + 1 of the running card in `ids::MODELS`.
 static RUNNING: AtomicUsize = AtomicUsize::new(0);
+/// For `nic` (14.12): the register window of the running card (MMIO reads
+/// only — the shell never talks MDIO behind the driver's back).
+static BASE: AtomicUsize = AtomicUsize::new(0);
+/// Resolved link: speed in Mbit/s, bit 16 — full duplex.
+static LINK_WORD: AtomicU32 = AtomicU32::new(0);
+/// The PHY at the last link-up: `BMCR | ADVERTISE << 16 | CTRL1000 << 32 |
+/// LPA << 48` and `STAT1000 | PSSR << 16 | 1 << 32` (the bit: captured).
+static PHY_A: AtomicU64 = AtomicU64::new(0);
+static PHY_B: AtomicU64 = AtomicU64::new(0);
+/// `GPHY_CTRL` as the card was found (before our PHY reset).
+static GPHY_FOUND: AtomicU32 = AtomicU32::new(0);
+static LINK_UPS: AtomicU32 = AtomicU32::new(0);
+static AN_RETRIES: AtomicU32 = AtomicU32::new(0);
 
 /// Interrupt from the card: acknowledge (holding the card's interrupt while
 /// we look, as Linux), note link events and errors, wake the network task.
@@ -315,6 +328,9 @@ pub struct Atl1c {
     full_duplex: bool,
     interrupts: bool,
     link_checked_ns: u64,
+    /// Auto-negotiation was restarted once because a gigabit chip came up
+    /// below 1000 (14.12); not again until the next probe.
+    an_retried: bool,
     overflow_told: u32,
     errors_seen: u32,
     mac: [u8; 6],
@@ -413,12 +429,14 @@ impl Atl1c {
             full_duplex: false,
             interrupts: false,
             link_checked_ns: 0,
+            an_retried: false,
             overflow_told: 0,
             errors_seen: 0,
             mac,
             stats: Stats::default(),
         };
         card.configure();
+        BASE.store(r.0, Ordering::Relaxed);
         RUNNING.store(ids::MODELS.iter().position(|m| m.device == model.device).map_or(0, |i| i + 1), Ordering::Relaxed);
         // SAFETY: the window is mapped, the rings are set up.
         card.interrupts = unsafe { card.enable_interrupts() };
@@ -603,6 +621,7 @@ impl Atl1c {
                 kprintln!("  atl1c       : link down");
                 self.hibernate = true;
                 self.speed = 0;
+                LINK_WORD.store(0, Ordering::Relaxed);
                 self.restart();
                 let ops = l1c::post_link_ops(self.chip, 0, self.link_patch, None);
                 self.post_link(&ops);
@@ -624,14 +643,45 @@ impl Atl1c {
                 r.w32(l1c::REG_MAC_CTRL, l1c::mac_ctrl_start(mac, speed, full));
                 self.speed = speed;
                 self.full_duplex = full;
+                LINK_WORD.store(u32::from(speed) | (u32::from(full) << 16), Ordering::Relaxed);
+                LINK_UPS.fetch_add(1, Ordering::Relaxed);
+                let regs = phy_link_regs(mdio);
+                let why = l1c::speed_why(self.chip, speed, &regs);
                 kprintln!(
-                    "  atl1c       : link {}{}",
+                    "  atl1c       : link {}{}; ours ADV {:#06x} 1000T {:#06x}, partner {:#06x} 1000T {:#06x}, PSSR {:#06x}{}",
                     self.describe_link(),
-                    cable.map_or(alloc::string::String::new(), |c| alloc::format!(", cable length code {:#x}", c & 0x1FF))
+                    cable.map_or(alloc::string::String::new(), |c| alloc::format!(", cable length code {:#x}", c & 0x1FF)),
+                    regs.advertise,
+                    regs.ctrl1000,
+                    regs.lpa,
+                    regs.stat1000,
+                    regs.pssr,
+                    if why == l1c::SpeedWhy::Expected { alloc::string::String::new() } else { alloc::format!(" -- below 1000: {}", why.words()) }
                 );
+                self.renegotiate_if_slow(mdio, why);
             }
             Some(_) => {}
         }
+    }
+
+    /// A gigabit chip up below 1000 because our 1000BASE-T advertisement was
+    /// lost, or after a downshift: advertise everything again and restart
+    /// auto-negotiation — once per probe (`atl1c_restart_autoneg`). A partner
+    /// without 1000BASE-T is left alone: nothing would change.
+    fn renegotiate_if_slow(&mut self, mdio: Mdio, why: l1c::SpeedWhy) {
+        if self.an_retried || !matches!(why, l1c::SpeedWhy::NotAdvertised | l1c::SpeedWhy::Downshift) {
+            return;
+        }
+        self.an_retried = true;
+        AN_RETRIES.fetch_add(1, Ordering::Relaxed);
+        let (advertise, ctrl1000) = l1c::advertise(self.chip);
+        let ok = mdio.write(l1c::MII_ADVERTISE, advertise).is_some()
+            && mdio.write(l1c::MII_CTRL1000, ctrl1000).is_some()
+            && mdio.write(l1c::MII_BMCR, l1c::BMCR_AUTONEG_RESET).is_some();
+        kprintln!(
+            "  atl1c       : restarting auto-negotiation once for 1000 Mbit/s (ADV {advertise:#06x}, 1000T {ctrl1000:#06x}){}",
+            if ok { "" } else { "; an MDIO write did not complete" }
+        );
     }
 
     fn post_link(&self, ops: &[Option<(u16, u16)>]) {
@@ -884,7 +934,12 @@ unsafe fn reset_pcie(r: Regs, device: &Device, chip: Chip) {
 /// values. `false` — an MDIO access failed.
 fn phy_reset(mdio: Mdio, chip: Chip) -> bool {
     let r = mdio.r;
-    let ctrl = l1c::gphy_reset(r.r32(l1c::REG_GPHY_CTRL));
+    let found = r.r32(l1c::REG_GPHY_CTRL);
+    GPHY_FOUND.store(found, Ordering::Relaxed);
+    if chip.gigabit() && found & l1c::GPHY_CTRL_GIGA_DIS != 0 {
+        kprintln!("  atl1c       : GPHY_CTRL {found:#010x} had 1000BASE-T disabled (left by the BIOS or a sleeping OS); enabling it");
+    }
+    let ctrl = l1c::gphy_reset(found, chip);
     r.w32(l1c::REG_GPHY_CTRL, ctrl);
     r.flush();
     delay_us(10);
@@ -939,6 +994,90 @@ fn phy_init(mdio: Mdio, chip: Chip) -> Result<(u16, u16), Atl1cError> {
     mdio.write(l1c::MII_CTRL1000, ctrl1000).ok_or(Atl1cError::PhyTimeout)?;
     mdio.write(l1c::MII_BMCR, l1c::BMCR_AUTONEG_RESET).ok_or(Atl1cError::PhyTimeout)?;
     Ok((id1, id2))
+}
+
+/// The PHY registers that explain a link's speed.
+fn phy_link_regs(mdio: Mdio) -> l1c::PhyLinkRegs {
+    let read = |reg| mdio.read(reg).unwrap_or(0);
+    let regs = l1c::PhyLinkRegs {
+        bmcr: read(l1c::MII_BMCR),
+        advertise: read(l1c::MII_ADVERTISE),
+        ctrl1000: read(l1c::MII_CTRL1000),
+        lpa: read(l1c::MII_LPA),
+        stat1000: read(l1c::MII_STAT1000),
+        pssr: read(l1c::MII_GIGA_PSSR),
+    };
+    PHY_A.store(
+        u64::from(regs.bmcr) | (u64::from(regs.advertise) << 16) | (u64::from(regs.ctrl1000) << 32) | (u64::from(regs.lpa) << 48),
+        Ordering::Relaxed,
+    );
+    PHY_B.store(u64::from(regs.stat1000) | (u64::from(regs.pssr) << 16) | (1 << 32), Ordering::Relaxed);
+    regs
+}
+
+/// `nic` in the shell (14.12): the negotiated speed and duplex of the atl1c
+/// card and why it is what it is. Empty — no atl1c card runs.
+#[must_use]
+pub fn report() -> alloc::vec::Vec<alloc::string::String> {
+    use alloc::format;
+    let mut out = alloc::vec::Vec::new();
+    let (Some(model), base) = (RUNNING.load(Ordering::Relaxed).checked_sub(1).and_then(|i| ids::MODELS.get(i)), BASE.load(Ordering::Relaxed))
+    else {
+        return out;
+    };
+    if base == 0 {
+        return out;
+    }
+    let r = Regs(base);
+    let word = LINK_WORD.load(Ordering::Relaxed);
+    let speed = (word & 0xFFFF) as u16;
+    let link = if speed == 0 { alloc::string::String::from("down") } else { format!("{speed} Mbit/s, {} duplex", if word >> 16 != 0 { "full" } else { "half" }) };
+    out.push(format!("  atl1c {} ({}): link {link}", model.name, if model.chip.gigabit() { "gigabit" } else { "fast Ethernet" }));
+    let mac_ctrl = r.r32(l1c::REG_MAC_CTRL);
+    let mac_speed = match (mac_ctrl >> 20) & 3 {
+        2 => "1000",
+        1 => "10/100",
+        _ => "?",
+    };
+    out.push(format!(
+        "  MAC_CTRL {mac_ctrl:#010x} (MAC at {mac_speed}, {} duplex, tx {} rx {})  GPHY_CTRL {:#010x} (found {:#010x})",
+        if mac_ctrl & (1 << 5) != 0 { "full" } else { "half" },
+        if mac_ctrl & l1c::MAC_CTRL_TX_EN != 0 { "on" } else { "off" },
+        if mac_ctrl & l1c::MAC_CTRL_RX_EN != 0 { "on" } else { "off" },
+        r.r32(l1c::REG_GPHY_CTRL),
+        GPHY_FOUND.load(Ordering::Relaxed)
+    ));
+    let a = PHY_A.load(Ordering::Relaxed);
+    let b = PHY_B.load(Ordering::Relaxed);
+    if b >> 32 != 0 {
+        let regs = l1c::PhyLinkRegs {
+            bmcr: a as u16,
+            advertise: (a >> 16) as u16,
+            ctrl1000: (a >> 32) as u16,
+            lpa: (a >> 48) as u16,
+            stat1000: b as u16,
+            pssr: (b >> 16) as u16,
+        };
+        out.push(format!(
+            "  PHY at the last link-up: BMCR {:#06x} ADV {:#06x} 1000T-ctrl {:#06x} | partner LPA {:#06x} 1000T-stat {:#06x} | PSSR {:#06x}",
+            regs.bmcr, regs.advertise, regs.ctrl1000, regs.lpa, regs.stat1000, regs.pssr
+        ));
+        let at = l1c::link_from_pssr(regs.pssr).map_or(0, |(s, _)| s);
+        out.push(format!(
+            "  partner offers 1000BASE-T: {}; why this speed: {}",
+            if regs.stat1000 & 0x0C00 != 0 { "yes" } else { "no" },
+            l1c::speed_why(model.chip, at, &regs).words()
+        ));
+    }
+    out.push(format!(
+        "  link-ups {}, auto-negotiation restarts for 1000 {}, interrupts {}, errors {}, rx overflows {}",
+        LINK_UPS.load(Ordering::Relaxed),
+        AN_RETRIES.load(Ordering::Relaxed),
+        INTERRUPTS.load(Ordering::Relaxed),
+        ERRORS.load(Ordering::Relaxed),
+        OVERFLOWS.load(Ordering::Relaxed)
+    ));
+    out
 }
 
 /// `atl1c_read_mac_addr`: the address and where it came from.

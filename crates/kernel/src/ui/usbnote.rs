@@ -8,6 +8,7 @@
 //! карточки ждут: счётчик не сдвигается, пока стол заперт.
 
 use alloc::string::String;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use mini_ui::glyphicon::Icon;
@@ -16,7 +17,26 @@ use mini_ui::paint::Tone;
 use super::appicon::Art;
 use super::compositor::Compositor;
 use crate::kprintln;
+use crate::sync::SpinLock;
 use crate::usb::events::{self, Change, Event};
+
+/// Устройства без драйвера, о которых уже сказано (14.12): `VID:PID` и
+/// место. Встроенные камера, сканер отпечатков, Bluetooth (ThinkPad P52)
+/// пропадают и появляются на шине сами, и карточка о каждом их появлении —
+/// не новость. Об одном и том же — раз за загрузку; в журнале — всегда.
+static TOLD_UNSUPPORTED: SpinLock<Vec<(u16, u16, String)>> = SpinLock::new(Vec::new());
+
+/// Сказать ли об устройстве без драйвера: только в первый раз.
+fn first_time_unsupported(event: &Event) -> bool {
+    let mut told = TOLD_UNSUPPORTED.lock();
+    if told.iter().any(|(v, p, place)| *v == event.vendor && *p == event.product && *place == event.place) {
+        return false;
+    }
+    if told.len() < 64 {
+        told.push((event.vendor, event.product, event.place.clone()));
+    }
+    true
+}
 
 /// Последнее показанное (или пропущенное) значение счётчика.
 static SEEN: AtomicU32 = AtomicU32::new(0);
@@ -104,16 +124,29 @@ fn card_for(event: &Event) -> Option<Card> {
             start: String::from("/bin/eventlog"),
             art: Art::Tile(Icon::Removable, Tone::Bad),
         }),
-        (Change::Failed, kind) => Some(Card {
+        (Change::Failed, "unsupported") => {
+            if !first_time_unsupported(event) {
+                kprintln!("  desktop     : {id} ({}) has no driver; said once already, no card", event.place);
+                return None;
+            }
+            Some(Card {
+                head: "USB",
+                title: String::from("Устройство USB не опознано"),
+                text: alloc::format!("{id} ({}): для такого устройства в системе нет драйвера", event.place),
+                open: "Журнал событий",
+                start: String::from("/bin/eventlog"),
+                art: Art::Tile(Icon::Devices, Tone::Bad),
+            })
+        }
+        // Не ответило после всех попыток (14.12): кнопка сохраняет отчёт
+        // (`bugreport usb`: журнал USB, подробности отказов, VID:PID) — на
+        // сервер, если есть сеть, и всегда файлом .fbr на стол и на флешку.
+        (Change::Failed, _) => Some(Card {
             head: "USB",
             title: String::from("Устройство USB не опознано"),
-            text: if kind == "unsupported" {
-                alloc::format!("{id} ({}): для такого устройства в системе нет драйвера", event.place)
-            } else {
-                alloc::format!("{id} ({}) не ответило: {}", event.place, event.detail)
-            },
-            open: "Журнал событий",
-            start: String::from("/bin/eventlog"),
+            text: alloc::format!("{id} ({}) не ответило: {}", event.place, event.detail),
+            open: "Сохранить отчёт",
+            start: String::from("/bin/bugreport usb"),
             art: Art::Tile(Icon::Devices, Tone::Bad),
         }),
         (Change::Arrived, "gamepad") => Some(Card {

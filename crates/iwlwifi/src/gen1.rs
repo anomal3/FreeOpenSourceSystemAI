@@ -59,6 +59,34 @@ pub const TX_FIFO_CMD: u8 = 7;
 pub const AUX_STA: u8 = 0;
 pub const AP_STA: u8 = 1;
 
+/// `SCD_QUEUE_CFG` (group 0): with DQA the firmware, not the driver, maps a
+/// queue to its station, TID and FIFO in the scheduler (14.12).
+pub const SCD_QUEUE_CFG: u8 = 0x1d;
+/// `enum iwl_scd_cfg_actions`.
+pub const SCD_CFG_DISABLE_QUEUE: u8 = 0;
+pub const SCD_CFG_ENABLE_QUEUE: u8 = 1;
+/// `IWL_MAX_TID_COUNT`: the TID of management and internal-station queues.
+pub const TID_MGMT_QUEUE: u8 = 8;
+/// `IWL_FRAME_LIMIT`.
+pub const FRAME_LIMIT: u8 = 64;
+
+/// `iwl_scd_txq_cfg_cmd` (`SCD_QUEUE_CFG_CMD_API_S_VER_1`, 12 bytes), as
+/// `iwl_mvm_enable_txq` / `iwl_mvm_disable_txq` send it: token 0, no
+/// aggregation.
+#[must_use]
+pub fn scd_queue_cfg(queue: u16, action: u8, sta_id: u8, tid: u8, fifo: u8, window: u8, ssn: u16) -> [u8; 12] {
+    let mut out = [0u8; 12];
+    out[1] = sta_id;
+    out[2] = tid;
+    out[3] = queue as u8;
+    out[4] = action;
+    // aggregate (5) stays 0
+    out[6] = fifo;
+    out[7] = window;
+    put16(&mut out, 8, ssn);
+    out
+}
+
 /// `NUM_OF_FW_PAGING_BLOCKS`, `FW_PAGING_SIZE`, `PAGING_BLOCK_SIZE`,
 /// `NUM_OF_PAGE_PER_GROUP`, `BLOCK_2_EXP_SIZE`, `PAGE_2_EXP_SIZE`.
 pub const PAGING_BLOCKS: usize = 33;
@@ -689,6 +717,17 @@ mod tests {
         assert_eq!(b.len(), 24);
         assert_eq!(u32::from_le_bytes(b[12..16].try_into().unwrap()), 0xffff_ffff);
         assert_eq!(u32::from_le_bytes(b[20..24].try_into().unwrap()), 0);
+    }
+
+    #[test]
+    fn scd_queue_cfg_layout() {
+        // the aux queue of iwl_mvm_add_aux_sta: queue 1, station 0, TID 8, MCAST FIFO 5
+        let c = scd_queue_cfg(DQA_AUX_QUEUE, SCD_CFG_ENABLE_QUEUE, AUX_STA, TID_MGMT_QUEUE, TX_FIFO_MCAST, FRAME_LIMIT, 0);
+        assert_eq!(c, [0, 0, 8, 1, 1, 0, 5, 64, 0, 0, 0, 0]);
+        let d = scd_queue_cfg(DQA_MIN_DATA_QUEUE, SCD_CFG_ENABLE_QUEUE, AP_STA, 0, TX_FIFO_BE, FRAME_LIMIT, 0x123);
+        assert_eq!(d, [0, 1, 0, 10, 1, 0, 1, 64, 0x23, 0x01, 0, 0]);
+        let off = scd_queue_cfg(DQA_MIN_MGMT_QUEUE, SCD_CFG_DISABLE_QUEUE, AP_STA, TID_MGMT_QUEUE, 0, 0, 0);
+        assert_eq!(off[3..5], [5, 0]);
     }
 
     #[test]

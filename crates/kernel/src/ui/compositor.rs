@@ -5534,6 +5534,18 @@ impl Compositor {
         self.windows.iter().filter(|window| window.app.is_terminal()).flat_map(|window| window.tab_sessions().iter().copied()).collect()
     }
 
+    /// Курсор во всех окнах терминала (14.12): в окне в фокусе он мигает
+    /// (`visible` — фаза), в остальных — ровная рамка. `true` — нужен кадр.
+    pub fn caret_tick(&mut self, visible: bool) -> bool {
+        let focused = self.focused_app();
+        let mut changed = false;
+        for window in self.windows.iter_mut().filter(|window| window.app.is_terminal() && !window.minimized) {
+            let app = window.app;
+            changed |= window.term_caret_tick(Some(app) == focused, visible);
+        }
+        changed
+    }
+
     /// Окно терминала, ближайшее к человеку: активное, если это терминал,
     /// иначе верхнее из окон терминала.
     #[must_use]

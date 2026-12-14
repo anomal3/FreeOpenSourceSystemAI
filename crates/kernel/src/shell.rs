@@ -356,7 +356,21 @@ fn next_key(primary: bool, me: usize) -> Option<KeyEvent> {
         return session::next(me);
     }
     loop {
-        let event = input::next_event()?;
+        let Some(event) = input::next_event() else {
+            // Очередь пуста — следующая порция вставки (14.12): столько,
+            // сколько примут очередь ввода, очередь видимой вкладки и
+            // терминал её программы.
+            let active = ui::active_session();
+            let mut room = input::queue_free();
+            if active != 0 && session::alive(active) {
+                room = room.min(session::room(active));
+            }
+            room = room.min(tty::room(active));
+            if ui::feed_paste(room) {
+                continue;
+            }
+            return None;
+        };
         LAST_KEY_MS.store(time::uptime_ms(), core::sync::atomic::Ordering::Relaxed);
         let Some(event) = ui::dispatch(event) else {
             continue;
@@ -430,6 +444,10 @@ fn run(primary: bool) {
         // открывается по времени, а не по событию (см. `ui::hover_tick`).
         if primary && ui::is_active() && ui::hover_pending() {
             ui::hover_tick();
+        }
+        // Выделение тянут за край терминала — вид едет (14.12).
+        if primary && ui::select_scroll_pending() {
+            ui::select_scroll_tick();
         }
         if primary {
             for request in ui::take_tab_requests() {
@@ -537,6 +555,9 @@ fn run(primary: bool) {
                     return;
                 }
                 Edit::Full => {
+                    // Вставка длиннее строки: остаток не набирается (иначе
+                    // по сообщению на каждый лишний знак).
+                    ui::cancel_paste();
                     sprintln!();
                     sprintln!("  the line is full ({} bytes)", input::line::MAX_LINE);
                     show_prompt(&mut editor);
@@ -591,7 +612,7 @@ fn run(primary: bool) {
         // машину десять раз в секунду ради них — трата, ради устранения
         // которой всё это и написано. Раз в две секунды — чтобы предел простоя
         // сеанса всё-таки срабатывал.
-        let period = if ui::animating() {
+        let period = if ui::animating() || ui::paste_pending() || ui::select_scroll_pending() {
             FRAME_PERIOD_MS
         } else if crate::power::screen_is_off() {
             DARK_POLL_PERIOD_MS
@@ -1181,7 +1202,7 @@ fn run_builtin(line: &str) -> bool {
                 }
             );
         }
-        "usb" => usb_status(),
+        "usb" => usb_command(argument),
         "dmesg" => kernel_log(argument),
         // System sounds (29.11, `ui::sounds`): on/off as in «Параметрах»,
         // or play one now.
@@ -1914,9 +1935,12 @@ fn run_builtin(line: &str) -> bool {
         "ip" => ip(argument),
         // Intel e1000e/igb card diagnostics (11.12, I219 on the ThinkPad P52):
         // link, registers, card counters, what the bring-up saw.
+        // 14.12: Atheros atl1c too — negotiated speed/duplex and why.
         "nic" => match argument.trim() {
             "" => {
-                for line in crate::net::intel_gbe::report() {
+                let atheros = crate::net::atl1c::report();
+                let lines = if atheros.is_empty() { crate::net::intel_gbe::report() } else { atheros };
+                for line in lines {
                     sprintln!("{line}");
                 }
             }
@@ -1966,6 +1990,9 @@ fn run_builtin(line: &str) -> bool {
         #[cfg(target_arch = "x86_64")]
         "intel" => intel(argument),
         "sysupdate" => sysupdate(argument),
+        // 14.12: an update from a file (a double click in «Файлы»), asked by
+        // a program that is not root through the administrator prompt.
+        "update-file" => update_file(argument),
         "power" => power_settings(argument),
         "guard" => guard_command(argument),
         "shutdown" | "poweroff" => {
@@ -2497,6 +2524,42 @@ fn sysupdate(argument: &str) {
     }
 }
 
+/// The path of `update-file`: one absolute path, quoted if it has spaces.
+#[must_use]
+pub fn update_file_path(argument: &str) -> Option<&str> {
+    let path = argument.trim();
+    let path = path.strip_prefix('"').and_then(|rest| rest.strip_suffix('"')).unwrap_or(path);
+    let clean = !path.chars().any(|ch| ch.is_control() || matches!(ch, '"' | ';' | '|' | '&' | '>' | '<' | '$' | '`'));
+    (path.starts_with('/') && clean && path.len() < 240).then_some(path)
+}
+
+/// `update-file <файл.fpk>` (14.12): start `sysupdate file` as root - the
+/// update from a USB stick - and show its progress in «Параметры ›
+/// Обновление». Programs that are not root reach it through the
+/// administrator prompt (`SYS_KERNEL_COMMAND`, `ui::uac`), after the kernel
+/// checked they may read the file.
+fn update_file(argument: &str) {
+    let Some(path) = update_file_path(argument) else {
+        sprintln!("  использование: update-file /путь/к/freeos-<версия>-<арх>.fpk");
+        return;
+    };
+    let line = if path.contains(char::is_whitespace) {
+        alloc::format!("{SYSUPDATE} file \"{path}\"")
+    } else {
+        alloc::format!("{SYSUPDATE} file {path}")
+    };
+    match user::spawn(&line, crate::vfs::perm::Credentials::ROOT) {
+        Ok(id) => {
+            sprintln!("  update-file: '{line}' started as {id}; ход — в «Параметрах» › «Обновление»");
+            crate::slot::set_phase(user_abi::UPDATE_PHASE_VERIFYING, Some(""), None, "");
+            if let Err(err) = ui::open_command("settings update") {
+                sprintln!("  update-file: {err}");
+            }
+        }
+        Err(err) => sprintln!("  update-file: {SYSUPDATE}: {err}"),
+    }
+}
+
 /// Последние строки журнала ядра.
 ///
 /// На машине без последовательной линии журнал видно только на экране, а
@@ -2512,7 +2575,11 @@ fn kernel_log(argument: &str) {
     } else {
         match argument.parse() {
             Ok(n) if n > 0 => (n, ""),
-            _ => (40, argument),
+            // `dmesg usb 150` (14.12): слово и сколько строк.
+            _ => match argument.rsplit_once(' ').map(|(word, n)| (word.trim(), n.parse::<usize>())) {
+                Some((word, Ok(n))) if n > 0 && !word.is_empty() => (n, word),
+                _ => (40, argument),
+            },
         }
     };
     // Снимок до печати: то, что команда напечатает сама, в него уже не войдёт.
@@ -2530,6 +2597,17 @@ fn kernel_log(argument: &str) {
     let start = lines.len().saturating_sub(wanted);
     for line in &lines[start..] {
         sprintln!("{line}");
+    }
+    // `dmesg usb` (14.12): подробные строки отказов USB живут отдельно от
+    // кольца журнала — оно перезаписывается быстрее, чем их успевают снять.
+    if word.eq_ignore_ascii_case("usb") {
+        let failures = usb::events::failures();
+        if !failures.is_empty() {
+            sprintln!("  usb-failures: {} kept, newest last", failures.len());
+            for line in failures {
+                sprintln!("  usb-failure : {line}");
+            }
+        }
     }
 }
 
@@ -2724,6 +2802,20 @@ fn memory() {
     );
 }
 
+/// `usb` — сводка; `usb fault N` (14.12, тест) — следующие N попыток выдать
+/// адрес на xHCI «не удаются» с ошибкой транзакции.
+fn usb_command(argument: &str) {
+    let mut words = argument.split_whitespace();
+    match words.next() {
+        Some("fault") => {
+            let count = words.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+            usb::xhci::inject_faults(count);
+            sprintln!("  usb      the next {count} xHCI addressing attempt(s) will fail (test)");
+        }
+        _ => usb_status(),
+    }
+}
+
 fn usb_status() {
     // Изменения шины (03.12): счётчик и последние события — то же, что видят
     // уведомления стола и перепись устройств.
@@ -2741,6 +2833,10 @@ fn usb_status() {
             event.place,
             event.detail
         );
+    }
+    // Подробности отказов (14.12): по строке на попытку.
+    for line in usb::events::failures() {
+        sprintln!("  failure  {line}");
     }
     match usb::xhci::summary() {
         Some(usb) => {
@@ -3776,6 +3872,9 @@ fn foreground(id: sched::TaskId, label: &str) {
         if primary && ui::is_active() && ui::hover_pending() {
             ui::hover_tick();
         }
+        if primary && ui::select_scroll_pending() {
+            ui::select_scroll_tick();
+        }
         if ui::animating() || now.saturating_sub(status_at) >= STATUS_PERIOD_MS {
             status_at = now;
             if primary {
@@ -3828,15 +3927,16 @@ fn foreground(id: sched::TaskId, label: &str) {
                     // Перевод строки уезжает вместе со строкой: программа,
                     // читающая построчно, отличает конец строки именно по нему,
                     // а не по тому, что байты кончились.
-                    let mut line = [0u8; input::line::MAX_LINE + 1];
-                    let text = editor.as_str().as_bytes();
-                    line[..text.len()].copy_from_slice(text);
-                    line[text.len()] = b'\n';
-                    tty::push(&line[..text.len() + 1]);
+                    // В куче (14.12): строка до 4 КиБ на стеке задачи в 64 КиБ.
+                    let mut line = alloc::vec::Vec::with_capacity(editor.len() + 1);
+                    line.extend_from_slice(editor.as_str().as_bytes());
+                    line.push(b'\n');
+                    tty::push(&line);
                     editor.clear();
                 }
                 Edit::EndOfInput => tty::push_eof(),
                 Edit::Full => {
+                    ui::cancel_paste();
                     sprintln!();
                     sprintln!("  the line is full ({} bytes)", input::line::MAX_LINE);
                 }
@@ -3856,7 +3956,7 @@ fn foreground(id: sched::TaskId, label: &str) {
         // задержки перед возвратом приглашения, и она незаметна.
         // Во время анимации — кадр в шестнадцать миллисекунд, иначе прежний
         // опрос: будить стол чаще без дела значит отнимать процессор у всех.
-        let period = if ui::animating() { FRAME_PERIOD_MS } else { POLL_PERIOD_MS };
+        let period = if ui::animating() || ui::paste_pending() || ui::select_scroll_pending() { FRAME_PERIOD_MS } else { POLL_PERIOD_MS };
         // Срок — во времени, а не в тиках: тики теряются (см.
         // `sched::block_on_irq_until`).
         let deadline = time::uptime_ms() + period;
@@ -3877,6 +3977,8 @@ fn foreground(id: sched::TaskId, label: &str) {
         tty::push(editor.as_str().as_bytes());
     }
     tty::set_foreground(None);
+    // Вид курсора, заданный программой (DECSCUSR), — обратно к умолчанию.
+    ui::reset_caret();
     ui::shell_status(None);
     // Код — как его показывает bash: снятая программа — 130 (Ctrl+C), убитая
     // ядром — 139 (как от SIGSEGV).
@@ -3921,7 +4023,7 @@ fn replay_pending(editor: &mut LineEditor) -> Replay {
     let mut ran = false;
 
     loop {
-        let mut pending = [0u8; input::line::MAX_LINE];
+        let mut pending = alloc::vec![0u8; input::line::MAX_LINE];
         let taken = tty::take_all(&mut pending);
         if taken == 0 {
             break;
@@ -3937,7 +4039,7 @@ fn replay_pending(editor: &mut LineEditor) -> Replay {
             // одну команду, а прервало её только то, что программа в этот
             // момент закончилась.
             let head = editor.as_str();
-            let mut line = [0u8; input::line::MAX_LINE];
+            let mut line = alloc::vec![0u8; input::line::MAX_LINE];
             let mut len = head.len().min(line.len());
             line[..len].copy_from_slice(&head.as_bytes()[..len]);
             let tail = &pending[start..at];

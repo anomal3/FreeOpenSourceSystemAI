@@ -33,6 +33,7 @@ extern crate alloc;
 pub mod drivers;
 pub mod index;
 pub mod keys;
+pub mod servers;
 
 // Проверки нужны кучей (собирают текст индекса) и потому идут вместе с той же
 // возможностью, что и сборка. Гоняет их `cargo xtask check` — без эмулятора.

@@ -107,16 +107,34 @@ pub fn supports(vendor: u16, device: u16) -> bool {
     ids::lookup(vendor, device).is_some_and(|m| (m.family.gen2() || m.family == Family::F9000) && m.fw != ids::Fw::None)
 }
 
+/// Why the card did not start (the last attempt's error), for the device list.
+static FAILURE: SpinLock<String> = SpinLock::new(String::new());
+
 /// State of the card for the device list: `firmware` while the file is
-/// missing (`drvd` then installs the package), `idle` otherwise until the
-/// card runs (then the claim says `active`).
+/// missing (`drvd` then installs the package), `failed` when its firmware
+/// did not come up (14.12: it used to say `idle`, «not on this device»),
+/// `idle` otherwise until the card runs (then the claim says `active`).
 #[must_use]
 pub fn census_state(address: pci::Address) -> &'static str {
-    if *ADDRESS.lock() == Some(address) && state() == State::NoFirmware as u8 {
-        "firmware"
-    } else {
-        "idle"
+    if *ADDRESS.lock() != Some(address) {
+        return "idle";
     }
+    match state() {
+        s if s == State::NoFirmware as u8 => "firmware",
+        s if s == State::Failed as u8 => "failed",
+        _ => "idle",
+    }
+}
+
+/// The reason of a `failed` card in one line (no tabs), for the device list.
+#[must_use]
+pub fn census_note(address: pci::Address) -> Option<String> {
+    if census_state(address) != "failed" {
+        return None;
+    }
+    let why = FAILURE.lock();
+    let line: String = why.chars().map(|c| if c.is_control() { ' ' } else { c }).take(200).collect();
+    Some(if line.is_empty() { String::from("the firmware did not start (see 'wifi log')") } else { line })
 }
 
 /// Counters for `wifi status`.
@@ -491,6 +509,7 @@ fn boot_task() {
             }
         }
     }
+    FAILURE.lock().clone_from(&last);
     set_state(State::Failed);
     log!("the card stays off; send LOG.TXT (lines 'iwlwifi') or a photo of `wifi`");
     crate::wifi::pc::note_card("iwlwifi", card.product, crate::wifi::pc::CardStage::Failed, &last);

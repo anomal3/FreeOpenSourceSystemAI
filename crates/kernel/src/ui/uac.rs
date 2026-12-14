@@ -1,6 +1,7 @@
 //! Confirmation of an administrator action, as Windows UAC (04.12, Roman:
-//! «на правах где нужны права ROOT подставлять типа UAC окошко»). Only the
-//! network adapter for now (`netcfg` changes, see ROADMAP).
+//! «на правах где нужны права ROOT подставлять типа UAC окошко»). The network
+//! adapter (`netcfg` changes, see ROADMAP) and, since 14.12, an update of the
+//! system from a file (`update-file`, a double click in «Файлы»).
 //!
 //! # The flow
 //!
@@ -111,9 +112,15 @@ fn answer(yes: bool) {
 }
 
 /// What the card says the command does.
-fn describe(command: &str) -> &'static str {
+fn describe(command: &str) -> String {
+    if let Some(path) = command.strip_prefix("update-file ").and_then(crate::shell::update_file_path) {
+        return match update_version(path) {
+            Some(version) => alloc::format!("Установить обновление FossAi {version}?"),
+            None => String::from("Установить обновление FossAi из файла?"),
+        };
+    }
     let mut words = command.split_whitespace().skip(1);
-    match words.next().unwrap_or("") {
+    String::from(match words.next().unwrap_or("") {
         "enable" | "on" => "Включить сетевой адаптер",
         "disable" | "off" => "Отключить сетевой адаптер",
         "ipv4" => "Изменить IP-адрес сетевого адаптера",
@@ -121,7 +128,20 @@ fn describe(command: &str) -> &'static str {
         "rename" => "Переименовать сетевой адаптер",
         "renew" => "Запросить новый адрес у сервера DHCP",
         _ => "Изменить параметры сети",
+    })
+}
+
+/// The version named by the manifest of a system update file (the signature
+/// is the kernel's to check later; this only names it on the card).
+pub fn update_version(path: &str) -> Option<String> {
+    let (head, _) = crate::fs::read(path, fpk::HEADER_SIZE)?.ok()?;
+    let header = fpk::Header::parse(&head).ok()?;
+    if header.kind != fpk::Kind::System || header.manifest_len > 64 * 1024 {
+        return None;
     }
+    let (bytes, _) = crate::fs::read(path, fpk::HEADER_SIZE + header.manifest_len as usize)?.ok()?;
+    let manifest = fpk::Manifest::parse(&header, bytes.get(fpk::HEADER_SIZE..)?).ok()?;
+    manifest.version().ok().map(String::from)
 }
 
 /// Outcome of a key or a click on the card.
@@ -134,7 +154,9 @@ pub enum Outcome {
 
 /// The card on the dimmed desktop.
 pub struct Prompt {
-    command: String,
+    /// What the command does, in words (read once: an update names its
+    /// version from the file).
+    what: String,
     password: bool,
     typed: String,
     wrong: Option<String>,
@@ -152,7 +174,8 @@ impl Prompt {
         let bounds = under.bounds();
         draw::blend_rect(&mut under, bounds, Color::rgb(0, 0, 0), 150);
         let password = crate::user::session::verify_password("").is_some_and(|empty_fits| !empty_fits);
-        Self { command, password, typed: String::new(), wrong: None, under, yes: Rect::EMPTY, no: Rect::EMPTY, logged: false }
+        let what = describe(&command);
+        Self { what, password, typed: String::new(), wrong: None, under, yes: Rect::EMPTY, no: Rect::EMPTY, logged: false }
     }
 
     fn submit(&mut self) -> Outcome {
@@ -232,7 +255,7 @@ impl Prompt {
         };
         put(s, Role::Caption, line(16, 20), "Контроль учётных записей", p.ink4);
         put(s, Role::Heading, line(40, 34), "Разрешить это действие?", p.ink);
-        put(s, Role::Body, line(86, 24), describe(&self.command), p.ink);
+        put(s, Role::Body, line(86, 24), &self.what, p.ink);
         put(s, Role::Caption, line(112, 20), "Нужны права администратора.", p.ink4);
         if self.password {
             let field = line(146, 38);
@@ -262,6 +285,7 @@ impl Prompt {
                 crate::kprintln!("  uac         : uac spot {name} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h);
             }
             crate::kprintln!("  uac         : shown, {}", if self.password { "password asked" } else { "no password" });
+            crate::kprintln!("  uac         : asks «{}»", self.what);
         }
     }
 }

@@ -131,3 +131,27 @@ pub fn since(generation: u32) -> Vec<Event> {
         .cloned()
         .collect()
 }
+
+/// Сколько подробных строк об отказах помнится (14.12).
+const FAILURES_KEPT: usize = 24;
+static FAILURES: SpinLock<VecDeque<String>> = SpinLock::new(VecDeque::new());
+
+/// Подробная строка об отказе подъёма (14.12): порт, попытка, шаг, ошибка с
+/// кодом завершения, скорость, `PORTSC` до и после сброса, слот. Хранится
+/// отдельно от журнала ядра (32 КиБ, быстро перезаписывается) — её
+/// показывают `usb`, `dmesg usb` и забирает `bugreport usb`.
+pub fn note_failure(line: String) {
+    let ms = crate::time::uptime_ms();
+    let line = alloc::format!("[{:>5}.{:03}] {line}", ms / 1000, ms % 1000);
+    let mut failures = FAILURES.lock();
+    if failures.len() >= FAILURES_KEPT {
+        failures.pop_front();
+    }
+    failures.push_back(line);
+}
+
+/// Последние строки об отказах, старые первыми.
+#[must_use]
+pub fn failures() -> Vec<String> {
+    FAILURES.lock().iter().cloned().collect()
+}

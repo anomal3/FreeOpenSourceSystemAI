@@ -16,8 +16,10 @@
 //!   then CPU2, and tells the firmware how far it got in `FH_UCODE_LOAD_STATUS`.
 //! * 128-byte TFDs (20 buffers) in rings of 256, every ring's base in
 //!   `FH_MEM_CBBC_QUEUE`, a scheduler (SCD) with a byte-count table in DRAM and
-//!   per-queue context in device SRAM — queues are enabled by the driver with
-//!   register writes, not by a firmware command.
+//!   per-queue context in device SRAM. The driver programs it itself only
+//!   for the command queue; with DQA (every 9000 firmware) the other queues
+//!   are the firmware's: the host sets the ring index, `SCD_QUEUE_CFG` does
+//!   the rest (`iwl_mvm_enable_txq`, 14.12).
 //! * The command queue is queue 0 on FIFO 7; write pointers go to
 //!   `HBUS_TARG_WRPTR` as `index | queue << 8`.
 //! * Two images: INIT (calibrates, results in the PHY database), then the
@@ -287,8 +289,14 @@ impl Card {
         Ok(())
     }
 
-    /// `iwl_trans_pcie_txq_enable` for a queue of ours (not aggregating): map
-    /// it to a FIFO, give it a window, activate it in the scheduler.
+    /// `iwl_trans_pcie_txq_enable` with a configuration (not aggregating): map
+    /// the queue to a FIFO, give it a window, activate it in the scheduler.
+    ///
+    /// 14.12: only the command queue goes this way (`iwl_pcie_tx_start`). With
+    /// DQA the firmware owns the scheduler entries of every other queue: the
+    /// 9560 asserted (lmac 0x21a0, umac 0x20000070 on `ADD_STA`) when the aux
+    /// queue was set up with these register writes and never told to the
+    /// firmware. Station queues: [`Card::txq_enable_dqa1`] + `SCD_QUEUE_CFG`.
     pub(super) fn txq_enable1(&mut self, id: u16, fifo: u8) {
         let q = u32::from(id);
         let cmd_queue = id == gen1::DQA_CMD_QUEUE;
@@ -315,13 +323,25 @@ impl Card {
         }
     }
 
-    /// `iwl_trans_pcie_txq_disable` for one of our queues.
+    /// `iwl_trans_pcie_txq_enable(.., cfg = NULL)` — the DQA way `mvm` enables
+    /// every queue but the command queue: the host only puts the ring's read
+    /// and write index at the start sequence number and tells `HBUS_TARG_WRPTR`;
+    /// the scheduler registers are the firmware's, set by the `SCD_QUEUE_CFG`
+    /// the caller sends next. (The 0x40-step SCD bug of `scd_bug` is only on
+    /// cards without multi-queue RX; the 9000 family has it fixed.)
+    pub(super) fn txq_enable_dqa1(&mut self, id: u16, ssn: u16) {
+        let index = ssn & (RING - 1);
+        if let Some(q) = self.g1.q[usize::from(id)].as_mut() {
+            q.read = index;
+            q.write = index;
+        }
+        self.fh_write(HBUS_TARG_WRPTR, wrptr_gen1(id, index));
+    }
+
+    /// `iwl_trans_pcie_txq_disable(.., configure_scd = false)` for one of our
+    /// DQA queues: the ring is dropped; the firmware clears its scheduler
+    /// entry on `SCD_QUEUE_CFG` with `SCD_CFG_DISABLE_QUEUE`.
     pub(super) fn txq_disable1(&mut self, id: u16) {
-        let q = u32::from(id);
-        self.prph_write(scd_queue_status_bits(q), SCD_ACT_EN);
-        // status area of the queue in SRAM (`SCD_TX_STTS_QUEUE_OFFSET`)
-        let stts = self.g1.scd_base + 0x6A0 + q * 16;
-        self.write_mem(stts, &[0, 0, 0, 0]);
         self.g1.q[usize::from(id)] = None;
     }
 

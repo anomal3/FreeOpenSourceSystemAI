@@ -109,6 +109,8 @@ struct Plan {
     rows: [Rect; 6],
     clipboard: Rect,
     slow: Rect,
+    /// «Графический конвейер (RemoteFX)» (14.12).
+    gfx: Rect,
     open: Rect,
     save: Rect,
     toggle: Rect,
@@ -132,7 +134,7 @@ fn plan(ctx: Ctx, area: Rect, expanded: bool, page: Page) -> Plan {
     let user = Rect::new(fx, host.bottom() + ctx.px(10) as i32, fw, fh);
     let hint = Rect::new(area.x + pad, user.bottom() + ctx.px(8) as i32, area.w.saturating_sub(2 * pad as u32), ctx.px(22));
     let message = Rect::new(hint.x, hint.bottom() + ctx.px(4) as i32, hint.w, ctx.px(60));
-    let options = Rect::new(area.x, message.bottom() + ctx.px(4) as i32, area.w, if expanded { ctx.px(352) } else { 0 });
+    let options = Rect::new(area.x, message.bottom() + ctx.px(4) as i32, area.w, if expanded { ctx.px(384) } else { 0 });
     let row_h = ctx.px(36) as i32;
     let mut rows = [Rect::new(0, 0, 0, 0); 6];
     for (i, row) in rows.iter_mut().enumerate() {
@@ -140,9 +142,10 @@ fn plan(ctx: Ctx, area: Rect, expanded: bool, page: Page) -> Plan {
     }
     let clipboard = Rect::new(area.x + pad, rows[5].bottom() + ctx.px(10) as i32, area.w.saturating_sub(2 * pad as u32), ctx.px(28));
     let slow = Rect::new(clipboard.x, clipboard.bottom() + ctx.px(4) as i32, clipboard.w, ctx.px(28));
+    let gfx = Rect::new(clipboard.x, slow.bottom() + ctx.px(4) as i32, clipboard.w, ctx.px(28));
     let bh = ctx.px(34);
     let bw = ctx.px(150);
-    let open = Rect::new(area.x + pad, slow.bottom() + ctx.px(10) as i32, bw, bh);
+    let open = Rect::new(area.x + pad, gfx.bottom() + ctx.px(10) as i32, bw, bh);
     let save = Rect::new(open.right() + ctx.px(10) as i32, open.y, bw + ctx.px(20), bh);
     let by = area.bottom() - pad - bh as i32;
     let connect = Rect::new(area.right() - pad - ctx.px(140) as i32, by, ctx.px(140), bh);
@@ -153,7 +156,7 @@ fn plan(ctx: Ctx, area: Rect, expanded: bool, page: Page) -> Plan {
     let cancel = Rect::new(area.right() - pad - ctx.px(120) as i32, by, ctx.px(120), bh);
     let ok = Rect::new(cancel.x - ctx.px(10) as i32 - ctx.px(120) as i32, by, ctx.px(120), bh);
     let _ = page;
-    Plan { host, drop, user, hint, message, options, rows, clipboard, slow, open, save, toggle, connect, password, remember, ok, cancel }
+    Plan { host, drop, user, hint, message, options, rows, clipboard, slow, gfx, open, save, toggle, connect, password, remember, ok, cancel }
 }
 
 struct State {
@@ -515,6 +518,9 @@ impl State {
                         self.file.clipboard = !self.file.clipboard;
                     } else if p.slow.contains(x, y) {
                         self.file.slow_network = !self.file.slow_network;
+                    } else if p.gfx.contains(x, y) {
+                        self.file.gfx = !self.file.gfx;
+                        println(&format!("mstsc: graphics pipeline {}", if self.file.gfx { "on" } else { "off" }));
                     } else if p.open.contains(x, y) {
                         self.start_file_dialog(false);
                     } else if p.save.contains(x, y) {
@@ -747,6 +753,7 @@ impl State {
         }
         check(ctx, s, pl.clipboard, f.clipboard, "Буфер обмена (текст в обе стороны)", false);
         check(ctx, s, pl.slow, f.slow_network, "Медленная сеть: без фона и анимации", false);
+        check(ctx, s, pl.gfx, f.gfx, "Графический конвейер (RemoteFX)", false);
         paint::button(ctx, s, pl.open, Weight::Normal, "Открыть…", false);
         paint::button(ctx, s, pl.save, Weight::Normal, "Сохранить как…", false);
     }
@@ -769,7 +776,7 @@ fn joined_user(file: &RdpFile) -> String {
 }
 
 fn size(scale: Scale, expanded: bool) -> (u32, u32) {
-    (520u32 * scale, (if expanded { 720u32 } else { 380u32 }) * scale)
+    (520u32 * scale, (if expanded { 752u32 } else { 380u32 }) * scale)
 }
 
 fn open_window(width: u32, height: u32) -> Window {

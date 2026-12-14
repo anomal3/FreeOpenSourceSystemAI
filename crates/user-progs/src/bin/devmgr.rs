@@ -178,6 +178,9 @@ enum State {
     NotNeeded,
     /// Built-in driver without its firmware (03.12, Intel Wi-Fi).
     Firmware,
+    /// The driver took the device and could not start it (14.12, Intel
+    /// Wi-Fi whose firmware died); the reason is in [`Device::note`].
+    Failed,
 }
 
 impl State {
@@ -188,6 +191,7 @@ impl State {
             "none" => Some(Self::Missing),
             "not-needed" => Some(Self::NotNeeded),
             "firmware" => Some(Self::Firmware),
+            "failed" => Some(Self::Failed),
             _ => None,
         }
     }
@@ -199,6 +203,7 @@ impl State {
             Self::Missing => "none",
             Self::NotNeeded => "not-needed",
             Self::Firmware => "firmware",
+            Self::Failed => "failed",
         }
     }
 
@@ -209,6 +214,7 @@ impl State {
             Self::Missing => "Нет драйвера",
             Self::NotNeeded => "Драйвер не нужен",
             Self::Firmware => "Нет прошивки",
+            Self::Failed => "Сбой запуска",
         }
     }
 
@@ -219,6 +225,7 @@ impl State {
             Self::Missing => Tone::Warn,
             Self::NotNeeded => Tone::Muted,
             Self::Firmware => Tone::Warn,
+            Self::Failed => Tone::Warn,
         }
     }
 }
@@ -322,7 +329,9 @@ impl Device {
         // PCI: подсистема и класс; шина `input`: примечание.
         let tail = fields.next().filter(|text| !text.is_empty() && *text != "-").map(String::from);
         let class_code = fields.next().unwrap_or("").to_string();
-        let (subsystem, note) = if bus == Bus::Input { (None, tail) } else { (tail, None) };
+        // PCI, поле 11 (14.12): причина словами у `failed`.
+        let reason = fields.next().filter(|text| !text.is_empty() && *text != "-").map(String::from);
+        let (subsystem, note) = if bus == Bus::Input { (None, tail) } else { (tail, reason) };
         Some(Self { bus, place, id, what, driver: (driver != "-").then(|| driver.to_string()), state, signal, origin, subsystem, class_code, note })
     }
 
@@ -842,7 +851,7 @@ impl Filter {
         match self {
             Filter::All => true,
             Filter::Working => device.state == State::Active,
-            Filter::Attention => matches!(device.state, State::Missing | State::Idle | State::Firmware),
+            Filter::Attention => matches!(device.state, State::Missing | State::Idle | State::Firmware | State::Failed),
             Filter::Quiet => device.state == State::NotNeeded,
         }
     }
@@ -1670,6 +1679,14 @@ impl Manager {
                     State::NotNeeded => (String::from("Устройство настраивает прошивка — драйвер не нужен."), Tone::Muted),
                     State::Firmware => (
                         format!("Драйвер {} встроен в ядро, но прошивки для устройства нет — её ставит служба drvd пакетом.", device.driver.as_deref().unwrap_or("—")),
+                        Tone::Warn,
+                    ),
+                    State::Failed => (
+                        format!(
+                            "Драйвер {} взял устройство, но запустить не смог: {}. Подробности — команда «wifi log» в терминале.",
+                            device.driver.as_deref().unwrap_or("—"),
+                            device.note.as_deref().unwrap_or("причина в журнале")
+                        ),
                         Tone::Warn,
                     ),
                 };

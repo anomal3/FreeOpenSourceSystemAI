@@ -723,6 +723,13 @@ pub fn next_event() -> Option<KeyEvent> {
     QUEUE.lock().pop()
 }
 
+/// Сколько событий ещё помещается в очередь (14.12: вставка в терминал
+/// подаётся порциями, чтобы очередь не переполнялась).
+#[must_use]
+pub fn queue_free() -> usize {
+    QUEUE_CAPACITY - QUEUE.lock().len
+}
+
 /// Есть ли что читать. Дешевле, чем [`next_event`], когда событие не нужно
 /// забирать.
 #[must_use]

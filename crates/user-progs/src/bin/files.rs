@@ -2435,6 +2435,21 @@ impl Files {
             return true;
         }
         let name = row.name.clone();
+        // 14.12: an update of the system (`freeos-<версия>-<арх>.fpk` from the
+        // releases page, brought on a stick) - `sysupdate file`, which asks
+        // the administrator («Контроль учётных записей») and shows the
+        // progress in «Параметры › Обновление». A package stays as it was.
+        if let Some(line) = system_update_command(&target) {
+            let id = spawn(&line);
+            if id < 0 {
+                println(&format!("files: cannot start '{line}': error {id}"));
+                self.note = Some(format!("Не удалось начать обновление из «{name}»: {}", error_text(id)));
+            } else {
+                println(&format!("files: system update '{line}' as #{id}"));
+                self.note = Some(String::from("Обновление FossAi из файла: подтвердите установку в окне «Контроль учётных записей»"));
+            }
+            return true;
+        }
         // Фаза N8: .NET-программу открыть — значит запустить, а не показать её
         // байты. Ждать её «Файлы» не станут: у программы своё окно.
         if let Some(line) = dotnet_command(&target) {
@@ -6862,6 +6877,33 @@ fn list_dir_code(path: &str) -> Result<(Vec<Row>, usize), (i64, bool)> {
 /// Путь с пробелом не запускается, и это названный предел: ядро делит
 /// командную строку по пробелам, и программа получила бы полпути. Такой файл
 /// откроется на просмотр, как любой другой.
+/// `/bin/sysupdate file <путь>` for a system update container (14.12): the
+/// header says `system` (a package of a program says `package` and is left
+/// alone).
+fn system_update_command(path: &str) -> Option<String> {
+    if !path.to_ascii_lowercase().ends_with(".fpk") {
+        return None;
+    }
+    let fd = open(path);
+    if fd < 0 {
+        return None;
+    }
+    let mut head = [0u8; fpk::HEADER_SIZE];
+    let got = read(fd, &mut head);
+    close(fd);
+    if got != fpk::HEADER_SIZE as i64 {
+        return None;
+    }
+    match fpk::Header::parse(&head) {
+        Ok(header) if header.kind == fpk::Kind::System => Some(if path.contains(char::is_whitespace) {
+            format!("/bin/sysupdate file \"{path}\"")
+        } else {
+            format!("/bin/sysupdate file {path}")
+        }),
+        _ => None,
+    }
+}
+
 fn dotnet_command(path: &str) -> Option<String> {
     let lower = path.to_ascii_lowercase();
     if !(lower.ends_with(".dll") || lower.ends_with(".exe")) || path.contains(' ') {
@@ -8492,7 +8534,7 @@ fn open_headless(path: &str) -> i64 {
     let name = path.rsplit('/').next().unwrap_or(path);
     let line = if info.kind == KIND_DIRECTORY {
         format!("/bin/files {path}")
-    } else if let Some(line) = dotnet_command(path).or_else(|| windows_command(path)) {
+    } else if let Some(line) = system_update_command(path).or_else(|| dotnet_command(path)).or_else(|| windows_command(path)) {
         line
     } else if let Some(command) = chosen_program(name) {
         with_line(&command, path)

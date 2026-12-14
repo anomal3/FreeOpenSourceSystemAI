@@ -269,3 +269,23 @@ fn a_new_build_is_newer_than_the_systems_in_the_field() {
     assert!(crate::newer("0.11", "0.10"));
     assert!(!crate::newer("0.9", "0.9.1160"));
 }
+
+/// Копия старых умолчаний в `/etc` уступает новому эталону, правка человека —
+/// нет (14.12, GitHub основным).
+#[test]
+fn stock_update_configs_are_recognised() {
+    use crate::servers::{is_official, is_stock};
+    let old_default = "# comment\nserver=89.125.121.42\nport=80\npath=/freeos/\n\
+        server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/\n";
+    assert!(is_stock(old_default));
+    let named = "server=https://game.blueboxproduction.ru/freeos/\nserver=http://game.blueboxproduction.ru/freeos/\n\
+        server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download\n";
+    assert!(is_stock(named));
+    let custom = "server=10.0.2.2\nport=2002\npath=/\nserver=https://10.0.2.2:2003/\n";
+    assert!(!is_stock(custom));
+    let mixed = "server=https://mirror.example.org/fossai/\nserver=https://game.blueboxproduction.ru/freeos/\n";
+    assert!(!is_stock(mixed));
+    assert!(!is_stock("# nothing\n"));
+    assert!(is_official("GAME.blueboxproduction.ru"));
+    assert!(!is_official("https://github.com/someone/else/releases/latest/download/"));
+}

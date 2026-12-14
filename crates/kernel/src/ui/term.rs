@@ -79,13 +79,16 @@ struct Parser {
     /// Another prefix, `>`, `<` or `=` (29.11: `CSI > c`, `CSI > 4 ; 1 m`,
     /// `CSI < u` of TUIs) - such sequences are swallowed, not taken for ours.
     other: bool,
+    /// Промежуточный байт пробел (14.12): `CSI n SP q` — вид курсора
+    /// (DECSCUSR).
+    space: bool,
     /// Cursor saved by `ESC 7` / `CSI s` (and by the alternate screen).
     saved: Option<(u32, u32)>,
 }
 
 impl Parser {
     const fn new() -> Self {
-        Self { state: State::Ground, params: [0; MAX_PARAMS], count: 0, private: false, other: false, saved: None }
+        Self { state: State::Ground, params: [0; MAX_PARAMS], count: 0, private: false, other: false, space: false, saved: None }
     }
 
     fn reset(&mut self) {
@@ -94,6 +97,7 @@ impl Parser {
         self.count = 0;
         self.private = false;
         self.other = false;
+        self.space = false;
     }
 
     /// Параметр по номеру; `default`, если его не было или он ноль.
@@ -181,6 +185,7 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                 parser.count = 0;
                 parser.private = false;
                 parser.other = false;
+                parser.space = false;
             }
             State::Escape => match byte {
                 b'[' => parser.state = State::Csi,
@@ -257,7 +262,8 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                     // Промежуточные байты спецификации: их содержимое нас не
                     // касается, но доесть последовательность до финального
                     // байта обязательно.
-                    0x20..=0x2F => {}
+                    b' ' => parser.space = true,
+                    0x21..=0x2F => {}
                     _ => {
                         apply(session, window.as_deref_mut(), &mut parser, byte);
                         parser.reset();
@@ -423,6 +429,21 @@ fn apply(session: usize, window: Option<&mut Window>, parser: &mut Parser, final
                 index += sgr(window, &parser.params[index..count]);
             }
             log(format_args!("CSI {}m", parser.params[0]));
+        }
+        // Вид курсора (DECSCUSR, 14.12): 1/2 — блок, 3/4 — подчёркивание,
+        // 5/6 — черта; нечётные мигают, чётные ровные; 0 — умолчание
+        // терминала (мигающее подчёркивание).
+        (false, b'q') if parser.space => {
+            use mini_ui::text::CaretShape;
+            let n = parser.params[0];
+            let (shape, blinks) = match n {
+                1 | 2 => (CaretShape::Block, n == 1),
+                3 | 4 => (CaretShape::Underline, n == 3),
+                5 | 6 => (CaretShape::Bar, n == 5),
+                _ => (CaretShape::Underline, true),
+            };
+            window.term_caret_shape(shape, blinks);
+            log(format_args!("CSI {n} q"));
         }
         // Режимы DEC. Из всех нужен ровно один — видимость курсора.
         (true, b'h' | b'l') => {

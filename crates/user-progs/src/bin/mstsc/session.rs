@@ -246,6 +246,41 @@ struct Session {
     ended: Option<Ended>,
     updates: u64,
     cert_sha: String,
+    /// The certificate the person accepted in this session: the automatic
+    /// reconnection without the graphics pipeline does not ask again.
+    trusted_sha: String,
+    /// The graphics pipeline's channel opened then (monotonic ms), 0 — not;
+    /// and when the server confirmed its capabilities.
+    gfx_open_at: u64,
+    gfx_confirmed_at: u64,
+    /// The pipeline failed once: this session runs on bitmap updates.
+    gfx_fell_back: bool,
+    /// When the pipeline's health line was last printed, and what it said.
+    gfx_report_at: u64,
+    gfx_reported: rdp_client::GfxHealth,
+}
+
+/// No pixels from the graphics pipeline this long after the server confirmed
+/// its capabilities: a black screen — fall back.
+const GFX_NOTHING_MS: u64 = 8_000;
+/// No confirmation at all this long after the channel opened (a new
+/// Windows session may take a while to come up).
+const GFX_UNCONFIRMED_MS: u64 = 15_000;
+/// Or this many errors with fewer pieces drawn than that.
+const GFX_ERRORS: u64 = 200;
+
+/// Base64 (for the `/gfxdump` lines of the log).
+fn base64(data: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (u32::from(c[0]) << 16) | (u32::from(*c.get(1).unwrap_or(&0)) << 8) | u32::from(*c.get(2).unwrap_or(&0));
+        out.push(A[(n >> 18) as usize & 63] as char);
+        out.push(A[(n >> 12) as usize & 63] as char);
+        out.push(if c.len() > 1 { A[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if c.len() > 2 { A[n as usize & 63] as char } else { '=' });
+    }
+    out
 }
 
 /// Add a changed rectangle; many of them become their bounding box.
@@ -505,7 +540,8 @@ impl Session {
             performance,
             bias: -user_progs::tz_offset_minutes(),
             filetime: (now + 11_644_473_600) * 10_000_000,
-            gfx: self.file.gfx,
+            gfx: self.file.gfx && !self.gfx_fell_back,
+            gfx_dump: crate::GFX_DUMP.load(Ordering::Relaxed),
         }
     }
 
@@ -652,6 +688,10 @@ impl Session {
                         println("mstsc: certificate known, accepted");
                         self.trust(true);
                     }
+                    _ if !self.trusted_sha.is_empty() && self.trusted_sha == info.sha256 => {
+                        println("mstsc: certificate accepted earlier in this session");
+                        self.trust(true);
+                    }
                     known => {
                         self.prompt = Some(Prompt::Certificate { info, changed: known.is_some(), remember: false, yes: true });
                         self.full_redraw = true;
@@ -685,6 +725,7 @@ impl Session {
                 self.meter.period.gfx_frames += 1;
                 self.stamps.push(server_ms);
             }
+            Event::GfxDump { index, data } => dump_gfx(index, &data),
             Event::Pointer(Some(shape)) => set_cursor_image(&shape),
             Event::Pointer(None) => {
                 let _ = user_progs::window_cursor(window_id(), user_abi::WIN_CURSOR_HIDDEN, None);
@@ -712,6 +753,9 @@ impl Session {
     }
 
     fn trust(&mut self, yes: bool) {
+        if yes {
+            self.trusted_sha = self.cert_sha.clone();
+        }
         if let Some(client) = self.client() {
             client.trust_certificate(yes);
         }
@@ -753,6 +797,71 @@ impl Session {
             Closed::Error(text) => self.lost(text, true),
             Closed::ByServer(text) => self.lost(text, true),
         }
+    }
+
+    /// Watch the graphics pipeline: a health line every 5 s while it runs,
+    /// and the fallback to bitmap updates when it shows nothing (14.12: a
+    /// black screen with Windows).
+    fn watch_gfx(&mut self, now: u64) {
+        let Stage::Rdp { client, .. } = &self.stage else { return };
+        let Some(health) = client.gfx_health() else {
+            self.gfx_open_at = 0;
+            return;
+        };
+        if self.gfx_open_at == 0 {
+            self.gfx_open_at = now;
+            self.gfx_confirmed_at = 0;
+            self.gfx_report_at = now;
+            self.gfx_reported = rdp_client::GfxHealth::default();
+        }
+        if health.confirmed && self.gfx_confirmed_at == 0 {
+            self.gfx_confirmed_at = now;
+        }
+        let (codecs, last_error) = client.gfx_codecs().unwrap_or_default();
+        let line = |h: &rdp_client::GfxHealth| {
+            format!(
+                "gfx: {} message(s), {} frame(s), {} piece(s) drawn, {} error(s); codecs: {codecs}{}",
+                h.messages,
+                h.frames,
+                h.drawn,
+                h.errors,
+                if last_error.is_empty() { String::new() } else { format!("; last error: {last_error}") }
+            )
+        };
+        if now.saturating_sub(self.gfx_report_at) >= 5_000 && health != self.gfx_reported {
+            println(&format!("mstsc: {}", line(&health)));
+            self.gfx_report_at = now;
+            self.gfx_reported = health;
+        }
+        if self.gfx_fell_back || self.prompt.is_some() {
+            return;
+        }
+        let silent = health.drawn == 0
+            && if self.gfx_confirmed_at != 0 {
+                now.saturating_sub(self.gfx_confirmed_at) >= GFX_NOTHING_MS
+            } else {
+                now.saturating_sub(self.gfx_open_at) >= GFX_UNCONFIRMED_MS
+            };
+        let broken = health.errors >= GFX_ERRORS && health.drawn < health.errors;
+        if !silent && !broken {
+            return;
+        }
+        let why = if !silent {
+            String::from("too many decoding errors")
+        } else if health.confirmed {
+            format!("nothing drawn in {} s after the capabilities were confirmed", GFX_NOTHING_MS / 1000)
+        } else {
+            format!("the server did not confirm the capabilities in {} s", GFX_UNCONFIRMED_MS / 1000)
+        };
+        println(&format!("mstsc: graphics pipeline failed ({why}): {}; reconnecting with bitmap updates", line(&health)));
+        self.gfx_fell_back = true;
+        self.gfx_open_at = 0;
+        self.end_stage();
+        self.have_frame = false;
+        self.status = Some(String::from("Графический конвейер не сработал, переключаюсь на обычный режим…"));
+        self.full_redraw = true;
+        self.start();
+        self.status = Some(String::from("Графический конвейер не сработал, переключаюсь на обычный режим…"));
     }
 
     fn reconnect(&mut self) {
@@ -1270,6 +1379,12 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
         ended: None,
         updates: 0,
         cert_sha: String::new(),
+        trusted_sha: String::new(),
+        gfx_open_at: 0,
+        gfx_confirmed_at: 0,
+        gfx_fell_back: !file.gfx,
+        gfx_report_at: 0,
+        gfx_reported: rdp_client::GfxHealth::default(),
     };
 
     // The window: the remote size when it fits the screen (less the taskbar).
@@ -1318,6 +1433,7 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
     let mut buffer = vec![0u8; 64 * 1024];
     loop {
         session.step(&mut buffer);
+        session.watch_gfx(monotonic_ms());
         // Input and window events.
         let mut moved: Option<(i32, i32)> = None;
         while let Some(event) = window.next_event() {
@@ -1585,6 +1701,22 @@ pub fn run(file: &RdpFile, password: &str) -> Ended {
         } else {
             user_progs::nanosleep(0, 20_000_000);
         }
+    }
+}
+
+/// `/gfxdump`: a message of the graphics pipeline into a file and the log.
+fn dump_gfx(index: u32, data: &[u8]) {
+    let path = format!("/tmp/mstsc-gfx-{index:02}.bin");
+    let fd = user_progs::open_write(&path, true, true);
+    let saved = fd >= 0 && write(fd, data) == data.len() as i64;
+    if fd >= 0 {
+        let _ = user_progs::close(fd);
+    }
+    let text = base64(data);
+    let lines = text.len().div_ceil(3072).max(1);
+    println(&format!("mstsc: gfxdump {index}: {} bytes, {}; {lines} line(s) of base64 follow", data.len(), if saved { path.as_str() } else { "not saved" }));
+    for (i, part) in text.as_bytes().chunks(3072).enumerate() {
+        println(&format!("mstsc: gfxdump {index} {}/{lines} {}", i + 1, core::str::from_utf8(part).unwrap_or("")));
     }
 }
 
