@@ -56,6 +56,7 @@
 - Программы: «Файлы», Блокнот, фото, архиватор (7-Zip), `mc`, Диспетчер задач, Диспетчер устройств, «Сетевые подключения», средства администрирования — `crates/user-progs/src/bin`.
 - Офисные программы Craft — `ports/craft`.
 - Мобильный режим и телефон — [docs/PHONE.md](docs/PHONE.md).
+- **Открытие файлов и копирование в «Файлах»** (14.12): умолчания Craft (`.docx .doc .odt .rtf` → WordCraft, `.pdf` → PdfCraft, `.xlsx .xls .ods .csv` → GridCraft) и `.fpk` → `pkg install --notify` - `crates/sysconf/src/store.rs` (`BUILTIN`); тип без программы - «Открыть с помощью» (`files.rs` `open_selected`, стол `ui/mod.rs`); `open()` libc принимает `O_NONBLOCK` (`libc/freeos/syscalls.c`); копирование окна «Файлов» - своей задачей с окном «Копирование» (`files --copy`, `bin/files/copy.rs`), `SYS_CLOSE` отпускает файл без замка процесса (`user/files.rs` `Table::take`); сценарии `files-open-types`, `files-smb-drag`, [14.12](docs/roadmap/2026-12-14.md).
 
 ### Сеть
 - Свой стек (Ethernet, IPv4, TCP, UDP, DHCP, DNS) — `kernel/src/net`, `bin/dhcp.rs`; TLS 1.3 и HTTP — `crates/{tls,x509,http}`.

@@ -43,6 +43,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use fpk::{Header, Kind, Manifest, Rights};
 use osupdate::keys::Trusted;
 use user_progs::{
@@ -80,6 +82,17 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     let args = unsafe { Args::new(argc, argv) };
 
     let code = match args.get(1) {
+        // `--notify` (14.12): a double click on an `.fpk` in «Файлы» or on
+        // the desktop - nobody looks at the terminal, the outcome comes as a
+        // notification.
+        Some("install") if args.get(2) == Some("--notify") => match args.get(3) {
+            Some(path) => {
+                let code = install(path);
+                tell(path, code);
+                code
+            }
+            None => usage(),
+        },
         Some("install") => match args.get(2) {
             Some(path) => install(path),
             None => usage(),
@@ -108,8 +121,35 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     exit(code)
 }
 
+/// The outcome of `pkg install --notify FILE` as a notification (14.12): a
+/// system update container is not a package - its command is named.
+fn tell(path: &str, code: i64) {
+    let file = path.rsplit('/').next().unwrap_or(path);
+    let system = {
+        let fd = open(path);
+        let kind = if fd >= 0 { read_header(fd).ok().map(|header| header.kind) } else { None };
+        if fd >= 0 {
+            close(fd);
+        }
+        kind.is_some_and(|kind| kind != Kind::Package)
+    };
+    if code == 0 {
+        // Об установленной программе стол говорит сам («… установлен»,
+        // «Открыть»): вторая карточка была бы лишней.
+        Line::new().str("pkg: installed from ").str(file).str(" (the desktop tells)").end();
+        return;
+    }
+    let (title, body) = if system {
+        ("Это обновление системы", alloc::format!("«{file}» — обновление FossAi, а не пакет программы. Установить: sysupdate apply {path}"))
+    } else {
+        ("Пакет не установлен", alloc::format!("«{file}»: установка не удалась (код {code}). Подробности — в терминале: pkg install {path}"))
+    };
+    let shown = user_progs::notify_post_as("Установка пакета", title, &body).is_some();
+    Line::new().str("pkg: told '").str(title).str("' for ").str(file).str(if shown { "" } else { " (no notification)" }).end();
+}
+
 fn usage() -> i64 {
-    println("  usage: pkg install <name | file.fpk>");
+    println("  usage: pkg install [--notify] <name | file.fpk>");
     println("         pkg list");
     println("         pkg verify [name]");
     println("         pkg remove <name>");

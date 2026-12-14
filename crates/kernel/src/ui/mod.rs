@@ -6696,6 +6696,16 @@ fn open_icon(desktop: &mut Compositor, index: usize) {
                 (None, _) => choose_program(desktop, &path),
             }
         }
+        // Файл, который ничем не открывается (14.12, Роман, п.22): «Как
+        // открыть этот файл?» со всеми программами, как Windows, а не
+        // «Файлы» на его папке.
+        Some(icons::Kind::File) => {
+            let Some(path) = desktop.icon_path(index) else {
+                return;
+            };
+            kprintln!("  desktop     : no program opens '{path}', asking");
+            choose_program(desktop, &path);
+        }
         // Файл или каталог со стола. До 47c здесь поднималось окно ядра и ему
         // говорили `reveal`; теперь путь уезжает **аргументом** программе.
         // Разбор на слова делает сама задача, кавычек он не знает — имя с

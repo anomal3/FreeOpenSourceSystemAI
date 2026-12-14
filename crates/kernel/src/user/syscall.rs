@@ -931,8 +931,13 @@ fn readdir(fd: usize, ptr: usize, len: usize) -> i64 {
 
 /// `close(fd)`.
 fn close(fd: usize) -> i64 {
-    match super::with_current(|program| program.files.close(fd)) {
-        Some(Ok(())) => 0,
+    // 14.12: the file is let go after the process lock (`Table::take`): a
+    // file on a network share is closed on the server, which may take long.
+    match super::with_current(|program| program.files.take(fd)) {
+        Some(Ok(file)) => {
+            drop(file);
+            0
+        }
         Some(Err(err)) => errno(err),
         None => ERR_NO_PROGRAM,
     }

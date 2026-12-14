@@ -772,17 +772,22 @@ fn bitmap_updates_when_gfx_is_off() {
 #[test]
 fn windows_logon_gfx_capture() {
     use crate::gfx::Gfx;
-    const MESSAGES: [&[u8]; 7] = [
-        include_bytes!("testdata/winlogon/gfx-00.bin"),
-        include_bytes!("testdata/winlogon/gfx-01.bin"),
-        include_bytes!("testdata/winlogon/gfx-02.bin"),
-        include_bytes!("testdata/winlogon/gfx-03.bin"),
-        include_bytes!("testdata/winlogon/gfx-04.bin"),
-        include_bytes!("testdata/winlogon/gfx-05.bin"),
-        include_bytes!("testdata/winlogon/gfx-06.bin"),
-    ];
+    // The capture shows a real machine's logon screen (its account name), so
+    // it is NOT in the repository (Roman, 14.12): it lives only on the machine
+    // that captured it, and the test is skipped where it is absent.
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/testdata/winlogon");
+    let mut messages = Vec::new();
+    for i in 0..7 {
+        match std::fs::read(dir.join(alloc::format!("gfx-{i:02}.bin"))) {
+            Ok(m) => messages.push(m),
+            Err(_) => {
+                std::eprintln!("windows_logon_gfx_capture: no capture in {}, skipped", dir.display());
+                return;
+            }
+        }
+    }
     let mut g = Gfx::new();
-    for m in MESSAGES {
+    for m in &messages {
         g.message(m);
     }
     let logs: Vec<String> = g.logs.drain(..).collect();

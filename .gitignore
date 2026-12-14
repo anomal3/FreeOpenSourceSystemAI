@@ -17,3 +17,4 @@
 # Копии заводских разделов телефона (boot, dtbo, vbmeta) — для возврата.
 /firmware/stock/
 /photos
+crates/rdp-client/src/testdata/winlogon/ 
