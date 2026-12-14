@@ -813,13 +813,37 @@ fn pack(args: &[String]) -> Res<()> {
         builder.requires(requirement);
     }
     // `start=` puts the program into the Start menu. A console program
-    // (`console = true` in fossai.toml, 10.12) has no window to show from
-    // there: it is started in the Terminal by its command.
+    // (`console = true` in fossai.toml, 10.12) has no window: `terminal=yes`
+    // (14.12) - Start and the desktop open a terminal tab running it.
     let console = field(&manifest, "console").is_some_and(|v| v.trim() == "true");
+    builder.field("start", &start);
     if console {
-        println!("cargo fossai: console program - no Start entry; run it in the Terminal: {start}");
-    } else {
-        builder.field("start", &start);
+        builder.field("terminal", "yes");
+        println!("cargo fossai: console program - Start opens it in the Terminal: {start}");
+    }
+    // `desktop = true|false` in fossai.toml (14.12): an icon on the desktop;
+    // by default a windowed program gets one, a console program does not.
+    let desktop = field(&manifest, "desktop").map_or(!console, |v| v.trim() == "true");
+    if desktop {
+        builder.field("desktop", "yes");
+    }
+    // `icon = "icon.fimg"` (a file of the project, packed as
+    // /opt/<name>/icon.fimg) or a name of the system set (`terminal`).
+    let mut files = files;
+    match field(&manifest, "icon").map(|v| v.trim().to_string()).filter(|v| !v.is_empty()) {
+        Some(icon) if icon.ends_with(".fimg") => {
+            let path = project.join(&icon);
+            let data = fs::read(&path).map_err(|e| format!("icon: {}: {e}", path.display()))?;
+            files.push(Entry { path: "icon.fimg".into(), mode: 0o644, uid: 0, gid: 0, data });
+            builder.field("icon", &format!("/opt/{name}/icon.fimg"));
+        }
+        Some(icon) => {
+            builder.field("icon", &icon);
+        }
+        None if console => {
+            builder.field("icon", "terminal");
+        }
+        None => {}
     }
     for entry in &files {
         builder.file(entry);

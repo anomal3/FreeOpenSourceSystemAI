@@ -14,3 +14,8 @@ type = "dotnet"
 runtime = "clr"
 # Main assembly - the project name. / Главная сборка - имя проекта.
 bin = "FossAiApp.dll"
+# An icon on the desktop (default for a windowed program: true).
+# Значок на рабочем столе (у оконной программы по умолчанию true).
+desktop = true
+# Own icon: a .fimg file of the project. / Свой значок: файл .fimg проекта.
+# icon = "icon.fimg"

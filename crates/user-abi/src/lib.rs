@@ -2081,6 +2081,11 @@ pub const SYSTEXT_ARCH: usize = 1;
 pub const SYSTEXT_HOSTNAME: usize = 2;
 /// [`SYS_SYSTEXT`]: имя того, кто вошёл (`root` у живой системы).
 pub const SYSTEXT_USER: usize = 3;
+/// [`SYS_SYSTEXT`] (14.12): the current directory of the program - the
+/// directory of the Linux layer when the program changed it (or got it from a
+/// Linux parent), otherwise the directory of the terminal tab it was started
+/// from; empty for a program started from the desktop.
+pub const SYSTEXT_CWD: usize = 4;
 
 /// PCI configuration space of a device the program holds (11.12, the Linux
 /// driver host `ldhost`, `docs/LINUX_DRIVER_HOST.md`).

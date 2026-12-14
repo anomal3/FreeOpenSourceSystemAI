@@ -2531,6 +2531,11 @@ impl Compositor {
             crate::kprintln!("  desktop     : packages changed, {total} icons ({entries} from the desktop folder)");
             // Новая программа — уведомление «… установлен» (72h-2, макет 19).
             let packages = super::panel::list_packages();
+            // Чьи значки пакеты положили на стол (`desktop=yes`, 14.12) - в
+            // журнал: значок иначе виден только на снимке.
+            for launcher in packages.iter().filter(|launcher| launcher.desktop) {
+                crate::kprintln!("  desktop     : package icon '{}' ({})", launcher.caption, launcher.name);
+            }
             let known = self.known_packages.take().unwrap_or_default();
             let fresh = packages.iter().find(|launcher| !known.contains(&launcher.name) && !launcher.start.is_empty());
             if let Some(launcher) = fresh {

@@ -49,7 +49,7 @@ use fpk::{Header, Kind, Manifest, Rights};
 use osupdate::keys::Trusted;
 use user_progs::{
     Args, Dirent, Line, Path, close, create, exit, file_size, mkdir, open, println,
-    read, read_at, readdir, remove, spawn, stat, wait, write,
+    read, read_at, readdir, remove, rename, spawn, stat, wait, write,
 };
 use user_abi::Stat;
 
@@ -76,6 +76,20 @@ static mut KEYFILE: [u8; 4096] = [0; 4096];
 /// четверть часа. Память программы с фазы 70e предела на задачу не имеет.
 static mut CHUNK: [u8; 128 * 1024] = [0; 128 * 1024];
 
+/// Запись реестра прежней версии при обновлении (14.12): её файлы, которых
+/// нет в новой, снимаются.
+static mut OLD_MANIFEST: [u8; fpk::MAX_MANIFEST] = [0; fpk::MAX_MANIFEST];
+
+/// `pkg install --downgrade` (14.12): старшую версию разрешено заменить
+/// младшей.
+static mut DOWNGRADE: bool = false;
+
+/// Что сказать уведомлением об обновлении (`--notify`, 14.12).
+static mut UPDATED: Option<alloc::string::String> = None;
+
+/// Суффикс нового файла, пока прежний на месте (обновление, 14.12).
+const STAGED: &str = ".pkgnew";
+
 #[unsafe(no_mangle)]
 pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // SAFETY: значения пришли от ядра в том виде, в каком их описывает договор.
@@ -84,19 +98,33 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     let code = match args.get(1) {
         // `--notify` (14.12): a double click on an `.fpk` in «Файлы» or on
         // the desktop - nobody looks at the terminal, the outcome comes as a
-        // notification.
-        Some("install") if args.get(2) == Some("--notify") => match args.get(3) {
-            Some(path) => {
-                let code = install(path);
-                tell(path, code);
-                code
+        // notification. `--downgrade` (14.12): an older version may replace
+        // the installed one.
+        Some("install") => {
+            let mut notify = false;
+            let mut path = None;
+            let mut index = 2;
+            while let Some(arg) = args.get(index) {
+                match arg {
+                    "--notify" => notify = true,
+                    // SAFETY: the program is single-threaded.
+                    "--downgrade" => unsafe { DOWNGRADE = true },
+                    _ if path.is_none() => path = Some(arg),
+                    _ => {}
+                }
+                index += 1;
             }
-            None => usage(),
-        },
-        Some("install") => match args.get(2) {
-            Some(path) => install(path),
-            None => usage(),
-        },
+            match path {
+                Some(path) => {
+                    let code = install(path);
+                    if notify {
+                        tell(path, code);
+                    }
+                    code
+                }
+                None => usage(),
+            }
+        }
         Some("list") => list(),
         Some("verify") => verify(args.get(2)),
         Some("remove") => match args.get(2) {
@@ -134,6 +162,14 @@ fn tell(path: &str, code: i64) {
         kind.is_some_and(|kind| kind != Kind::Package)
     };
     if code == 0 {
+        // Об обновлении (14.12) стол не знает: имя пакета ему уже знакомо, -
+        // говорит `pkg`: «… обновлён до X».
+        // SAFETY: the program is single-threaded.
+        if let Some(body) = unsafe { (*core::ptr::addr_of_mut!(UPDATED)).take() } {
+            let shown = user_progs::notify_post_as("Установка пакета", "Пакет обновлён", &body).is_some();
+            Line::new().str("pkg: told '").str(&body).str("'").str(if shown { "" } else { " (no notification)" }).end();
+            return;
+        }
         // Об установленной программе стол говорит сам («… установлен»,
         // «Открыть»): вторая карточка была бы лишней.
         Line::new().str("pkg: installed from ").str(file).str(" (the desktop tells)").end();
@@ -149,7 +185,7 @@ fn tell(path: &str, code: i64) {
 }
 
 fn usage() -> i64 {
-    println("  usage: pkg install [--notify] <name | file.fpk>");
+    println("  usage: pkg install [--notify] [--downgrade] <name | file.fpk>");
     println("         pkg list");
     println("         pkg verify [name]");
     println("         pkg remove <name>");
@@ -407,18 +443,31 @@ fn install_file(path: &str) -> i64 {
         close(fd);
         return 1;
     }
-    // Уже стоящий пакет не переустанавливается поверх: файлы прежней версии,
-    // которых нет в новой, остались бы навсегда — и принадлежали бы пакету,
-    // который их больше не помнит.
-    if is_installed(name) {
-        Line::new()
-            .str("pkg: ")
-            .str(name)
-            .str(" is already installed; remove it first")
-            .end();
-        close(fd);
-        return 1;
+    // Уже стоящий пакет - обновление (14.12, Роман: повторная установка
+    // отказывала «already installed»). Новые файлы кладутся рядом
+    // (`<файл>.pkgnew`) и заменяют прежние, только когда записаны все;
+    // файлы прежней версии, которых нет в новой, снимаются по её записи
+    // реестра; запись реестра меняется последней. Младшая версия поверх
+    // старшей - только с `--downgrade`.
+    let previous = if is_installed(name) { Some(version_of(name)) } else { None };
+    if let Some(old) = &previous {
+        // SAFETY: the program is single-threaded.
+        let downgrade = unsafe { DOWNGRADE };
+        if compare_versions(version, old.as_str()) == core::cmp::Ordering::Less && !downgrade {
+            Line::new()
+                .str("pkg: ")
+                .str(name)
+                .str(" ")
+                .str(old.as_str())
+                .str(" is installed and ")
+                .str(version)
+                .str(" is older; refusing (pkg install --downgrade <file> to go back)")
+                .end();
+            close(fd);
+            return 1;
+        }
     }
+    let updating = previous.is_some();
 
     if !ensure_tree(OPT) || !ensure_tree(REGISTRY) {
         println("pkg: cannot create /opt or the registry directory");
@@ -450,8 +499,11 @@ fn install_file(path: &str) -> i64 {
         };
 
         root.truncate(base);
-        if !root.join(entry.path) {
+        if !root.join(entry.path) || (updating && !root.push(STAGED)) {
             println("pkg: a path inside the package is too long");
+            if updating {
+                drop_staged(&manifest, base);
+            }
             close(fd);
             return 1;
         }
@@ -463,8 +515,15 @@ fn install_file(path: &str) -> i64 {
                 .str("pkg: cannot create the directory for ")
                 .str(entry.path)
                 .end();
+            if updating {
+                drop_staged(&manifest, base);
+            }
             close(fd);
             return 1;
+        }
+        if updating {
+            // Остаток прерванного обновления.
+            remove(root.as_str());
         }
 
         let written = copy_out(fd, header.payload_offset() + entry.offset, entry.size, root.as_str(), entry.mode);
@@ -476,6 +535,10 @@ fn install_file(path: &str) -> i64 {
                 .signed(written)
                 .str(")")
                 .end();
+            if updating {
+                drop_staged(&manifest, base);
+                Line::new().str("pkg: ").str(name).str(" stays at its previous version").end();
+            }
             close(fd);
             return 1;
         }
@@ -485,6 +548,20 @@ fn install_file(path: &str) -> i64 {
 
     close(fd);
 
+    if let Some(old) = &previous {
+        if !replace_files(name, &manifest, base) {
+            return 1;
+        }
+        let caption = manifest.field("caption").filter(|caption| !caption.is_empty()).unwrap_or(name);
+        let body = if old.as_str() == version {
+            alloc::format!("«{caption}» {version} переустановлен")
+        } else {
+            alloc::format!("«{caption}» обновлён до {version} (был {})", old.as_str())
+        };
+        // SAFETY: the program is single-threaded.
+        unsafe { *core::ptr::addr_of_mut!(UPDATED) = Some(body) };
+    }
+
     // Реестр — последним: запись о пакете утверждает, что всё предыдущее
     // состоялось.
     if !write_registry(name, manifest.text()) {
@@ -492,18 +569,34 @@ fn install_file(path: &str) -> i64 {
         return 1;
     }
 
-    Line::new()
-        .str("pkg: installed ")
-        .str(name)
-        .str(" ")
-        .str(version)
-        .str(", ")
-        .num(files)
-        .str(" file(s), ")
-        .num(bytes)
-        .str(" bytes in ")
-        .str(root_of(name).as_str())
-        .end();
+    match &previous {
+        Some(old) => Line::new()
+            .str("pkg: updated ")
+            .str(name)
+            .str(" ")
+            .str(old.as_str())
+            .str(" -> ")
+            .str(version)
+            .str(", ")
+            .num(files)
+            .str(" file(s), ")
+            .num(bytes)
+            .str(" bytes in ")
+            .str(root_of(name).as_str())
+            .end(),
+        None => Line::new()
+            .str("pkg: installed ")
+            .str(name)
+            .str(" ")
+            .str(version)
+            .str(", ")
+            .num(files)
+            .str(" file(s), ")
+            .num(bytes)
+            .str(" bytes in ")
+            .str(root_of(name).as_str())
+            .end(),
+    }
 
     // Права называются вслух при установке, и это не отчётность. Человек
     // ставит программу один раз, а решает по этой строке — «калькулятору нужна
@@ -743,26 +836,7 @@ fn remove_package(name: &str) -> i64 {
         }
     }
 
-    // Пустые каталоги пакета, изнутри наружу. Проходы повторяются, пока хоть
-    // что-нибудь удаляется: каталог становится пустым только после того, как
-    // опустеют все его подкаталоги.
-    let mut progress = true;
-    while progress {
-        progress = false;
-        for entry in manifest.files() {
-            let Ok(entry) = entry else { continue };
-            let mut at = 0usize;
-            // Каждый префикс пути внутри пакета — кандидат в пустые каталоги.
-            while let Some(cut) = entry.path[at..].find('/') {
-                at += cut;
-                root.truncate(base);
-                if root.join(&entry.path[..at]) && remove(root.as_str()) >= 0 {
-                    progress = true;
-                }
-                at += 1;
-            }
-        }
-    }
+    remove_empty_dirs(&manifest, &mut root, base);
     // И сам каталог пакета — последним.
     root.truncate(base);
     remove(root.as_str());
@@ -799,6 +873,118 @@ fn remove_package(name: &str) -> i64 {
         .str(" failure(s)")
         .end();
     i64::from(failed != 0)
+}
+
+/// Пустые каталоги пакета, изнутри наружу. Проходы повторяются, пока хоть
+/// что-нибудь удаляется: каталог становится пустым только после того, как
+/// опустеют все его подкаталоги.
+fn remove_empty_dirs(manifest: &Manifest<'_>, root: &mut Path, base: usize) {
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for entry in manifest.files() {
+            let Ok(entry) = entry else { continue };
+            let mut at = 0usize;
+            // Каждый префикс пути внутри пакета — кандидат в пустые каталоги.
+            while let Some(cut) = entry.path[at..].find('/') {
+                at += cut;
+                root.truncate(base);
+                if root.join(&entry.path[..at]) && remove(root.as_str()) >= 0 {
+                    progress = true;
+                }
+                at += 1;
+            }
+        }
+    }
+    root.truncate(base);
+}
+
+// --- обновление (14.12) -----------------------------------------------------
+
+/// Снять уже записанные `<файл>.pkgnew` неудавшегося обновления: прежняя
+/// версия остаётся как была.
+fn drop_staged(manifest: &Manifest<'_>, base: usize) {
+    let mut root = Path::new();
+    root.push(OPT);
+    let Some(name) = manifest.name().ok() else { return };
+    root.join(name);
+    for entry in manifest.files() {
+        let Ok(entry) = entry else { continue };
+        root.truncate(base);
+        if root.join(entry.path) && root.push(STAGED) {
+            remove(root.as_str());
+        }
+    }
+}
+
+/// Поставить новые файлы на место прежних и снять файлы прежней версии,
+/// которых в новой нет. `false` - не всё встало (сказано строкой).
+fn replace_files(name: &str, manifest: &Manifest<'_>, base: usize) -> bool {
+    let mut root = root_of(name);
+    let mut staged = root_of(name);
+    let mut failed = 0u64;
+    for entry in manifest.files() {
+        let Ok(entry) = entry else { continue };
+        root.truncate(base);
+        staged.truncate(base);
+        if !root.join(entry.path) || !staged.join(entry.path) || !staged.push(STAGED) {
+            failed += 1;
+            continue;
+        }
+        remove(root.as_str());
+        if rename(staged.as_str(), root.as_str()) < 0 {
+            Line::new().str("pkg: cannot put ").str(root.as_str()).str(" in place").end();
+            failed += 1;
+        }
+    }
+    // Прежняя запись реестра: её файлы, которых нет в новом манифесте.
+    // SAFETY: the program is single-threaded; the buffer is free here.
+    let old_bytes = unsafe { &mut *core::ptr::addr_of_mut!(OLD_MANIFEST) };
+    let mut dropped = 0u64;
+    if let Some(old) = read_registry(name, old_bytes) {
+        for entry in old.files() {
+            let Ok(entry) = entry else { continue };
+            let kept = manifest.files().any(|new| new.is_ok_and(|new| new.path == entry.path));
+            root.truncate(base);
+            if !kept && root.join(entry.path) && remove(root.as_str()) >= 0 {
+                dropped += 1;
+            }
+        }
+        remove_empty_dirs(&old, &mut root, base);
+    }
+    if dropped > 0 {
+        Line::new().str("pkg: ").str(name).str(": ").num(dropped).str(" file(s) of the previous version removed").end();
+    }
+    if failed != 0 {
+        Line::new().str("pkg: ").str(name).str(": ").num(failed).str(" file(s) could not be replaced; the registry keeps the previous version").end();
+        return false;
+    }
+    true
+}
+
+/// Сравнить версии по частям между `.`, `-`, `+`, `_`: числа - как числа,
+/// прочее - как строки (`1.10` новее `1.9`).
+fn compare_versions(a: &str, b: &str) -> core::cmp::Ordering {
+    use core::cmp::Ordering;
+    let separators = |ch: char| matches!(ch, '.' | '-' | '+' | '_');
+    let mut left = a.trim().split(separators);
+    let mut right = b.trim().split(separators);
+    loop {
+        match (left.next(), right.next()) {
+            (None, None) => return Ordering::Equal,
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(x), Some(y)) => {
+                let order = match (x.parse::<u64>(), y.parse::<u64>()) {
+                    (Ok(x), Ok(y)) => x.cmp(&y),
+                    _ => x.cmp(y),
+                };
+                if order != Ordering::Equal {
+                    return order;
+                }
+            }
+        }
+    }
 }
 
 // --- вспомогательное --------------------------------------------------------
@@ -993,15 +1179,27 @@ fn registry_of(name: &str) -> Path {
 /// Записать манифест в реестр.
 fn write_registry(name: &str, text: &str) -> bool {
     let path = registry_of(name);
+    // Обновление (14.12): новая запись пишется рядом и встаёт на место
+    // прежней только целой.
+    let mut fresh = registry_of(name);
+    if !fresh.push(".new") {
+        return false;
+    }
+    remove(fresh.as_str());
     // `0644`: запись реестра читают все (`pkg list` работает от любого имени),
     // а меняет только тот, кто ставит.
-    let fd = create(path.as_str(), 0o644);
+    let fd = create(fresh.as_str(), 0o644);
     if fd < 0 {
         return false;
     }
     let ok = write(fd, text.as_bytes()) == text.len() as i64;
     close(fd);
-    ok
+    if !ok {
+        remove(fresh.as_str());
+        return false;
+    }
+    remove(path.as_str());
+    rename(fresh.as_str(), path.as_str()) >= 0
 }
 
 /// Прочитать запись реестра как манифест.

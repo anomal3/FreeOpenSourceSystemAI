@@ -1126,8 +1126,8 @@ for (const n of [4094, 4095, 4096, 4097, 20000, 40000]) {
   check(got === n + 1, 'argv ' + n + ' -> ' + got);
 }
 {
-  const r = cp.spawnSync('/bin/sh', ['-c', 'echo ${#BIG}'], { env: { BIG: 'y'.repeat(30000), PATH: process.env.PATH } });
-  const got = r.error ? r.error.code : String(r.stdout).trim();
+  const r = cp.spawnSync('/bin/sh', ['-c', 'echo ${#BIG}'], { env: Object.assign({}, process.env, { BIG: 'y'.repeat(30000) }) });
+  const got = r.error ? r.error.code : String(r.stdout).trim() || 'status ' + r.status + ' ' + String(r.stderr).trim();
   check(got === '30000', 'env 30000 -> ' + got);
 }
 for (const n of [130000, 140000]) {
@@ -16365,12 +16365,12 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install debian"),
-            Step::AwaitOneOf(&["pkg: installed debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
+            Step::AwaitOneOf(&["pkg: installed debian 12", "pkg: updated debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
             Step::Absent("pkg: no package 'debian'"),
             // The package the bench put on the state partition (no image with
             // FOSSAI_WITH_NODE is needed).
             Step::Line("pkg install /var/tmp/nodejs-24.fpk"),
-            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: cannot"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs 24", "is already installed", "pkg: cannot"], 1_800_000),
             Step::Wait(3_000),
             Step::Line("node /var/tmp/fx-linux.js"),
             Step::Await("fx: done,", 1_200_000),
@@ -16416,9 +16416,9 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install debian"),
-            Step::AwaitOneOf(&["pkg: installed debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
+            Step::AwaitOneOf(&["pkg: installed debian 12", "pkg: updated debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
             Step::Line("pkg install /var/tmp/nodejs-24.fpk"),
-            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: cannot"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs 24", "is already installed", "pkg: cannot"], 1_800_000),
             Step::Wait(2_000),
             // A clean slate: `-f` of a missing name says nothing.
             Step::Line("rm -rf ~/fxs"),

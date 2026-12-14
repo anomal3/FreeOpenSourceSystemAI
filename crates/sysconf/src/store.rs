@@ -301,6 +301,11 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("apps/pkg/icon", "doc-archive"),
     ("filetypes/.fpk/default", PKG_INSTALL),
     ("filetypes/.fpk/openwith/pkg", PKG_INSTALL),
+    // A .NET assembly (`.dll`, 14.12): `/bin/dotnet` runs it.
+    ("apps/dotnet/caption", ".NET (FossAi)"),
+    ("apps/dotnet/icon", "doc-code"),
+    ("filetypes/.dll/default", DOTNET_RUN),
+    ("filetypes/.dll/openwith/dotnet", DOTNET_RUN),
     // Context-menu verbs (25.11, see [`verbs`]): «Расположение файла» on
     // files always; with Shift — «Копировать как путь» on files and
     // «Удалить содержимое папки» on folders.
@@ -462,6 +467,10 @@ pub const GRIDCRAFT: &str = "/opt/gridcraft/bin/gridcraft";
 
 /// Installing a package file by a double click (14.12).
 pub const PKG_INSTALL: &str = "/bin/pkg install --notify";
+
+/// A .NET assembly (`.dll`) by a double click (14.12): the own runtime runs
+/// it; a library that is not .NET is refused by `dotnet` with a notification.
+pub const DOTNET_RUN: &str = "/bin/dotnet";
 
 /// The file a command line runs: its first word, and for a script handed to
 /// a shell (`/opt/debian/bin/bash /opt/vlc/bin/fossai-vlc`) the script — the

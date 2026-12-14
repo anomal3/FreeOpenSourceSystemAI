@@ -1557,6 +1557,19 @@ fn systext(key: usize, ptr: usize, len: usize) -> i64 {
             let name = super::session::with_name(|name| alloc::string::String::from(name));
             if name.is_empty() { alloc::string::String::from("root") } else { name }
         }
+        // 14.12: `cd /opt/x && dotnet X.dll` - a native program has no
+        // directory of its own; it is the one of the Linux layer when set
+        // there, else the one of its terminal tab (none from the desktop).
+        user_abi::SYSTEXT_CWD => {
+            let linux = super::with_current(|program| program.linux_cwd.clone()).unwrap_or_default();
+            if !linux.is_empty() && linux != "/" {
+                linux
+            } else if crate::sched::detached() {
+                alloc::string::String::new()
+            } else {
+                crate::shell::current_dir()
+            }
+        }
         _ => return ERR_UNSUPPORTED,
     };
     let count = text.len().min(len);

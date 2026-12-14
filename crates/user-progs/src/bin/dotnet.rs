@@ -78,12 +78,12 @@ const RUNTIME_FAILED: i64 = 134;
 /// Стандартный вывод программы — терминал, файлы — файловая система FreeOS
 /// (фаза N5a), часы — часы ядра (фаза N5b).
 ///
-/// Текущего каталога у задачи FreeOS нет, поэтому у программы он свой:
-/// домашний каталог пользователя (см. [`home_directory`]). От него считаются
-/// относительные пути, и `File.WriteAllText("notes.txt", …)` пишет туда же, где
-/// пользователь хранит свои файлы.
+/// Текущий каталог программы (14.12) - каталог вкладки терминала, из
+/// которой её запустили (`SYSTEXT_CWD`: `cd /opt/x && dotnet X.dll`); у
+/// запущенной со стола его нет, и тогда это домашний каталог пользователя (см.
+/// [`home_directory`]). От него считаются относительные пути.
 struct Console {
-    home: String,
+    dir: String,
     /// Смещение местного времени из строки `timezone=` настроек, минуты.
     offset_minutes: i32,
     /// Окна форм по номерам, которые видит C#; закрытое — `None`.
@@ -176,7 +176,7 @@ impl Host for Console {
     }
 
     fn current_dir(&mut self) -> String {
-        self.home.clone()
+        self.dir.clone()
     }
 
     // `FossAi.Sdk` (10.12.2026): уведомления, сведения и сырой вызов.
@@ -615,19 +615,32 @@ extern "C" fn run(start: usize) -> ! {
 
     // SAFETY: значения пришли от ядра в том виде, в каком их описывает договор.
     let args = unsafe { Args::new(argc, argv) };
-    let Some(path) = args.get(1) else {
+    let Some(given) = args.get(1) else {
         error("usage: dotnet <assembly.dll> [arguments]\n");
         exit(2)
     };
+    // Каталог, откуда запустили (14.12): пусто - со стола (двойной щелчок по
+    // `.dll`), там отказ виден только уведомлением.
+    let cwd = user_progs::system_text(user_abi::SYSTEXT_CWD).unwrap_or_default();
+    let from_desktop = cwd.is_empty();
+    let settings = system_settings();
+    let dir = if cwd.starts_with('/') { cwd } else { home_directory(&settings) };
+    // `dotnet X.dll` - от текущего каталога (14.12: библиотеки искались в `/`).
+    let full = absolute(given, &dir);
+    let path = full.as_str();
     let name = path.rsplit('/').next().unwrap_or(path);
 
     let data = match load(path) {
         Ok(data) => data,
-        Err(text) => {
-            error(&format!("dotnet: error: {path}: {text}\n"));
-            exit(1)
-        }
+        Err(text) => fail(from_desktop, name, &format!("{path}: {text}")),
     };
+    if !is_managed(&data) {
+        fail(
+            from_desktop,
+            name,
+            &format!("{path} is not a .NET assembly (no CLI header): a native library or program, /bin/dotnet runs only .NET"),
+        );
+    }
 
     let mut program_args = Vec::new();
     let mut index = 2;
@@ -645,9 +658,8 @@ extern "C" fn run(start: usize) -> ! {
     };
 
     // Пояс — тот же, что показывают часы стола: строка `timezone=` настроек.
-    let settings = system_settings();
     let console = Console {
-        home: home_directory(&settings),
+        dir,
         offset_minutes: sysconf::timezone_minutes(&settings).unwrap_or(0),
         windows: Vec::new(),
         dialogs: Vec::new(),
@@ -706,6 +718,62 @@ extern "C" fn run(start: usize) -> ! {
             exit(RUNTIME_FAILED)
         }
     }
+}
+
+/// Отказ до запуска программы: строка `dotnet: error: …`, а у запущенной со
+/// стола - ещё и уведомление (её поток ошибок никто не видит).
+fn fail(from_desktop: bool, name: &str, text: &str) -> ! {
+    error(&format!("dotnet: error: {text}\n"));
+    if from_desktop {
+        let _ = user_progs::notify_post_as(".NET", &format!("«{name}» не запущен"), text);
+    }
+    exit(1)
+}
+
+/// Абсолютный путь из `path` от каталога `dir`, без `.` и `..`.
+fn absolute(path: &str, dir: &str) -> String {
+    let joined = if path.starts_with('/') { String::from(path) } else { format!("{}/{path}", dir.trim_end_matches('/')) };
+    let mut parts: Vec<&str> = Vec::new();
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            part => parts.push(part),
+        }
+    }
+    let mut out = String::new();
+    for part in parts {
+        out.push('/');
+        out.push_str(part);
+    }
+    if out.is_empty() {
+        out.push('/');
+    }
+    out
+}
+
+/// Сборка .NET: PE с каталогом CLI (запись 14 каталогов данных, ECMA-335
+/// II.25.2.3.3). Машинная `.dll` Windows - PE без него.
+fn is_managed(data: &[u8]) -> bool {
+    let u16_at = |at: usize| data.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| data.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    if data.get(..2) != Some(b"MZ") {
+        return false;
+    }
+    let Some(pe) = u32_at(0x3c).map(|at| at as usize) else { return false };
+    if data.get(pe..pe + 4) != Some(b"PE\0\0") {
+        return false;
+    }
+    let optional = pe + 24;
+    let directories = match u16_at(optional) {
+        Some(0x10b) => optional + 96,
+        Some(0x20b) => optional + 112,
+        _ => return false,
+    };
+    let Some(count) = u32_at(directories - 4) else { return false };
+    count > 14 && u32_at(directories + 14 * 8).is_some_and(|rva| rva != 0)
 }
 
 /// Библиотеки программы: сборки, на которые она (и они сами) ссылаются, кроме

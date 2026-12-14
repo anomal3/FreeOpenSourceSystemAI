@@ -1669,6 +1669,10 @@ pub fn add_tab(session: usize) -> bool {
         if added {
             ACTIVE_SESSION.store(session, Ordering::Relaxed);
             kprintln!("  terminal    : tab {} opened", session + 1);
+            // Вкладку завели под консольную программу пакета (14.12).
+            if let Some(line) = TERMINAL_RUN.lock().take() {
+                queue_typing(&line);
+            }
             desktop.refresh_panel(&status_now());
             desktop.present();
         }
@@ -4354,6 +4358,12 @@ pub(crate) fn type_text(text: &str, capital: bool) {
     let original = keymap::layout();
     let mut current = original;
     for (index, ch) in text.chars().enumerate() {
+        // Перевод строки - Enter (14.12, команда пакета в терминале; вставка
+        // буфера обмена переводов строк не несёт).
+        if ch == '\n' {
+            tap(KeyCode::Enter, false);
+            continue;
+        }
         let ch = if capital && index == 0 { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
         let found = keymap::code_for(ch, current).map(|key| (key, current)).or_else(|| {
             let other = current.other();
@@ -5403,6 +5413,13 @@ fn paste_clipboard() {
         return;
     }
     kprintln!("  terminal    : pasted {} chars", text.chars().count());
+    queue_typing(text);
+}
+
+/// Набрать `text` в видимую вкладку терминала нажатиями (вставка; 14.12 -
+/// и команда консольной программы пакета, [`run_in_terminal`]: там `\n` -
+/// это Enter).
+fn queue_typing(text: &str) {
     // Знак без клавиши ни в одной раскладке набрать нечем: о нём говорится,
     // а не теряется молча.
     let layout = keymap::layout();
@@ -5410,7 +5427,7 @@ fn paste_clipboard() {
     let chars: alloc::collections::VecDeque<char> = text
         .chars()
         .filter(|&ch| {
-            let typed = keymap::code_for(ch, layout).is_some() || keymap::code_for(ch, layout.other()).is_some();
+            let typed = ch == '\n' || keymap::code_for(ch, layout).is_some() || keymap::code_for(ch, layout.other()).is_some();
             if !typed {
                 skipped += 1;
             }
@@ -6531,6 +6548,7 @@ fn run_choice(desktop: &mut Compositor, choice: panel::Choice) {
         // место, где программа запускается не со всеми правами, и оно же —
         // единственный способ, которым человек запускает поставленную
         // программу.
+        panel::Choice::Command(line, _) if is_terminal_command(&line) => run_in_terminal(desktop, &line),
         panel::Choice::Command(line, rights) => {
             let mut names = [0u8; 32];
             kprintln!("  desktop     : '{line}' may use {}", rights.write_names(&mut names));
@@ -6733,12 +6751,48 @@ fn file_handlers(path: &str) -> alloc::vec::Vec<(String, String)> {
     openwith::handlers(path, false).into_iter().map(|handler| (handler.caption, handler.command)).collect()
 }
 
+/// Консольная программа пакета (`terminal=yes` в манифесте, 14.12): строка
+/// запуска - чья-то из «Пуска» с этим признаком.
+fn is_terminal_command(line: &str) -> bool {
+    let line = line.trim();
+    panel::list_packages().iter().any(|launcher| launcher.terminal && launcher.start.trim() == line)
+}
+
+/// Команда, которую наберут в следующей открытой вкладке терминала (14.12).
+static TERMINAL_RUN: SpinLock<Option<String>> = SpinLock::new(None);
+
+/// Запустить консольную программу в терминале (14.12, Роман: из «Пуска» она
+/// «ничего не показывала» - вывод уходил в журнал). Окно терминала есть -
+/// новая вкладка, нет - окно; команда набирается там нажатиями, как человеком,
+/// и после выхода программы вкладка остаётся с приглашением и её выводом.
+fn run_in_terminal(desktop: &mut Compositor, line: &str) {
+    // `run`: путь программой оболочка не запускает («unknown command»).
+    let typed = alloc::format!("run {}\n", line.trim());
+    match desktop.front_terminal() {
+        Some(app) => {
+            launch(desktop, app);
+            *TERMINAL_RUN.lock() = Some(typed);
+            request_new_tab(Some(app));
+            kprintln!("  desktop     : '{}' runs in a new terminal tab", line.trim());
+        }
+        None => {
+            launch(desktop, App::Terminal);
+            queue_typing(&typed);
+            kprintln!("  desktop     : '{}' runs in the terminal", line.trim());
+        }
+    }
+}
+
 /// Запустить программу третьего кольца по готовой командной строке.
 ///
 /// Ждать её нельзя — этот код работает внутри разбора события ввода, — поэтому
 /// «получилось» здесь означает «задача заведена», а не «окно появилось». Окно
 /// программа откроет сама, и сама же о нём скажет.
 fn start(desktop: &mut Compositor, command: &str) {
+    if is_terminal_command(command) {
+        run_in_terminal(desktop, command);
+        return;
+    }
     match crate::user::spawn(command, crate::user::session::credentials()) {
         Ok(id) => {
             kprintln!("  desktop     : started '{command}' as {id}");
