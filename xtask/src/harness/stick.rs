@@ -159,6 +159,88 @@ pub fn build_ventoy(path: &Path, iso: &Path) -> Result<()> {
     Ok(())
 }
 
+/// A stick written by Rufus in its default "ISO image" mode (14.12, bug 15,
+/// the Sony VAIO): MBR, one FAT32 partition from sector 2048, the ISO 9660
+/// tree of `iso` copied onto it as files - no ISO 9660 volume anywhere.
+/// The packages (`FREEOS/PKG`) are left out: the boot does not need them and
+/// they would only make the image big. Without `system` the kernel and the
+/// initrd are left out too and `FREEOS/DISPLAY.CFG` asks the live loader for
+/// 1024x768 (the mode the Sony came back in): nothing to boot, the loader
+/// switches the mode and returns to the start window.
+pub fn build_rufus(path: &Path, iso: &Path, system: bool) -> Result<()> {
+    const MIB: u64 = 1024 * 1024;
+    const SECTOR: u64 = 512;
+
+    let fail = |err: disk::Error| anyhow!("Rufus stick: {err}");
+    let source = crate::diskfile::DiskFile::open(iso, 2048)?;
+    let mut reader = iso9660::Reader::open(source).map_err(fail)?;
+    let mut files: Vec<(String, iso9660::Entry)> = Vec::new();
+    let mut dirs = vec![(String::new(), reader.root())];
+    while let Some((prefix, dir)) = dirs.pop() {
+        for (name, entry) in reader.list(&dir).map_err(fail)? {
+            let full = if prefix.is_empty() { name } else { format!("{prefix}/{name}") };
+            if full == "FREEOS/PKG" {
+                continue;
+            }
+            if entry.dir {
+                dirs.push((full, entry));
+            } else if system || !matches!(full.as_str(), "FREEOS/KERNEL.ELF" | "FREEOS/INITRD.IMG") {
+                files.push((full, entry));
+            }
+        }
+    }
+    let data: u64 = files.iter().map(|(_, entry)| entry.size).sum();
+    let part_sectors = (data + 96 * MIB).div_ceil(MIB) * MIB / SECTOR;
+    let total = FIRST_LBA + part_sectors;
+
+    let _ = std::fs::remove_file(path);
+    let file = std::fs::File::create(path).map_err(|err| anyhow!("{}: {err}", path.display()))?;
+    file.set_len(total * SECTOR).map_err(|err| anyhow!("{}: {err}", path.display()))?;
+    drop(file);
+    let mut dev = crate::diskfile::DiskFile::open(path, SECTOR as u32)?;
+    let options = fat32::FormatOptions {
+        label: "FOSSAI",
+        volume_id: 0x1412_2026,
+        timestamp: fat32::Timestamp::new(2026, 12, 14, 12, 0, 0),
+    };
+    let range = Range { first_lba: FIRST_LBA, last_lba: total - 1 };
+    let mut volume = fat32::format(&mut dev, range, &options).map_err(fail)?;
+    for (name, entry) in &files {
+        let mut bytes = vec![0u8; entry.size as usize];
+        let mut at = 0usize;
+        while at < bytes.len() {
+            let got = reader.read_at(entry, at as u64, &mut bytes[at..]).map_err(fail)?;
+            if got == 0 {
+                return Err(anyhow!("Rufus stick: {name} ends early"));
+            }
+            at += got;
+        }
+        if !system && name == "FREEOS/DISPLAY.CFG" {
+            bytes.fill(b' ');
+            bytes[..9].copy_from_slice(b"1024x768\n");
+        }
+        volume.write_file_path(&mut dev, name, &bytes).map_err(fail)?;
+    }
+    volume.finish(&mut dev).map_err(fail)?;
+
+    let mut mbr = vec![0u8; SECTOR as usize];
+    mbr[446] = 0x80;
+    mbr[446 + 4] = 0x0C;
+    mbr[446 + 8..446 + 12].copy_from_slice(&(FIRST_LBA as u32).to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&(part_sectors as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    disk::BlockDevice::write(&mut dev, 0, &mbr).map_err(fail)?;
+    disk::BlockDevice::flush(&mut dev).map_err(fail)?;
+    println!(
+        "  Rufus stick: {} file(s), {} MiB{}",
+        files.len(),
+        data / MIB,
+        if system { "" } else { ", no kernel/initrd, DISPLAY.CFG 1024x768" }
+    );
+    Ok(())
+}
+
 /// Format an exFAT volume (one FAT, 128 KiB clusters, sectors of 512) of
 /// `sectors` sectors at `base`: boot region and its backup with the checksum,
 /// FAT, allocation bitmap, up-case table (ASCII letters; compressed runs for

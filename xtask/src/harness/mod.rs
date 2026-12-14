@@ -4021,6 +4021,13 @@ fn prepare_drives(
         // The same file as a disk: `usb-storage` (see `qemu::command`), the way
         // a stick written with dd looks to the firmware.
         Target::IsoUsb => vec![Drive::Image(image::build_iso(built, image::Kind::Release)?)],
+        // 14.12 (bug 15): the ISO tree as files on a FAT32 stick (Rufus, ISO mode).
+        Target::IsoFiles => {
+            let iso = image::build_iso(built, image::Kind::Release)?;
+            let stick = paths::test_dir().join(format!("{}-rufus.img", scenario.name));
+            stick::build_rufus(&stick, &iso, scenario.name != "iso-rufus-nosys")?;
+            vec![Drive::Image(stick)]
+        }
         // Index 0 of several drives is virtio-blk whatever the bus (`attach_disk`).
         Target::IsoInstaller => vec![
             Drive::Image(image::build_iso(built, image::Kind::Release)?),
@@ -4070,6 +4077,21 @@ fn prepare_drives(
                 }
                 fs.finish()?;
             }
+            // linux-args-links, shell-flags (14.12): Node.js and its ssh from
+            // `build/pkg` on the state partition - the bench disk is installed
+            // without FOSSAI_WITH_NODE, and these need no new image.
+            if matches!(scenario.name, "linux-args-links" | "shell-flags") {
+                let path = paths::build_dir().join("pkg").join(crate::nodejs::PACKAGE_FILE);
+                if path.is_file() {
+                    let bytes = std::fs::read(&path).with_context(|| format!("{}: не читается", path.display()))?;
+                    let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                    let target = format!("var/tmp/{}", crate::nodejs::PACKAGE_FILE);
+                    if fs.write_file_path(&target, &bytes, 0o644, 0, 0)?.is_some() {
+                        say!("стенд: гостю положен /{target} ({} байт)", bytes.len());
+                    }
+                    fs.finish()?;
+                }
+            }
             // sdk-cs (10.12): пакет, собранный `cargo fossai pack` в
             // `build/sdk-test/demo-cs`, кладётся в `/media` диска, как его положил бы
             // человек с флешки.
@@ -4085,6 +4107,34 @@ fn prepare_drives(
                 let path = paths::build_dir().join("sdk-test/SdkDemo/bin/Release/SdkDemo.fpk");
                 let bytes = std::fs::read(&path).with_context(|| format!("sdk-dotnet: нет пакета {}: dotnet new fossai-winforms -n SdkDemo, dotnet build -c Release в build/sdk-test", path.display()))?;
                 crate::package::place_media_file(&disk, "sdkdemo.fpk", &bytes)?;
+            }
+            // fpk-update (14.12): the console template `FpkCon` packed as three
+            // versions (1.0.0 with `assets/old.txt`, 1.1.0 with `assets/new.txt`,
+            // 0.9.0) and `SdkDemo`, both by a fresh `cargo-fossai`
+            // (`dotnet build -c Release -p:FossAiPacker=...`).
+            // `/media` of the state partition covers the slot's since 14.12
+            // (`mount_state_media`): the files go to both.
+            if scenario.name == "fpk-update" {
+                let dir = paths::build_dir().join("sdk-test");
+                let mut files = Vec::new();
+                for file in ["fpkcon-1.0.0.fpk", "fpkcon-1.1.0.fpk", "fpkcon-0.9.0.fpk"] {
+                    let bytes = std::fs::read(dir.join(file)).with_context(|| format!("fpk-update: нет пакета build/sdk-test/{file}: шаблон fossai-console FpkCon, собранный свежим cargo-fossai"))?;
+                    files.push((file, bytes));
+                }
+                let bytes = std::fs::read(dir.join("SdkDemo/bin/Release/SdkDemo.fpk")).context("fpk-update: нет пакета SdkDemo")?;
+                files.push(("sdkdemo.fpk", bytes));
+                for (file, bytes) in &files {
+                    crate::package::place_media_file(&disk, file, bytes)?;
+                }
+                let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                if fs.lookup_path("media")?.is_some() {
+                    for (file, bytes) in &files {
+                        let path = format!("media/{file}");
+                        fs.remove_path(&path)?;
+                        fs.write_file_path(&path, bytes, 0o644, 0, 0)?;
+                    }
+                }
+                fs.finish()?;
             }
             // ldhost-* (11.12, 13.12): the Linux driver host `ldhost-net` and
             // its firmware on the medium. The installer puts them into `/media`

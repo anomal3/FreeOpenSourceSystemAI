@@ -1029,13 +1029,18 @@ impl Payload {
         self.items.iter().filter(|item| !item.what.on_root()).map(|item| item.size).sum()
     }
 
-    /// Длины файлов, которые ложатся на корневой раздел. `keep` — выбор
-    /// компонентов (29.11): по флагу на пункт описи, нет флага — едет.
-    pub fn root_sizes<'a>(&'a self, keep: &'a [bool]) -> impl Iterator<Item = u64> + 'a {
+    /// Длины файлов самой системы, что ложатся в слот (14.12): программы,
+    /// эталоны, ключи - без пакетов `.fpk`.
+    pub fn system_sizes(&self) -> impl Iterator<Item = u64> + '_ {
+        self.items.iter().filter(|item| item.what.on_root() && item.what != What::Package).map(|item| item.size)
+    }
+
+    /// Длины выбранных пакетов `.fpk` - они едут на раздел состояния (14.12).
+    pub fn package_sizes<'a>(&'a self, keep: &'a [bool]) -> impl Iterator<Item = u64> + 'a {
         self.items
             .iter()
             .enumerate()
-            .filter(|(index, item)| item.what.on_root() && keep.get(*index).copied().unwrap_or(true))
+            .filter(|(index, item)| item.what == What::Package && keep.get(*index).copied().unwrap_or(true))
             .map(|(_, item)| item.size)
     }
 

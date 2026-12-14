@@ -144,11 +144,26 @@ impl BootVolume {
             return Ok(Some((Bulk::Esp(file), size)));
         }
         let Some(alias) = iso_alias(path) else { return Ok(None) };
+        // The ISO written **as files** (Rufus in "ISO image" mode, 14.12, the
+        // Sony VAIO): no ISO 9660 volume, but the ISO tree is copied onto the
+        // stick's FAT32 - `\FREEOS\KERNEL.ELF` and `\FREEOS\INITRD.IMG`
+        // lie on this very volume, uncompressed. Taken from there.
+        let fat_path = match alias {
+            "FREEOS/KERNEL.ELF" => uefi::cstr16!("\\FREEOS\\KERNEL.ELF"),
+            _ => uefi::cstr16!("\\FREEOS\\INITRD.IMG"),
+        };
+        if let Some(mut file) = self.open_regular(fat_path)? {
+            let size = size_of(&mut file, fat_path)?;
+            println!("  [fs ] {path}: not on the ESP, taking {fat_path} from the boot volume (the ISO was written as files)");
+            return Ok(Some((Bulk::Esp(file), size)));
+        }
         if self.iso.is_none() {
             let build = self.build_number();
             let found = crate::isovol::find(build);
             if found.is_none() {
                 println!("  [iso] no FOSSAI ISO 9660 volume among the block devices");
+                // Nothing to boot from at all: say what most likely happened.
+                written_as_files_note();
             }
             self.iso = Some(found);
         }
@@ -186,6 +201,28 @@ impl BootVolume {
         let read = file.read(&mut buffer).ok()?;
         core::str::from_utf8(&buffer[..read]).ok()?.trim().parse().ok()
     }
+}
+
+/// Set when the medium has neither the kernel on the ESP / boot volume nor an
+/// ISO 9660 tree (14.12): `main` returns `NOT_FOUND`, and the installer's
+/// start window shows the advice about Rufus' DD mode.
+pub static NO_SYSTEM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The advice on the screen when there is no system on the medium (14.12).
+/// The firmware console may lack Cyrillic, so English comes first; the start
+/// window says it in Russian with its own font.
+fn written_as_files_note() {
+    NO_SYSTEM.store(true, core::sync::atomic::Ordering::Relaxed);
+    println!("");
+    println!("  !! The image seems to be written as files (Rufus in ISO mode?).");
+    println!("  !! Write the ISO in DD mode (Rufus: \"Write in DD Image mode\") or use Ventoy.");
+    // Not `println!`: a console without Cyrillic glyphs answers with a
+    // warning, which `println!` turns into a panic. Errors ignored here.
+    let _ = uefi::system::with_stdout(|out| {
+        use core::fmt::Write as _;
+        let _ = out.write_str("  !! Образ записан как файлы (Rufus в режиме ISO?). Запишите ISO в режиме DD\r\n");
+        let _ = out.write_str("  !! (Rufus: «Записать в режиме DD-образ») или используйте Ventoy.\r\n");
+    });
 }
 
 /// Размер файла по данным файловой системы.

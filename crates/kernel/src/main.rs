@@ -1401,6 +1401,7 @@ fn mount_state(found: &[block::Partition], info: &BootInfo) {
             fs::mount_at(branch, alloc::sync::Arc::clone(&shared));
             kprintln!("  state       : {branch} comes from the state partition");
         }
+        mount_state_media(&shared);
         if !writable {
             kprintln!("  state       : mounted read-only, nothing will be written to it");
         }
@@ -1435,8 +1436,24 @@ fn mount_state(found: &[block::Partition], info: &BootInfo) {
         fs::mount_at(branch, alloc::sync::Arc::clone(&shared));
         kprintln!("  state       : {branch} comes from the state partition");
     }
+    mount_state_media(&shared);
     if !writable {
         kprintln!("  state       : mounted read-only, nothing will be written to it");
+    }
+}
+
+/// `/media` раздела состояния поверх `/media` слота (14.12): с этого дня
+/// установщик кладёт туда выбранные пакеты `.fpk`, а не в слот. Нет такого
+/// каталога на состоянии (установка до 14.12) - `/media` остаётся корнем.
+fn mount_state_media(shared: &alloc::sync::Arc<dyn crate::vfs::FileSystem>) {
+    let has_media = shared
+        .resolve("/media")
+        .is_ok_and(|node| node.metadata().kind == crate::vfs::NodeKind::Directory);
+    if !has_media {
+        return;
+    }
+    if fs::mount_union_at("/media", alloc::sync::Arc::clone(shared)) {
+        kprintln!("  state       : /media comes from the state partition (packages) over /media of the slot");
     }
 }
 

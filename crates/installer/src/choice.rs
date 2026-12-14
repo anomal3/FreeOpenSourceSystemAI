@@ -79,6 +79,8 @@ struct Text {
     keys: &'static str,
     switch: &'static str,
     failed: &'static str,
+    /// The live loader found no system: the stick was written as files.
+    files: &'static str,
     prep_title: &'static str,
     prep_text: &'static str,
 }
@@ -96,6 +98,7 @@ const RU: Text = Text {
     keys: "Стрелки и Enter - выбор. Мышь - нажмите на карточку. F11 - другой масштаб, F12 - сведения об экране",
     switch: "English",
     failed: "Не удалось запустить систему с носителя. Выберите ещё раз или перезагрузите компьютер.",
+    files: "Образ записан как файлы (Rufus в режиме ISO?). Запишите ISO в режиме DD (Rufus: «Записать в режиме DD-образ») или используйте Ventoy.",
     prep_title: "Подготовка FossAi к запуску...",
     prep_text: "Система загружается с носителя. Это может занять до минуты, не вынимайте флешку.",
 };
@@ -113,6 +116,7 @@ const EN: Text = Text {
     keys: "Arrows and Enter pick. Mouse: click a card. F11: other scale, F12: screen report",
     switch: "Русский",
     failed: "The system could not be started from this medium. Pick again or restart the computer.",
+    files: "The image seems to be written as files (Rufus in ISO mode?). Write the ISO in DD mode (Rufus: \"Write in DD Image mode\") or use Ventoy.",
     prep_title: "Preparing FossAi to start...",
     prep_text: "The system is loading from the medium. This can take up to a minute; do not remove the stick.",
 };
@@ -211,7 +215,8 @@ fn render(display: &mut Display, st: &mut State) {
     let mut note_y = cards_top + card_h as i32 + ui.u(18);
     let note_w = client.w - 2 * pad(&ui) as u32;
     if st.failed {
-        note_y += ui.note(Rect::new(x, note_y, note_w, ui.uu(40)), t.failed, true) + ui.u(10);
+        let text = if NO_SYSTEM.load(Ordering::Relaxed) { t.files } else { t.failed };
+        note_y += ui.note(Rect::new(x, note_y, note_w, ui.uu(40)), text, true) + ui.u(10);
     }
     ui.note(Rect::new(x, note_y, note_w, ui.uu(40)), t.hint, false);
 
@@ -453,9 +458,23 @@ pub fn start_live(display: &mut Display) {
     logln!("[choice] starting the live loader (\\EFI\\FOSSAI\\LIVE.EFI)");
     match boot::start_image(child) {
         Ok(()) => logln!("[choice] the live loader returned"),
-        Err(err) => logln!("[choice] the live loader returned: {err:?}"),
+        Err(err) => {
+            logln!("[choice] the live loader returned: {err:?}");
+            // `NOT_FOUND`: no kernel on the medium and no ISO 9660 volume
+            // (14.12, the Sony VAIO: a stick written by Rufus in ISO mode).
+            if err.status() == uefi::Status::NOT_FOUND {
+                NO_SYSTEM.store(true, Ordering::Relaxed);
+            }
+        }
     }
+    // The loader may have switched the screen mode (the Sony: 1024x768 while
+    // this window was drawn for another mode - Blt out of bounds, a panic).
+    display.restore_mode();
 }
+
+/// The live loader found no system on the medium (14.12): the failure note
+/// says how the stick was most likely written.
+static NO_SYSTEM: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Device path of `\EFI\FOSSAI\LIVE.EFI` on the device this installer was
 /// loaded from: the device's path without its end node, then a file path node,

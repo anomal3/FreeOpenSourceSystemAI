@@ -672,7 +672,7 @@ impl Error {
             Self::Container(err) => alloc::format!("Файл обновления повреждён: {}", err.text()),
             Self::NotASystem => String::from("Это пакет программы, а не обновление системы"),
             Self::TooLarge { image, partition } => alloc::format!(
-                "Образ ({} МБ) не помещается в раздел слота ({} МБ)",
+                "Обновление не помещается в системный слот: образ {} МБ, слот {} МБ. Ничего не записано; система прежняя. Поможет переустановка FossAi (новая разметка даёт слоты с запасом)",
                 image / (1024 * 1024),
                 partition / (1024 * 1024)
             ),
@@ -930,7 +930,7 @@ impl core::fmt::Display for Error {
             }
             Self::TooLarge { image, partition } => write!(
                 f,
-                "the image is {image} bytes and the slot partition is only {partition}"
+                "the update does not fit the system slot: the image is {image} bytes and the slot partition is only {partition}; nothing was written"
             ),
             Self::Corrupt(what) => write!(f, "the {what} in the container is damaged"),
             Self::Disk(err) => write!(f, "{err}"),

@@ -64,6 +64,12 @@ pub enum Target {
     /// Тот же живой ISO, записанный на флешку «как есть» (DD): подключён USB-диском
     /// (`-device usb-storage`), прошивка читает гибридную GPT с разделом ESP.
     IsoUsb,
+    /// The ISO written **as files** onto a FAT32 stick, like Rufus in its
+    /// default "ISO image" mode (14.12, the Sony VAIO): MBR, FAT32, the ISO
+    /// 9660 tree copied; no ISO 9660 volume anywhere. `iso-rufus` has the
+    /// tree (without packages); `iso-rufus-nosys` lacks the kernel and the
+    /// initrd and asks the loader for 1024x768 (`stick::build_rufus`).
+    IsoFiles,
     /// ISO установщика записан на флешку «как есть» (подключён диском virtio с
     /// сектором 512, как `Target::IsoUsb`) и рядом чистый диск, на который он ставит.
     IsoInstaller,
@@ -104,7 +110,7 @@ pub enum Target {
 impl Target {
     pub const fn needs_installer(self) -> bool {
         // The single release ISO (07.12) carries the installer in every ISO scenario.
-        matches!(self, Target::Installer | Target::Iso | Target::IsoUsb | Target::IsoInstaller | Target::IsoInstallerCd)
+        matches!(self, Target::Installer | Target::Iso | Target::IsoUsb | Target::IsoFiles | Target::IsoInstaller | Target::IsoInstallerCd)
     }
 
     /// Работает ли сценарий с тем самым диском, на который ставил установщик.
@@ -132,6 +138,7 @@ impl Target {
             Target::Installed => "диск после установки",
             Target::Iso => "загрузочный ISO в приводе",
             Target::IsoUsb => "гибридный ISO на USB-диске",
+            Target::IsoFiles => "ISO, записанный файлами на флешку FAT32 (Rufus, режим ISO)",
             Target::IsoInstaller => "ISO установщика как диск (DD) и чистый диск",
             Target::IsoInstallerCd => "ISO установщика в приводе",
             Target::LiveAndDisk => "каталог хоста плюс диск после установки",
@@ -1016,6 +1023,8 @@ fn ldhost_wifi_leftovers() -> &'static [&'static str] {
 #[must_use]
 pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
     match name {
+        // 14.12: the script is placed anew every run.
+        "linux-args-links" => &["var/tmp/fx-linux.js"],
         "driver-edu" | "driver-net" | "driver-hotplug" | "pkg" => &[
             "opt/edu/bin/edudrv",
             "opt/edu/bin",
@@ -1079,6 +1088,8 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
 #[must_use]
 pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
+        // 14.12: the Node script of `linux-args-links` (bugs 28-30).
+        "linux-args-links" => &[("var/tmp/fx-linux.js", FX_LINUX_JS)],
         // GitHub Releases — первым: сценарий проверяет запасной канал. Дальше
         // — серверы эталона образа, чтобы сценарии дальше по цепочке находили
         // свои (файл остаётся на диске).
@@ -1092,6 +1103,140 @@ pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
         _ => &[],
     }
 }
+
+/// Node script of `linux-args-links` (14.12), placed as /var/tmp/fx-linux.js.
+const FX_LINUX_JS: &str = r##"// linux-args-links (14.12): bugs 28-30 of docs/roadmap/2026-12-14.md.
+const cp = require('child_process');
+const fs = require('fs');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+let failed = 0;
+const check = (ok, what) => {
+  console.log('fx: ' + (ok ? 'ok ' : 'FAILED ') + what);
+  if (!ok) failed++;
+};
+const echoed = (n) => {
+  const r = cp.spawnSync('/bin/echo', ['x'.repeat(n)]);
+  return r.error ? r.error.code : r.stdout.length;
+};
+// 28: execve arguments longer than PATH_MAX.
+for (const n of [4094, 4095, 4096, 4097, 20000, 40000]) {
+  const got = echoed(n);
+  check(got === n + 1, 'argv ' + n + ' -> ' + got);
+}
+{
+  const r = cp.spawnSync('/bin/sh', ['-c', 'echo ${#BIG}'], { env: { BIG: 'y'.repeat(30000), PATH: process.env.PATH } });
+  const got = r.error ? r.error.code : String(r.stdout).trim();
+  check(got === '30000', 'env 30000 -> ' + got);
+}
+for (const n of [130000, 140000]) {
+  const got = echoed(n);
+  check(got === 'E2BIG', 'argv ' + n + ' -> ' + got);
+}
+check(echoed(10) === 11, 'argv after E2BIG -> ' + echoed(10));
+// 29: umask.
+const dir = fs.mkdtempSync(path.join(os.homedir(), 'fx-'));
+const old = process.umask(0o077);
+fs.writeFileSync(path.join(dir, 'key'), 'secret', { mode: 0o644 });
+const keyMode = fs.statSync(path.join(dir, 'key')).mode & 0o777;
+check(keyMode === 0o600, 'umask 077 + open 0644 -> ' + keyMode.toString(8));
+fs.mkdirSync(path.join(dir, 'd'), 0o777);
+const dirMode = fs.statSync(path.join(dir, 'd')).mode & 0o777;
+check(dirMode === 0o700, 'umask 077 + mkdir 0777 -> ' + dirMode.toString(8));
+{
+  const r = cp.spawnSync('/bin/sh', ['-c', 'umask']);
+  const got = String(r.stdout).trim();
+  check(got === '0077', 'a child inherits the umask -> ' + got);
+}
+check(process.umask(old) === 0o077, 'umask answers the old mask');
+// 30: hard links.
+const a = path.join(dir, 'a');
+const b = path.join(dir, 'b');
+fs.writeFileSync(a, 'one');
+let linked = true;
+try {
+  fs.linkSync(a, b);
+} catch (e) {
+  linked = false;
+  check(false, 'link -> ' + e.code);
+}
+if (linked) {
+  check(fs.readFileSync(b, 'utf8') === 'one', 'link: the second name reads the file');
+  fs.appendFileSync(b, 'two');
+  check(fs.readFileSync(a, 'utf8') === 'onetwo', 'link: one file under both names');
+  try {
+    fs.linkSync(a, b);
+    check(false, 'link onto a taken name succeeded');
+  } catch (e) {
+    check(e.code === 'EEXIST', 'link onto a taken name -> ' + e.code);
+  }
+  try {
+    fs.linkSync(path.join(dir, 'd'), path.join(dir, 'dl'));
+    check(false, 'link of a directory succeeded');
+  } catch (e) {
+    check(e.code === 'EPERM', 'link of a directory -> ' + e.code);
+  }
+  fs.unlinkSync(a);
+  check(fs.readFileSync(b, 'utf8') === 'onetwo', 'link: unlink of one name keeps the other');
+  fs.unlinkSync(b);
+  check(!fs.existsSync(b), 'link: the last name is gone');
+}
+// ssh-keygen: the key is 0600 (umask 077 + open 0644 inside), and
+// `ssh-keygen -R` updates known_hosts through link(known_hosts, .old).
+const key = path.join(dir, 'id_fx');
+{
+  const r = cp.spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key, '-C', 'fx'], { encoding: 'utf8' });
+  check(r.status === 0, 'ssh-keygen -> ' + (r.error ? r.error.code : r.status + ' ' + String(r.stderr).trim()));
+  const mode = fs.existsSync(key) ? (fs.statSync(key).mode & 0o777).toString(8) : 'none';
+  check(mode === '600', 'ssh-keygen private key mode -> ' + mode);
+}
+const kh = path.join(dir, 'known_hosts');
+if (fs.existsSync(key + '.pub')) {
+  const pub = fs.readFileSync(key + '.pub', 'utf8').trim().split(' ').slice(0, 2).join(' ');
+  fs.writeFileSync(kh, 'fx.example ' + pub + '\nother.example ' + pub + '\n');
+  const r = cp.spawnSync('ssh-keygen', ['-R', 'fx.example', '-f', kh], { encoding: 'utf8' });
+  const text = fs.readFileSync(kh, 'utf8');
+  const ok = r.status === 0 && fs.existsSync(kh + '.old') && !text.includes('fx.example') && text.includes('other.example');
+  check(ok, 'known_hosts updated through link (' + (r.error ? r.error.code : r.status) + ' ' + String(r.stderr).trim().split('\n').join(' | ') + ')');
+}
+// A listening socket answers under a linked name (ssh ControlMaster).
+const s1 = path.join(dir, 'sock.tmp');
+const s2 = path.join(dir, 'sock');
+const finish = () => {
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log('fx: done, ' + failed + ' failed');
+};
+const server = net.createServer((c) => c.end('hello'));
+server.on('error', (e) => {
+  check(false, 'socket listen -> ' + e.code);
+  finish();
+});
+server.listen(s1, () => {
+  try {
+    fs.linkSync(s1, s2);
+    fs.unlinkSync(s1);
+  } catch (e) {
+    check(false, 'socket link -> ' + e.code);
+    server.close();
+    finish();
+    return;
+  }
+  let data = '';
+  const c = net.connect(s2);
+  c.on('data', (d) => (data += d));
+  c.on('end', () => {
+    check(data === 'hello', 'socket answers under the linked name');
+    server.close();
+    finish();
+  });
+  c.on('error', (e) => {
+    check(false, 'socket connect -> ' + e.code);
+    server.close();
+    finish();
+  });
+});
+"##;
 
 /// Шаги сценариев о нескольких процессорах — общие для GICv2 и GICv3.
 ///
@@ -2754,7 +2899,10 @@ macro_rules! install_steps {
     Step::Await("[setup] slide 2/7", 15_000),
     Step::Wait(1_000),
     Step::Shot("12-progress-slide2"),
-    Step::Await("[setup] slide 3/7", 40_000),
+    // By the arrow, not the 18 s timer (14.12): the packages go to the
+    // btrfs state partition now and the copy is over before the timer.
+    Step::Key("right"),
+    Step::Await("[setup] slide 3/7", 15_000),
     Step::Wait(1_000),
     Step::Shot("13-progress-slide3"),
     // The rest of the cards by the arrow (screenshots 2, 3, 5, 6; icons 1, 4, 7).
@@ -5641,6 +5789,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("adapter wifi-pending", 15_000),
             Step::Line("run -b /bin/ncpa"),
             Step::Await("ncpa: window 'Network Connections' opened", 30_000),
+            Step::Await("ncpa: adapter 'Ethernet' e1000 enabled=1", 15_000),
             Step::Await("ncpa: adapter 'Беспроводная сеть' iwlwifi kind=wireless role=wifi-pending state='Wi-Fi не запустился: no ALIVE in 2 s (bench)'", 15_000),
             Step::Await("ncpa: items 2", 15_000),
             Step::Wait(1_500),
@@ -6241,23 +6390,25 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(500),
             Step::Shot("02-wifi-selected"),
             Step::Key("ret"),
-            Step::Await("ncpa: ui open settings wifi: ok", 15_000),
+            // The desktop says it first, then ncpa gets the answer.
             Step::Await("desktop     : settings opened on Wifi", 15_000),
+            Step::Await("ncpa: ui open settings wifi: ok", 15_000),
             Step::Wait(1_500),
             Step::Shot("03-settings-wifi"),
             // The breadcrumb: «Сеть и Интернет», then «Панель управления».
-            Step::Aim(aim::Aim::Title("Network Connections")),
-            Step::Click,
+            // «Параметры» cover the window: closed first.
+            Step::Key("alt-f4"),
+            Step::Await("desktop     : closed 'Settings'", 15_000),
             Step::Wait(800),
             Step::Aim(aim::Aim::ProgramSpot("Network Connections", "ncpa: crumb 1")),
             Step::Click,
             Step::Await("ncpa: breadcrumb 'Сеть и Интернет'", 15_000),
-            Step::Await("ncpa: ui open settings network: ok", 15_000),
             Step::Await("desktop     : settings opened on Network", 15_000),
+            Step::Await("ncpa: ui open settings network: ok", 15_000),
             Step::Wait(1_500),
             Step::Shot("04-crumb-network"),
-            Step::Aim(aim::Aim::Title("Network Connections")),
-            Step::Click,
+            Step::Key("alt-f4"),
+            Step::Await("desktop     : closed 'Settings'", 15_000),
             Step::Wait(800),
             Step::Aim(aim::Aim::ProgramSpot("Network Connections", "ncpa: crumb 0")),
             Step::Click,
@@ -13751,6 +13902,95 @@ pub const ALL: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "fpk-update",
+        about: "14.12 (строка 32): пакет `.fpk` той же программы ставится поверх - обновление (та же версия - переустановка, новее - замена с уборкой файлов прежней, старше - отказ без `--downgrade`, `--notify` - «обновлён до»); `cd /opt/x && dotnet X.dll` - от текущего каталога; `.dll` двойным щелчком (`files --open`) - `/bin/dotnet`, машинная `.dll` - понятный отказ; консольная программа из «Пуска» - в терминале; оконная программа SDK - значок на столе.",
+        // Пакеты собирает стенд из шаблонов SDK (`build/sdk-test/FpkCon`,
+        // `SdkDemo`, свежим `cargo-fossai`) и кладёт в `/media`.
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("run /bin/pkg remove fpkcon"),
+            Step::Line("run /bin/pkg remove sdkdemo"),
+            Step::Wait(2_000),
+            // Установка, та же версия ещё раз, новее, старше.
+            Step::Line("run /bin/pkg install /media/fpkcon-1.0.0.fpk"),
+            Step::Await("pkg: installed fpkcon 1.0.0, ", 60_000),
+            Step::Line("run /bin/pkg install /media/fpkcon-1.0.0.fpk"),
+            Step::Await("pkg: updated fpkcon 1.0.0 -> 1.0.0, ", 60_000),
+            Step::Line("run /bin/pkg install /media/fpkcon-1.1.0.fpk"),
+            Step::Await("pkg: fpkcon: 1 file(s) of the previous version removed", 60_000),
+            Step::Await("pkg: updated fpkcon 1.0.0 -> 1.1.0, ", 60_000),
+            Step::Line("run /bin/pkg verify fpkcon"),
+            Step::Await("fpkcon: 4 file(s) intact, 0 changed or missing", 30_000),
+            Step::Line("run /bin/pkg install /media/fpkcon-0.9.0.fpk"),
+            Step::Await("pkg: fpkcon 1.1.0 is installed and 0.9.0 is older; refusing", 30_000),
+            Step::Line("run /bin/pkg install --notify /media/fpkcon-1.1.0.fpk"),
+            Step::Await("pkg: told '«fpkcon» 1.1.0 переустановлен'", 60_000),
+            Step::Line("run /bin/pkg list"),
+            Step::Await("  fpkcon  1.1.0", 15_000),
+            Step::Await(PROMPT, 15_000),
+            // Относительный путь - от каталога вкладки.
+            Step::Line("cd /opt/fpkcon"),
+            Step::Line("dotnet FpkCon.dll one two"),
+            Step::Await("dotnet: library FossAi.Sdk: ", 60_000),
+            Step::Await("Hello from FpkCon!", 60_000),
+            Step::Await("Arguments: one two", 30_000),
+            Step::Await("dotnet: FpkCon.dll: Main returned 0", 60_000),
+            Step::Line("cd /"),
+            // Двойной щелчок по `.dll`: связь `.dll` -> `/bin/dotnet`.
+            Step::Line("run /bin/files --open /usr/share/dotnet/samples/hello.dll"),
+            Step::Await("started '/bin/dotnet /usr/share/dotnet/samples/hello.dll'", 30_000),
+            Step::Await("dotnet: hello.dll: Main returned 0", 60_000),
+            Step::Line("echo not a dotnet assembly > /tmp/native.dll"),
+            Step::Line("run /bin/files --open /tmp/native.dll"),
+            Step::Await("dotnet: error: /tmp/native.dll is not a .NET assembly", 30_000),
+            // Консольная программа из «Пуска» - в терминале.
+            Step::Wait(1_000),
+            Step::Key("f1"),
+            Step::Await("desktop     : menu opened", 15_000),
+            Step::Type("fpkcon"),
+            Step::Await("desktop     : menu search 'fpkcon'", 15_000),
+            Step::Wait(800),
+            Step::Key("ret"),
+            Step::Await("desktop     : '/bin/dotnet /opt/fpkcon/FpkCon.dll' runs in ", 15_000),
+            Step::Await("dotnet: FpkCon.dll: Main returned 0", 60_000),
+            Step::Wait(2_000),
+            Step::Shot("fpk-console-terminal"),
+            // Оконная программа SDK - значок на столе.
+            Step::Line("run /bin/pkg install /media/sdkdemo.fpk"),
+            Step::Await("pkg: installed sdkdemo ", 60_000),
+            Step::Await("desktop     : package icon 'SdkDemo' (sdkdemo)", 30_000),
+            Step::Wait(1_500),
+            Step::Shot("fpk-desktop-icon"),
+            Step::Line("run /bin/pkg remove sdkdemo"),
+            Step::Await("pkg: removed sdkdemo, ", 30_000),
+            Step::Line("run /bin/pkg remove fpkcon"),
+            Step::Await("pkg: removed fpkcon, ", 30_000),
+            Step::Absent("user        : killed by"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
         name: "sopwith",
         about: "Вторая игра на SDL2 (фаза 68f), собранная своим configure: пакет sopwith, полёт, выстрелы и звук мотора, крестик.",
         target: Target::Installed,
@@ -16089,6 +16329,129 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("bluegent-03-bash-c"),
             Step::Line("bluegent --version"),
             Step::AwaitOneOf(BLUEGENT_VERSION, 300_000),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 30_000),
+        ],
+    },
+    // 14.12, bugs 28-31 of docs/roadmap/2026-12-14.md: the Linux layer
+    // (long execve arguments, umask, hard links) and the shell (flags of
+    // rm/mkdir/ls, "" and ~ in program arguments).
+    Scenario {
+        name: "linux-args-links",
+        about: "Слой Linux (14.12, ошибки 28-30): `execve` с аргументом 4094…40000 байт (Node `spawnSync('/bin/echo')` получает n+1 байт), длинная переменная окружения, 130000/140000 - E2BIG без падения; `umask(077)` + `open(0644)` -> 0600, `mkdir` под umask, наследование umask ребёнком; `link()`: второе имя, EEXIST, каталог - EPERM, файл живёт до последнего имени, сокет отвечает по второму имени; ssh-keygen создаёт ключ 0600, `ssh-keygen -R` обновляет known_hosts (link в known_hosts.old). Сценарий - /var/tmp/fx-linux.js (кладёт стенд).",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4G",
+        extra: &["-cpu", "max", "-smp", "2"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("pkg install debian"),
+            Step::AwaitOneOf(&["pkg: installed debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
+            Step::Absent("pkg: no package 'debian'"),
+            // The package the bench put on the state partition (no image with
+            // FOSSAI_WITH_NODE is needed).
+            Step::Line("pkg install /var/tmp/nodejs-24.fpk"),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: cannot"], 1_800_000),
+            Step::Wait(3_000),
+            Step::Line("node /var/tmp/fx-linux.js"),
+            Step::Await("fx: done,", 1_200_000),
+            Step::Expect("fx: ok argv 4096 -> 4097"),
+            Step::Expect("fx: ok argv 40000 -> 40001"),
+            Step::Expect("fx: ok argv 140000 -> E2BIG"),
+            Step::Expect("fx: ok umask 077 + open 0644 -> 600"),
+            Step::Expect("fx: ok link: unlink of one name keeps the other"),
+            Step::Expect("fx: ok known_hosts updated through link"),
+            Step::Expect("fx: done, 0 failed"),
+            Step::Absent("fx: FAILED"),
+            Step::Absent("KERNEL PANIC"),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 30_000),
+        ],
+    },
+    Scenario {
+        name: "shell-flags",
+        about: "Оболочка (14.12, ошибка 31): `mkdir -p`, `rm -f` (нет файла - тихо), `rm -r`, `ls -l` (rw-------), пустой аргумент `\"\"` доходит до программы (`bash -c` считает 3), `~` в аргументах программы раскрывается; `ssh-keygen -t ed25519 -N \"\" -f ~/…` как набирает человек - ключ 0600.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4G",
+        extra: &["-cpu", "max", "-smp", "2"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("pkg install debian"),
+            Step::AwaitOneOf(&["pkg: installed debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
+            Step::Line("pkg install /var/tmp/nodejs-24.fpk"),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: cannot"], 1_800_000),
+            Step::Wait(2_000),
+            // A clean slate: `-f` of a missing name says nothing.
+            Step::Line("rm -rf ~/fxs"),
+            Step::Wait(1_000),
+            Step::Line("mkdir -p ~/fxs/a/b/c"),
+            Step::Await("created /", 15_000),
+            Step::Line("ls -l ~/fxs/a/b"),
+            Step::Await("drwxr-xr-x", 15_000),
+            Step::Line("echo hi > ~/fxs/a/f.txt"),
+            Step::Wait(1_000),
+            Step::Line("rm -f ~/fxs/nothing-here ~/fxs/a/f.txt"),
+            Step::Await("removed /", 15_000),
+            Step::Absent("/fxs/nothing-here: "),
+            Step::Absent("/-f"),
+            // An empty argument reaches the program: a, "" and b.
+            Step::Line("bash -c \"echo fx-argc=$#\" x a \"\" b"),
+            Step::Await("fx-argc=3", 60_000),
+            // `~` of a program argument is the home.
+            Step::Line("bash -c \"echo fx-tilde=$1\" x ~/fxs"),
+            Step::Await("fx-tilde=/", 60_000),
+            Step::Absent("fx-tilde=~"),
+            // What the person typed (15.12 report).
+            Step::Line("ssh-keygen -t ed25519 -N \"\" -f ~/fxs/id_fx -C fx"),
+            Step::Await("Your identification has been saved in /", 120_000),
+            Step::Absent("Too many arguments"),
+            Step::Wait(1_000),
+            Step::Line("ls -l ~/fxs/id_fx"),
+            Step::Await("-rw-------", 15_000),
+            Step::Line("rm -r ~/fxs"),
+            Step::Await("removed /", 30_000),
+            Step::Line("ls ~/fxs"),
+            Step::Await("no such file or directory", 15_000),
+            Step::Absent("KERNEL PANIC"),
             Step::Line("exit"),
             Step::Await("finishing the session", 30_000),
         ],
@@ -30949,6 +31312,90 @@ pub const ALL: &[Scenario] = &[
             // /etc/sshd.cfg and ends by itself.
             Step::AwaitAny("sshd: disabled by /etc/sshd.cfg (enabled=0)", 120_000),
             Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // --- 14.12, bug 15: the ISO written as files (Rufus, ISO mode) ---------
+    Scenario {
+        name: "iso-rufus",
+        about: "Bug 15 (14.12, Sony VAIO): the release ISO written as files onto a FAT32 stick, as Rufus does in its default ISO mode - no ISO 9660 volume anywhere. `Запустить без установки` -> the live loader takes \\FREEOS\\KERNEL.ELF and INITRD.IMG from the stick's FAT32 and the desktop comes up.",
+        target: Target::IsoFiles,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Usb,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[],
+        steps: &[
+            Step::AwaitAny("[choice] shown", BOOT),
+            Step::Wait(1_000),
+            Step::Key("ret"),
+            Step::AwaitAny("[choice] picked live", 15_000),
+            Step::Await("FossAi bootloader", BOOT),
+            Step::AwaitAny("taking \\FREEOS\\KERNEL.ELF from the boot volume (the ISO was written as files)", 60_000),
+            Step::AwaitAny("taking \\FREEOS\\INITRD.IMG from the boot volume (the ISO was written as files)", 120_000),
+            Step::Await(crate::version::KERNEL_BANNER, 120_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(4_000),
+            Step::Shot("iso-rufus-desktop"),
+            Step::Line("run /bin/hello"),
+            Step::Await("hello from userspace", 30_000),
+            Step::Absent("boot aborted"),
+            Step::Absent("panicked at"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "iso-rufus-nosys",
+        about: "Bug 15 (14.12, Sony VAIO): a FAT32 stick with the ISO tree but without the kernel and the initrd; DISPLAY.CFG asks the live loader for 1024x768. The loader finds nothing, says how the stick was written (English and Russian), switches the mode and returns; the start window puts its mode back, does not panic in `Blt` and shows the advice about Rufus' DD mode.",
+        target: Target::IsoFiles,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Usb,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[],
+        steps: &[
+            Step::AwaitAny("[choice] shown", BOOT),
+            Step::Wait(1_000),
+            Step::Key("ret"),
+            Step::AwaitAny("[choice] picked live", 15_000),
+            Step::Await("FossAi bootloader", BOOT),
+            Step::AwaitAny("[gop] 1024x768 requested by the system", 30_000),
+            Step::AwaitAny("no FOSSAI ISO 9660 volume among the block devices", 60_000),
+            Step::AwaitAny("The image seems to be written as files (Rufus in ISO mode?)", 30_000),
+            Step::AwaitAny("boot aborted", 30_000),
+            Step::AwaitAny("[choice] the live loader returned: ", 60_000),
+            Step::AwaitAny("after a started image; back to", 15_000),
+            // A cursor step: the second showing of the window, after the return.
+            Step::Await("[choice] shown", 60_000),
+            Step::Wait(1_500),
+            Step::Shot("iso-rufus-nosys-advice"),
+            Step::Absent("panicked at"),
+            Step::Absent("out of bounds"),
         ],
     },
 ];

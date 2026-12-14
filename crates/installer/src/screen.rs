@@ -163,6 +163,9 @@ pub struct Display {
     vis: (usize, usize),
     auto_factor: usize,
     variant: u8,
+    /// The mode this window was laid out for (14.12): the live loader may
+    /// switch modes and come back - see [`Display::restore_mode`].
+    mode: (usize, usize),
 }
 
 impl Display {
@@ -372,6 +375,7 @@ impl Display {
             calls: Cell::new(0),
             tsc_per_us,
             vis: (vis_w, vis_h),
+            mode: (geo.width, geo.height),
             auto_factor: factor,
             variant: 0,
         })
@@ -395,11 +399,15 @@ impl Display {
             return self.variant;
         };
         // Clear what the old variant left outside the new area.
-        let _ = self.gop.borrow_mut().blt(BltOp::VideoFill {
-            color: BltPixel::new(0, 0, 0),
-            dest: (0, 0),
-            dims: (vw, vh),
-        });
+        {
+            let mut gop = self.gop.borrow_mut();
+            let (mw, mh) = gop.current_mode_info().resolution();
+            let _ = gop.blt(BltOp::VideoFill {
+                color: BltPixel::new(0, 0, 0),
+                dest: (0, 0),
+                dims: (vw.min(mw), vh.min(mh)),
+            });
+        }
         self.variant = next;
         self.factor = factor;
         self.surface = surface;
@@ -415,6 +423,25 @@ impl Display {
         logln!("[gop] {}", line.trim_end());
         self.diag.borrow_mut().push_str(&line);
         next
+    }
+
+    /// Put the screen back into the mode this window was laid out for, if a
+    /// started image (the live loader) left another one (14.12, the Sony
+    /// VAIO: 1024x768 afterwards, and the window's `Blt` went out of bounds -
+    /// a panic in `uefi`). `blt_pixels` clips anyway; this keeps the picture.
+    pub fn restore_mode(&mut self) {
+        let mut gop = self.gop.borrow_mut();
+        let now = gop.current_mode_info().resolution();
+        // Set even when the record says nothing changed: the ConsoleOut
+        // splitter keeps reporting its old mode while the device under it was
+        // switched (QEMU, `iso-rufus-nosys`: 1280x800 said, 1024x768 real,
+        // `Blt` refused). SetMode goes through to every device.
+        let want = self.mode;
+        let result = match gop.modes().find(|m| m.info().resolution() == want) {
+            Some(mode) => gop.set_mode(&mode).map_err(|err| err.status()),
+            None => Err(uefi::Status::NOT_FOUND),
+        };
+        logln!("[gop] mode is {}x{} after a started image; back to {}x{}: {:?}", now.0, now.1, want.0, want.1, result);
     }
 
     #[must_use]
@@ -575,15 +602,25 @@ impl Display {
         }
         let mut gop = self.gop.borrow_mut();
         let f = self.factor;
+        // Clip to the mode the screen is in *now* (14.12): `uefi` asserts the
+        // region is inside it, and a mode switched behind our back (the live
+        // loader, the Sony VAIO at 1024x768) made that a panic.
+        let (mw, mh) = gop.current_mode_info().resolution();
         if f == 1 {
+            if dest.0 >= mw || dest.1 >= mh {
+                return true;
+            }
             return gop
                 .blt(BltOp::BufferToVideo {
                     buffer: as_blt(src),
                     src: BltRegion::SubRectangle { coords: (rect.x as usize, rect.y as usize), px_stride: src_w },
                     dest,
-                    dims: (w, h),
+                    dims: (w.min(mw - dest.0), h.min(mh - dest.1)),
                 })
                 .is_ok();
+        }
+        if dest.0 * f >= mw {
+            return true;
         }
         let mut tmp = self.scratch.borrow_mut();
         let out_w = w * f;
@@ -605,12 +642,16 @@ impl Display {
                     tmp.copy_within(base..base + out_w, base + k * out_w);
                 }
             }
+            let at = (dest.0 * f, (dest.1 + row) * f);
+            if at.1 >= mh {
+                break;
+            }
             let ok = gop
                 .blt(BltOp::BufferToVideo {
                     buffer: as_blt(&tmp),
-                    src: BltRegion::Full,
-                    dest: (dest.0 * f, (dest.1 + row) * f),
-                    dims: (out_w, n * f),
+                    src: BltRegion::SubRectangle { coords: (0, 0), px_stride: out_w },
+                    dest: at,
+                    dims: (out_w.min(mw - at.0), (n * f).min(mh - at.1)),
                 })
                 .is_ok();
             if !ok {

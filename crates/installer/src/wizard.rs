@@ -834,21 +834,10 @@ fn op_enabled(st: &St, op: u8) -> bool {
         (1, What::Whole) => matches!(view.table, Table::Mbr | Table::Unreadable) && !view.cleared,
         (2, What::Part(_) | What::Planned(_)) => true,
         (3, What::Free) => !view.created && view.live().next().is_none() && st.plans.get(row.disk).is_some_and(Result::is_ok),
-        (4, What::Part(index)) => extend_room(st, row.disk, index).is_some(),
+        // "Extend" is not implemented (14.12): it only changed this model and
+        // nothing on the disk - greyed, with a note under the buttons.
         _ => false,
     }
-}
-
-/// The last sector a partition can grow to, if there is free space after it.
-fn extend_room(st: &St, disk: usize, index: usize) -> Option<u64> {
-    let view = st.views.get(disk)?;
-    let part = view.parts.get(index)?;
-    let next = view.live().map(|(_, p)| p.first).filter(|&first| first > part.last).min();
-    let sectors = st.disks.get(disk)?.sectors;
-    // The backup GPT takes the last 33 sectors.
-    let end = next.map_or(sectors.saturating_sub(34), |first| first - 1);
-    let bytes = end.saturating_sub(part.last) * u64::from(st.disks[disk].block_size);
-    (bytes > 16 * 1024 * 1024).then_some(end)
 }
 
 fn activate(st: &mut St, ctl: Ctl, payload: &Payload) {
@@ -1040,14 +1029,8 @@ fn disk_op(st: &mut St, op: u8, payload: &Payload) {
             st.rebuild_rows();
             st.dialog = Some(Dialog::Info(w.d_create));
         }
-        4 => {
-            let Some(Row { disk, what: What::Part(index), .. }) = st.rows.get(st.row).copied() else { return };
-            if let Some(end) = extend_room(st, disk, index) {
-                st.views[disk].parts[index].last = end;
-                st.rebuild_rows();
-                st.dialog = Some(Dialog::Info(w.d_extend));
-            }
-        }
+        // "Extend" is greyed (`op_enabled`): FossAi takes the whole disk.
+        4 => st.dialog = Some(Dialog::Info(w.d_extend)),
         _ => {}
     }
 }
@@ -1742,6 +1725,9 @@ fn page_disk(ui: &mut Ui, st: &mut St, w: &Wiz, client: Rect) {
         ui.button(r, &label, Ctl::Op(op), Btn::Ghost, enabled);
         ox += bw as i32 + ui.u(8);
     }
+    // Why "Extend" is grey (14.12): said, not hidden.
+    let room = (x + width as i32 - ox).max(20) as u32;
+    ui.text_clipped(Role::Caption, ox, oy + ui.u(8), w.d_extend, room, P.ink4);
     oy += ui.u(40);
 
     // What the selected disk means.
@@ -1872,7 +1858,8 @@ fn page_components(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
     }
     let ok = match plan {
         Some(Ok(plan)) => {
-            text.push_str(&format!("· {} {}", w.comp_room, size_text(plan.root_bytes, ru)));
+            // Packages go to the state partition (14.12), so its size is the room.
+            text.push_str(&format!("· {} {}", w.comp_room, size_text(plan.state_bytes, ru)));
             ui.text(Role::Body, x, ty, &text, P.ink2);
             true
         }
