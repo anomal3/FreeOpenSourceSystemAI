@@ -42,6 +42,9 @@ pub struct CraftApp {
     pub caption: String,
     pub icon: String,
     pub permissions: String,
+    /// Пересборка того же выпуска нашими средствами (14.12: исправление libc):
+    /// версия пакета `<тег>.<rev>`, чтобы `craftupd` счёл её новее.
+    pub rev: String,
 }
 
 fn versions_file() -> PathBuf {
@@ -76,6 +79,7 @@ fn parse_versions(text: &str) -> Result<Vec<CraftApp>> {
             "caption" => app.caption = value,
             "icon" => app.icon = value,
             "permissions" => app.permissions = value,
+            "rev" => app.rev = value,
             _ => {}
         }
     }
@@ -190,7 +194,10 @@ pub fn package(app: &CraftApp, arch: Arch) -> Result<Option<(String, Vec<u8>)>> 
         say!("пакет {} пропущен: нет build/linux/{}-{} — собрать: cargo xtask craft --app {}", app.name, app.name, arch.name(), app.name);
         return Ok(None);
     };
-    let version = version_of(&tag).to_string();
+    let mut version = version_of(&tag).to_string();
+    if !app.rev.is_empty() {
+        version = format!("{version}.{}", app.rev);
+    }
     let mut pkg = Builder::new(Kind::Package, &app.name, &version);
     pkg.field("summary", &format!("{} {version} — https://github.com/{} (MIT OR Apache-2.0), native FossAi build", app.caption, app.repo));
     pkg.field("about", &format!("{} (выпуск {tag}, исходник https://github.com/{}); сборка FossAi без слоя Linux", app.caption, app.repo));
