@@ -1658,8 +1658,11 @@ fn clipboard(action: usize, ptr: usize, len: usize) -> i64 {
                 return if crate::ui::dragdrop::request_ghost(text) { 0 } else { ERR_BAD_PATH };
             }
             let paths: alloc::vec::Vec<alloc::string::String> = text.split('\n').filter(|line| !line.is_empty()).map(alloc::string::String::from).collect();
-            let Some(dir) = crate::ui::dragdrop::take_drop(&paths) else {
-                return 0;
+            let dir = match crate::ui::dragdrop::take_drop(&paths) {
+                Some(crate::ui::dragdrop::Dropped::Folder(dir)) => dir,
+                // 14.12: typed into a terminal window.
+                Some(crate::ui::dragdrop::Dropped::Typed) => alloc::string::String::from(user_abi::DROP_TYPED),
+                None => return 0,
             };
             let count = dir.len();
             if count > len || !space::user_can(ptr, count, PageFlags::WRITE) {

@@ -1734,8 +1734,13 @@ pub const CLIP_DRAG: usize = 6;
 /// one per line, ended by a zero byte or the length; the buffer is reused
 /// for the answer. Answer: the length of the folder written to the buffer
 /// (the desktop folder, or a folder icon on the desktop) - the program puts
-/// the things there itself; zero - not dropped on the desktop.
+/// the things there itself; zero - not dropped on the desktop. 14.12: the
+/// answer [`DROP_TYPED`] - released over a terminal window, the desktop
+/// typed the paths into its line; the program does nothing more.
 pub const CLIP_DROP: usize = 7;
+/// The [`CLIP_DROP`] answer "typed into the terminal" (14.12): not a path
+/// (paths start with `/`).
+pub const DROP_TYPED: &str = ":typed";
 /// [`SYS_CLIPBOARD`] (27.11): did the desktop drop its icons on a program
 /// window? The answer (written to the buffer, its length returned; zero -
 /// nothing): `c` (Ctrl - copy), `M` (Shift - move) or `m` (as the program's

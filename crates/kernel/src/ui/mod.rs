@@ -3726,6 +3726,21 @@ fn icon_gesture_end(desktop: &mut Compositor, x: i32, y: i32) {
 /// rule (the same volume moves, Ctrl copies, Shift moves). `false` - not
 /// over a program window: lay them on the grid.
 fn icons_to_window(desktop: &mut Compositor, x: i32, y: i32) -> bool {
+    // Over a terminal window (14.12, ROADMAP 14.12 row 26): the icons stay,
+    // their full paths are typed into its line.
+    if dragdrop::focus_terminal_at(desktop, x, y) {
+        let paths: alloc::vec::Vec<alloc::string::String> = desktop
+            .marked_icons()
+            .into_iter()
+            .filter(|index| matches!(desktop.icon_kind(*index), Some(icons::Kind::File | icons::Kind::Folder)))
+            .filter_map(|index| desktop.icon_path(index))
+            .collect();
+        desktop.cancel_icon_lift();
+        kprintln!("  desktop     : {} icon(s) dropped on the terminal", paths.len());
+        dragdrop::type_paths(&paths);
+        log_focus(desktop);
+        return true;
+    }
     let Some((app, local_x, local_y)) = desktop.program_under(x, y) else {
         return false;
     };
@@ -5419,7 +5434,7 @@ fn paste_clipboard() {
 /// Набрать `text` в видимую вкладку терминала нажатиями (вставка; 14.12 -
 /// и команда консольной программы пакета, [`run_in_terminal`]: там `\n` -
 /// это Enter).
-fn queue_typing(text: &str) {
+pub(crate) fn queue_typing(text: &str) {
     // Знак без клавиши ни в одной раскладке набрать нечем: о нём говорится,
     // а не теряется молча.
     let layout = keymap::layout();

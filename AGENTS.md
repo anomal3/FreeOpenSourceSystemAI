@@ -52,6 +52,7 @@
 ### Рабочий стол
 - Свой композитор, окна, Snap, «Пуск», панель задач, трей, уведомления, темы — `kernel/src/ui`.
 - **Значки рабочего стола** (в том числе системные) — `ui/deskicons.rs`, `bin/deskicon.rs`; «Открыть с помощью», корзина, перетаскивание — `ui/{openwith,trash,dragdrop}.rs`.
+- **Файл, брошенный на терминал** (14.12): со стола и из «Файлов» - полный путь (в кавычках при пробелах) набирается в строку ввода, `CLIP_DROP` отвечает `user_abi::DROP_TYPED` - `ui/dragdrop.rs` (`type_paths`, `shell_quote`), сценарий `term-dnd`, [14.12](docs/roadmap/2026-12-14.md) строка 26.
 - Обои, заставка, звуки, «Ножницы», запись экрана — `ui/{wallpaper,saver,sounds,snip,capture}.rs`, `crates/screencast`.
 - «Параметры» — `ui/settings`.
 - **Терминал: длинная вставка и выделение за край** (14.12): Ctrl+V подаётся порциями (`ui::PASTE`, `feed_paste` из `shell::next_key` по месту в `input::queue_free`/`session::room`/`tty::room`), строка редактора 4096 байт; выделение мышью за верх/низ текста прокручивает вид (`ui::select_scroll_tick`); анимации окон: бюджет кадра 60 мс, выбранные человеком - до 120 мс - `ui/mod.rs`, сценарий `terminal-paste-long`, [14.12](docs/roadmap/2026-12-14.md).

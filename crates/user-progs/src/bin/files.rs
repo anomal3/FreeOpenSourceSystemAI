@@ -4622,6 +4622,12 @@ impl Files {
             // same volume moves, another copies, Ctrl copies, Shift moves.
             if drag.out && !paths.is_empty() {
                 if let Some(dir) = drop_target(&paths) {
+                    // 14.12: over a terminal window - the desktop typed the
+                    // paths into its line, nothing to copy or move.
+                    if dir == user_abi::DROP_TYPED {
+                        println(&format!("files: {} path(s) typed into the terminal", paths.len()));
+                        return true;
+                    }
                     let copy = self.drag_copies(&drag, &dir);
                     println(&format!("files: dropped {} item(s) on the desktop into {dir}{}", paths.len(), if copy { " (copy)" } else { "" }));
                     if !copy && dir.trim_end_matches('/') == self.path.trim_end_matches('/') {
