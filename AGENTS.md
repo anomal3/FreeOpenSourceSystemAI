@@ -52,6 +52,7 @@
 - **Значки рабочего стола** (в том числе системные) — `ui/deskicons.rs`, `bin/deskicon.rs`; «Открыть с помощью», корзина, перетаскивание — `ui/{openwith,trash,dragdrop}.rs`.
 - Обои, заставка, звуки, «Ножницы», запись экрана — `ui/{wallpaper,saver,sounds,snip,capture}.rs`, `crates/screencast`.
 - «Параметры» — `ui/settings`.
+- **Терминал: длинная вставка и выделение за край** (14.12): Ctrl+V подаётся порциями (`ui::PASTE`, `feed_paste` из `shell::next_key` по месту в `input::queue_free`/`session::room`/`tty::room`), строка редактора 4096 байт; выделение мышью за верх/низ текста прокручивает вид (`ui::select_scroll_tick`); анимации окон: бюджет кадра 60 мс, выбранные человеком - до 120 мс - `ui/mod.rs`, сценарий `terminal-paste-long`, [14.12](docs/roadmap/2026-12-14.md).
 - Программы: «Файлы», Блокнот, фото, архиватор (7-Zip), `mc`, Диспетчер задач, Диспетчер устройств, «Сетевые подключения», средства администрирования — `crates/user-progs/src/bin`.
 - Офисные программы Craft — `ports/craft`.
 - Мобильный режим и телефон — [docs/PHONE.md](docs/PHONE.md).

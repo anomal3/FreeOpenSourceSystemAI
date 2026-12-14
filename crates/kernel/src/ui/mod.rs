@@ -2623,55 +2623,6 @@ pub fn select_scroll_tick() {
     });
 }
 
-/// Мигание курсора терминала (14.12): когда последний раз сменилась фаза,
-/// какая она, и какой ввод видели.
-static CARET_TOGGLED_MS: AtomicU64 = AtomicU64::new(0);
-static CARET_VISIBLE: AtomicBool = AtomicBool::new(true);
-static CARET_INPUT_MS: AtomicU64 = AtomicU64::new(0);
-
-/// Полпериода мигания, мс (Windows — 530).
-const CARET_BLINK_MS: u64 = 500;
-
-/// Без ввода дольше — курсор перестаёт мигать и горит ровно (как в Windows):
-/// стол не будит кадры ради одной ячейки, пока за машиной никого нет.
-const CARET_BLINK_IDLE_MS: u64 = 15_000;
-
-/// Фаза курсора на этот шаг стола.
-fn caret_phase() -> bool {
-    let now = crate::time::uptime_ms();
-    let input = crate::power::last_input_ms();
-    if CARET_INPUT_MS.swap(input, Ordering::Relaxed) != input {
-        // Набирают — курсор виден и отсчёт мигания заново.
-        CARET_TOGGLED_MS.store(now, Ordering::Relaxed);
-        CARET_VISIBLE.store(true, Ordering::Relaxed);
-        return true;
-    }
-    if now.saturating_sub(input) > CARET_BLINK_IDLE_MS {
-        CARET_VISIBLE.store(true, Ordering::Relaxed);
-        return true;
-    }
-    let visible = CARET_VISIBLE.load(Ordering::Relaxed);
-    if now.saturating_sub(CARET_TOGGLED_MS.load(Ordering::Relaxed)) + 50 >= CARET_BLINK_MS {
-        CARET_TOGGLED_MS.store(now, Ordering::Relaxed);
-        CARET_VISIBLE.store(!visible, Ordering::Relaxed);
-        return !visible;
-    }
-    visible
-}
-
-/// Курсор терминала — к виду по умолчанию (мигающее подчёркивание): программа
-/// переднего плана кончилась, а её `CSI n SP q` остался бы оболочке.
-pub fn reset_caret() {
-    let session = crate::sched::session();
-    with_session_window(session, |window| {
-        window.with_session(session, |window| {
-            if window.term_caret().is_some_and(|caret| caret != (mini_ui::text::CaretShape::Underline, true)) {
-                window.term_caret_shape(mini_ui::text::CaretShape::Underline, true);
-            }
-        });
-    });
-}
-
 pub fn tick() {
     // Запуски программ Windows (21.11): кончились ли, значки — вне замка
     // стола (см. `launch`).
@@ -2761,10 +2712,6 @@ pub fn tick() {
         }
         desktop.expire_toast();
         desktop.context_hover_tick();
-        // Курсор терминала: мигание в окне в фокусе, рамка в остальных (14.12).
-        if desktop.caret_tick(caret_phase()) {
-            desktop.present();
-        }
         // «Определить» (24.11): plates asked by «Параметры» or OBS.
         let identify = IDENTIFY_MS.swap(0, Ordering::Relaxed);
         if identify != 0 {

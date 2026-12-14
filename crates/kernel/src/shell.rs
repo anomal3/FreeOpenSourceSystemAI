@@ -3977,8 +3977,6 @@ fn foreground(id: sched::TaskId, label: &str) {
         tty::push(editor.as_str().as_bytes());
     }
     tty::set_foreground(None);
-    // Вид курсора, заданный программой (DECSCUSR), — обратно к умолчанию.
-    ui::reset_caret();
     ui::shell_status(None);
     // Код — как его показывает bash: снятая программа — 130 (Ctrl+C), убитая
     // ядром — 139 (как от SIGSEGV).

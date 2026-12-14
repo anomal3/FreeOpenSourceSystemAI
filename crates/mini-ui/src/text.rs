@@ -424,30 +424,6 @@ pub struct TextGrid {
     /// The main screen while a full-screen program draws on the alternate
     /// one (`CSI ?1049h`, 29.11): it comes back on `CSI ?1049l`.
     alternate: Option<SavedScreen>,
-    /// Вид курсора (14.12): подчёркивание по умолчанию, блок или черта по
-    /// `CSI n SP q` (DECSCUSR) программы.
-    caret_shape: CaretShape,
-    /// Мигает ли курсор (DECSCUSR чётные — ровный).
-    caret_blinks: bool,
-    /// Фаза мигания: курсор сейчас виден.
-    caret_on: bool,
-    /// Окно в фокусе: курсор сплошной и мигает; без фокуса — ровная рамка
-    /// ячейки, чтобы было видно, куда пойдёт ввод, но не отвлекало.
-    caret_focused: bool,
-    /// Где курсор был при прошлом рисовании: сдвинулся — фаза мигания
-    /// начинается с «виден» (курсор не прячется во время набора).
-    caret_seen: (u32, u32),
-}
-
-/// Вид текстового курсора (14.12, DECSCUSR).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum CaretShape {
-    /// Черта под ячейкой (умолчание).
-    Underline,
-    /// Вся ячейка в обратных цветах.
-    Block,
-    /// Вертикальная черта у левого края ячейки.
-    Bar,
 }
 
 /// The main screen kept under the alternate one.
@@ -548,11 +524,6 @@ impl TextGrid {
             hidden: false,
             region: None,
             alternate: None,
-            caret_shape: CaretShape::Underline,
-            caret_blinks: true,
-            caret_on: true,
-            caret_focused: true,
-            caret_seen: (0, 0),
         })
     }
 
@@ -1410,53 +1381,7 @@ impl TextGrid {
         }
     }
 
-    /// Окно терминала получило или потеряло фокус (14.12): в фокусе курсор
-    /// сплошной и мигает, без фокуса — ровная рамка ячейки. `true` — вид
-    /// поменялся (перерисована одна ячейка).
-    pub fn set_caret_focus(&mut self, surface: &mut Surface, focused: bool) -> bool {
-        if self.caret_focused == focused {
-            return false;
-        }
-        self.erase_cursor(surface);
-        self.caret_focused = focused;
-        self.caret_on = true;
-        self.draw_cursor(surface);
-        true
-    }
-
-    /// Вид курсора от программы (DECSCUSR, 14.12).
-    pub fn set_caret_shape(&mut self, surface: &mut Surface, shape: CaretShape, blinks: bool) {
-        self.erase_cursor(surface);
-        self.caret_shape = shape;
-        self.caret_blinks = blinks;
-        self.caret_on = true;
-        self.draw_cursor(surface);
-    }
-
-    /// Вид курсора сейчас.
-    #[must_use]
-    pub const fn caret_shape(&self) -> (CaretShape, bool) {
-        (self.caret_shape, self.caret_blinks)
-    }
-
-    /// Фаза мигания (14.12): курсор виден или погашен. Перерисовывается
-    /// одна ячейка. `true` — что-то поменялось на экране. Ровный курсор
-    /// (DECSCUSR чётный) и окно без фокуса не мигают.
-    pub fn blink(&mut self, surface: &mut Surface, visible: bool) -> bool {
-        if !self.cursor_enabled || !self.caret_focused || !self.caret_blinks || self.view > 0 || self.hidden {
-            return false;
-        }
-        if self.caret_on == visible {
-            return false;
-        }
-        self.erase_cursor(surface);
-        self.caret_on = visible;
-        self.draw_cursor(surface);
-        true
-    }
-
-    /// Курсор: подчёркивание под текущей ячейкой (или блок, черта — по
-    /// DECSCUSR); без фокуса окна — рамка ячейки.
+    /// Курсор — подчёркивание под текущей ячейкой.
     ///
     /// Подчёркивание, а не заливка ячейки: блок скрыл бы символ под собой, а
     /// курсор стоит именно там, где только что напечатан символ.
@@ -1470,55 +1395,16 @@ impl TextGrid {
         {
             return;
         }
-        if (self.row, self.col) != self.caret_seen {
-            self.caret_seen = (self.row, self.col);
-            self.caret_on = true;
-        }
-        if self.caret_focused && self.caret_blinks && !self.caret_on {
-            return;
-        }
         let cell = self.cell_rect(self.col, self.row);
-        let index = (self.row * self.cols + self.col) as usize;
+        // Толщина подчёркивания растёт вместе с кеглем: на строке в 25 точек
+        // черта в одну точку теряется, на строке в 17 черта в две — жирна.
+        let thick = (self.cell.1 / 12).max(1);
+        let line = Rect::new(cell.x, cell.bottom() - thick as i32, cell.w, thick);
         // Цвет — текста этой ячейки, а не окна: курсор в поле редактора на
         // синем фоне цветом темы был бы тёмной чертой на тёмном.
-        let attr = self.attrs[index];
-        let (ink, _) = self.colors(attr);
-        if !self.caret_focused {
-            // Рамка в точку: видно, куда пойдёт ввод, и не спорит с курсором
-            // окна в фокусе.
-            for edge in [
-                Rect::new(cell.x, cell.y, cell.w, 1),
-                Rect::new(cell.x, cell.bottom() - 1, cell.w, 1),
-                Rect::new(cell.x, cell.y, 1, cell.h),
-                Rect::new(cell.x + cell.w as i32 - 1, cell.y, 1, cell.h),
-            ] {
-                surface.fill(edge, ink);
-            }
-            self.mark(cell);
-            self.cursor_drawn = true;
-            return;
-        }
-        match self.caret_shape {
-            CaretShape::Block => {
-                let ch = self.cells[index];
-                let selected = self.selection.is_some() && self.is_selected(self.scrolled + u64::from(self.row), self.col);
-                self.paint_cell(surface, self.col, self.row, ch, attr, !selected);
-            }
-            CaretShape::Bar => {
-                let thick = (self.cell.0 / 6).max(2).min(cell.w);
-                let line = Rect::new(cell.x, cell.y, thick, cell.h);
-                surface.fill(line, ink);
-                self.mark(line);
-            }
-            CaretShape::Underline => {
-                // Толщина растёт вместе с кеглем, но не тоньше двух точек
-                // (14.12: в одну точку курсор на 4K-экране терялся).
-                let thick = (self.cell.1 / 8).max(2).min(cell.h);
-                let line = Rect::new(cell.x, cell.bottom() - thick as i32, cell.w, thick);
-                surface.fill(line, ink);
-                self.mark(line);
-            }
-        }
+        let (ink, _) = self.colors(self.attrs[(self.row * self.cols + self.col) as usize]);
+        surface.fill(line, ink);
+        self.mark(line);
         self.cursor_drawn = true;
     }
 

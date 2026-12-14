@@ -2511,40 +2511,6 @@ impl Window {
         self.damage = self.damage.union(&grid.take_damage());
     }
 
-    /// Курсор терминала (14.12): фокус окна и фаза мигания. `true` —
-    /// перерисована ячейка курсора, нужен кадр.
-    pub fn term_caret_tick(&mut self, focused: bool, visible: bool) -> bool {
-        let Content::Text(grid) = &mut self.content else {
-            return false;
-        };
-        let mut changed = grid.set_caret_focus(&mut self.surface, focused);
-        if focused {
-            changed |= grid.blink(&mut self.surface, visible);
-        }
-        if changed {
-            self.damage = self.damage.union(&grid.take_damage());
-        }
-        changed
-    }
-
-    /// Вид курсора от программы: `CSI n SP q` (DECSCUSR, 14.12).
-    pub fn term_caret_shape(&mut self, shape: mini_ui::text::CaretShape, blinks: bool) {
-        let Content::Text(grid) = &mut self.content else {
-            return;
-        };
-        grid.set_caret_shape(&mut self.surface, shape, blinks);
-        self.damage = self.damage.union(&grid.take_damage());
-    }
-
-    /// Вид курсора терминала сейчас (для журнала и стенда).
-    #[must_use]
-    pub fn term_caret(&self) -> Option<(mini_ui::text::CaretShape, bool)> {
-        match &self.content {
-            Content::Text(grid) => Some(grid.caret_shape()),
-            _ => None,
-        }
-    }
-
     /// Насколько экранная высота `y` ушла за верх (больше нуля) или низ
     /// (меньше нуля) сетки терминала, в строках с единицы; ноль — внутри
     /// (14.12: выделение мышью прокручивает вид, когда тянут за край).
