@@ -1424,7 +1424,7 @@ fn resume_part(target: &Target, want: &str, size: u64, hasher: &mut fpk::Hasher)
         close(fd);
         got > 0 && &known[..got as usize] == want.as_bytes()
     };
-    let mut info = user_progs::Stat::default();
+    let mut info = user_abi::Stat::default();
     let part = if user_progs::stat(target.part, &mut info) == 0 { info.size } else { 0 };
     if same && part > 0 && part <= size {
         Line::new()
@@ -1825,7 +1825,7 @@ fn from_file(path: &str) -> i64 {
         return 1;
     }
     let total = header.total_len();
-    let mut info = user_progs::Stat::default();
+    let mut info = user_abi::Stat::default();
     let size = if user_progs::stat(path, &mut info) == 0 { info.size } else { 0 };
     if size < total {
         close(fd);
