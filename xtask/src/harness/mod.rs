@@ -375,9 +375,11 @@ pub fn run(opts: &TestOptions) -> Result<()> {
 /// The pieces then go, longest first, to the least loaded of `n * jobs`
 /// worker slots (a runner plays `jobs` units at once), cost = the sum of the
 /// scenarios' seconds from `durations` (`--durations`, a run's TSV; unknown -
-/// [`UNKNOWN_SECONDS`]). A piece that asks for the update server
-/// (`host_repo`) avoids a runner that already has one: the server's ports
-/// belong to the configuration (see [`HostPorts`]).
+/// [`UNKNOWN_SECONDS`]). Two pieces of one configuration never share a
+/// runner: the installed disk is one file per configuration
+/// (`build/target-<arch>-<profile>.img`, QEMU's write lock refused the second
+/// one in run 49584756221), and so are the update server's ports (see
+/// [`HostPorts`]).
 fn shard(
     plan: Vec<Unit>,
     k: usize,
@@ -410,17 +412,26 @@ fn shard(
                 .sum()
         })
         .collect();
-    let repo: Vec<bool> = units.iter().map(|unit| unit.runs.iter().any(|run| run.scenario.host_repo)).collect();
+    // The configuration whose installed disk the unit holds, if any.
+    let disk: Vec<Option<(Arch, bool)>> = units
+        .iter()
+        .map(|unit| {
+            unit.runs
+                .iter()
+                .any(|run| run.scenario.target.shares_target_disk())
+                .then_some((unit.arch, unit.release))
+        })
+        .collect();
 
     // Longest processing time first; stable, so ties keep the plan order.
     let jobs = jobs.max(1);
     let mut order: Vec<usize> = (0..units.len()).collect();
     order.sort_by_key(|&index| std::cmp::Reverse(cost[index]));
     let mut load = vec![0u64; n * jobs];
-    let mut has_repo = vec![false; n];
+    let mut disks: Vec<Vec<(Arch, bool)>> = vec![Vec::new(); n];
     let mut owner = vec![0usize; units.len()];
     for index in order {
-        let free = |slot: &usize| !repo[index] || !has_repo[slot / jobs];
+        let free = |slot: &usize| disk[index].is_none_or(|config| !disks[slot / jobs].contains(&config));
         let pick = |only_free: bool| {
             (0..n * jobs)
                 .filter(|slot| !only_free || free(slot))
@@ -429,7 +440,9 @@ fn shard(
         let slot = pick(true).or_else(|| pick(false)).unwrap_or(0);
         load[slot] += cost[index];
         owner[index] = slot / jobs;
-        has_repo[slot / jobs] |= repo[index];
+        if let Some(config) = disk[index] {
+            disks[slot / jobs].push(config);
+        }
     }
     let mine: Vec<(Unit, u64)> = units
         .into_iter()
