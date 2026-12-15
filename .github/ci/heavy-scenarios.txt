@@ -23,6 +23,9 @@ mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl | - 
 # Need the owner's machine, never a runner: mstsc of Windows, his Windows PC
 # in the LAN, the xrdp container started by hand (.github/ci/never does not exist).
 owner    | .github/ci/never | - | rdp-mstsc rdpc-windows rdpc-xrdp smb
+# NetSurf is a removal candidate (docs/roadmap/2026-12-14.md, row 36): not built
+# in CI (not in PORTS of scenarios.yml), its scenarios are always skipped.
+netsurf  | .github/ci/never | - | netsurf mobile-netsurf
 # Packages made by the C# SDK and cargo-fossai on the PC (dotnet SDK + templates).
 sdk      | build/sdk-test/demo-cs/target/fossai/demo-cs-0.1.0.fpk,build/sdk-test/SdkDemo/bin/Release/SdkDemo.fpk,build/sdk-test/fpkcon-1.0.0.fpk | - | sdk-cs sdk-dotnet fpk-update
 all      | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk,build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk,build/toolchain/games/obs-30.fpk,build/toolchain/games/vlc-3.0.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_PROTON,FOSSAI_WITH_OBS,FOSSAI_WITH_VLC,FOSSAI_WITH_NODE | iso-installed-pkgs

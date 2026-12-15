@@ -75,7 +75,9 @@ env:
   FIXED_MTIME: "2000-01-01 00:00:00 UTC"
   CARGO_TERM_COLOR: never
   # Лёгкие чужие проекты (xtask/src/thirdparty.rs, порядок — зависимости).
-  PORTS: zlib lua libpng pixman freetype expat fontconfig cairo mbedtls curl dejavu sdl2 sdl2_mixer doomgeneric sopwith libjpeg netsurf freedoom libcxx llama stories15m 7zip
+  # NetSurf (кандидат на удаление, 2026-12-14.md, строка 36) не собирается:
+  # образ без него собирается штатно, его сценарии — в heavy-scenarios.txt.
+  PORTS: zlib lua libpng pixman freetype expat fontconfig cairo mbedtls curl dejavu sdl2 sdl2_mixer doomgeneric sopwith libjpeg freedoom libcxx llama stories15m 7zip
 
 jobs:
   build:
