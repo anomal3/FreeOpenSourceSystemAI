@@ -152,6 +152,8 @@ pub fn build(source: &Path, work: &Path, arch: Arch) -> Result<()> {
         thirdparty::to_posix(&host.join("include"))
     );
     let host_ld = format!("BUILD_LDFLAGS=-L{}", thirdparty::to_posix(&host.join("lib")));
+    // libpng of the build machine wants libm off Windows (CI on Linux).
+    let host_png = String::from(if cfg!(windows) { "BUILD_LIBPNG_LDFLAGS=-lpng -lz" } else { "BUILD_LIBPNG_LDFLAGS=-lpng -lz -lm" });
     let pkg_config = format!("PKG_CONFIG={triple}-pkg-config");
     let netsurf_prefix = format!("PREFIX={PREFIX}");
     let mut args: Vec<&str> = vec!["-j6", &shell, "TARGET=framebuffer"];
@@ -160,8 +162,7 @@ pub fn build(source: &Path, work: &Path, arch: Arch) -> Result<()> {
         &pkg_config,
         &host_cc,
         &host_ld,
-        // libpng of the build machine wants libm off Windows (CI on Linux).
-        if cfg!(windows) { "BUILD_LIBPNG_LDFLAGS=-lpng -lz" } else { "BUILD_LIBPNG_LDFLAGS=-lpng -lz -lm" },
+        &host_png,
         &netsurf_prefix,
         // Без JavaScript — так и задумано: Duktape и его привязки (nsgenbind)
         // не собираются вовсе. Без OpenSSL: TLS у libcurl свой (mbedTLS), а
