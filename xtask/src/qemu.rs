@@ -66,6 +66,10 @@ pub struct RunOptions {
     /// (`linux,initrd-start`/`-end`) — ровно так, как заводской загрузчик
     /// телефона передаёт свой RAM-диск. Без него ядро поднимается без корня.
     pub direct_initrd: Option<PathBuf>,
+    /// Extra options for every `-drive` of a disk (`throttling.bps-write=…`).
+    /// None - nothing added. The harness sets it from
+    /// `FREEOS_QEMU_INSTALL_DRIVE` for the installer scenarios (CI).
+    pub drive_extra: Option<String>,
 }
 
 /// Каким контроллером подключены носители.
@@ -197,6 +201,7 @@ impl Default for RunOptions {
             allow_reboot: false,
             direct_kernel: None,
             direct_initrd: None,
+            drive_extra: None,
         }
     }
 }
@@ -493,6 +498,7 @@ fn attach_disk(
     bus: DiskBus,
     ahci_port: &mut usize,
     multiple: bool,
+    extra: Option<&str>,
 ) -> Result<()> {
     let bus = match drive {
         // Каталог хоста подключается virtio всегда: с него грузится прошивка,
@@ -505,8 +511,9 @@ fn attach_disk(
         _ => bus,
     };
     cmd.arg("-drive").arg(format!(
-        "if=none,id=disk{index},format=raw,file={}",
-        drive_file(drive)?
+        "if=none,id=disk{index},format=raw,file={}{}",
+        drive_file(drive)?,
+        extra.map(|more| format!(",{more}")).unwrap_or_default()
     ));
     match bus {
         DiskBus::Virtio => {
@@ -601,7 +608,7 @@ pub fn command(opts: &RunOptions, built: &Built) -> Result<Command> {
                     cmd.args(["-cdrom", &util::qemu_path(path)?]);
                     continue;
                 }
-                attach_disk(&mut cmd, index, drive, opts.disk_bus, &mut ahci_port, multiple_disks)?;
+                attach_disk(&mut cmd, index, drive, opts.disk_bus, &mut ahci_port, multiple_disks, opts.drive_extra.as_deref())?;
             }
             // Видео на q35 есть по умолчанию (stdvga), а QemuVideoDxe в OVMF
             // отдаёт по нему GOP с честным линейным framebuffer'ом — именно то,
@@ -633,7 +640,7 @@ pub fn command(opts: &RunOptions, built: &Built) -> Result<Command> {
                     cmd.args(["-device", &format!("scsi-cd,drive=cd{index}")]);
                     continue;
                 }
-                attach_disk(&mut cmd, index, drive, opts.disk_bus, &mut ahci_port, multiple_disks)?;
+                attach_disk(&mut cmd, index, drive, opts.disk_bus, &mut ahci_port, multiple_disks, opts.drive_extra.as_deref())?;
             }
             // Графика: на virt по умолчанию НЕТ видеоустройства вообще.
             //

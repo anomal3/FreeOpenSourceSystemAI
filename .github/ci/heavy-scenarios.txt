@@ -20,4 +20,7 @@ java     | build/toolchain/games/jbr-25.fpk | FOSSAI_WITH_RIDER | java rider vbo
 obsos    | build/linux/jsprobe-x86_64,build/linux/servo-browser-x86_64 | - | servo-js servo-deps servo-page servo-window obsos-sites obsos-github obsos-downloads obsos-web obsos-rupor obsos-storage obsos-webgl obsos-webrtc
 craft    | build/linux/gridcraft-x86_64,build/linux/wordcraft-x86_64,build/linux/pdfcraft-x86_64,build/linux/mailcraft-x86_64 | - | craft-gridcraft craft-wordcraft craft-pdfcraft craft-mailcraft files-open-types
 mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl | - | mono mono-net mono-installed mono-drawing mono-forms mono-popups
+# Need the owner's machine, never a runner: mstsc of Windows, his Windows PC
+# in the LAN, the xrdp container started by hand (.github/ci/never does not exist).
+owner    | .github/ci/never | - | rdp-mstsc rdpc-windows rdpc-xrdp
 all      | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk,build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk,build/toolchain/games/obs-30.fpk,build/toolchain/games/vlc-3.0.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_PROTON,FOSSAI_WITH_OBS,FOSSAI_WITH_VLC,FOSSAI_WITH_NODE | iso-installed-pkgs

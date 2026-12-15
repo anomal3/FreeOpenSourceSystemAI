@@ -99,10 +99,21 @@ pub fn run(
     std::fs::create_dir_all(&out)?;
     std::fs::write(out.join("actions.txt"), actions.replace("\r\n", "\n"))?;
     let started = Instant::now();
-    let mut child = Command::new(&docker)
-        .args(["run", "--rm", "-v"])
+    let mut cmd = Command::new(&docker);
+    cmd.args(["run", "--rm"]);
+    // Docker Desktop (Windows) reaches the host's loopback as
+    // `host.docker.internal`; Docker on Linux (CI) has no such name, the
+    // container shares the host's network instead.
+    let host = if cfg!(windows) {
+        "host.docker.internal"
+    } else {
+        cmd.args(["--network", "host"]);
+        "127.0.0.1"
+    };
+    let mut child = cmd
+        .arg("-v")
         .arg(format!("{}:/out", out.display()))
-        .args([image.as_str(), "host.docker.internal", &port.to_string(), user, password, &size.0.to_string(), &size.1.to_string()])
+        .args([image.as_str(), host, &port.to_string(), user, password, &size.0.to_string(), &size.1.to_string()])
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

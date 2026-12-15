@@ -69,6 +69,9 @@ env:
   RUST_NIGHTLY: nightly-2026-08-11
   RUSTUP_TOOLCHAIN: nightly-2026-08-11
   MESON_VERSION: 1.12.0
+  # QEMU как на ПК (11.0.50): в Ubuntu 24.04 он 8.2, и у него нет свойств
+  # устройств, которых ждут сценарии (qemu-xhci.msix и др.).
+  QEMU_VERSION: 11.0.0
   FIXED_MTIME: "2000-01-01 00:00:00 UTC"
   CARGO_TERM_COLOR: never
   # Лёгкие чужие проекты (xtask/src/thirdparty.rs, порядок — зависимости).
@@ -279,8 +282,34 @@ jobs:
           echo "shards=$(seq 1 "$n" | jq -sc .)" >> "$GITHUB_OUTPUT"
           echo "shards=$n"
 
+  qemu:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Кеш QEMU
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /opt/qemu
+          key: qemu-${{ env.QEMU_VERSION }}-noble-x86_64-v1
+      - name: Сборка QEMU ${{ env.QEMU_VERSION }}
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends libglib2.0-dev libpixman-1-dev libslirp-dev \
+            libfdt-dev zlib1g-dev ninja-build python3-venv flex bison
+          sudo mkdir -p /opt/qemu && sudo chown "$(id -u):$(id -g)" /opt/qemu
+          curl -fL --retry 5 -o "$RUNNER_TEMP/qemu.tar.xz" "https://download.qemu.org/qemu-$QEMU_VERSION.tar.xz"
+          tar -xf "$RUNNER_TEMP/qemu.tar.xz" -C "$RUNNER_TEMP"
+          cd "$RUNNER_TEMP/qemu-$QEMU_VERSION"
+          ./configure --prefix=/opt/qemu --target-list=x86_64-softmmu --enable-kvm --enable-slirp \
+            --disable-docs --disable-werror --disable-gtk --disable-sdl
+          make -j"$(nproc)"
+          make install
+      - run: /opt/qemu/bin/qemu-system-x86_64 --version && ls /opt/qemu/share/qemu | grep edk2 || true
+
   shard:
-    needs: build
+    needs: [build, qemu]
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
@@ -307,6 +336,14 @@ jobs:
         with:
           qemu: "true"
 
+      - name: QEMU ${{ env.QEMU_VERSION }}
+        uses: actions/cache/restore@v4
+        with:
+          path: /opt/qemu
+          key: qemu-${{ env.QEMU_VERSION }}-noble-x86_64-v1
+          fail-on-cache-miss: true
+      - run: echo /opt/qemu/bin >> "$GITHUB_PATH"
+
       - name: KVM
         if: env.ARCH == 'x86_64'
         run: |
@@ -315,6 +352,10 @@ jobs:
           sudo udevadm trigger --name-match=kvm
           ls -la /dev/kvm
           echo "FREEOS_QEMU_EXTRA=-accel kvm" >> "$GITHUB_ENV"
+          # Под KVM установка копирует за секунды и закрывает окно со
+          # слайдами раньше, чем сценарий его листает: запись целевого диска
+          # установщика — 3 МБ/с (xtask/src/harness/mod.rs, drive_extra).
+          echo "FREEOS_QEMU_INSTALL_DRIVE=throttling.bps-write=3000000" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
@@ -364,7 +405,7 @@ jobs:
           if-no-files-found: ignore
 
   summary:
-    needs: [build, shard]
+    needs: [build, qemu, shard]
     if: always() && needs.build.result == 'success'
     runs-on: ubuntu-24.04
     steps:

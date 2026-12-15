@@ -1098,6 +1098,16 @@ fn execute(
             Target::DeviceTree => built.initrd().map(Path::to_path_buf),
             _ => None,
         },
+        // FREEOS_QEMU_INSTALL_DRIVE (CI, 15.12): extra `-drive` options for
+        // the installer scenarios, e.g. `throttling.bps-write=3000000`. Under
+        // KVM the copy is over in seconds and the progress window with its
+        // slideshow is gone before the steps that page through it.
+        drive_extra: match scenario.target {
+            Target::Installer | Target::IsoInstaller => {
+                std::env::var("FREEOS_QEMU_INSTALL_DRIVE").ok().filter(|more| !more.is_empty())
+            }
+            _ => None,
+        },
         ..RunOptions::default()
     };
 

@@ -33,4 +33,10 @@ runs:
           --target x86_64-unknown-uefi --target aarch64-unknown-uefi \
           --target x86_64-unknown-none --target aarch64-unknown-none-softfloat --target aarch64-unknown-none
         rustc -vV
+        # build-std следит за временем файлов rust-src, а rustup ставит их со
+        # временем установки: без этого шард пересобрал бы core и всё выше,
+        # хотя target/ пришёл артефактом (см. FIXED_MTIME в scenarios.yml).
+        if [ -n "${FIXED_MTIME:-}" ]; then
+          find "$(rustc --print sysroot)/lib/rustlib/src" -exec touch -h -d "$FIXED_MTIME" {} +
+        fi
         clang --version | head -1 || true
