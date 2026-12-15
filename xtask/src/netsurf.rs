@@ -254,7 +254,12 @@ fn host_libraries(work: &Path) -> Result<PathBuf> {
             let object = objects.join(format!("{name}_{file}.o"));
             let mut cmd = Command::new(&clang);
             cmd.args(["-O2", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_DEPRECATE"])
-                .arg(format!("-I{}", include.display()))
+                .arg(format!("-I{}", include.display()));
+            // Off Windows zlib reads `lseek` from <unistd.h> (CI on Linux).
+            if !cfg!(windows) {
+                cmd.arg("-DZ_HAVE_UNISTD_H");
+            }
+            cmd
                 .arg("-c")
                 .arg(dir.join(format!("{file}.c")))
                 .arg("-o")
@@ -267,7 +272,8 @@ fn host_libraries(work: &Path) -> Result<PathBuf> {
         }
         let status = Command::new(&ar)
             .arg("rcs")
-            .arg(lib.join(format!("{name}.lib")))
+            // `-lz` finds `z.lib` under MSVC clang and `libz.a` elsewhere.
+            .arg(lib.join(if cfg!(windows) { format!("{name}.lib") } else { format!("lib{name}.a") }))
             .args(&built)
             .status()
             .with_context(|| format!("не удалось запустить {}", ar.display()))?;

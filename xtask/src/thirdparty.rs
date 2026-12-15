@@ -982,11 +982,16 @@ fn fetch(project: &Project, refresh: bool) -> Result<PathBuf> {
         return Ok(archive);
     }
 
-    let mut tar = Command::new("tar");
-    tar.current_dir(&root)
+    // tar of Windows (bsdtar) opens zip as well; GNU tar does not.
+    let zip = !cfg!(windows) && archive.extension().is_some_and(|ext| ext == "zip");
+    let mut tar = Command::new(if zip { "unzip" } else { "tar" });
+    tar.current_dir(&root);
+    if zip {
+        tar.args(["-q", "-o"]).arg(archive.file_name().unwrap());
+    } else {
         // `-xf` без буквы сжатия: tar узнаёт gzip и xz по содержимому.
-        .arg("-xf")
-        .arg(archive.file_name().unwrap());
+        tar.arg("-xf").arg(archive.file_name().unwrap());
+    }
     if project.how == How::LlvmRuntimes {
         tar.args(["--exclude", "*/test/*"]);
         tar.args(LLVM_MEMBERS.iter().map(|member| format!("{}/{member}", project.unpacked)));
@@ -1592,6 +1597,13 @@ fn copy_tree(from: &Path, to: &Path) -> Result<()> {
             fs::copy(entry.path(), &target).with_context(|| {
                 format!("не скопировать {} -> {}", entry.path().display(), target.display())
             })?;
+            // The copy keeps the file's time, as `fs::copy` does on Windows
+            // anyway: on Linux it would be "now", and autotools projects
+            // (expat) would want to regenerate `aclocal.m4` with a tool the
+            // machine lacks.
+            if let Ok(time) = entry.metadata().and_then(|meta| meta.modified()) {
+                let _ = fs::File::options().write(true).open(&target).and_then(|file| file.set_modified(time));
+            }
         }
     }
     Ok(())
