@@ -122,6 +122,29 @@ pub struct TestOptions {
     pub windowed: bool,
     /// Сколько прогонов вести одновременно. Ноль — выбрать по числу ядер.
     pub jobs: usize,
+    /// Only part K of N of the plan, K from 1 (`--shard K/N`, CI).
+    pub shard: Option<(usize, usize)>,
+    /// Scenarios left out of the run (`--skip`).
+    pub skip: Vec<String>,
+    /// TSV of the results (`--results`).
+    pub results: Option<PathBuf>,
+    /// Print the plan and exit (`--dry-run`).
+    pub dry_run: bool,
+    /// Build what the plan needs and exit (`--build-only`).
+    pub build_only: bool,
+}
+
+/// `K/N` of `--shard`: 1 <= K <= N.
+pub fn parse_shard(text: &str) -> Result<(usize, usize)> {
+    let (k, n) = text
+        .split_once('/')
+        .with_context(|| format!("--shard {text}: expected K/N, e.g. 3/16"))?;
+    let k: usize = k.trim().parse().with_context(|| format!("--shard {text}: K is not a number"))?;
+    let n: usize = n.trim().parse().with_context(|| format!("--shard {text}: N is not a number"))?;
+    if n == 0 || k == 0 || k > n {
+        bail!("--shard {text}: need 1 <= K <= N");
+    }
+    Ok((k, n))
 }
 
 /// Результат одного сценария.
@@ -140,6 +163,7 @@ struct Outcome {
 }
 
 /// Один прогон: сценарий на конкретной машине с конкретным профилем.
+#[derive(Clone)]
 struct Run {
     order: usize,
     scenario: &'static Scenario,
@@ -223,6 +247,16 @@ pub fn run(opts: &TestOptions) -> Result<()> {
             .filter(|s| crate::rider::enabled() || !crate::rider::SCENARIOS.contains(&s.name))
             .collect(),
     };
+    // `--skip` (CI): scenarios whose packages this machine does not have.
+    // Before the FOSSAI_WITH_* switches below, so that a skipped Node.js
+    // scenario does not ask for the nodejs package.
+    if let Some(unknown) = opts.skip.iter().find(|name| !scenarios::ALL.iter().any(|s| s.name == name.trim())) {
+        say!("стенд: --skip {unknown}: no such scenario, ignored");
+    }
+    let selected: Vec<&'static Scenario> = selected
+        .into_iter()
+        .filter(|s| !opts.skip.iter().any(|name| name.trim() == s.name))
+        .collect();
     if selected.is_empty() {
         let names: Vec<&str> = scenarios::ALL.iter().map(|s| s.name).collect();
         bail!(
@@ -249,7 +283,29 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         unsafe { std::env::set_var("FOSSAI_WITH_NODE", "1") };
     }
 
-    let plan = schedule(&selected, opts)?;
+    let mut plan = schedule(&selected, opts)?;
+    if let Some((k, n)) = opts.shard {
+        plan = shard(plan, k, n);
+        say!("стенд: shard {k}/{n}:");
+    }
+    if opts.shard.is_some() || opts.dry_run {
+        for unit in &plan {
+            let names: Vec<&str> = unit.runs.iter().map(|run| run.scenario.name).collect();
+            say!("  {} / {} ({}): {}", unit.what, unit.arch, names.len(), names.join(" "));
+        }
+    }
+    if opts.dry_run {
+        return Ok(());
+    }
+    if let Some((k, n)) = opts.shard {
+        if plan.is_empty() {
+            say!("стенд: shard {k}/{n} has nothing to run");
+            if let Some(path) = &opts.results {
+                std::fs::write(path, "").with_context(|| format!("не удалось записать {}", path.display()))?;
+            }
+            return Ok(());
+        }
+    }
     let total: usize = plan.iter().map(|unit| unit.runs.len()).sum();
     if total == 0 {
         bail!(
@@ -267,6 +323,10 @@ pub fn run(opts: &TestOptions) -> Result<()> {
     // общих файлах (образ initrd, ключи, счётчик сборок) ещё и мешали бы друг
     // другу.
     let built = prebuild(&plan)?;
+    if opts.build_only {
+        say!("стенд: --build-only, nothing is run");
+        return Ok(());
+    }
     if jobs > 1 {
         prepare_shared_material(&plan)?;
     }
@@ -288,7 +348,99 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         run_parallel(plan, &built, opts, jobs)
     };
 
+    if let Some(path) = &opts.results {
+        write_results(path, &outcomes)?;
+    }
     report(&outcomes, started.elapsed(), jobs)
+}
+
+/// Part `k` of `n` of the plan (`--shard`, CI runners).
+///
+/// The same on every machine: it depends only on the plan. Each installed-disk
+/// chain is cut into contiguous segments of about the size of one shard; every
+/// segment but the first starts with the chain's installer run again (the
+/// first `Target::Installer` scenario), so it gets a freshly installed disk of
+/// its own. The 4 KiB-sector tail stays in the last segment. Then the units go
+/// to the least loaded shard, biggest first: segments land on different
+/// shards (each segment uses the update-server ports of its configuration, see
+/// [`HostPorts`]), the singles fill the rest.
+fn shard(plan: Vec<Unit>, k: usize, n: usize) -> Vec<Unit> {
+    let total: usize = plan.iter().map(|unit| unit.runs.len()).sum();
+    let per_shard = total.div_ceil(n).max(1);
+
+    let mut units: Vec<Unit> = Vec::new();
+    for unit in plan {
+        let is_chain = unit.runs.iter().any(|run| run.scenario.target.shares_target_disk());
+        let first_install = unit
+            .runs
+            .iter()
+            .position(|run| run.scenario.target == Target::Installer && !run.scenario.disk_bus.sector_is_4k());
+        let (true, Some(head_end)) = (is_chain, first_install) else {
+            units.push(unit);
+            continue;
+        };
+        let head: Vec<Run> = unit.runs[..=head_end].to_vec();
+        let install = unit.runs[head_end].clone();
+        let tail_4k = unit.runs.iter().rev().take_while(|run| run.scenario.disk_bus.sector_is_4k()).count();
+        let body = &unit.runs[head_end + 1..unit.runs.len() - tail_4k];
+        let tail = &unit.runs[unit.runs.len() - tail_4k..];
+        let parts = unit.runs.len().div_ceil(per_shard).clamp(1, n).min(body.len().max(1));
+        let size = body.len().div_ceil(parts).max(1);
+        let chunks: Vec<&[Run]> = if body.is_empty() { vec![&[][..]] } else { body.chunks(size).collect() };
+        let last = chunks.len() - 1;
+        for (index, chunk) in chunks.into_iter().enumerate() {
+            let mut runs = if index == 0 { head.clone() } else { vec![install.clone()] };
+            runs.extend_from_slice(chunk);
+            if index == last {
+                runs.extend_from_slice(tail);
+            }
+            units.push(Unit { arch: unit.arch, release: unit.release, what: unit.what, runs });
+        }
+    }
+
+    // Longest processing time first; stable, so ties keep the plan order.
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(units[index].runs.len()));
+    let mut load = vec![0usize; n];
+    let mut owner = vec![0usize; units.len()];
+    for index in order {
+        let lightest = (0..n).min_by_key(|&s| (load[s], s)).unwrap_or(0);
+        load[lightest] += units[index].runs.len();
+        owner[index] = lightest;
+    }
+    units
+        .into_iter()
+        .zip(owner)
+        .filter(|(_, s)| *s == k - 1)
+        .map(|(unit, _)| unit)
+        .collect()
+}
+
+/// `--results`: one TSV line per run.
+fn write_results(path: &Path, outcomes: &[Outcome]) -> Result<()> {
+    let mut text = String::new();
+    for outcome in outcomes {
+        let error = outcome
+            .error
+            .as_deref()
+            .and_then(|e| e.lines().find(|l| !l.trim().is_empty()))
+            .unwrap_or("")
+            .replace('\t', " ");
+        text.push_str(&format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            if outcome.error.is_some() { "FAIL" } else { "ok" },
+            outcome.scenario,
+            outcome.arch.name(),
+            paths::profile_dir_name(outcome.release),
+            outcome.elapsed.as_secs(),
+            outcome.log.display(),
+            error
+        ));
+    }
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    std::fs::write(path, text).with_context(|| format!("не удалось записать {}", path.display()))
 }
 
 /// Разложить выбранные сценарии по пачкам.

@@ -1,0 +1,23 @@
+# Scenarios that need packages built on the owner's PC over hours (or by
+# hand-run scripts), read by .github/workflows/scenarios.yml.
+#
+# One group per line, fields separated by " | ":
+#   group | files that must exist (comma-separated, from the repo root) | env switch or - | scenarios
+#
+# A group whose files are all present (e.g. unpacked from the `test-deps`
+# release, see .github/ci/README.md) runs, and its env switch (FOSSAI_WITH_*)
+# is set for the run; otherwise its scenarios are passed to `--skip`.
+debian   | build/toolchain/games/debian-12.fpk | - | linux-debian linux-net wayland wayland-classic wayland-flip wayland-clipboard snip-wayland wayland-multihead btrfs-churn
+node     | build/toolchain/games/debian-12.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_NODE | linux-args-links shell-flags ai-agents bluegent ai-bun
+chromium | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk | - | chromium chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop chromium-ready
+wine     | build/toolchain/games/debian-12.fpk,build/toolchain/games/wine-11.fpk | - | wine
+proton   | build/toolchain/games/debian-12.fpk,build/toolchain/games/proton-11.fpk | FOSSAI_WITH_PROTON | proton proton-mouse proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-perf proton-hw14 proton-hw21 proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run proton-rupor proton-cef proton-prefix-fetch proton-close winapps-real wayland-wine-monitors
+tmnf     | build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk | FOSSAI_WITH_PROTON | proton-tmnf proton-tmnf-run proton-prefix
+obs      | build/toolchain/games/debian-12.fpk,build/toolchain/games/obs-30.fpk | FOSSAI_WITH_OBS | obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors
+vlc      | build/toolchain/games/debian-12.fpk,build/toolchain/games/vlc-3.0.fpk | FOSSAI_WITH_VLC | vlc
+rupor    | build/toolchain/games/debian-12.fpk,build/toolchain/games/rupor-1.9.50.fpk | FOSSAI_WITH_RUPOR | rupor-linux
+java     | build/toolchain/games/jbr-25.fpk | FOSSAI_WITH_RIDER | java rider vbox-show
+obsos    | build/linux/jsprobe-x86_64,build/linux/servo-browser-x86_64 | - | servo-js servo-deps servo-page servo-window obsos-sites obsos-github obsos-downloads obsos-web obsos-rupor obsos-storage obsos-webgl obsos-webrtc
+craft    | build/linux/gridcraft-x86_64,build/linux/wordcraft-x86_64,build/linux/pdfcraft-x86_64,build/linux/mailcraft-x86_64 | - | craft-gridcraft craft-wordcraft craft-pdfcraft craft-mailcraft files-open-types
+mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl/4.5/mscorlib.dll | - | mono mono-net mono-installed mono-drawing mono-forms mono-popups
+all      | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk,build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk,build/toolchain/games/obs-30.fpk,build/toolchain/games/vlc-3.0.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_PROTON,FOSSAI_WITH_OBS,FOSSAI_WITH_VLC,FOSSAI_WITH_NODE | iso-installed-pkgs
