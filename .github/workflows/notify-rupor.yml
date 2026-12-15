@@ -68,7 +68,7 @@ jobs:
                 else .text += (if .text == "" then "" else "\n" end) + $l end)
             | if .full then .text + "\n…\nПолное описание — по ссылке в заголовке." else .text end;
           .release as $r
-          | select($r.tag_name != "craft-packages")
+          | select($r.tag_name != "craft-packages" and $r.tag_name != "test-deps")
           | (if $r.prerelease then "Вышел предрелиз" else "Вышел новый релиз" end) as $what
           | ($r.name // $r.tag_name) as $name
           | { username: "GitHub",
