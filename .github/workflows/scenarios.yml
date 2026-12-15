@@ -43,7 +43,7 @@ on:
       jobs:
         description: "Гостей одновременно на одном раннере (-j)"
         required: false
-        default: "2"
+        default: "1"
   push:
     branches: [main, "wip/**", "ci/**"]
     paths-ignore:
@@ -373,7 +373,7 @@ jobs:
 
       - name: Сценарии (shard ${{ matrix.shard }})
         run: |
-          ARGS="-a $ARCH --shard $K/$N -j ${{ inputs.jobs || '2' }} --results build/test/results-$K.tsv"
+          ARGS="-a $ARCH --shard $K/$N -j ${{ inputs.jobs || '1' }} --results build/test/results-$K.tsv"
           [ "$PROFILE" = release ] && ARGS="$ARGS -r"
           [ -n "$FILTER" ] && ARGS="$ARGS -s $FILTER"
           [ -n "${{ needs.build.outputs.skip }}" ] && ARGS="$ARGS --skip ${{ needs.build.outputs.skip }}"

@@ -160,7 +160,8 @@ pub fn build(source: &Path, work: &Path, arch: Arch) -> Result<()> {
         &pkg_config,
         &host_cc,
         &host_ld,
-        "BUILD_LIBPNG_LDFLAGS=-lpng -lz",
+        // libpng of the build machine wants libm off Windows (CI on Linux).
+        if cfg!(windows) { "BUILD_LIBPNG_LDFLAGS=-lpng -lz" } else { "BUILD_LIBPNG_LDFLAGS=-lpng -lz -lm" },
         &netsurf_prefix,
         // Без JavaScript — так и задумано: Duktape и его привязки (nsgenbind)
         // не собираются вовсе. Без OpenSSL: TLS у libcurl свой (mbedTLS), а
