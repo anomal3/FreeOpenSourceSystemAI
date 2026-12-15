@@ -160,6 +160,47 @@ jobs:
             echo "выпуска test-deps нет — тяжёлые сценарии пропускаются"
           fi
 
+      # Прошивки linux-firmware (iwlwifi, сетевые карты ldhost, ath12k) xtask
+      # качал по файлу с GitLab — с раннеров GitHub это 429 (прогон
+      # 49523146623). Здесь: кеш build/firmware* по тегу и спискам файлов, а
+      # при промахе — один архив тега, из которого xtask берёт файлы сам
+      # (FOSSAI_LINUX_FIRMWARE_DIR, xtask/src/linuxfw.rs) и сверяет SHA-256.
+      - name: Тег linux-firmware
+        id: fw
+        run: |
+          tag=$(grep -oE 'LINUX_FIRMWARE_TAG: &str = "[0-9]+"' -r crates/iwlwifi/src | grep -oE '[0-9]{8}' | head -1)
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "linux-firmware $tag"
+      - name: Кеш прошивок
+        id: fwcache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            build/firmware
+            build/firmware-ath12k
+          key: linux-firmware-v1-${{ steps.fw.outputs.tag }}-${{ hashFiles('crates/iwlwifi/src/**', 'xtask/src/iwlfw.rs', 'xtask/src/ldnetfw.rs', 'xtask/src/ath12k.rs') }}
+      - name: Архив linux-firmware (один на тег)
+        if: steps.fwcache.outputs.cache-hit != 'true'
+        run: |
+          tag=${{ steps.fw.outputs.tag }}
+          dir="$RUNNER_TEMP/linux-firmware"
+          mkdir -p "$dir"
+          ok=""
+          for url in "https://cdn.kernel.org/pub/linux/kernel/firmware/linux-firmware-$tag.tar.xz" \
+                     "https://gitlab.com/kernel-firmware/linux-firmware/-/archive/$tag/linux-firmware-$tag.tar.gz"; do
+            echo "> $url"
+            if curl -fL --retry 6 --retry-max-time 300 -o "$RUNNER_TEMP/lfw.tar" "$url"; then ok=1; break; fi
+          done
+          if [ -n "$ok" ]; then
+            tar -xf "$RUNNER_TEMP/lfw.tar" -C "$dir" --strip-components=1 --wildcards \
+              '*/intel/iwlwifi/*' '*/LICENSES/*' '*/bnx2/*' '*/tigon/*' '*/rtl_nic/*' '*/ath12k/*' || true
+            rm -f "$RUNNER_TEMP/lfw.tar"
+            du -sh "$dir"
+            echo "FOSSAI_LINUX_FIRMWARE_DIR=$dir" >> "$GITHUB_ENV"
+          else
+            echo "::warning::архив linux-firmware $tag не скачался — xtask возьмёт файлы по одному (с повторами)"
+          fi
+
       - name: Что пропускается
         id: heavy
         run: |
@@ -195,6 +236,14 @@ jobs:
             build/rust-std/src
             build/rust-std/src.stamp
           key: ${{ steps.toolchain.outputs.cache-primary-key }}
+
+      - uses: actions/cache/save@v4
+        if: steps.fwcache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            build/firmware
+            build/firmware-ath12k
+          key: ${{ steps.fwcache.outputs.cache-primary-key }}
 
       - name: Упаковать сборку для шардов
         run: |

@@ -31,6 +31,7 @@ mod icons;
 mod image;
 mod initrd;
 mod inspect;
+mod linuxfw;
 mod iwlfw;
 mod keys;
 mod ldhost_c;
