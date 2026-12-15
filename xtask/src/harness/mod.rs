@@ -128,6 +128,8 @@ pub struct TestOptions {
     pub skip: Vec<String>,
     /// TSV of the results (`--results`).
     pub results: Option<PathBuf>,
+    /// Seconds per scenario for balancing `--shard` (`--durations`).
+    pub durations: Option<PathBuf>,
     /// Print the plan and exit (`--dry-run`).
     pub dry_run: bool,
     /// Build what the plan needs and exit (`--build-only`).
@@ -285,7 +287,11 @@ pub fn run(opts: &TestOptions) -> Result<()> {
 
     let mut plan = schedule(&selected, opts)?;
     if let Some((k, n)) = opts.shard {
-        plan = shard(plan, k, n);
+        let seconds = match &opts.durations {
+            Some(path) => read_durations(path)?,
+            None => std::collections::HashMap::new(),
+        };
+        plan = shard(plan, k, n, opts.jobs, &seconds);
         say!("стенд: shard {k}/{n}:");
     }
     if opts.shard.is_some() || opts.dry_run {
@@ -356,64 +362,107 @@ pub fn run(opts: &TestOptions) -> Result<()> {
 
 /// Part `k` of `n` of the plan (`--shard`, CI runners).
 ///
-/// The same on every machine: it depends only on the plan. Each installed-disk
-/// chain is cut into contiguous segments of about the size of one shard; every
-/// segment but the first starts with the chain's installer run again (the
-/// first `Target::Installer` scenario), so it gets a freshly installed disk of
-/// its own. The 4 KiB-sector tail stays in the last segment. Then the units go
-/// to the least loaded shard, biggest first: segments land on different
-/// shards (each segment uses the update-server ports of its configuration, see
-/// [`HostPorts`]), the singles fill the rest.
-fn shard(plan: Vec<Unit>, k: usize, n: usize) -> Vec<Unit> {
-    let total: usize = plan.iter().map(|unit| unit.runs.len()).sum();
-    let per_shard = total.div_ceil(n).max(1);
-
+/// The same on every machine: it depends only on the plan, `jobs` and the
+/// durations. The installed-disk chain is cut **only** in front of a
+/// scenario that installs onto a blank disk of its own (`Target::Installer`,
+/// `Target::IsoInstaller`: `image::prepare_target(.., fresh)` in [`prepare_drives`]),
+/// so every piece starts exactly as it does in the whole chain and nothing
+/// is reinstalled for the shard's sake. The rest of the chain stays one
+/// piece: its scenarios hand the disk on (`persist` reads what `write` left,
+/// `sector4k` boots what `install4k` wrote), and the harness has no finer
+/// data about who needs whom.
+///
+/// The pieces then go, longest first, to the least loaded of `n * jobs`
+/// worker slots (a runner plays `jobs` units at once), cost = the sum of the
+/// scenarios' seconds from `durations` (`--durations`, a run's TSV; unknown -
+/// [`UNKNOWN_SECONDS`]). A piece that asks for the update server
+/// (`host_repo`) avoids a runner that already has one: the server's ports
+/// belong to the configuration (see [`HostPorts`]).
+fn shard(
+    plan: Vec<Unit>,
+    k: usize,
+    n: usize,
+    jobs: usize,
+    seconds: &std::collections::HashMap<String, u64>,
+) -> Vec<Unit> {
     let mut units: Vec<Unit> = Vec::new();
     for unit in plan {
-        let is_chain = unit.runs.iter().any(|run| run.scenario.target.shares_target_disk());
-        let first_install = unit
-            .runs
-            .iter()
-            .position(|run| run.scenario.target == Target::Installer && !run.scenario.disk_bus.sector_is_4k());
-        let (true, Some(head_end)) = (is_chain, first_install) else {
-            units.push(unit);
-            continue;
-        };
-        let head: Vec<Run> = unit.runs[..=head_end].to_vec();
-        let install = unit.runs[head_end].clone();
-        let tail_4k = unit.runs.iter().rev().take_while(|run| run.scenario.disk_bus.sector_is_4k()).count();
-        let body = &unit.runs[head_end + 1..unit.runs.len() - tail_4k];
-        let tail = &unit.runs[unit.runs.len() - tail_4k..];
-        let parts = unit.runs.len().div_ceil(per_shard).clamp(1, n).min(body.len().max(1));
-        let size = body.len().div_ceil(parts).max(1);
-        let chunks: Vec<&[Run]> = if body.is_empty() { vec![&[][..]] } else { body.chunks(size).collect() };
-        let last = chunks.len() - 1;
-        for (index, chunk) in chunks.into_iter().enumerate() {
-            let mut runs = if index == 0 { head.clone() } else { vec![install.clone()] };
-            runs.extend_from_slice(chunk);
-            if index == last {
-                runs.extend_from_slice(tail);
+        let (arch, release, what) = (unit.arch, unit.release, unit.what);
+        let mut piece: Vec<Run> = Vec::new();
+        for run in unit.runs {
+            let blank_disk = matches!(run.scenario.target, Target::Installer | Target::IsoInstaller);
+            if blank_disk && !piece.is_empty() {
+                units.push(Unit { arch, release, what, runs: std::mem::take(&mut piece) });
             }
-            units.push(Unit { arch: unit.arch, release: unit.release, what: unit.what, runs });
+            piece.push(run);
+        }
+        if !piece.is_empty() {
+            units.push(Unit { arch, release, what, runs: piece });
         }
     }
 
+    let cost: Vec<u64> = units
+        .iter()
+        .map(|unit| {
+            unit.runs
+                .iter()
+                .map(|run| seconds.get(run.scenario.name).copied().unwrap_or(UNKNOWN_SECONDS))
+                .sum()
+        })
+        .collect();
+    let repo: Vec<bool> = units.iter().map(|unit| unit.runs.iter().any(|run| run.scenario.host_repo)).collect();
+
     // Longest processing time first; stable, so ties keep the plan order.
+    let jobs = jobs.max(1);
     let mut order: Vec<usize> = (0..units.len()).collect();
-    order.sort_by_key(|&index| std::cmp::Reverse(units[index].runs.len()));
-    let mut load = vec![0usize; n];
+    order.sort_by_key(|&index| std::cmp::Reverse(cost[index]));
+    let mut load = vec![0u64; n * jobs];
+    let mut has_repo = vec![false; n];
     let mut owner = vec![0usize; units.len()];
     for index in order {
-        let lightest = (0..n).min_by_key(|&s| (load[s], s)).unwrap_or(0);
-        load[lightest] += units[index].runs.len();
-        owner[index] = lightest;
+        let free = |slot: &usize| !repo[index] || !has_repo[slot / jobs];
+        let pick = |only_free: bool| {
+            (0..n * jobs)
+                .filter(|slot| !only_free || free(slot))
+                .min_by_key(|&slot| (load[slot], slot))
+        };
+        let slot = pick(true).or_else(|| pick(false)).unwrap_or(0);
+        load[slot] += cost[index];
+        owner[index] = slot / jobs;
+        has_repo[slot / jobs] |= repo[index];
     }
-    units
+    let mine: Vec<(Unit, u64)> = units
         .into_iter()
-        .zip(owner)
-        .filter(|(_, s)| *s == k - 1)
-        .map(|(unit, _)| unit)
-        .collect()
+        .zip(owner.into_iter().zip(cost))
+        .filter(|(_, (s, _))| *s == k - 1)
+        .map(|(unit, (_, c))| (unit, c))
+        .collect();
+    let busiest = (0..jobs).map(|w| load[(k - 1) * jobs + w]).max().unwrap_or(0);
+    say!("стенд: shard {k}/{n}: about {busiest} s by the durations ({} unit(s))", mine.len());
+    mine.into_iter().map(|(unit, _)| unit).collect()
+}
+
+/// Seconds of a scenario without a line in `--durations`.
+const UNKNOWN_SECONDS: u64 = 60;
+
+/// `--durations`: `scenario<TAB>seconds` per line, or a `--results` TSV
+/// (status, scenario, arch, profile, seconds, ...); several lines of one
+/// scenario - the longest.
+fn read_durations(path: &Path) -> Result<std::collections::HashMap<String, u64>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    let mut seconds = std::collections::HashMap::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.trim_start_matches('\u{feff}').split('\t').collect();
+        let (name, value) = match fields.as_slice() {
+            [name, value] => (*name, *value),
+            [_, name, _, _, value, ..] => (*name, *value),
+            _ => continue,
+        };
+        let Ok(value) = value.trim().parse::<u64>() else { continue };
+        let entry = seconds.entry(name.trim().to_string()).or_insert(0);
+        *entry = (*entry).max(value);
+    }
+    Ok(seconds)
 }
 
 /// `--results`: one TSV line per run.

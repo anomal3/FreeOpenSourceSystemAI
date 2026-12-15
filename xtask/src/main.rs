@@ -508,6 +508,10 @@ struct TestArgs {
     /// seconds, log, first error line) to this file.
     #[arg(long)]
     results: Option<std::path::PathBuf>,
+    /// Seconds per scenario for balancing `--shard`: `scenario<TAB>seconds`
+    /// lines or a `--results` TSV (CI: `.github/ci/durations.tsv`).
+    #[arg(long, requires = "shard")]
+    durations: Option<std::path::PathBuf>,
     /// Print the plan (with `--shard`, the shard's part) and exit: nothing is
     /// built or run.
     #[arg(long)]
@@ -992,6 +996,7 @@ fn real_main() -> Result<()> {
                 shard: args.shard.as_deref().map(harness::parse_shard).transpose()?,
                 skip: args.skip,
                 results: args.results,
+                durations: args.durations,
                 dry_run: args.dry_run,
                 build_only: args.build_only,
             })?;
