@@ -365,8 +365,10 @@ jobs:
           echo "FREEOS_QEMU_EXTRA=-accel kvm" >> "$GITHUB_ENV"
           # Под KVM установка копирует за секунды и закрывает окно со
           # слайдами раньше, чем сценарий его листает: запись целевого диска
-          # установщика — 3 МБ/с (xtask/src/harness/mod.rs, drive_extra).
-          echo "FREEOS_QEMU_INSTALL_DRIVE=throttling.bps-write=3000000" >> "$GITHUB_ENV"
+          # установщика — 20 МБ/с (xtask/src/harness/mod.rs, drive_extra):
+          # система ~0,4 ГБ — 20 с, слайды листаются за ~20 с; 4,9 ГБ пакетов
+          # test-deps — ~4 мин (при 3 МБ/с было бы ~28 мин из 30 на «boot entry»).
+          echo "FREEOS_QEMU_INSTALL_DRIVE=throttling.bps-write=20000000" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
@@ -434,10 +436,16 @@ jobs:
           cat results/*.tsv 2>/dev/null | sort -t$'\t' -k1,1n > all.tsv || true
           total=$(grep -c . all.tsv || true)
           fail=$(awk -F'\t' '$2=="FAIL"' all.tsv | wc -l)
-          ok=$((total - fail))
+          skip=$(awk -F'\t' '$2=="SKIP"' all.tsv | wc -l)
+          ok=$((total - fail - skip))
           {
-            echo "## Сценарии: $ok ok, $fail ПРОВАЛ (всего прогонов $total)"
+            echo "## Сценарии: $ok ok, $fail ПРОВАЛ, $skip пропущено (всего прогонов $total)"
             echo
+            if [ "$skip" -gt 0 ]; then
+              echo "### Пропущены (установка цепочки не прошла)"
+              awk -F'\t' '$2=="SKIP"{print $3}' all.tsv | paste -sd' ' -
+              echo
+            fi
             if [ "$fail" -gt 0 ]; then
               echo "### Провалы"
               echo "| Шард | Сценарий | Время, с | Ошибка |"
@@ -452,9 +460,9 @@ jobs:
             echo
             echo "| Шард | Итог | Сценарий | Арх | Профиль | Время, с |"
             echo "|---|---|---|---|---|---|"
-            awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n",$1,($2=="ok"?"ok":"ПРОВАЛ"),$3,$4,$5,$6}' all.tsv
+            awk -F'\t' '{printf "| %s | %s | %s | %s | %s | %s |\n",$1,($2=="ok"?"ok":($2=="SKIP"?"пропуск":"ПРОВАЛ")),$3,$4,$5,$6}' all.tsv
             echo
             echo "</details>"
           } >> "$GITHUB_STEP_SUMMARY"
-          echo "ok=$ok fail=$fail total=$total"
+          echo "ok=$ok fail=$fail skip=$skip total=$total"
           [ "$fail" -eq 0 ]

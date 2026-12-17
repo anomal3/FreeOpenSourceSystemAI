@@ -159,6 +159,11 @@ struct Outcome {
     arch: Arch,
     release: bool,
     error: Option<String>,
+    /// Not run (17.12): the install that writes the shared disk failed earlier
+    /// in the chain, `error` says which. Reported as `SKIP`, not as a failure:
+    /// one broken install used to show up as a hundred and thirty failures
+    /// «на образе … нет GPT» (cloud run 50069621773).
+    skipped: bool,
     log: PathBuf,
     shots: Vec<PathBuf>,
     elapsed: Duration,
@@ -505,7 +510,13 @@ fn write_results(path: &Path, outcomes: &[Outcome]) -> Result<()> {
             .replace('\t', " ");
         text.push_str(&format!(
             "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            if outcome.error.is_some() { "FAIL" } else { "ok" },
+            if outcome.skipped {
+                "SKIP"
+            } else if outcome.error.is_some() {
+                "FAIL"
+            } else {
+                "ok"
+            },
             outcome.scenario,
             outcome.arch.name(),
             paths::profile_dir_name(outcome.release),
@@ -763,10 +774,37 @@ fn play_unit(
         unit.runs.len()
     );
 
+    // The install whose failure left the shared disk unusable (17.12). The
+    // chain writes the disk with every installer (`install`, `iso-install`,
+    // `install4k` - each prepares a blank disk first), so a failed one leaves
+    // no GPT behind, and every scenario that reads the disk after it would
+    // fail with the same «нет GPT» or «on ahci #0 at LBA» timeout. Those are
+    // skipped until the next installer of the chain succeeds. A chain that
+    // starts without an installer (`-s installed`) uses the disk of an
+    // earlier run, as before.
+    let mut broken_install: Option<&'static str> = None;
+
     for run in &unit.runs {
         say!();
         say!("=== {} / {} / {profile} ===", run.scenario.name, run.arch);
         say!("{}", run.scenario.about);
+
+        let writes_disk = matches!(run.scenario.target, Target::Installer | Target::IsoInstaller);
+        if let (false, Some(install)) = (writes_disk, broken_install) {
+            say!("--- {} / {} / {profile}: пропущен: установка не прошла ({install})", run.scenario.name, run.arch);
+            outcomes.push(Outcome {
+                order: run.order,
+                scenario: run.scenario.name,
+                arch: run.arch,
+                release: run.release,
+                error: Some(format!("пропущен: установка не прошла ({install})")),
+                skipped: true,
+                log: paths::test_dir().join("нет"),
+                shots: Vec::new(),
+                elapsed: Duration::ZERO,
+            });
+            continue;
+        }
 
         let Some(built) = built.get(&(run.arch, run.release)) else {
             // Случиться не может: набор собранного строится по тому же плану.
@@ -777,6 +815,7 @@ fn play_unit(
                 arch: run.arch,
                 release: run.release,
                 error: Some(String::from("для этой конфигурации ничего не собрано")),
+                skipped: false,
                 log: paths::test_dir().join("нет"),
                 shots: Vec::new(),
                 elapsed: Duration::ZERO,
@@ -797,6 +836,9 @@ fn play_unit(
             },
             render_duration(outcome.elapsed)
         );
+        if writes_disk {
+            broken_install = outcome.error.is_some().then_some(run.scenario.name);
+        }
         outcomes.push(outcome);
     }
 }
@@ -814,9 +856,21 @@ fn report(outcomes: &[Outcome], wall: Duration, jobs: usize) -> Result<()> {
     say!();
     say!("--- итог ---");
     let mut failed = 0usize;
+    let mut skipped = 0usize;
     let mut work = Duration::ZERO;
     for outcome in outcomes {
         work += outcome.elapsed;
+        if outcome.skipped {
+            skipped += 1;
+            say!(
+                "пропуск {:<12} {:<8} {:<7}  {}",
+                outcome.scenario,
+                outcome.arch.name(),
+                paths::profile_dir_name(outcome.release),
+                outcome.error.as_deref().unwrap_or("")
+            );
+            continue;
+        }
         let mark = if outcome.error.is_some() { "ПРОВАЛ" } else { "ок    " };
         say!(
             "{mark}  {:<12} {:<8} {:<7} {:>10}  {}",
@@ -851,8 +905,10 @@ fn report(outcomes: &[Outcome], wall: Duration, jobs: usize) -> Result<()> {
         say!("по часам {}", render_duration(wall));
     }
 
+    // A skipped scenario never leaves the run green: it is only there because
+    // an install of its chain failed, and that one is counted as failed.
     if failed > 0 {
-        bail!("сценариев провалено: {failed} из {}", outcomes.len());
+        bail!("сценариев провалено: {failed} из {} (пропущено: {skipped})", outcomes.len());
     }
     say!("все сценарии пройдены: {}", outcomes.len());
     Ok(())
@@ -912,6 +968,7 @@ fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -
         arch: run.arch,
         release: run.release,
         error,
+        skipped: false,
         log,
         shots,
         elapsed: Duration::ZERO,
@@ -4049,7 +4106,16 @@ fn press_middle(qmp: Option<&mut qmp::Qmp>, hmp: &mut monitor::Monitor, down: bo
 /// `linuxweb` 350 МБ, `llama` 55 МБ…), и корень в треть четырёх гигабайт
 /// (≈1,2 ГБ) кончился на программе в 600 КБ (`rstd`, `install`: «the
 /// filesystem has no free blocks left»).
-const TARGET_DISK_MIB: u64 = 6144;
+///
+/// Шестнадцать — с 17.12: с 14.12 пакеты лежат на разделе состояния (на
+/// шести гигабайтах ≈2,4 ГБ), а полный комплект носителя CI (test-deps:
+/// Proton 1,3 ГБ, OBS, TMNF, VLC, Node) — 4,6 ГБ. Установщик честно гасил
+/// «Далее» на странице компонентов («packages do not fit the state
+/// partition»), и `install`, `iso-install`, `iso-installer-cd`,
+/// `iso-installer-big`, `install4k` не дожидались «[setup] shown ready»
+/// (облачный прогон 50069621773). На ПК тяжёлых пакетов не было — 1,1 ГБ
+/// помещался.
+const TARGET_DISK_MIB: u64 = 16384;
 
 /// Размер целевого диска: [`TARGET_DISK_MIB`] или `FOSSAI_TARGET_MIB` из
 /// окружения. Нужно Rider (`crate::rider`): 4,5 ГБ в `/opt` не помещаются в
