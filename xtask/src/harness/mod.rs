@@ -1002,7 +1002,14 @@ fn verify_iso_payload(built: &build::Built) -> Result<()> {
     ];
     for (name, data) in want {
         let expected = image::payload_hash(&data);
-        let Some(got) = crate::statefs::read_root_file(&disk, &format!("media/{name}"))? else {
+        // On the state partition since 14.12 (the kernel lays it over the
+        // slot's /media); the root slot is the older layout.
+        let path = format!("media/{name}");
+        let got = match crate::statefs::read_file(&disk, &path)? {
+            Some(got) => Some(got),
+            None => crate::statefs::read_root_file(&disk, &path)?,
+        };
+        let Some(got) = got else {
             bail!("на целевом диске нет /media/{name}");
         };
         let have = image::payload_hash(&got);
