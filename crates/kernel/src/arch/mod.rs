@@ -231,6 +231,8 @@ pub use aarch64::user::{enter_user, return_to_kernel};
 /// в [`crate::smp`].
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::smp;
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::kvm;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::smp;
 

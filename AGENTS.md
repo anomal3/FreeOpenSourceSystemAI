@@ -44,6 +44,7 @@
 - ACPI/AML — `crates/aml`; PCI — `kernel/src/pci.rs`.
 - AHCI, NVMe, virtio; FAT32, ext2, btrfs, exFAT — `kernel/src/{block,fs}`, `crates/{ext2,btrfs}`.
 - Права `uid`/`gid`/`mode`; подтверждение действий администратора (UAC, пока только сеть) — `kernel/src/ui/uac.rs`.
+- **Сроки ожиданий и KVM** (17.12): срок «через N мс» — только `time::deadline_ms`/`deadline_after_ns` (не `uptime_ms() + N`: будит до 1 мс раньше); PV TLB flush под KVM (вытесненному хостом vCPU не шлём IPI) — `arch/x86_64/kvm.rs`, `smp::shootdown`, [17.12](docs/roadmap/2026-12-17.md).
 - Фаззинг разборщиков внешних данных (19 целей) — `crates/fuzz`, запуск `tools/fuzz/README.md`.
 - **Сценарии в GitHub Actions** (15.12, ветка `ci/actions`): сборка один раз, 18 шардов под KVM, QEMU 11 из кэша, итог в Summary — `.github/workflows/scenarios.yml`, `.github/ci/` (пропуск тяжёлых пакетов, `test-deps`); `cargo xtask test --shard K/N --skip --results --dry-run --build-only` — `harness/mod.rs`; `FREEOS_QEMU_INSTALL_DRIVE`, `FOSSAI_LINUX_FIRMWARE_DIR` (`xtask/src/linuxfw.rs`), [15.12](docs/roadmap/2026-12-15.md).
 - Зависшее окно не вешает стол: «(Не отвечает)», «Завершить / Подождать», кадр стола не ждёт занятый том (`fs::any_busy`) — `ui/{mod,window}.rs`, сценарии `hang-window`, `files-cancel`.

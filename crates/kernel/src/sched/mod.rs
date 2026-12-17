@@ -1999,7 +1999,7 @@ pub fn sleep_ms(ms: u64) {
     if ms == 0 {
         return;
     }
-    sleep_until(crate::time::uptime_ms().saturating_add(ms.max(1)));
+    sleep_until(crate::time::deadline_ms(ms));
 }
 
 /// Уснуть до этой отметки времени работы системы (миллисекунды).
@@ -2079,7 +2079,7 @@ pub fn block_on_lock(address: usize, free: impl FnOnce() -> bool) {
 /// `ready` — та же проверка «не пришло ли уже», что и у [`block_on_irq`], и по
 /// той же причине.
 pub fn block_on_irq_until(source: u32, ms: u64, ready: impl FnOnce() -> bool) {
-    let until = crate::time::uptime_ms().saturating_add(ms.max(1));
+    let until = crate::time::deadline_ms(ms.max(1));
     {
         let mut sched = sched_lock();
         if !sched.running || ready() {

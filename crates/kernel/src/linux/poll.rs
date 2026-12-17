@@ -14,7 +14,7 @@ const POLLNVAL: u16 = 0x20;
 /// revents`. Готовность каждого дескриптора спрашивается у того же, что
 /// отвечает родному `poll` (`readiness_of`).
 pub fn poll(fds: usize, count: usize, timeout_ms: i64) -> i64 {
-    let deadline = if timeout_ms < 0 { None } else { Some(crate::time::uptime_ms() + timeout_ms as u64) };
+    let deadline = if timeout_ms < 0 { None } else { Some(crate::time::deadline_ms(timeout_ms as u64)) };
     wait(fds, count, deadline)
 }
 
@@ -28,7 +28,7 @@ pub fn ppoll(fds: usize, count: usize, timeout: usize) -> i64 {
         }
         // SAFETY: проверено строкой выше.
         let [seconds, nanos] = unsafe { core::ptr::read_unaligned(timeout as *const [u64; 2]) };
-        Some(crate::time::uptime_ms() + seconds.saturating_mul(1000) + nanos.div_ceil(1_000_000))
+        Some(crate::time::deadline_after_ns(seconds.saturating_mul(1_000_000_000).saturating_add(nanos)))
     };
     wait(fds, count, deadline)
 }
@@ -155,7 +155,7 @@ pub fn select(count: usize, read: usize, write: usize, except: usize, timeout: u
         }
         // SAFETY: проверено строкой выше.
         let [seconds, micros] = unsafe { core::ptr::read_unaligned(timeout as *const [u64; 2]) };
-        Some(crate::time::uptime_ms() + seconds.saturating_mul(1000) + micros.div_ceil(1000))
+        Some(crate::time::deadline_after_ns(seconds.saturating_mul(1_000_000_000).saturating_add(micros.saturating_mul(1000))))
     };
     select_until(count, read, write, except, deadline)
 }
@@ -170,7 +170,7 @@ pub fn pselect(count: usize, read: usize, write: usize, except: usize, timeout: 
         }
         // SAFETY: проверено строкой выше.
         let [seconds, nanos] = unsafe { core::ptr::read_unaligned(timeout as *const [u64; 2]) };
-        Some(crate::time::uptime_ms() + seconds.saturating_mul(1000) + nanos.div_ceil(1_000_000))
+        Some(crate::time::deadline_after_ns(seconds.saturating_mul(1_000_000_000).saturating_add(nanos)))
     };
     select_until(count, read, write, except, deadline)
 }

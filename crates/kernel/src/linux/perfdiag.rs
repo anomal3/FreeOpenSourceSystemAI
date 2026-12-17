@@ -372,6 +372,14 @@ fn report(old: &Mark, new: &Mark, queue: &Queue, forced: bool) {
         ms(new.sched_lock.1.saturating_sub(old.sched_lock.1)),
         new.mutex_spins.saturating_sub(old.mutex_spins),
     );
+    // Flushes left to KVM for preempted vCPUs (17.12), since boot.
+    #[cfg(target_arch = "x86_64")]
+    {
+        let pv = crate::arch::kvm::pv_flushes();
+        if pv != 0 {
+            let _ = write!(line, "; kvm pv flushes {pv} since boot");
+        }
+    }
     // Кто ждал замок планировщика дольше всех (20.11).
     for (site, count, ns) in crate::sched::take_lock_wait_sites() {
         let _ = write!(line, "; {site} {count}x {} ms", ms(ns));

@@ -13724,6 +13724,11 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             // Набор — когда службы встали: см. `mono-drawing`.
             Step::AwaitAny("init: 'drvd' finished", 60_000),
+            // The boot chime first, then the mark (17.12): under KVM the chime
+            // played over the 440 Hz of csdl and `Tone` heard 496 Hz, 1787 ms
+            // loud for a 1500 ms tone (run 49572124681).
+            Step::AwaitAny("syssound    : played boot", 60_000),
+            Step::SoundMark,
             Step::Line("run /bin/csdl 440 1500"),
             Step::Await("csdl: shown 320x200, renderer software", 60_000),
             Step::Await("csdl: played 1500 ms of 440 Hz", 60_000),

@@ -333,6 +333,9 @@ unsafe fn put(page: *mut u8, at: usize, value: u64) {
 pub fn prepare() -> Result<(), &'static str> {
     // Зовётся загрузочным процессором — его номер для [`kick`].
     APIC_IDS[current_index()].store(apic::local_id(), Ordering::Relaxed);
+    // Steal-time records for the PV TLB flush (17.12) - before any other
+    // processor runs, so each registers its own on start.
+    super::kvm::prepare();
     let start = (&raw const smp_trampoline_start) as usize;
     let size = (&raw const smp_trampoline_end) as usize - start;
     if size > TRAMPOLINE_STACK - 64 {
@@ -477,6 +480,7 @@ extern "sysv64" fn secondary_entry(index: usize) -> ! {
     super::paging::enable_write_combining();
     super::interrupts::load_idt_secondary();
     apic::init_secondary();
+    super::kvm::register_this_cpu();
     super::fpu::init_secondary();
     crate::smp::secondary_main(index)
 }
@@ -562,6 +566,11 @@ pub fn shootdown(root: Option<u64>) {
             if root.is_some_and(|root| ACTIVE_ROOT[cpu].load(Ordering::SeqCst) != root) {
                 continue;
             }
+            // Off its host core under KVM: KVM flushes it before it runs
+            // again (17.12, see `kvm.rs`) - no IPI, no waiting.
+            if super::kvm::flush_if_preempted(cpu) {
+                continue;
+            }
             *target = true;
             any = true;
         }
@@ -600,6 +609,13 @@ pub fn shootdown(root: Option<u64>) {
             let Some(cpu) = behind else {
                 break;
             };
+            // Taken off its host core after the IPI went out: the flush is
+            // KVM's now, stop waiting for it (17.12). Its pending IPI only
+            // adds a spare flush later.
+            if super::kvm::flush_if_preempted(cpu) {
+                targets[cpu] = false;
+                continue;
+            }
             if super::tsc::counter().wrapping_sub(start) > slow_after
                 && spent.slow.is_none_or(|(was, _)| was != cpu)
             {

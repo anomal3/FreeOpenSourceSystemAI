@@ -928,6 +928,32 @@ fn verify_iso_payload(built: &build::Built) -> Result<()> {
     Ok(())
 }
 
+/// `base=YYYY-MM-DDTHH:MM:SS` for `-rtc`: the present UTC moved `shift`
+/// seconds east - a firmware clock kept in local time of that zone.
+fn rtc_base_utc_plus(shift: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+        + shift;
+    let (days, secs) = (now.div_euclid(86_400), now.rem_euclid(86_400));
+    // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "base={year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
+}
+
 fn execute(
     scenario: &Scenario,
     built: &build::Built,
@@ -1094,6 +1120,14 @@ fn execute(
         (None, String::new())
     };
     extra.extend(scenario.extra.iter().map(|s| {
+        // `-rtc base=localtime` (clock-rtc) meant "the firmware clock runs
+        // ahead of UTC" on Roman's PC (UTC+4). A GitHub runner lives in UTC:
+        // the clock was right, NTP had nothing to move back, and the
+        // scenario waited for `clock jump` in vain (run 49572124681). The
+        // same UTC+4 everywhere, as an explicit start time (17.12).
+        if *s == "base=localtime" {
+            return rtc_base_utc_plus(4 * 3600);
+        }
         s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{ventoy}", &ventoy_arg).replace("{air}", &air_arg)
     }));
     // Лишние аргументы QEMU для всех сценариев разом, например `-accel whpx`:

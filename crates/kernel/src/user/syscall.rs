@@ -3345,7 +3345,9 @@ fn futex_wait(addr: usize, expected: u32, timeout_ms: usize) -> i64 {
     let mut slept = true;
     // Срок — от этого мига. Ноль — без срока: так звали вызов до фазы 57, и
     // так зовут его программы на Rust, которым срок не нужен.
-    let until = (timeout_ms != 0).then(|| time::uptime_ms().saturating_add(timeout_ms as u64));
+    // Rounded up from now in ns (17.12): `uptime_ms() + ms` woke up to 1 ms
+    // early (`cxx: wait_for` under KVM).
+    let until = (timeout_ms != 0).then(|| time::deadline_ms(timeout_ms as u64));
     // Сравнение делает замыкание, и делает его **под локом планировщика** —
     // в этом весь смысл вызова. Прочитай мы слово здесь и передай числом,
     // между чтением и сном снова появилась бы щель, ради закрытия которой всё
@@ -3490,7 +3492,7 @@ fn poll(ptr: usize, count: usize, timeout_ms: i64) -> i64 {
         // Отрицательный срок, кроме POLL_FOREVER, ничего не означает.
         return ERR_BAD_ADDRESS;
     } else {
-        Some(time::uptime_ms().saturating_add(timeout_ms as u64))
+        Some(time::deadline_ms(timeout_ms as u64))
     };
 
     loop {

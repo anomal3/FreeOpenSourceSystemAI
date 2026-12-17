@@ -3150,8 +3150,9 @@ unsafe fn futex_waitv(waiters: usize, count: usize, flags: usize, timeout: usize
                 if at <= now {
                     return -e::ETIMEDOUT;
                 }
-                let ms = (at - now).div_ceil(1_000_000) as u64;
-                Some(crate::time::uptime_ms().saturating_add(ms.max(1)))
+                // The absolute deadline rounded up (17.12), not "now in ms,
+                // rounded down, plus the rest": that woke up to 1 ms early.
+                Some(at.div_ceil(1_000_000) as u64)
             }
         };
         match crate::user::syscall::futex_wait_many(&entries, until) {

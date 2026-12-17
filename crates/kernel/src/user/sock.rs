@@ -115,7 +115,7 @@ impl Sock {
     /// answer is [`ERR_AGAIN`], as `EAGAIN` of Linux.
     fn wait<T>(&self, send: bool, mut attempt: impl FnMut() -> Option<Result<T, i64>>) -> Result<T, i64> {
         let limit = self.timeout(send);
-        let deadline = (limit > 0).then(|| time::uptime_ms().saturating_add(limit));
+        let deadline = (limit > 0).then(|| time::deadline_ms(limit));
         loop {
             let seen = io_events::generation();
             if let Some(done) = attempt() {

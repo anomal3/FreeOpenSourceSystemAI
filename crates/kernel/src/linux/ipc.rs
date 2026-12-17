@@ -1615,7 +1615,7 @@ pub fn epoll_wait(epfd: usize, out: usize, max: usize, timeout: i64) -> i64 {
         return -e::EINVAL;
     }
     let epoll = object.as_any().downcast_ref::<Epoll>().expect("epoll_of checked the type");
-    let deadline = (timeout >= 0).then(|| crate::time::uptime_ms() + timeout as u64);
+    let deadline = (timeout >= 0).then(|| crate::time::deadline_ms(timeout as u64));
     loop {
         let seen = crate::io_events::generation();
         let fds: Vec<(usize, usize, u32)> =
