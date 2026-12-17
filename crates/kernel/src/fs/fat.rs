@@ -841,9 +841,12 @@ struct RawEntry {
 /// A FAT date and time into Unix seconds, UTC (24.11). FAT keeps **local**
 /// time (that of the machine that wrote it), so the current offset is taken
 /// off — Windows and Linux `vfat` read it the same way. A zero date is «not
-/// set» (the access date of many writers, the creation date of DOS).
+/// set» (the access date of many writers, the creation date of DOS). So is
+/// the very first moment of the FAT epoch, 1980-01-01 00:00:00: it is the
+/// fixed stamp of our own reproducible initrd (`xtask/src/initrd.rs`) and the
+/// placeholder of other writers without a clock, not a real time (17.12).
 fn dos_time(date: u16, time: u16) -> u32 {
-    if date == 0 {
+    if date == 0 || (date == 0x0021 && time == 0) {
         return 0;
     }
     let year = 1980 + i32::from(date >> 9);

@@ -10722,6 +10722,12 @@ pub const ALL: &[Scenario] = &[
             // Перетаскивание абсолютным указателем: окно обязано ехать за
             // точкой, хотя приращений устройство не сообщает вовсе — их считает
             // ядро, по разнице положений курсора.
+            //
+            // Пауза дольше двойного щелчка (700 мс), как в сценарии `mouse`:
+            // щелчок выше и нажатие в той же точке сразу за ним - двойной
+            // щелчок по заголовку, окно разворачивалось вместо перетаскивания
+            // (17.12, прогон CI 49572124681).
+            Step::Wait(1_000),
             Step::Press,
             Step::Await("desktop     : drag 'System'", 15_000),
             Step::Move(-160, 120),
@@ -28896,7 +28902,10 @@ pub const ALL: &[Scenario] = &[
             // «Параметры папок»: Alt+V — меню «Вид», последний пункт.
             Step::Key("alt-v"),
             Step::Await("files: view menu opened", 15_000),
-            Step::Repeat("down", 5),
+            // С 29.11 в меню восемь видов, затем «системные», «скрытые» и
+            // «Параметры папок…» - одиннадцатый; вниз дальше последнего не
+            // уходит (17.12: пять нажатий выбирали вид, а не параметры).
+            Step::Repeat("down", 10),
             Step::Key("ret"),
             Step::Await("files: folder options opened", 15_000),
             Step::Wait(1_000),
@@ -29931,8 +29940,9 @@ pub const ALL: &[Scenario] = &[
             Step::Key("6"),
             Step::Await("taskmgr: tab services", 15_000),
             // Шесть: logger, dhcp, sshd, `drvd` (веха «драйверы», Д3),
-            // `autostart` (автозагрузка, фаза П3) и `rdpd` (RDP, 29.11).
-            Step::Await("taskmgr: services: 6 described, ", 15_000),
+            // `autostart` (автозагрузка, фаза П3), `rdpd` (RDP, 29.11) и
+            // седьмая - `bugreport` (отчёты об ошибках, 29.11, a1888a48).
+            Step::Await("taskmgr: services: 7 described, ", 15_000),
             Step::Wait(800),
             Step::Shot("06-services"),
             Step::Key("alt-f4"),

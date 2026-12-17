@@ -5524,19 +5524,38 @@ impl Compositor {
     /// Окно терминала, в полосе которого вкладка сессии `session` (20.11:
     /// окон терминала может быть несколько - вкладки уносят в новые окна).
     pub fn terminal_of(&mut self, session: usize) -> Option<&mut Window> {
-        self.windows.iter_mut().find(|window| window.app.is_terminal() && window.tab_sessions().contains(&session))
+        self.windows.iter_mut().find(|window| Self::holds_session(window, session))
     }
 
     /// Какое окно терминала держит вкладку `session`.
     #[must_use]
     pub fn terminal_app_of(&self, session: usize) -> Option<App> {
-        self.windows.iter().find(|window| window.app.is_terminal() && window.tab_sessions().contains(&session)).map(|window| window.app)
+        self.windows.iter().find(|window| Self::holds_session(window, session)).map(|window| window.app)
+    }
+
+    /// Окно терминала держит сессию `session`: вкладкой полосы, а окно без
+    /// полосы (телефон, `Window::terminal`) - свою единственную сессию
+    /// (17.12: на телефоне `tab_order` пуст, и с 20.11 вывод оболочки не
+    /// находил окна, а с 25.11 и клавиши до неё не доходили).
+    fn holds_session(window: &Window, session: usize) -> bool {
+        window.app.is_terminal()
+            && if window.tab_sessions().is_empty() {
+                window.active_session() == session
+            } else {
+                window.tab_sessions().contains(&session)
+            }
     }
 
     /// Сессии всех вкладок всех окон терминала.
     #[must_use]
     pub fn terminal_sessions(&self) -> Vec<usize> {
-        self.windows.iter().filter(|window| window.app.is_terminal()).flat_map(|window| window.tab_sessions().iter().copied()).collect()
+        self.windows
+            .iter()
+            .filter(|window| window.app.is_terminal())
+            .flat_map(|window| {
+                if window.tab_sessions().is_empty() { alloc::vec![window.active_session()] } else { window.tab_sessions().to_vec() }
+            })
+            .collect()
     }
 
     /// Окно терминала, ближайшее к человеку: активное, если это терминал,
