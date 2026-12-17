@@ -20067,7 +20067,10 @@ pub const ALL: &[Scenario] = &[
             Step::Key("ret"),
             Step::Await("ending the program that does not respond", 15_000),
             Step::Await("process(es): #", 15_000),
-            Step::Await("(2 process(es)), it did not respond", 15_000),
+            // Anywhere (CI 17.12): the desktop's line may come after
+            // "wayland : client #N gone", and the last step waits for that
+            // line after "ending job ... process(es): #".
+            Step::AwaitAny("(2 process(es)), it did not respond", 15_000),
             // Оба процесса уходят, потоки — вместе с ними: ожидания futex и
             // futex_waitv без срока видят снятие.
             // Порядок трёх строк — как успеют процессоры (20.11: с ожиданием
