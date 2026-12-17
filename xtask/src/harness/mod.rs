@@ -943,6 +943,34 @@ fn verify_iso_payload(built: &build::Built) -> Result<()> {
     Ok(())
 }
 
+/// Under `-accel kvm` (CI) offer the guest `KVM_FEATURE_PV_TLB_FLUSH` (17.12):
+/// QEMU leaves it off even with `-cpu max` (CI run 50058454276: `kvm : PV TLB
+/// flush not offered (features 0x100007b)`), while clouds usually give it.
+/// Without it a TLB shootdown waits for vCPUs the host took off its cores
+/// (`tlblat`, `schedq`: 4 host cores, 4..16 vCPUs). The model stays what the
+/// scenario chose (`qemu64`, the x86 default, when it chose none).
+fn kvm_pv_tlb_flush(extra: &mut Vec<String>, arch: Arch) {
+    const FLAG: &str = "kvm-pv-tlb-flush=on";
+    let kvm = extra.windows(2).any(|w| w[0] == "-accel" && w[1].split(',').next() == Some("kvm"))
+        || extra.iter().any(|a| a == "-enable-kvm");
+    if !kvm || !matches!(arch, Arch::X86_64) {
+        return;
+    }
+    let mut found = false;
+    for i in 1..extra.len() {
+        if extra[i - 1] == "-cpu" {
+            found = true;
+            if !extra[i].contains("kvm-pv-tlb-flush") {
+                extra[i] = format!("{},{FLAG}", extra[i]);
+            }
+        }
+    }
+    if !found {
+        extra.push("-cpu".to_string());
+        extra.push(format!("qemu64,{FLAG}"));
+    }
+}
+
 /// `base=YYYY-MM-DDTHH:MM:SS` for `-rtc`: the present UTC moved `shift`
 /// seconds east - a firmware clock kept in local time of that zone.
 fn rtc_base_utc_plus(shift: i64) -> String {
@@ -1152,6 +1180,7 @@ fn execute(
     if let Ok(more) = std::env::var("FREEOS_QEMU_EXTRA") {
         extra.extend(more.split_whitespace().map(str::to_string));
     }
+    kvm_pv_tlb_flush(&mut extra, arch);
 
     // Память машины. Пустая строка сценария означает «оставить умолчание», а не
     // «нисколько», поэтому здесь развилка, а не подстановка пустого аргумента.

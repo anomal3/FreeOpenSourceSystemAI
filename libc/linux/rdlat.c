@@ -8,7 +8,8 @@
  *      descriptor, again and again; the main thread meanwhile does 3000
  *      getpid() + lseek(other fd) and times each - average, worst, how many
  *      took over 1 ms; and the average read.
- *      Check: the worst short call is well below one read.
+ *      Check: at most 1 % of short calls take half a read or longer (17.12;
+ *      was "the worst one", which a host preempting the vCPU breaks).
  *   2. position semantics on a shared descriptor: four threads read the
  *      program's own file (/proc/self/exe) in 700-byte pieces through one fd
  *      until the end - together exactly the file's size and byte sum (no
@@ -49,6 +50,8 @@ enum {
 #define WORKERS 4
 #define READ_BYTES (16L << 20)
 #define SHORT_CALLS 3000
+/* Each short call's time, ns - for the share of slow ones. */
+static i64 short_ns[SHORT_CALLS];
 #define PIECE 700
 #define RECORDS 300
 #define RECORD 64
@@ -231,6 +234,7 @@ void start_c(u64 *sp) {
         sys3(SYS_getpid, 0, 0, 0);
         sys3(SYS_lseek, other_fd, 0, 1);
         i64 took = ns() - t0;
+        short_ns[i] = took;
         sum += took;
         if (took > worst) worst = took;
         if (took > 1000000L) over_ms++;
@@ -250,7 +254,17 @@ void start_c(u64 *sp) {
     } else if (read_avg < 2000000L) {
         check(1, "short calls vs long read: inconclusive, the read is shorter than 2 ms");
     } else {
-        check(worst < read_avg / 2, "short calls do not wait for a read on another thread");
+        /* Not the single worst call (17.12): under KVM with more vCPUs than
+         * host cores the host takes this vCPU off its core for milliseconds
+         * now and then (CI: 1 call of 3000 over 1 ms, worst 2.1 ms against a
+         * 2.6 ms read). Calls that really waited for the readers would be
+         * slow nearly all - the readers read without a break. */
+        i64 slow = 0;
+        for (int i = 0; i < SHORT_CALLS; i++) {
+            if (short_ns[i] >= read_avg / 2) slow++;
+        }
+        number("rdlat: short calls slower than half a read ", slow, "");
+        check(slow <= SHORT_CALLS / 100, "short calls do not wait for a read on another thread");
     }
 
     /* 2. */
