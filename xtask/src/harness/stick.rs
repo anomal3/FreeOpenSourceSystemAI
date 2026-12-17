@@ -71,7 +71,9 @@ pub fn build_exfat(path: &Path) -> Result<()> {
 ///
 /// On the exFAT: `Fedora-Workstation-Live-x86_64.iso` (a foreign ISO 9660),
 /// `FossAi_0.9.1_x86_64_release.iso` (an old FossAi medium: application id
-/// `FOSSAI RELEASE 1` and a `FREEOS` directory, no packages) and the real
+/// `FOSSAI RELEASE 0` and a `FREEOS` directory, no packages; build 0, not 1:
+/// a fresh CI checkout builds number 1, and on a tie the kernel kept the first
+/// file found - this empty one, CI 17.12) and the real
 /// release ISO of the run in the first-level directory `OS\` - the kernel
 /// must look into directories and take the medium of its own build.
 pub fn build_ventoy(path: &Path, iso: &Path) -> Result<()> {
@@ -92,9 +94,9 @@ pub fn build_ventoy(path: &Path, iso: &Path) -> Result<()> {
     });
     let old = iso9660::build(&iso9660::Options {
         label: "FOSSAI",
-        application: "FOSSAI RELEASE 1",
+        application: "FOSSAI RELEASE 0",
         boot_image: &[0u8; 2048],
-        files: &[("FREEOS/BUILD", b"1".as_slice()), ("README.TXT", b"an old FossAi medium".as_slice())],
+        files: &[("FREEOS/BUILD", b"0".as_slice()), ("README.TXT", b"an old FossAi medium".as_slice())],
     });
     let iso_len = std::fs::metadata(iso).map_err(|err| anyhow!("{}: {err}", iso.display()))?.len();
     let data = iso_len + (foreign.len() + old.len()) as u64;

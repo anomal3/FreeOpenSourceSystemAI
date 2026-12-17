@@ -2954,7 +2954,12 @@ pub fn dispatch(event: KeyEvent) -> Option<KeyEvent> {
         // for the desktop longer instead of landing in the window under Start
         // (Roman: Win, then typing — the letters went to the focused window).
         attempt += 1;
-        let limit = if panel::start_open() { INPUT_TRIES * 8 } else { INPUT_TRIES };
+        // Ctrl+Shift+key (17.12) is the terminal window's own (new/close tab,
+        // copy, paste, scroll): given to the shell it is a bare Ctrl+key of
+        // the line editor and the shortcut is gone (CI: Ctrl+Shift+W right
+        // after a tab printed its prompt never closed the tab).
+        let window_key = event.mods.contains(Modifiers::CTRL) && event.mods.contains(Modifiers::SHIFT);
+        let limit = if panel::start_open() || window_key { INPUT_TRIES * 8 } else { INPUT_TRIES };
         if attempt >= limit {
             break;
         }
@@ -2963,6 +2968,13 @@ pub fn dispatch(event: KeyEvent) -> Option<KeyEvent> {
     }
     // Не дождались. Событие всё-таки уходит оболочке: она есть всегда, а
     // потерять нажатие молча — худшее из возможного.
+    if event.pressed {
+        kprintln!(
+            "  desktop     : busy for {} ms, key {:?} goes to the shell as is",
+            crate::time::uptime_ns().saturating_sub(since) / 1_000_000,
+            event.code
+        );
+    }
     Some(event)
 }
 

@@ -1318,17 +1318,21 @@ const LAG_STEPS: &[Step] = &[
             Step::Await("% of its ticks", 15_000),
             // Перетаскивание: тридцать коротких отчётов, как от руки, а не один
             // прыжок. Счётчики обнуляются перед жестом и читаются после.
+            // Влево-вниз на (-120, +30) (17.12): терминал 900x560 из 190,56 после
+            // (+240, +120) стоял в 430,176 и его уголок (1330,736) был за краем
+            // 1280x720 - шаг Grip ниже падал и в облаке, и на ПК. Из 70,86 уголок
+            // 970,646 и после растягивания на (+120, +20) остаётся над панелью.
             Step::Aim(Aim::Title("Terminal")),
             Step::Line("ui reset"),
             Step::Await("ui       frame counters reset", 15_000),
             Step::Press,
             Step::Await("desktop     : drag 'Terminal'", 15_000),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
             Step::Release,
             Step::Await("desktop     : moved 'Terminal' to ", 15_000),
             Step::Line("ui"),
@@ -5257,7 +5261,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("mstsc: connected ", 60_000),
             Step::Await("mstsc: GFX: the server confirmed capabilities", 30_000),
             Step::Await("mstsc: frame update 1:", 30_000),
-            Step::Await("mstsc spot close at ", 30_000),
+            // The bar's spots are printed when the session window opens, often
+            // before the first frame (and glued to an rdpd line, CI 17.12).
+            Step::AwaitAny("mstsc spot close at ", 30_000),
             Step::Wait(3_000),
             Step::Shot("rdpc-b3-bar"),
             // The signal button: the quality panel.
@@ -5798,7 +5804,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await("wifi        : bench card: start again asked", 15_000),
             Step::Line("wifi"),
             Step::Await("(iwlwifi) - запускается", 15_000),
-            Step::Await("state='Wi-Fi запускается…'", 15_000),
+            // ncpa redraws on its own and may print the new state before the
+            // shell's `wifi` answer (CI 17.12) - anywhere in the output; before
+            // `wifi retry` its state was only «не запустился».
+            Step::AwaitAny("state='Wi-Fi запускается…'", 15_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -12018,7 +12027,9 @@ pub const ALL: &[Scenario] = &[
             // Время пришло из сети и сошлось с часами хоста — а не просто
             // «что-то напечатано».
             Step::Clock("ntp         : ", 10, 90_000),
-            Step::Expect("UTC; moved by +"),
+            // Clock returns on the number; the rest of that line may still be
+            // on its way over the serial port (CI 17.12) - wait for it.
+            Step::AwaitAny("UTC; moved by +", 15_000),
             // И система живёт по нему: `date` берёт уже новое основание.
             Step::Wait(2_000),
             Step::Line("date"),
@@ -12278,7 +12289,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, BOOT),
             Step::AwaitAny("usb-storage : exFAT volume 'Ventoy' (MBR, LBA 2048) mounted", 120_000),
             Step::AwaitAny("Fedora-Workstation-Live-x86_64.iso: 'FEDORA WORKSTATION LIVE', not a FossAi medium", 60_000),
-            Step::AwaitAny("FossAi_0.9.1_x86_64_release.iso: FossAi medium 'FOSSAI RELEASE 1'", 60_000),
+            Step::AwaitAny("FossAi_0.9.1_x86_64_release.iso: FossAi medium 'FOSSAI RELEASE 0'", 60_000),
             Step::AwaitAny("in the file /usb/OS/FossAi_test_x86_64_release.iso (", 60_000),
             Step::AwaitAny("mounted read-only at /iso-usb", 60_000),
             Step::AwaitAny("live pkg    : installing /iso-usb/FREEOS/PKG/", 120_000),

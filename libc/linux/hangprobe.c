@@ -64,10 +64,17 @@ static u64 strlen_(const char *s) {
     return n;
 }
 static void out(const char *s) { sys3(SYS_write, 1, s, strlen_(s)); }
+/* One write per line (17.12): three writes let a kernel log line fall in
+ * between on another CPU ("hangprobe: ok   wayland : outputs ..." in CI), and
+ * the harness never saw "hangprobe: ok connect to the compositor". */
 static void check(int good, const char *what) {
-    out(good ? "hangprobe: ok " : "hangprobe: FAILED ");
-    out(what);
-    out("\n");
+    char line[160];
+    const char *head = good ? "hangprobe: ok " : "hangprobe: FAILED ";
+    u64 len = 0;
+    for (const char *s = head; *s && len < sizeof line - 2; s++) line[len++] = *s;
+    for (const char *s = what; *s && len < sizeof line - 2; s++) line[len++] = *s;
+    line[len++] = '\n';
+    sys3(SYS_write, 1, line, len);
     if (!good) sys3(SYS_exit_group, 1, 0, 0);
 }
 
