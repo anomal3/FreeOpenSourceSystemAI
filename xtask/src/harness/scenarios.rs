@@ -13339,6 +13339,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await("uac         : shown, password asked", 60_000),
             Step::Key("esc"),
             Step::Await("uac         : cancelled", 15_000),
+            // `ui oobe skip` above wrote /etc/oobe.cfg done=1; the chain after
+            // `install` (the next one is `oobe`) expects the setup pending.
+            Step::Line("ui oobe reset"),
+            Step::Await("oobe        : reset (setup pending again)", 15_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -28238,7 +28242,13 @@ pub const ALL: &[Scenario] = &[
             // Датаграммы действительно ходили — это счётчик стека, а не слова
             // службы о себе.
             Step::AtLeast("  udp      ", 2, 15_000),
-            Step::Await("sockets  0 open", 15_000),
+            // 17.12: not "0 open" any more - the kernel's `lan` (24.11) keeps
+            // three for good and the SNTP query after a lease may be in
+            // flight; `ip` lists each socket with its port, and port 68 is
+            // nobody's.
+            Step::Await("  sockets  ", 15_000),
+            Step::Await("socket   udp 137 task #", 15_000),
+            Step::Absent("socket   udp 68 task"),
             Step::Absent("port 68 is taken"),
 
             Step::Line("exit"),

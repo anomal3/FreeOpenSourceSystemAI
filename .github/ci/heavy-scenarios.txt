@@ -22,7 +22,10 @@ craft    | build/linux/gridcraft-x86_64,build/linux/wordcraft-x86_64,build/linux
 mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl | - | mono mono-net mono-installed mono-drawing mono-forms mono-popups
 # Need the owner's machine, never a runner: mstsc of Windows, his Windows PC
 # in the LAN, the xrdp container started by hand (.github/ci/never does not exist).
-owner    | .github/ci/never | - | rdp-mstsc rdpc-windows rdpc-xrdp smb
+owner    | .github/ci/never | - | rdp-mstsc rdpc-windows rdpc-xrdp smb files-smb-drag
+# The real update servers sign with the release key (build/keys on the owner's
+# PC); a runner's image carries random keys and must refuse that index (17.12).
+release  | .github/ci/never | - | update-domain
 # NetSurf is a removal candidate (docs/roadmap/2026-12-14.md, row 36): not built
 # in CI (not in PORTS of scenarios.yml), its scenarios are always skipped.
 netsurf  | .github/ci/never | - | netsurf mobile-netsurf

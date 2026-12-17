@@ -274,6 +274,12 @@ impl Table {
         (open, dropped)
     }
 
+    /// Открытые сокеты: локальный порт и задача-владелец — для `ip`
+    /// (17.12: видно, чей сокет остался открытым).
+    pub fn owners(&self) -> alloc::vec::Vec<(u16, TaskId)> {
+        self.slots.iter().flatten().map(|socket| (socket.local_port, socket.owner)).collect()
+    }
+
     fn get(&self, owner: TaskId, index: usize) -> Result<&Socket, SocketError> {
         self.slots
             .get(index)

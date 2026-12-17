@@ -233,6 +233,8 @@ pub fn default_jobs() -> usize {
 /// Scenarios that install the `nodejs` package from `/media`: a run with any
 /// of them puts it on the medium (`FOSSAI_WITH_NODE=1`).
 const NODE_SCENARIOS: [&str; 2] = ["bluegent", "ai-agents"];
+/// Installer ISO with the P52 fake stride (`FOSSAI_GOP_TEST`), 17.12.
+const GOP_FAKE: &str = "iso-installer-gop-fake";
 
 pub fn run(opts: &TestOptions) -> Result<()> {
     let selected: Vec<&'static Scenario> = match &opts.only {
@@ -244,11 +246,24 @@ pub fn run(opts: &TestOptions) -> Result<()> {
             .collect(),
         // Rider отложен (`crate::rider::enabled`): его сценарии — только
         // по имени или с `FOSSAI_WITH_RIDER=1`.
+        // `iso-installer-gop-fake` (17.12) needs an ISO built with
+        // FOSSAI_GOP_TEST: only by name or with the switch set.
         None => scenarios::ALL
             .iter()
             .filter(|s| crate::rider::enabled() || !crate::rider::SCENARIOS.contains(&s.name))
+            .filter(|s| s.name != GOP_FAKE || std::env::var_os("FOSSAI_GOP_TEST").is_some())
             .collect(),
     };
+    // The fake-stride ISO (P52 reproduction) is built only for a run of that
+    // scenario alone: every other ISO scenario would get the broken picture.
+    if selected.iter().any(|s| s.name == GOP_FAKE) && std::env::var_os("FOSSAI_GOP_TEST").is_none() {
+        if selected.len() > 1 {
+            bail!("{GOP_FAKE}: ISO с FOSSAI_GOP_TEST собирается только для него - запустите его отдельно");
+        }
+        say!("стенд: {GOP_FAKE} - FOSSAI_GOP_TEST=linear+stride2 для этого прогона");
+        // SAFETY: no other threads exist yet.
+        unsafe { std::env::set_var("FOSSAI_GOP_TEST", "linear+stride2") };
+    }
     // `--skip` (CI): scenarios whose packages this machine does not have.
     // Before the FOSSAI_WITH_* switches below, so that a skipped Node.js
     // scenario does not ask for the nodejs package.

@@ -2523,6 +2523,11 @@ fn ip(argument: &str) {
         status.sockets.0,
         status.sockets.1
     );
+    // Whose sockets they are (17.12): the kernel's own `lan` keeps three for
+    // good (discovery, NetBIOS, LLMNR), a leak shows as an extra line.
+    for (port, owner) in crate::net::socket_owners() {
+        sprintln!("  socket   udp {port} task #{}", owner.as_u32());
+    }
     sprintln!(
         "  tcp      {} in, {} out, {} retransmitted, {} reset, {} timed out",
         status.counters.tcp_in,
