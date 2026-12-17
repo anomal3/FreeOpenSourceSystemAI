@@ -20066,10 +20066,12 @@ pub const ALL: &[Scenario] = &[
             Step::Key("left"),
             Step::Key("ret"),
             Step::Await("ending the program that does not respond", 15_000),
-            Step::Await("process(es): #", 15_000),
-            // Anywhere (CI 17.12): the desktop's line may come after
-            // "wayland : client #N gone", and the last step waits for that
-            // line after "ending job ... process(es): #".
+            // The job number is the Wayland client's (`client #22 connected`,
+            // `ending job #22 of #22: 2 process(es): ...`).
+            Step::Capture("ending job #", 15_000),
+            // Anywhere (CI 17.12): these lines come in any order with
+            // "wayland : client #N gone", and AwaitAny moves the cursor past
+            // what it found - the last step looks for its own line anywhere.
             Step::AwaitAny("(2 process(es)), it did not respond", 15_000),
             // Оба процесса уходят, потоки — вместе с ними: ожидания futex и
             // futex_waitv без срока видят снятие.
@@ -20078,7 +20080,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("(Linux) finished with code -13", 15_000),
             Step::AwaitAny("(Linux process) finished with code -13", 15_000),
             Step::AwaitAny("hangprobe: killed by request", 15_000),
-            Step::Await("wayland     : client #", 15_000),
+            Step::AwaitAny("wayland     : client #{} gone", 15_000),
             Step::Line("tasks"),
             Step::Wait(2_000),
             Step::Absent("hangprobe: FAILED"),
