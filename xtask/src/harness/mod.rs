@@ -934,6 +934,9 @@ const ALONE: &[&str] = &["install4k"];
 /// Пропуск на прогон: обычные сценарии проходят вместе, одиночные — одни.
 static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// The ISO scenarios share one ISO file: one of them runs at a time (17.12).
+static ISO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Прогнать один сценарий. Ошибка сценария не прерывает прогон — она попадает в
 /// итог: результат остальных проверок нужен ровно тогда, когда одна упала.
 fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -> Outcome {
@@ -955,6 +958,17 @@ fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -
     } else {
         Box::new(GATE.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
     };
+    // One ISO file per configuration (`build/ISO/FossAi_<version>_<arch>_<profile>.iso`),
+    // and the ISO scenarios of two workers met on it (cloud run 50081557159):
+    // `iso-installer-big` rebuilds it in place with BIGTEST (and
+    // `ISO_BIGTEST_MIB` is one static for every worker), `iso-usb` and
+    // `iso-install` attach it as a writable disk - QEMU «Failed to get shared
+    // "write" lock», the guest never shows «[choice] shown». One at a time.
+    let _iso = matches!(
+        run.scenario.target,
+        Target::Iso | Target::IsoUsb | Target::IsoFiles | Target::IsoInstaller | Target::IsoInstallerCd
+    )
+    .then(|| ISO.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
 
     let error = match execute(run.scenario, built, windowed, workers, &prefix, &log, &mut shots) {
         Ok(()) if run.scenario.name == "iso-installer-big" => verify_iso_payload(built).err().map(|err| format!("{err:#}")),
@@ -4355,6 +4369,12 @@ fn prepare_drives(
     arch: Arch,
     ports: HostPorts,
 ) -> Result<Vec<Drive>> {
+    // BIGTEST only for `iso-installer-big` (set below); every other ISO built
+    // after it in this process is the plain one again (17.12). Only the ISO
+    // targets touch it: they run under `ISO`, one at a time.
+    if matches!(scenario.target, Target::Iso | Target::IsoUsb | Target::IsoFiles | Target::IsoInstaller) {
+        image::ISO_BIGTEST_MIB.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     let drives = match scenario.target {
         Target::Live => {
             let esp = qemu::prepare_esp(built, true)?;

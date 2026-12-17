@@ -26637,7 +26637,11 @@ pub const ALL: &[Scenario] = &[
             // ли», и на машине, где рядом работают ещё три эмулятора, ответ
             // «четыре минуты» — не «повисло».
             Step::Await("[install] finished", 480_000),
-            Step::Expect("[install] state: /etc/passwd"),
+            // No account from the installer since 06.12 (the first start
+            // creates it), as in `install`: the state partition carries
+            // install.cfg, not passwd (17.12: KVM in CI got this far first).
+            Step::Expect("[install] state: /etc/install.cfg written"),
+            Step::Absent("[install] state: /etc/passwd"),
             Step::Wait(1_000),
             Step::Shot("03-done-4k"),
         ],
@@ -26678,13 +26682,17 @@ pub const ALL: &[Scenario] = &[
             // Файл, записанный установщиком, читается: значит и суперблок, и
             // таблицы inode найдены по верным адресам, а не по формуле,
             // делённой на 512.
-            Step::Await("account     : /etc/passwd", 30_000),
+            //
+            // 17.12: `install4k` makes no account (06.12, the first start
+            // does), so there is no /etc/passwd and no /home/roman: the
+            // session is root's, the file goes straight into /home.
+            Step::Await("session     : root, no account file to read", 30_000),
             Step::Await(PROMPT, 30_000),
             Step::Line("cat /etc/system.cfg"),
             Step::Await("language=", 15_000),
-            Step::Line("echo written-on-4kn > /home/roman/sector4k.txt"),
+            Step::Line("echo written-on-4kn > /home/sector4k.txt"),
             Step::Await("wrote 15 bytes", 15_000),
-            Step::Line("cat /home/roman/sector4k.txt"),
+            Step::Line("cat /home/sector4k.txt"),
             Step::Await("written-on-4kn", 15_000),
             Step::Line("exit"),
             Step::Await("finishing the session", 15_000),
