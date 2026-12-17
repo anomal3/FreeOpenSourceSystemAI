@@ -357,6 +357,10 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         prepare_shared_material(&plan)?;
     }
 
+    if let Some(path) = &opts.results {
+        // Lines are appended as scenarios finish (`append_result`).
+        let _ = std::fs::remove_file(path);
+    }
     let started = Instant::now();
     let outcomes = if jobs == 1 {
         let mut outcomes = Vec::with_capacity(total);
@@ -500,35 +504,54 @@ fn read_durations(path: &Path) -> Result<std::collections::HashMap<String, u64>>
 
 /// `--results`: one TSV line per run.
 fn write_results(path: &Path, outcomes: &[Outcome]) -> Result<()> {
-    let mut text = String::new();
-    for outcome in outcomes {
-        let error = outcome
-            .error
-            .as_deref()
-            .and_then(|e| e.lines().find(|l| !l.trim().is_empty()))
-            .unwrap_or("")
-            .replace('\t', " ");
-        text.push_str(&format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-            if outcome.skipped {
-                "SKIP"
-            } else if outcome.error.is_some() {
-                "FAIL"
-            } else {
-                "ok"
-            },
-            outcome.scenario,
-            outcome.arch.name(),
-            paths::profile_dir_name(outcome.release),
-            outcome.elapsed.as_secs(),
-            outcome.log.display(),
-            error
-        ));
-    }
+    let text: String = outcomes.iter().map(result_line).collect();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).ok();
     }
     std::fs::write(path, text).with_context(|| format!("не удалось записать {}", path.display()))
+}
+
+/// One `--results` line.
+fn result_line(outcome: &Outcome) -> String {
+    let error = outcome
+        .error
+        .as_deref()
+        .and_then(|e| e.lines().find(|l| !l.trim().is_empty()))
+        .unwrap_or("")
+        .replace('\t', " ");
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        if outcome.skipped {
+            "SKIP"
+        } else if outcome.error.is_some() {
+            "FAIL"
+        } else {
+            "ok"
+        },
+        outcome.scenario,
+        outcome.arch.name(),
+        paths::profile_dir_name(outcome.release),
+        outcome.elapsed.as_secs(),
+        outcome.log.display(),
+        error
+    )
+}
+
+/// `--results` as the run goes (17.12): a line per finished scenario, so a
+/// runner killed at its time limit still tells what passed (run 50092758211:
+/// 25 scenarios of the chain done, the TSV said only «шард не дошёл до
+/// итога»). The end of the run rewrites the file in plan order.
+fn append_result(opts: &TestOptions, outcome: &Outcome) {
+    use std::io::Write as _;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(path) = &opts.results else { return };
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(result_line(outcome).as_bytes());
+    }
 }
 
 /// Разложить выбранные сценарии по пачкам.
@@ -803,6 +826,9 @@ fn play_unit(
                 shots: Vec::new(),
                 elapsed: Duration::ZERO,
             });
+            if let Some(last) = outcomes.last() {
+                append_result(opts, last);
+            }
             continue;
         }
 
@@ -839,6 +865,7 @@ fn play_unit(
         if writes_disk {
             broken_install = outcome.error.is_some().then_some(run.scenario.name);
         }
+        append_result(opts, &outcome);
         outcomes.push(outcome);
     }
 }
@@ -1460,7 +1487,20 @@ fn play(
     // дождался строки корня за 90 с — ядро в это время исправно печатало список
     // файлов initrd, просто вдвое медленнее обычного.
     let slow = std::env::var("FREEOS_TEST_PATIENCE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
-    let patience = |ms: u64| Duration::from_millis(ms * u64::from(workers.max(1)) * slow);
+    // FREEOS_TEST_STEP_CAP_S (CI, 17.12): no single wait longer than this.
+    // The long waits are written for a slow PC (40 min for `pkg install
+    // proton`, x2 workers = 80 min); under KVM a step that needs more than
+    // the cap has hung, and three of them ate the 5 hours of the chain's
+    // runner (run 50092758211: wayland-wine-monitors, proton-mouse, chromium).
+    let cap = std::env::var("FREEOS_TEST_STEP_CAP_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs);
+    let patience = move |ms: u64| {
+        let wait = Duration::from_millis(ms * u64::from(workers.max(1)) * slow);
+        cap.map_or(wait, |cap| wait.min(cap))
+    };
 
     let mut captured: Option<String> = None;
     let mut captured2: Option<String> = None;

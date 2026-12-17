@@ -322,7 +322,9 @@ jobs:
   shard:
     needs: [build, qemu]
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    # GitHub's ceiling: the installed-system chain (134 scenarios after
+    # `iso-install`) is one piece on one runner, about 2.5 h when it passes.
+    timeout-minutes: 360
     strategy:
       fail-fast: false
       matrix:
@@ -369,6 +371,10 @@ jobs:
           # система ~0,4 ГБ — 20 с, слайды листаются за ~20 с; 4,9 ГБ пакетов
           # test-deps — ~4 мин (при 3 МБ/с было бы ~28 мин из 30 на «boot entry»).
           echo "FREEOS_QEMU_INSTALL_DRIVE=throttling.bps-write=20000000" >> "$GITHUB_ENV"
+          # Ни одного ожидания дольше 25 мин (сроки сценариев — для медленного
+          # ПК, x2 воркера; под KVM дольше — зависание): цепочка установленной
+          # системы иначе не укладывается в лимит job (прогон 50092758211).
+          echo "FREEOS_TEST_STEP_CAP_S=1500" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
@@ -385,6 +391,7 @@ jobs:
         run: bash .github/ci/heavy.sh > /dev/null
 
       - name: Сценарии (shard ${{ matrix.shard }})
+        id: scenarios
         run: |
           ARGS="-a $ARCH --shard $K/$N -j ${{ inputs.jobs || '2' }} --results build/test/results-$K.tsv --durations .github/ci/durations.tsv"
           [ "$PROFILE" = release ] && ARGS="$ARGS -r"
@@ -397,6 +404,8 @@ jobs:
         run: |
           mkdir -p build/test
           [ -f "build/test/results-$K.tsv" ] || printf 'FAIL\t(shard %s)\t%s\t%s\t0\t-\tшард не дошёл до итога (см. журнал job)\n' "$K" "$ARCH" "$PROFILE" > "build/test/results-$K.tsv"
+          # Строки пишутся по ходу; снятый по лимиту шард — провал, а не «всё ok».
+          [ "${{ steps.scenarios.outcome }}" = cancelled ] && printf 'FAIL\t(shard %s)\t%s\t%s\t0\t-\tшард снят по лимиту времени: остальные сценарии не запускались\n' "$K" "$ARCH" "$PROFILE" >> "build/test/results-$K.tsv"
           sed -i "s/^/$K\t/" "build/test/results-$K.tsv"
           cat "build/test/results-$K.tsv"
 
@@ -408,7 +417,7 @@ jobs:
           retention-days: 14
 
       - uses: actions/upload-artifact@v4
-        if: failure()
+        if: failure() || cancelled()
         with:
           name: logs-${{ matrix.shard }}
           path: |
