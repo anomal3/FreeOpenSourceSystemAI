@@ -8,21 +8,36 @@
 //! нового порядка так и не увидела бы.
 //!
 //! Правило: если в `/etc/update.cfg` названы **только** официальные репозитории
-//! (свой сервер по имени или по адресу, GitHub проекта), это не выбор
-//! человека, а след старого образа — и порядок берётся из эталона. Файл с хоть
-//! одним чужим сервером остаётся как есть: его писал человек.
+//! (свой сервер по имени или по адресу — нынешний или прежний, GitHub проекта),
+//! это не выбор человека, а след старого образа — и порядок берётся из эталона.
+//! Файл с хоть одним чужим сервером остаётся как есть: его писал человек.
+//!
+//! 18.12: запасной сервер переехал на `update.fossai.blueboxproduction.ru`.
+//! Прежний (`game.blueboxproduction.ru`, он же `89.125.121.42`) остаётся за
+//! баг-трекером; копия умолчаний с ним в `/etc` — тоже след старого образа.
 //!
 //! Решают одинаково `/bin/sysupdate` и «Параметры» ядра — отсюда общий крейт.
 
 /// GitHub Releases проекта: ассеты последнего выпуска.
 pub const GITHUB: &str = "https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/";
 
-/// Свой сервер обновлений по имени (с 29.11).
-pub const OWN_HOST: &str = "game.blueboxproduction.ru";
+/// Свой (запасной) сервер обновлений по имени (с 18.12).
+pub const OWN_HOST: &str = "update.fossai.blueboxproduction.ru";
 
-/// Он же по адресу — старая трёхстрочная запись умолчаний (`server=` без
+/// Он же по адресу.
+pub const OWN_ADDRESS: &str = "141.133.204.65";
+
+/// Прежний свой сервер по имени (29.11–18.12): его называют умолчания образов
+/// до 18.12.
+pub const OLD_HOST: &str = "game.blueboxproduction.ru";
+
+/// Прежний по адресу — старая трёхстрочная запись умолчаний (`server=` без
 /// схемы, `port=80`, `path=/freeos/`) до 29.11.
-pub const OWN_ADDRESS: &str = "89.125.121.42";
+pub const OLD_ADDRESS: &str = "89.125.121.42";
+
+fn own_host(host: &str) -> bool {
+    [OWN_HOST, OLD_HOST].iter().any(|h| host.eq_ignore_ascii_case(h)) || host == OWN_ADDRESS || host == OLD_ADDRESS
+}
 
 /// Официальный ли это репозиторий: значение строки `server=`.
 #[must_use]
@@ -31,10 +46,10 @@ pub fn is_official(value: &str) -> bool {
     let rest = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://"));
     let Some(rest) = rest else {
         // The old entry: a bare host (its port and path are separate lines).
-        return value.eq_ignore_ascii_case(OWN_HOST) || value == OWN_ADDRESS;
+        return own_host(value);
     };
     let host = rest.split(['/', ':']).next().unwrap_or("");
-    if host.eq_ignore_ascii_case(OWN_HOST) || host == OWN_ADDRESS {
+    if own_host(host) {
         return true;
     }
     value.trim_end_matches('/').eq_ignore_ascii_case(GITHUB.trim_end_matches('/'))

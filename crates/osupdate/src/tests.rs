@@ -289,3 +289,25 @@ fn stock_update_configs_are_recognised() {
     assert!(is_official("GAME.blueboxproduction.ru"));
     assert!(!is_official("https://github.com/someone/else/releases/latest/download/"));
 }
+
+/// Новый запасной сервер (18.12) официальный; копия умолчаний 14.12 (GitHub +
+/// game.*) по-прежнему уступает эталону, чужой сервер рядом с новым — нет.
+#[test]
+fn new_update_host_is_official() {
+    use crate::servers::{is_official, is_stock, OWN_HOST};
+    assert_eq!(OWN_HOST, "update.fossai.blueboxproduction.ru");
+    assert!(is_official("https://update.fossai.blueboxproduction.ru/freeos/"));
+    assert!(is_official("http://Update.Fossai.Blueboxproduction.ru:80/freeos/"));
+    assert!(is_official("141.133.204.65"));
+    assert!(!is_official("https://fossai.blueboxproduction.ru/freeos/"));
+    assert!(!is_official("https://update.fossai.blueboxproduction.ru.evil.example/freeos/"));
+    let current = "server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/\n\
+        server=https://update.fossai.blueboxproduction.ru/freeos/\n\
+        server=http://update.fossai.blueboxproduction.ru/freeos/\n";
+    assert!(is_stock(current));
+    let previous = "server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/\n\
+        server=https://game.blueboxproduction.ru/freeos/\nserver=http://game.blueboxproduction.ru/freeos/\n";
+    assert!(is_stock(previous));
+    let mixed = "server=https://update.fossai.blueboxproduction.ru/freeos/\nserver=http://192.168.1.5/repo/\n";
+    assert!(!is_stock(mixed));
+}

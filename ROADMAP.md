@@ -100,6 +100,7 @@
 
 Все записи по дням и индекс: [docs/roadmap/README.md](docs/roadmap/README.md). Свежие файлы:
 
+- [2026-12-19](docs/roadmap/2026-12-19.md): запасной сервер обновлений - `update.fossai.blueboxproduction.ru` (GitHub первым), `game.*` - только баг-трекер
 - [2026-12-18](docs/roadmap/2026-12-18.md): `pkg remove` терялся при выключении (пропущенная фиксация btrfs в `sync`), остатки без пакета; btrfs при обрыве питания (тесты, `btrfs-powercut`), фиксация по концу сеанса (`persist`)
 - [2026-12-15](docs/roadmap/2026-12-15.md): сценарии стенда в GitHub Actions (шарды под KVM, QEMU 11, пропуск тяжёлых пакетов)
 - [2026-12-12](docs/roadmap/2026-12-12.md): RDP - графический конвейер (RemoteFX Progressive), урон стола, замеры `rdp-perf`

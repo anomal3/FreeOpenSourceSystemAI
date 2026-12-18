@@ -1,8 +1,10 @@
 #!/bin/bash
 # Server half of tools/update-server/publish.cmd: put the uploaded repository
-# (in /var/www/freeos-incoming) live in /var/www/html/freeos, which nginx serves
-# as https://game.blueboxproduction.ru/freeos/ and, for old machines, as
-# http://<server address>/freeos/.
+# (in /var/www/freeos-incoming) live in /var/www/fossai/freeos, which nginx on
+# update.fossai.blueboxproduction.ru (18.12) serves as
+# https://update.fossai.blueboxproduction.ru/freeos/ and over plain http too.
+# FREEOS_LIVE overrides the live directory (the old server had
+# /var/www/html/freeos).
 #
 # Order matters for a machine asking in the middle: images first, the signed
 # catalogues and index last, index.sig and index renamed back to back. Every
@@ -10,7 +12,7 @@
 # index goes live; otherwise nothing changes.
 set -euo pipefail
 IN=/var/www/freeos-incoming
-LIVE=/var/www/html/freeos
+LIVE=${FREEOS_LIVE:-/var/www/fossai/freeos}
 cd "$IN"
 
 if [ -f drivers ] && [ ! -f drivers.sig ]; then

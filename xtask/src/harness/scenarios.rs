@@ -1097,8 +1097,8 @@ pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
             "etc/update.cfg",
             "# Written by the harness (driver-github): GitHub Releases first.\n\
              server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/\n\
-             server=https://game.blueboxproduction.ru/freeos/\n\
-             server=http://game.blueboxproduction.ru/freeos/\n",
+             server=https://update.fossai.blueboxproduction.ru/freeos/\n\
+             server=http://update.fossai.blueboxproduction.ru/freeos/\n",
         )],
         _ => &[],
     }
@@ -6150,7 +6150,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("fetch: 576044 bytes in", 120_000),
             Step::Wait(1_000),
             // TLS by name: DNS, SNI, the Let's Encrypt chain.
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers.sig -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers.sig -"),
             Step::Await(" bytes in ", 120_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("e1000e"),
@@ -6218,7 +6218,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("fetch: 576044 bytes in", 120_000),
             Step::Wait(1_000),
             // TLS by name: DNS, SNI, the Let's Encrypt chain.
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers.sig -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers.sig -"),
             Step::Await(" bytes in ", 120_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("igb"),
@@ -24787,7 +24787,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "update-domain",
-        about: "Настоящие серверы обновлений (29.11, 14.12): эталонный update.cfg - сначала GitHub Releases, запасной https://game.blueboxproduction.ru/freeos/, сертификат Let's Encrypt проверяется по ca.pem образа, подписанный каталог драйверов и пакет edu скачиваются и сходятся с /os-keys. Нужен интернет на хосте.",
+        about: "Настоящие серверы обновлений (29.11, 14.12, 18.12): эталонный update.cfg - сначала GitHub Releases, запасной https://update.fossai.blueboxproduction.ru/freeos/, сертификат Let's Encrypt проверяется по ca.pem образа, подписанный каталог драйверов и пакет edu скачиваются и сходятся с /os-keys. Нужен интернет на хосте.",
         target: Target::Live,
         usb_only: false,
         tablet: false,
@@ -24815,17 +24815,17 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(2_000),
             // TLS by name with a public certificate: DNS through QEMU's
             // resolver, SNI, the Let's Encrypt chain up to ISRG Root X1/X2.
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers.sig -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers.sig -"),
             Step::Await(" bytes in ", 120_000),
             Step::Wait(1_000),
             // The order of the defaults (14.12): GitHub Releases first, then
-            // our server by name over HTTPS and over HTTP as the spare. The
+            // our mirror (update.fossai.*, 18.12) over HTTPS and HTTP as the spare. The
             // index may be absent (nothing published yet) or signed (after a
             // release): either is an answer.
             Step::Line("sysupdate check"),
             Step::Await("репозиторий https://github.com/", 30_000),
-            Step::Await("репозиторий https://game.blueboxproduction.ru/freeos/", 30_000),
-            Step::Await("репозиторий http://game.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("репозиторий https://update.fossai.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("репозиторий http://update.fossai.blueboxproduction.ru/freeos/", 30_000),
             Step::AwaitOneOf(
                 &["index: сервер отказал в запросе (404)", "подпись индекса верна"],
                 120_000,
@@ -24836,13 +24836,13 @@ pub const ALL: &[Scenario] = &[
             // booted from the initrd has no writable /var (`driver-net` checks
             // the download on an installed one).
             Step::Line("sysupdate driver 1234:11e8"),
-            Step::Await("репозиторий https://game.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("репозиторий https://update.fossai.blueboxproduction.ru/freeos/", 30_000),
             Step::Await("подпись каталога драйверов верна", 120_000),
             Step::Await("каталог предлагает edu", 30_000),
             Step::Await("tty         : foreground released", 300_000),
             // A second TLS session by name (RSA-PSS each time, 30.11): the
             // catalogue itself (`-`: counted, not kept).
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers -"),
             Step::Await(" bytes in ", 60_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("update-domain"),
