@@ -30,6 +30,7 @@
 //!    машина, которую видит человек.
 
 mod aim;
+mod chain;
 mod datavol;
 mod keys;
 mod monitor;
@@ -134,7 +135,15 @@ pub struct TestOptions {
     pub dry_run: bool,
     /// Build what the plan needs and exit (`--build-only`).
     pub build_only: bool,
+    /// The groups file of the installed-disk chain (`--chain-groups`, CI):
+    /// with `--shard` the plan goes without the chain piece of the base, with
+    /// `--segment` only the base or one segment of it (`chain`).
+    pub chain_groups: Option<PathBuf>,
+    /// `--segment base|K/N` (needs `chain_groups`).
+    pub segment: Option<Segment>,
 }
+
+pub use chain::{Segment, parse_segment};
 
 /// `K/N` of `--shard`: 1 <= K <= N.
 pub fn parse_shard(text: &str) -> Result<(usize, usize)> {
@@ -306,15 +315,48 @@ pub fn run(opts: &TestOptions) -> Result<()> {
     }
 
     let mut plan = schedule(&selected, opts)?;
-    if let Some((k, n)) = opts.shard {
-        let seconds = match &opts.durations {
-            Some(path) => read_durations(path)?,
-            None => std::collections::HashMap::new(),
+    let seconds = match &opts.durations {
+        Some(path) => read_durations(path)?,
+        None => std::collections::HashMap::new(),
+    };
+    // The chain piece of the base cut out (18.12, `chain`): the shards play
+    // the rest, `--segment` the base or one segment of it.
+    let mut segment_disk: Option<PathBuf> = None;
+    if let Some(path) = &opts.chain_groups {
+        let groups = chain::read(path)?;
+        let (rest, (base, tail, (arch, release))) = chain::take_piece(plan, &groups)?;
+        let count = match opts.segment {
+            Some(Segment::Part(_, n)) => n,
+            _ => 0,
         };
+        let parts = if count > 0 { chain::segments(tail, &groups, &seconds, count) } else { Vec::new() };
+        if opts.dry_run || opts.segment.is_some() {
+            let names: Vec<&str> = base.iter().map(|run| run.scenario.name).collect();
+            say!("стенд: база цепочки ({}): {}", names.len(), names.join(" "));
+            for (index, (runs, cost)) in parts.iter().enumerate() {
+                let names: Vec<&str> = runs.iter().map(|run| run.scenario.name).collect();
+                say!("стенд: отрезок {}/{count}, около {cost} с ({}): {}", index + 1, names.len(), names.join(" "));
+            }
+        }
+        let what = "отрезок цепочки установленной системы";
+        plan = match opts.segment {
+            None => rest,
+            Some(Segment::Base) if base.is_empty() => Vec::new(),
+            Some(Segment::Base) => vec![Unit { arch, release, what: "база цепочки установленной системы", runs: base }],
+            Some(Segment::Part(k, _)) => {
+                let runs = parts.into_iter().nth(k - 1).map(|(runs, _)| runs).unwrap_or_default();
+                segment_disk = Some(paths::target_disk(arch, release));
+                if runs.is_empty() { Vec::new() } else { vec![Unit { arch, release, what, runs }] }
+            }
+        };
+    } else if opts.segment.is_some() {
+        bail!("--segment без --chain-groups: не из чего делить цепочку");
+    }
+    if let Some((k, n)) = opts.shard {
         plan = shard(plan, k, n, opts.jobs, &seconds);
         say!("стенд: shard {k}/{n}:");
     }
-    if opts.shard.is_some() || opts.dry_run {
+    if opts.shard.is_some() || opts.segment.is_some() || opts.dry_run {
         for unit in &plan {
             let names: Vec<&str> = unit.runs.iter().map(|run| run.scenario.name).collect();
             say!("  {} / {} ({}): {}", unit.what, unit.arch, names.len(), names.join(" "));
@@ -323,9 +365,9 @@ pub fn run(opts: &TestOptions) -> Result<()> {
     if opts.dry_run {
         return Ok(());
     }
-    if let Some((k, n)) = opts.shard {
+    if opts.shard.is_some() || opts.segment.is_some() {
         if plan.is_empty() {
-            say!("стенд: shard {k}/{n} has nothing to run");
+            say!("стенд: this shard / segment has nothing to run");
             if let Some(path) = &opts.results {
                 std::fs::write(path, "").with_context(|| format!("не удалось записать {}", path.display()))?;
             }
@@ -360,6 +402,30 @@ pub fn run(opts: &TestOptions) -> Result<()> {
     if let Some(path) = &opts.results {
         // Lines are appended as scenarios finish (`append_result`).
         let _ = std::fs::remove_file(path);
+    }
+    // A segment without the base disk (its base failed, CI got no artifact):
+    // every run is SKIP, as after a failed install in one chain.
+    if let Some(disk) = segment_disk.filter(|disk| !disk.is_file()) {
+        let why = format!("пропущен: нет диска базы цепочки ({})", disk.display());
+        let outcomes: Vec<Outcome> = plan
+            .iter()
+            .flat_map(|unit| &unit.runs)
+            .map(|run| Outcome {
+                order: run.order,
+                scenario: run.scenario.name,
+                arch: run.arch,
+                release: run.release,
+                error: Some(why.clone()),
+                skipped: true,
+                log: paths::test_dir().join("нет"),
+                shots: Vec::new(),
+                elapsed: Duration::ZERO,
+            })
+            .collect();
+        if let Some(path) = &opts.results {
+            write_results(path, &outcomes)?;
+        }
+        return report(&outcomes, Duration::ZERO, 1);
     }
     let started = Instant::now();
     let outcomes = if jobs == 1 {

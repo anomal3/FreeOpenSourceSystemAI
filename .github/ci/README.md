@@ -6,20 +6,37 @@ Workflow `.github/workflows/scenarios.yml` прогоняет `cargo xtask test`
   `PORTS`; кеш `ci-toolchain-v1-…` по хешу входов), затем
   `cargo xtask test -a <арх> --build-only`. `target/` и `build/` уходят
   артефактом `built` (tar.zst).
-- **shard** (матрица, по умолчанию 10) — `cargo xtask test --shard K/N --skip …
-  --results build/test/results-K.tsv --durations .github/ci/durations.tsv -j 2`
-  под KVM (`FREEOS_QEMU_EXTRA=-accel kvm`). Цепочка установленного диска
-  режется только перед сценариями, которые сами ставят систему на чистый диск
-  (`Target::Installer`/`IsoInstaller`: `install` | `iso-install` … `chromium-ready`
-  | `setup-standard` | `setup-minimal` | `install4k` `sector4k`); всё прочее идёт
-  одним куском, как при `-j` на ПК, повторных установок нет. Куски и одиночные
-  сценарии раскладываются по секундам из `durations.tsv` (обновить:
-  `bash .github/ci/durations.sh <run id>`) на N x j слотов
-  (`xtask/src/harness/mod.rs`, функция `shard`; план без запуска:
-  `cargo xtask test -a x86_64 --shard 3/10 -j 2 --durations .github/ci/durations.tsv --dry-run`).
+- **shard** (матрица, по умолчанию 6) — `cargo xtask test --shard K/N --skip …
+  --results build/test/results-K.tsv --durations .github/ci/durations.tsv
+  --chain-groups .github/ci/chain-groups.txt -j 2` под KVM
+  (`FREEOS_QEMU_EXTRA=-accel kvm`): одиночные сценарии и короткие куски
+  цепочки установленного диска (`install` | `setup-standard` | `setup-minimal`
+  | `install4k` `sector4k`), разложенные по секундам из `durations.tsv` на
+  N x j слотов (`xtask/src/harness/mod.rs`, `shard`). Кусок `iso-install` +
+  ~135 сценариев установленной системы шарды не гоняют — он в двух job ниже.
+- **chain-base** — `--segment base`: `iso-install` и остальные имена строки
+  `base` в `chain-groups.txt` один раз; диск `build/target-<арх>-<профиль>.img`
+  после них (разрежённый tar + zstd) уходит артефактом `chain-disk`, если
+  установщик прошёл.
+- **chain** (матрица отрезков, `SEGMENTS`) — `--segment K/N`: каждый отрезок на
+  своём раннере со своей копии диска базы (нет диска — все сценарии отрезка
+  `SKIP`). Сценарии, которым нужно состояние диска от предыдущего (`write` →
+  `persist`, цепочка `update-*`, …), и сценарии одного тяжёлого пакета (ставится
+  один раз на отрезок) — строки `group` в `chain-groups.txt`; группы и
+  остальные сценарии раскладываются по секундам `durations.tsv` (длинные
+  первыми, в наименее загруженный отрезок), внутри отрезка — порядок
+  объявления, то есть отрезок всегда подпоследовательность прежней цепочки
+  (`xtask/src/harness/chain.rs`). План без запуска:
+  `cargo xtask test -a x86_64 --chain-groups .github/ci/chain-groups.txt --segment 1/14 --durations .github/ci/durations.tsv --dry-run`.
+  Один гость на раннер (`-j 1`), сроки ожиданий как при `-j 2`
+  (`FREEOS_TEST_PATIENCE=2`).
+  Новый сценарий установленного диска сам попадает в отрезок; если ему нужно
+  то, что оставил другой, — допишите их одной строкой `group`.
+  Обновить секунды: `bash .github/ci/durations.sh <run id>` (сливает со старым
+  файлом: удачный прогон задаёт значение, провал старое не портит).
   Новый push в ветку отменяет прогон прошлого push (`concurrency`), ручной запуск — нет.
-- **summary** — таблица ok/ПРОВАЛ в Summary прогона; журналы и снимки упавших
-  шардов — артефакты `logs-K`.
+- **summary** — таблица ok/ПРОВАЛ в Summary прогона (шард K, `0` — база, `sK` —
+  отрезок); журналы и снимки упавших — артефакты `logs-K`, `logs-base`, `logs-sK`.
 
 Запуск: push в `main`, `wip/**`, `ci/**` или вручную
 `gh workflow run scenarios.yml --ref <ветка> -f scenarios=boot,install -f profile=release`.

@@ -1,0 +1,63 @@
+# Installed-disk chain in CI (18.12): what has to share a disk and what must not.
+# Read by `xtask test --chain-groups` (xtask/src/harness/chain.rs), used by the
+# chain-base / chain jobs of .github/workflows/scenarios.yml.
+#
+#   base  - run once; the disk after them is what every segment starts from
+#   group - one segment, declaration order (a later one needs what an earlier
+#           one left, or they share a heavy package installed once)
+#   apart - never in one segment (pairwise; `a b | c d` = each left vs each right)
+#
+# Every other installed-disk scenario after the base is a segment of its own
+# choice: it starts from the base disk or from whatever the scenarios declared
+# before it in its segment left (always a subsequence of the old chain).
+# Evidence: docs/roadmap/2026-12-18.md, «Цепочка установленного диска отрезками».
+
+# Only the installer: iso-installed-pkgs, proton-prefix and chromium-ready wait
+# for a strict «pkg: installed X» and need the packages absent; installed, uac
+# and oobe are checks that put everything back (uac: `ui oobe reset`, oobe
+# removes /etc/pin, hostname, oobe.cfg).
+base iso-install
+
+# --- state handed on ---------------------------------------------------------
+# persist reads /home/roman/notes/{first,from-a-program}.txt written by write.
+group write persist
+# ai-bun runs the agents ai-agents put into ~/.local/bin by npm (no install);
+# bluegent, linux-args-links, shell-flags share nodejs + debian (tolerant).
+group ai-agents bluegent linux-args-links shell-flags ai-bun
+# proton-tmnf-run has no install step: the tmnf package + prefix of proton-tmnf;
+# proton-perf has none either (Proton from tmnf's requires).
+group proton-tmnf proton-perf proton-tmnf-run
+# proton-prefix-fetch reads /home/roman/p64 made by proton-prefix.
+group proton-prefix proton-prefix-fetch
+# Proton scenarios without `pkg install proton` ride behind one that installs it.
+group proton-gl proton-gl-run proton-keep
+group radv-soft-vk radv-debug proton-d3d
+group proton-hw14 proton-sound proton-sound-hda proton-winedevice proton-run
+# winapps-real wants exactly one prefix (~/.proton) and two shortcuts: away from
+# proton-run (~/.p32) and wine (~/.wine); proton-rupor adds Rupor after it.
+group proton-gamepad winapps-real proton-rupor
+# Installers of Proton (tolerant): once per segment.
+group wayland-wine-monitors proton-mouse proton
+# OBS + debian, tolerant: once.
+group obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors
+# Slot A and a version below 0.10 each; the first five end on slot A, update
+# leaves slot B at 0.10 - so update last.
+group rollback update-reject update-power-cut update-panic update-nodesktop update
+
+# --- must not meet -----------------------------------------------------------
+# update-net ends at 0.11: update-ui / update-resume after it find no offer;
+# update-resume and update-ui each take the 0.11 offer themselves.
+noafter update-net | update-ui update-resume
+apart update-resume update-ui
+# Strict «pkg: installed proton|chromium» on a disk without them.
+apart proton-prefix | iso-installed-pkgs wayland-wine-monitors proton-gl radv-soft-vk nvk-soft-vk proton-net proton-tmnf proton-hw14 proton-gamepad proton-cef proton-hw21
+apart chromium-ready | iso-installed-pkgs chromium-screenshare chromium-screenshare-pick chromium-desktop
+# winapps-real: one prefix only (proton-run makes ~/.p32, wine ~/.wine).
+noafter proton-hw14 wine | proton-gamepad
+# chromium-window counts desktop icons (5 / 4): no Wine shortcuts before it.
+noafter proton-gamepad rupor-linux | chromium-window
+# Known bug (17.12, open): `pkg remove debian` loses the file removal after a
+# reboot; the next boot's `pkg install` of debian or of anything on it fails
+# with error -14 and waits out its step cap (run 50159771223: 25 min each).
+# These end with debian removed: no debian user after them in one segment.
+noafter linux-debian linux-net wayland wayland-flip chromium chromium-window chromium-media | linux-debian linux-net pkg-remove-reset wayland wayland-classic wayland-flip wayland-clipboard snip-wayland wayland-multihead wayland-wine-monitors proton-mouse chromium wine proton obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors ai-agents bluegent linux-args-links shell-flags ai-bun vlc proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-tmnf proton-perf proton-hw14 proton-tmnf-run proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run winapps-real proton-rupor proton-cef proton-hw21 rupor-linux proton-prefix proton-prefix-fetch chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop btrfs-churn chromium-ready
