@@ -110,6 +110,11 @@ pub fn run(
         cmd.args(["--network", "host"]);
         "127.0.0.1"
     };
+    // Its own X display (18.12): in the host's network namespace the abstract
+    // X socket is shared by all containers, and two clients of parallel
+    // guests on `:1` took each other's display. The forwarded port is
+    // unique per guest, so it names the display.
+    cmd.args(["-e", &format!("FOSSAI_X_DISPLAY={}", 100 + u32::from(port) % 30_000)]);
     let mut child = cmd
         .arg("-v")
         .arg(format!("{}:/out", out.display()))

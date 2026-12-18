@@ -9,8 +9,13 @@
 #   drag X1 Y1 X2 Y2 (left button held, in 8 steps)
 # Screenshots go to /out/NAME.png, the client log to /out/client.log.
 HOST=$1; PORT=$2; USER=$3; PASS=$4; W=$5; H=$6; shift 6
-Xvfb :1 -screen 0 ${W}x${H}x24 >/dev/null 2>&1 &
-export DISPLAY=:1
+# The display number comes from the harness (one per client): with
+# `--network host` (CI) every container shares the abstract socket
+# @/tmp/.X11-unix/X<n>, and two clients on one runner on :1 drove and killed
+# each other's X server (18.12, runs 50237448549 / 50254064790).
+D=${FOSSAI_X_DISPLAY:-1}
+Xvfb :$D -screen 0 ${W}x${H}x24 -nolisten tcp >/dev/null 2>&1 &
+export DISPLAY=:$D
 sleep 1
 xfreerdp3 /v:$HOST:$PORT /u:$USER /p:"$PASS" /cert:ignore /size:${W}x${H} /bpp:32 \
     -decorations /window-position:0x0 /log-level:INFO "$@" >/out/client.log 2>&1 &

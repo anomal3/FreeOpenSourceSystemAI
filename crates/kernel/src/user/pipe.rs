@@ -50,6 +50,14 @@ use crate::sync::SpinLock;
 /// большого каталога уходил бы десятками пробуждений.
 pub const CAPACITY: usize = 4096;
 
+/// Up to how many bytes the ring grows when a writer has more than fits
+/// (18.12): 64 KiB, the pipe size of Linux. bash 5.2 writes a here-string or
+/// here-document shorter than its build-time pipe size (65536 on Linux)
+/// into a pipe *before* anybody reads it; with 4 KiB that write never ended
+/// (`ai-agents`: `done <<< "$help"` of a 5+ KiB `claude --help` hung the
+/// check forever). The ring starts at [`CAPACITY`], so idle pipes stay small.
+pub const MAX_CAPACITY: usize = 65536;
+
 /// Почему не получилось.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PipeError {
@@ -74,25 +82,52 @@ struct Inner {
 
 impl Inner {
     fn free(&self) -> usize {
-        CAPACITY - self.len
+        self.bytes.len() - self.len
+    }
+
+    /// The ring size a write of `want` more bytes would like (a power of two
+    /// up to [`MAX_CAPACITY`]); `None` - it fits now or cannot grow.
+    fn wanted_size(&self, want: usize) -> Option<usize> {
+        let size = self.bytes.len();
+        if self.free() >= want || size >= MAX_CAPACITY {
+            return None;
+        }
+        Some((self.len + want).next_power_of_two().clamp(size * 2, MAX_CAPACITY))
+    }
+
+    /// Move the bytes into the larger `fresh` ring (from its start); the old
+    /// ring is returned to be freed outside the lock.
+    fn grow(&mut self, mut fresh: Vec<u8>) -> Vec<u8> {
+        if fresh.len() <= self.bytes.len() {
+            return fresh;
+        }
+        let size = self.bytes.len();
+        for (offset, slot) in fresh[..self.len].iter_mut().enumerate() {
+            *slot = self.bytes[(self.head + offset) % size];
+        }
+        self.head = 0;
+        core::mem::swap(&mut self.bytes, &mut fresh);
+        fresh
     }
 
     fn push(&mut self, data: &[u8]) -> usize {
+        let size = self.bytes.len();
         let take = data.len().min(self.free());
-        let start = (self.head + self.len) % CAPACITY;
+        let start = (self.head + self.len) % size;
         for (offset, byte) in data[..take].iter().enumerate() {
-            self.bytes[(start + offset) % CAPACITY] = *byte;
+            self.bytes[(start + offset) % size] = *byte;
         }
         self.len += take;
         take
     }
 
     fn pop(&mut self, buffer: &mut [u8]) -> usize {
+        let size = self.bytes.len();
         let take = buffer.len().min(self.len);
         for (offset, slot) in buffer[..take].iter_mut().enumerate() {
-            *slot = self.bytes[(self.head + offset) % CAPACITY];
+            *slot = self.bytes[(self.head + offset) % size];
         }
-        self.head = (self.head + take) % CAPACITY;
+        self.head = (self.head + take) % size;
         self.len -= take;
         take
     }
@@ -271,11 +306,27 @@ impl Writer {
         if data.is_empty() {
             return Ok(0);
         }
+        // One try to grow the ring per call: a failed allocation leaves the
+        // pipe as it is (a full pipe waits for its reader, as before).
+        let mut grow_tried = false;
         loop {
             {
                 let mut inner = self.pipe.inner.lock();
                 if inner.readers == 0 {
                     return Err(PipeError::Broken);
+                }
+                let grow = if grow_tried { None } else { inner.wanted_size(data.len()) };
+                if let Some(size) = grow {
+                    grow_tried = true;
+                    // The allocation goes outside the spin lock.
+                    drop(inner);
+                    let mut fresh = Vec::new();
+                    if fresh.try_reserve_exact(size).is_ok() {
+                        fresh.resize(size, 0);
+                        let old = self.pipe.inner.lock().grow(fresh);
+                        drop(old);
+                    }
+                    continue;
                 }
                 if inner.free() > 0 {
                     let written = inner.push(data);

@@ -25,7 +25,10 @@ mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl | - 
 owner    | .github/ci/never | - | rdp-mstsc rdpc-windows rdpc-xrdp smb files-smb-drag
 # The real update servers sign with the release key (build/keys on the owner's
 # PC); a runner's image carries random keys and must refuse that index (17.12).
-release  | .github/ci/never | - | update-domain
+# driver-github (18.12): the driver catalogue of GitHub Releases is signed by
+# the same release key - the runner's guest fetched it in 3 s and refused the
+# signature (runs 50237448549, 50254064790); network and TLS were fine.
+release  | .github/ci/never | - | update-domain driver-github
 # NetSurf is a removal candidate (docs/roadmap/2026-12-14.md, row 36): not built
 # in CI (not in PORTS of scenarios.yml), its scenarios are always skipped.
 netsurf  | .github/ci/never | - | netsurf mobile-netsurf

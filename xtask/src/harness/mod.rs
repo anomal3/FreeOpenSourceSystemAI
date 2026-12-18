@@ -4571,6 +4571,29 @@ fn prepare_drives(
             if !forgotten.is_empty() {
                 forget_on_state(&disk, forgotten)?;
             }
+            // driver-net (18.12): `drvd` must find the `edu` driver nowhere
+            // but in the repository. Since 14.12 the installer puts packages
+            // on the state partition, which the kernel lays over `/media` of
+            // any slot - so the old way (an update to a repository image
+            // without `/media` earlier in the chain) no longer hid it, and a
+            // CI segment has no such update anyway. The harness takes the file
+            // away; driver-edu and driver-hotplug, which want it there, put
+            // it back.
+            match scenario.name {
+                "driver-net" => {
+                    let removed = crate::package::hide_media_file(&disk, "edu-1.0.fpk")?;
+                    if removed > 0 {
+                        say!("стенд: у гостя убран /media/edu-1.0.fpk (копий: {removed})");
+                    }
+                }
+                "driver-edu" | "driver-hotplug" => {
+                    let edu = crate::package::edu_driver(arch, built.release)?;
+                    if crate::package::restore_media_file(&disk, "edu-1.0.fpk", &edu)? {
+                        say!("стенд: гостю возвращён /media/edu-1.0.fpk");
+                    }
+                }
+                _ => {}
+            }
             // Файлы, которые сценарию нужны от root (03.12): оболочка стенда —
             // uid 1000, и в `/etc` она не пишет.
             let placed = scenarios::placed_on_state(scenario.name);

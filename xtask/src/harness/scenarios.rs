@@ -15288,9 +15288,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("/bin/pkg: exited with code", 180_000),
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             Step::Await("pkg: installed debian 12, ", 300_000),
-            // The desktop rereads the packages right after the install and
-            // prints over the line being typed: let it settle first.
-            Step::AwaitAny("desktop     : packages changed", 30_000),
+            // The desktop may reread the packages right after the install and
+            // print over the line being typed: let it settle first. Not
+            // «packages changed» itself (18.12, cloud run 50254064790): the
+            // signature is names + sizes of the registry, polled once a
+            // second, and under KVM remove + install of the same debian fall
+            // between two polls - nothing changed, nothing printed.
             Step::Wait(3_000),
             Step::Line("snip prtscr"),
             Step::Await("snip        : prtscr 1280x720 at 0,0 -> clipboard", 30_000),
@@ -17294,7 +17297,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "proton-net",
-        about: "Proton уже установлен (цепочка `install,proton-net` с FOSSAI_WITH_PROTON=1): сеть программы Windows (22.11, hw-log15: Universe of Tanks «сервер не отвечает») - netprobe.exe: DNS и HTTPS настоящего API Uot через WinHTTP/schannel (корни Mozilla из /etc/ssl/certs/ca-certificates.crt), имя машины из /etc/hosts без DNS, TCP к стенду; строки linux-net о соединениях и DNS в журнале.",
+        about: "Proton уже установлен (цепочка `install,proton-net` с FOSSAI_WITH_PROTON=1): сеть программы Windows (22.11, hw-log15: Universe of Tanks «сервер не отвечает») - netprobe.exe: DNS и HTTPS настоящего сайта (pynop.online, Let's Encrypt; до 18.12 - API Uot, его сервер больше не отдаёт свой сертификат) через WinHTTP/schannel (корни Mozilla из /etc/ssl/certs/ca-certificates.crt), имя машины из /etc/hosts без DNS, TCP к стенду; строки linux-net о соединениях и DNS в журнале.",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -17325,15 +17328,19 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
-            // Настоящий API игры (QEMU user-net выходит в интернет хоста):
-            // DNS через 10.0.2.3, цепочка Let's Encrypt до ISRG Root X1.
-            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe name site.blueboxproduction.ru"),
+            // Настоящий сайт в интернете (QEMU user-net выходит в интернет
+            // хоста): DNS через 10.0.2.3, цепочка Let's Encrypt до ISRG Root X1.
+            // 18.12: был API Uot site.blueboxproduction.ru, но 62.113.100.6
+            // теперь отдаёт сертификат stream.saf-radio.ru (WinHTTP 12157 в
+            // облаке, curl - «no alternative certificate subject name») - взят
+            // pynop.online/health (Let's Encrypt YR1 -> Root YR -> ISRG Root X1).
+            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe name pynop.online"),
             Step::Await("netprobe: done, all 1 as expected", 900_000),
             Step::Wait(5_000),
-            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe get https://site.blueboxproduction.ru/health"),
+            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe get https://pynop.online/health"),
             Step::Await("/health -> HTTP 200", 120_000),
             Step::Await("netprobe: done, all 1 as expected", 120_000),
-            Step::AwaitAny("dns A site.blueboxproduction.ru: rcode 0", 10_000),
+            Step::AwaitAny("dns A pynop.online: rcode 0", 10_000),
             Step::AwaitAny(":443 connected in", 10_000),
             Step::Wait(5_000),
             // Стенд: имя машины и TCP. HTTPS к стенду (rustls, корень из
