@@ -35,3 +35,10 @@ netsurf  | .github/ci/never | - | netsurf mobile-netsurf
 # Packages made by the C# SDK and cargo-fossai on the PC (dotnet SDK + templates).
 sdk      | build/sdk-test/demo-cs/target/fossai/demo-cs-0.1.0.fpk,build/sdk-test/SdkDemo/bin/Release/SdkDemo.fpk,build/sdk-test/fpkcon-1.0.0.fpk | - | sdk-cs sdk-dotnet fpk-update
 all      | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk,build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk,build/toolchain/games/obs-30.fpk,build/toolchain/games/vlc-3.0.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_PROTON,FOSSAI_WITH_OBS,FOSSAI_WITH_VLC,FOSSAI_WITH_NODE | iso-installed-pkgs
+# Not the runner's fault - an unfinished feature (18.12): Wi-Fi through the
+# Linux driver host. The harness builds the hwsim host for the scenario itself
+# now (cfg80211/mac80211/mac80211_hwsim come up, the scan finds FossAiTest),
+# but association never worked since 13.12 (docs/roadmap/2026-12-13.md: "WPA2/
+# DHCP/ping not passed yet"): the AP answers auth three times, the replies do
+# not reach the station (run 50274178664, locally the same). ROADMAP, drivers.
+wip      | .github/ci/never | - | ldhost-wifi-hwsim

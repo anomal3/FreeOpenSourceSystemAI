@@ -68,6 +68,11 @@ pub use scenarios::{Scenario, Step, Target};
 /// запустился, и стенд обязан показать его stderr, а не молча ждать.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Pause before the kill of an installed-disk scenario (18.12): the kernel's
+/// writeback task commits the state partition every 5 s (`fs::writeback_task`),
+/// plus the commit itself.
+const INSTALLED_SETTLE: Duration = Duration::from_secs(7);
+
 /// Пауза между нажатиями клавиш по умолчанию.
 ///
 /// Двести пятьдесят миллисекунд — это не «на всякий случай». Клавиатура USB
@@ -1475,6 +1480,16 @@ fn execute(
         (Err(_), Ok(None)) => Some(freeze_report(&mut hmp)),
         _ => None,
     };
+
+    // The installed disk goes on to the next scenario (18.12). The state
+    // partition (btrfs) commits what programs did once in 5 s, and the kill
+    // below is a power cut: the last seconds of the scenario were lost - in
+    // cloud run 50254064790 `wayland-classic` ended with `ui look modern` and
+    // `settings` after it booted into the classic Start menu. One turn of the
+    // kernel's writeback task, then the kill.
+    if matches!(scenario.target, Target::Installed) && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(INSTALLED_SETTLE);
+    }
 
     // Обычно гость машину не выключает: `arch::halt()` — это остановка
     // процессора, а не снятие питания, и процесс приходится снимать. С фазы 27
@@ -4676,11 +4691,30 @@ fn prepare_drives(
                 }
                 // ldhost-wifi-hwsim: the air card needs no firmware - the host
                 // without `requires` (drvd installs a package by its path).
-                let firmware = if scenario.name == "ldhost-wifi-hwsim" { None } else { crate::ldnetfw::package_if_possible()? };
+                let hwsim = scenario.name == "ldhost-wifi-hwsim";
+                let firmware = if hwsim { None } else { crate::ldnetfw::package_if_possible()? };
                 if let Some(bytes) = &firmware {
                     crate::package::place_media_file(&disk, &crate::ldnetfw::file_name(), bytes)?;
                 }
-                let bytes = crate::package::ldhost_net(arch, built.release, firmware.is_some())?;
+                // The host with cfg80211/mac80211/mac80211_hwsim for the air
+                // card (18.12): built here, not by `FOSSAI_LDHOST_WIFI=hwsim`
+                // for the whole run - the cloud run 50254064790 had the wired
+                // host only ("the air card came, but there is no
+                // mac80211_hwsim radio"), and a hwsim host for every
+                // scenario would put a hwsim radio next to their wired cards.
+                // The others build what the environment says, as before.
+                let bytes = if hwsim {
+                    let bytes = crate::ldhost_c::with_wifi(Some("hwsim"), || {
+                        crate::build::build_ldhost(arch, built.release)?;
+                        crate::package::ldhost_net(arch, built.release, false)
+                    })?;
+                    // The binary of the run back to what the environment
+                    // says (a relink: the archive of that variant is built).
+                    crate::ldhost_c::with_wifi_env(|| crate::build::build_ldhost(arch, built.release))?;
+                    bytes
+                } else {
+                    crate::package::ldhost_net(arch, built.release, firmware.is_some())?
+                };
                 crate::package::place_media_file(&disk, crate::package::LDHOST_NET_FILE, &bytes)?;
             }
             // Обновление кладётся в образ **до** запуска — так же, как человек

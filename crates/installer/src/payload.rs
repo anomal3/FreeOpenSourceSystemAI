@@ -626,17 +626,18 @@ const MONO_LIB: [(&CStr16, &str); 15] = [
 ];
 
 /// Шрифты (фаза 61). Список обязан совпадать с `FONTS` в `xtask/src/cbuild.rs`.
-const FONTS: [(&CStr16, &str); 3] = [
+const FONTS: [(&CStr16, &str); 2] = [
     (cstr16!("\\FREEOS\\FONTS\\DEJAVU.TTF"), "usr/share/fonts/dejavu/DejaVuSans.ttf"),
     // Лицензия шрифта едет рядом с ним: этого она и требует.
     (cstr16!("\\FREEOS\\FONTS\\DEJAVU.TXT"), "usr/share/fonts/dejavu/DejaVu-LICENSE"),
-    // Настройка fontconfig (фаза 61b) — в образе, а не в `/etc`.
-    (cstr16!("\\FREEOS\\FONTS\\FONTS.CNF"), "usr/share/fontconfig/fonts.conf"),
 ];
 
 /// Шрифты системы (02.11). Список обязан совпадать с `SYSTEM_FONTS` в
 /// `xtask/src/cbuild.rs`.
-const SYSTEM_FONTS: [(&CStr16, &str); 24] = [
+const SYSTEM_FONTS: [(&CStr16, &str); 25] = [
+    // Настройка fontconfig (фаза 61b) — в образе, а не в `/etc`; с 18.12 из
+    // `assets/fonts` (обобщённые семейства).
+    (cstr16!("\\FREEOS\\FONTS\\FONTS.CNF"), "usr/share/fontconfig/fonts.conf"),
     (cstr16!("\\FREEOS\\FONTS\\INTER.TTF"), "usr/share/fonts/fossai/Inter.ttf"),
     (cstr16!("\\FREEOS\\FONTS\\INTEROFL.TXT"), "usr/share/fonts/fossai/Inter-OFL.txt"),
     (cstr16!("\\FREEOS\\FONTS\\JBMONO.TTF"), "usr/share/fonts/fossai/JetBrainsMono.ttf"),
@@ -714,7 +715,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 32] = [
+const PACKAGES: [(&CStr16, &str); 33] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Requires a package no medium carries: `pkg` refuses it (13.12).
@@ -729,6 +730,10 @@ const PACKAGES: [(&CStr16, &str); 32] = [
     // (03.12): `drvd` installs it from `/media` for `17cb:1107`; on the medium
     // only if `xtask` could fetch linux-firmware.
     (cstr16!("\\FREEOS\\PKG\\ATH12K.FPK"), "wifi-ath12k-1.0.fpk"),
+    // Intel Wi-Fi firmware (03.12, 28.9 MB): `drvd` installs it from `/media`
+    // for an Intel card (18.12: the installed system had none of it - scenario
+    // `iwlwifi-package`); the live kernel reads it straight from the stick.
+    (cstr16!("\\FREEOS\\PKG\\IWLWIFI.FPK"), "wifi-iwlwifi-20261124.fpk"),
     // The Linux driver host with the wired network drivers of Linux and their
     // firmware (13.12): `drvd` installs them from `/media` for a card the
     // kernel has no driver of its own for.

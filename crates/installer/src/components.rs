@@ -69,7 +69,7 @@ const HIDDEN: [(&str, &[&str]); 2] = [("debian", &["debian-12.fpk"]), ("craftupd
 
 /// Small packages every system gets: sample packages and the edu driver
 /// (`drvd` looks for drivers in `/media`).
-const ALWAYS: [&str; 10] = [
+const ALWAYS: [&str; 11] = [
     "hello-1.0.fpk",
     "extra-1.0.fpk",
     "orphan-1.0.fpk",
@@ -79,6 +79,9 @@ const ALWAYS: [&str; 10] = [
     "edu-raw-1.0.fpk",
     // Qualcomm WCN7850 Wi-Fi firmware for `drvd` (03.12).
     "wifi-ath12k-1.0.fpk",
+    // Intel Wi-Fi firmware for `drvd` (03.12; on the installed system since
+    // 18.12 - before, only the live kernel read it from the stick).
+    "wifi-iwlwifi-20261124.fpk",
     // The Linux driver host with wired network drivers and their firmware
     // (13.12): for a network card without a native driver.
     "ldhost-net-1.0.fpk",

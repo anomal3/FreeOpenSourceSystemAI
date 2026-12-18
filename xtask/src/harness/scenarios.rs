@@ -22432,7 +22432,13 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("sshd: accounts come from", 60_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Wait(2_000),
-            Step::Line("mem"),
+            // `mem drop` (18.12), и здесь, и в конце: кэш страниц файлов
+            // (`mm::pagecache`, с 24.10) держит прочитанные страницы и после
+            // `munmap` - до четверти памяти, отдаёт их по требованию. В «занято»
+            // он входит, и сравнение без сброса ловило его, а не утечку:
+            // облако 50254064790 - 15445 -> 21906 кадров при кэше 318 -> 6779
+            // страниц (ровно +6461); локально сценарий не проходил с 29.11.
+            Step::Line("mem drop"),
             Step::Capture("  frames   ", 15_000),
 
             Step::Line("run /bin/filemap /media/big.dat"),
@@ -22485,7 +22491,7 @@ pub const ALL: &[Scenario] = &[
             // на вытеснении, то есть путь возврата здесь исполняется сорок семь
             // тысяч раз — потеряй он по странице на тысячу вызовов, разница
             // была бы видна невооружённым глазом.
-            Step::Line("mem"),
+            Step::Line("mem drop"),
             Step::Await("  frames   {} of", 30_000),
 
             Step::Line("exit"),
@@ -22534,6 +22540,12 @@ pub const ALL: &[Scenario] = &[
             // без предупреждения — это и есть пропавшее питание.
             Step::Line("echo before-the-crash > /home/roman/crash.txt"),
             Step::Await("wrote 17 bytes", 15_000),
+            // Обещание тома состояния (btrfs) - «внезапное выключение теряет
+            // до пяти секунд»: фиксация служебной задачей раз в 5 с
+            // (`fs::writeback_task`). Сброс сразу после записи проверял бы
+            // больше обещанного, и под KVM файл пропадал (облако 18.12,
+            // 50254064790). Ждём один оборот задачи - потом сброс.
+            Step::Wait(7_000),
             Step::Reset,
             // Вторая загрузка обязана сказать, что том закрыт не был. Строка
             // печатается при монтировании и до всякой оболочки. У btrfs
@@ -25728,7 +25740,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "settings",
-        about: "Настройки, заданные в окне, переживают перезагрузку: пояс, тема и постоянный адрес.",
+        about: "Настройки, заданные в окне, переживают перезагрузку: пояс и тема (постоянный адрес с 13.12 - в «Сетевых подключениях», сценарий settings-ipv4).",
         // Установленная система, и по существу: `/etc` живёт на разделе
         // состояния, а у системы с носителя корень — образ initrd в FAT, и
         // писать в него нельзя. Проверять «настройка запомнилась» там, где
@@ -25788,7 +25800,10 @@ pub const ALL: &[Scenario] = &[
             // даёт -5; и тридцать минут — смещение, посчитанное целыми часами,
             // ошибётся на полчаса. Девятый пояс ниже края окна: страница
             // обязана прокрутиться к нему сама.
-            Step::Repeat("down", 8),
+            // С 24.11 (f82cfeef) над поясами - два пункта «Аппаратные часы»
+            // (местное время / UTC): девятый пояс - одиннадцатый пункт, десять
+            // вниз. Восемь попадали на UTC+03:00 (облако 18.12, 50274178664).
+            Step::Repeat("down", 10),
             Step::Key("ret"),
             Step::Await("timezone    : UTC+05:30 set from Settings", 15_000),
             Step::Wait(1_000),
@@ -25796,75 +25811,24 @@ pub const ALL: &[Scenario] = &[
 
             // ── Тема ─────────────────────────────────────────────────────────
             //
-            // «Персонализация» — пятый раздел: из десятого пять вверх. В ней
-            // вторая строка — «Цвета», а в «Цветах» светлая тема — второй пункт.
+            // С 24.11 (8a0196cb) <Персонализация> - одна страница, как в
+            // Windows 11: сверху шесть плиток тем, под ними разделы. Пятый
+            // раздел: из десятого пять вверх; Enter - на первую плитку, вторая -
+            // <FossAi светлая> (светлая тема).
             Step::Key("left"),
             Step::Repeat("up", 5),
             Step::Key("ret"),
             Step::Key("down"),
             Step::Key("ret"),
-            Step::Await("settings    : opened 'Цвета'", 15_000),
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Await("settings    : theme light saved", 15_000),
+            Step::Await("settings    : theme 'FossAi светлая' (fossai, light, ", 15_000),
             Step::Wait(3_000),
             Step::Shot("03-light"),
 
-            // ── Постоянный адрес ─────────────────────────────────────────────
-            // «Сеть» — четвёртый раздел, сразу над «Персонализацией».
-            //
-            // Тот же адрес, что дал DHCP, и это осознанно: пользовательская сеть
-            // QEMU пробрасывает порт на свой постоянный адрес гостя. Проверяется
-            // не «адрес другой», а «адрес пришёл из файла, а не от DHCP».
-            Step::Key("left"),
-            Step::Key("up"),
-            Step::Key("ret"),
-            Step::Wait(1_500),
-            Step::Shot("04-network"),
-            // Второй пункт — «Постоянный адрес»: он же заполняет поля тем, что
-            // у машины сейчас, и ставит ввод в первое из них.
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Wait(1_000),
-            Step::Shot("05-network-fields"),
-            Step::Repeat("backspace", 20),
-            Step::Type("10.0.2.15/24"),
-            Step::Key("ret"),
-            // Шлюз — четвёртый пункт раздела, а курсор стоит на втором.
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Repeat("backspace", 20),
-            Step::Type("10.0.2.2"),
-            Step::Key("ret"),
-            Step::Wait(1_000),
-            Step::Shot("06-network-typed"),
-            // И «Применить» — кнопка внизу окна; между полем шлюза и ней —
-            // строка «Настройка параметров адаптера» (25.11).
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : address 10.0.2.15/24 static, saved", 20_000),
-            Step::Wait(1_000),
-            Step::Shot("07-network-applied"),
-
-            // ── Хранилище и учётные записи ───────────────────────────────────
-            //
-            // «Хранилище» — третья строка «Системы» (второй раздел, два вверх
-            // от «Сети»). Проверка томов делает настоящую работу и печатает её
-            // итог в журнал. «Учётные записи» — девятый раздел.
-            Step::Key("left"),
-            Step::Repeat("up", 2),
-            Step::Key("ret"),
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : opened 'Хранилище'", 15_000),
-            Step::Key("ret"),
-            Step::Await("settings    : fsck ", 60_000),
-            Step::Wait(1_500),
-            Step::Shot("08-disks"),
-            Step::Key("left"),
-            Step::Repeat("down", 7),
-            Step::Wait(1_500),
-            Step::Shot("09-users"),
+            // Постоянный адрес из этого окна больше не ставится: с 13.12 в
+            // <Параметрах › Сеть> только <Назначение IP › Изменить> - оно
+            // открывает <Сетевые подключения> (`/bin/ncpa`); их проверяет
+            // `settings-ipv4`. Хранилище, учётные записи, питание и поиск этого
+            // окна - сценарии `settings-scrollbar`, `personalize`, `admin`.
 
             // Окно закрывается **до** команды оболочке: ввод достаётся активному
             // окну, и строка, приехавшая по серийной линии, ушла бы в него и
@@ -25882,20 +25846,6 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("desktop     : theme light from /etc/desktop.cfg", 60_000),
             // Адрес — из файла, и в строке прямо сказано откуда.
             // 25.11: per adapter, from the settings store.
-            Step::AwaitAny("network     : 10.0.2.15/24 static (settings store)", 60_000),
-            // И главное доказательство того, что адрес не от DHCP: служба
-            // увидела постоянный адрес и отступилась. Без этой строки всё
-            // предыдущее объяснялось бы совпадением.
-            Step::AwaitAny("dhcp: the address is set by hand or the adapter is off, standing by", 60_000),
-
-            // Машина по этому адресу достижима с хоста — обычным клиентом TCP,
-            // ничего не знающим ни о нашем стеке, ни о том, откуда взялся адрес.
-            Step::Line("run -b /bin/echod"),
-            Step::AwaitAny("echod: listening on port 2000", 30_000),
-            Step::TcpEcho("reachable at the address from the file", 20_000),
-
-            // Местное время сдвинуто на пять с половиной часов, и это видно
-            // самой системе — не тем окном, которое пояс задавало.
             Step::Line("date"),
             Step::Await("UTC+05:30", 15_000),
 
@@ -25914,104 +25864,24 @@ pub const ALL: &[Scenario] = &[
             // есть настройки правит только тот, кто вправе, и правит их окно, за
             // которым стоит ядро. Заодно уборка проходит по обратному пути,
             // который иначе остался бы непроверенным: «вернуть DHCP».
+            // Назад к тому, что было до сценария (18.12): цепочка CI идёт по
+            // этому диску дальше. Пояс - UTC+03:00 (его ставит первая
+            // настройка), тема - первая плитка.
             Step::Key("f1"),
             Step::Await("desktop     : menu opened", 15_000),
             Step::Key("down"),
             Step::Key("ret"),
             Step::Await("desktop     : opened 'Settings'", 15_000),
-
-            // «Персонализация» → «Цвета»: тёмная тема — первый пункт.
-            Step::Repeat("down", 4),
-            Step::Key("ret"),
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Key("ret"),
-            Step::Await("settings    : theme dark saved", 15_000),
-            // За двумя темами — пять акцентов: второй — фиолетовый.
-            Step::Repeat("down", 3),
-            Step::Key("ret"),
-            Step::Await("settings    : accent violet saved", 15_000),
-            Step::Await("desktop     : theme dark, accent violet, wallpaper fossai", 15_000),
-            // Обои — своя страница, «Фон». Backspace — назад в
-            // «Персонализацию», на строку «Цвета»; строкой выше — «Фон».
-            // Первые обои — картинка FossAi (72a); за ней пять картинок
-            // галереи, «Обзор…» и пять способов расположения (22.11), затем
-            // градиенты: «Ночь», «Океан» — тринадцатый пункт от первого.
-            Step::Key("backspace"),
-            Step::Await("settings    : back to 'Персонализация'", 15_000),
-            Step::Key("up"),
-            Step::Key("ret"),
-            Step::Repeat("down", 13),
-            Step::Key("ret"),
-            Step::Await("settings    : wallpaper ocean saved", 15_000),
-            // Заголовок окна — внизу «Цветов», за темами и акцентами: девятый
-            // пункт от первого — крупный.
-            Step::Key("backspace"),
-            Step::Key("down"),
-            Step::Key("ret"),
             Step::Repeat("down", 9),
             Step::Key("ret"),
-            Step::Await("settings    : title bar 40 saved", 15_000),
-            Step::Await("desktop     : title bar 40 px", 15_000),
-            Step::Wait(1_500),
-            Step::Shot("06-personalized"),
-            // Заголовок — обратно к обычному: на его высоту рассчитаны прицелы
-            // стенда в остальных сценариях цепочки.
-            Step::Key("up"),
-            Step::Key("ret"),
-            Step::Await("settings    : title bar 32 saved", 15_000),
-
-            // «Время и язык» (десятый раздел, из пятого пять вниз): седьмой
-            // пояс сверху — UTC+03:00, тот, что записал установщик.
-            Step::Key("left"),
-            Step::Repeat("down", 5),
-            Step::Key("ret"),
-            Step::Repeat("down", 6),
+            Step::Repeat("down", 8),
             Step::Key("ret"),
             Step::Await("timezone    : UTC+03:00 set from Settings", 15_000),
-
-            // «Сеть» (четвёртый): первый пункт — обратно к DHCP.
             Step::Key("left"),
-            Step::Repeat("up", 6),
+            Step::Repeat("up", 5),
             Step::Key("ret"),
             Step::Key("ret"),
-            Step::Await("settings    : address back to DHCP", 15_000),
-
-            // ── Питание ──────────────────────────────────────────────────────
-            //
-            // «Система» → «Питание». Срок задаётся окном и записывается на
-            // диск. Список: 1, 5, 10, 30 минут, «Никогда»; десять минут не
-            // совпадают ни с умолчанием, ни с нулём.
-            Step::Key("left"),
-            Step::Repeat("up", 2),
-            Step::Key("ret"),
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Await("settings    : opened 'Питание'", 15_000),
-            Step::Wait(2_000),
-            Step::Shot("07-power"),
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : screen off after 600 s saved", 15_000),
-            // «Никогда» — последний срок: следующие сценарии цепочки не
-            // потемнеют посреди работы.
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : screen off never saved", 15_000),
-
-            // ── Поиск (фаза 69b) ─────────────────────────────────────────────
-            //
-            // Набранные буквы уходят в «Найти параметр»; первый результат на
-            // «usb» — «USB-устройства», Enter открывает его.
-            Step::Key("left"),
-            Step::Type("usb"),
-            Step::Await("settings    : search 'usb'", 15_000),
-            Step::Wait(1_500),
-            Step::Shot("08-search"),
-            Step::Key("ret"),
-            Step::Key("ret"),
-            Step::Await("settings    : opened 'USB-устройства'", 15_000),
-
+            Step::Await("settings    : theme '", 15_000),
             Step::Key("alt-f4"),
             Step::Await("desktop     : closed 'Settings'", 15_000),
             Step::Wait(2_000),
