@@ -2627,7 +2627,7 @@ const AI_AGENTS_STEPS: &[Step] = &[
     Step::Line("power never"),
     Step::Await("screen off: never", 15_000),
     Step::Line("pkg install nodejs"),
-    Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
+    Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
     Step::Absent("pkg: no package 'nodejs'"),
     Step::Wait(5_000),
     // Node itself, npm (a bash script over npm-cli.js), the Debian programs.
@@ -14878,7 +14878,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("/bin/pkg: exited with code", 180_000),
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             // The install image may already hold Debian (obs, 23.11): left as found.
-            Step::AwaitOneOf(&["pkg: installed debian 12, ", "debian is already installed"], 300_000),
+            Step::AwaitOneOf(&["pkg: installed debian 12, ", "pkg: updated debian ", "debian is already installed"], 300_000),
             // Узел DRM на SoftGpu — для проверки dma-buf без копии (D4).
             Step::Line("nvk soft on"),
             Step::Await("nvk: /dev/dri/renderD128 present", 30_000),
@@ -15444,7 +15444,7 @@ pub const ALL: &[Scenario] = &[
             // `install` only copies the package to /media: install it here
             // (already installed after `proton` - pkg says so).
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -15493,7 +15493,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --debug=fixme-all,+cursor /opt/proton/share/fossai/d3dprobe.exe mouse 600"),
             Step::Await("d3dprobe: start, mouse", 1_800_000),
@@ -15687,7 +15687,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("pkg install proton"),
             // В цепочке установленной системы пакет мог поставить сценарий,
             // прошедший раньше (wayland-wine-monitors идёт перед proton).
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             // Первый запуск создаёт префикс (`wineboot`) — долго.
@@ -15734,7 +15734,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             // EGL Mesa из пакета OBS сам по себе (журнал - для разбора).
@@ -15839,7 +15839,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             // A render node without NVIDIA: the kernel can make dma-bufs.
             Step::Line("nvk soft on"),
@@ -15917,7 +15917,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("run -b fossai-obs --cpu --collection FossAi-2-monitors"),
             Step::AwaitAny("fossai-obs: OpenGL on the CPU as asked", 120_000),
@@ -16009,7 +16009,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("run -b fossai-obs --cpu --collection FossAi"),
             Step::AwaitAny("fossai-obs: OpenGL on the CPU as asked", 120_000),
@@ -16068,7 +16068,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             Step::Await("pkg: installed debian 12, ", 300_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("nvk soft on"),
             Step::AwaitAny("nvgpu: drm backend soft", 30_000),
@@ -16166,7 +16166,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             Step::Await("pkg: installed debian 12, ", 300_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("nvk soft on"),
             Step::AwaitAny("nvgpu: drm backend soft", 30_000),
@@ -16261,7 +16261,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             // The bars as a file too (for players on another PC).
             Step::Line("run /bin/screenrec --bars /home/roman/bars.bmp 1280 800"),
@@ -16405,7 +16405,7 @@ pub const ALL: &[Scenario] = &[
             // No package on the medium (the image built without nodejs) ends
             // the scenario at once instead of after the whole timeout (13.12:
             // 90 minutes of waiting for a `pkg` that had answered in a second).
-            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
             Step::Absent("pkg: no package 'nodejs'"),
             Step::Wait(5_000),
             Step::Line("node --version"),
@@ -16615,7 +16615,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install vlc"),
-            Step::AwaitOneOf(&["pkg: installed vlc 3.0, ", "is already installed", "pkg: no package 'vlc'"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed vlc 3.0, ", "pkg: updated vlc ", "is already installed", "pkg: no package 'vlc'"], 1_800_000),
             Step::Absent("pkg: no package 'vlc'"),
             // `setup=` of the package: the plugins cache (vlc-cache-gen).
             Step::AwaitOneOf(&["fossai-vlc: plugins cache ", "fossai-vlc: no plugins cache", "is already installed"], 600_000),
@@ -16730,7 +16730,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
             // Already there after proton-mouse & co. on the shared disk (28.11).
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --run=es2gears_wayland"),
@@ -16814,7 +16814,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::AwaitAny("exFAT volume 'Z7S' (GPT, LBA 2048) mounted read-write at /usb", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             // A prefix left by an earlier run on the shared installed disk
             // would skip "registry restored (0 files)" (the exFAT disk is new
@@ -17321,7 +17321,7 @@ pub const ALL: &[Scenario] = &[
             // Пакет с установочного носителя (как в `proton`); уже стоит -
             // `pkg` так и скажет.
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -17485,7 +17485,7 @@ pub const ALL: &[Scenario] = &[
             // The medium's package if the install left Proton out (22.11, hw-log15
             // round: `install` without it gave "/opt/debian/bin/bash: no such file").
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -17805,7 +17805,7 @@ pub const ALL: &[Scenario] = &[
             // `install` only copies the package to /media: install it here
             // (already installed after `proton` - pkg says so).
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("gamepad fake"),
             Step::Await("gamepad     : pad 0 connected: FossAi test pad", 15_000),
@@ -18041,7 +18041,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -18113,7 +18113,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -18198,7 +18198,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::AwaitAny("exFAT volume 'Z7S' (GPT, LBA 2048) mounted read-write at /usb", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -18341,7 +18341,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install rupor"),
-            Step::AwaitOneOf(&["pkg: installed rupor 1.9.50, ", "is already installed", "pkg: no package 'rupor'"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed rupor 1.9.50, ", "pkg: updated rupor ", "is already installed", "pkg: no package 'rupor'"], 1_800_000),
             Step::Absent("pkg: no package 'rupor'"),
             Step::Wait(10_000),
             Step::Line("run -b rupor"),
@@ -30395,7 +30395,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("host churn: 12 rounds", 30_000),
             Step::Await(PROMPT, 30_000),
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
-            Step::AwaitOneOf(&["pkg: installed debian 12, ", "is already installed"], 300_000),
+            Step::AwaitOneOf(&["pkg: installed debian 12, ", "pkg: updated debian ", "is already installed"], 300_000),
             Step::Await(PROMPT, 30_000),
             Step::Wait(5_000),
             // Копии и удаления деревьев - тысячи правок на фиксацию, листья
