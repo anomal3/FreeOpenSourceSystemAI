@@ -25349,7 +25349,9 @@ pub const ALL: &[Scenario] = &[
             // свой отдаёт годный каталог. Значит, драйвер приезжает и по
             // запасному каналу.
             Step::Line("sysupdate driver 1234:11e8 /x/"),
-            Step::Await("the driver catalogue signature does not match any key this system trusts", 90_000),
+            // sysupdate prints this in Russian (sysupdate.rs, like the index
+            // line of update-net); the English one is never printed (CI 18.12).
+            Step::Await("подпись каталога драйверов не совпадает ни с одним доверенным ключом", 90_000),
             Step::Await("the chain leads to nobody this system trusts", 120_000),
             Step::Await("sysupdate: скачано и проверено: edu 1.0 → /var/cache/drivers/driver.fpk", 300_000),
             Step::Await("tty         : foreground released", 120_000),
