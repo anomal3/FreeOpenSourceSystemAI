@@ -11,7 +11,7 @@ debian   | build/toolchain/games/debian-12.fpk | - | linux-debian linux-net wayl
 node     | build/toolchain/games/debian-12.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_NODE | linux-args-links shell-flags ai-agents bluegent ai-bun
 chromium | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk | - | chromium chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop chromium-ready
 wine     | build/toolchain/games/debian-12.fpk,build/toolchain/games/wine-11.fpk | - | wine
-proton   | build/toolchain/games/debian-12.fpk,build/toolchain/games/proton-11.fpk | FOSSAI_WITH_PROTON | proton proton-mouse proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-perf proton-hw14 proton-hw21 proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run proton-rupor proton-cef proton-prefix-fetch proton-close winapps-real wayland-wine-monitors
+proton   | build/toolchain/games/debian-12.fpk,build/toolchain/games/proton-11.fpk | FOSSAI_WITH_PROTON | proton proton-mouse proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-perf proton-hw14 proton-hw21 proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run proton-rupor proton-prefix-fetch proton-close winapps-real wayland-wine-monitors
 tmnf     | build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk | FOSSAI_WITH_PROTON | proton-tmnf proton-tmnf-run proton-prefix
 obs      | build/toolchain/games/debian-12.fpk,build/toolchain/games/obs-30.fpk | FOSSAI_WITH_OBS | obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors
 vlc      | build/toolchain/games/debian-12.fpk,build/toolchain/games/vlc-3.0.fpk | FOSSAI_WITH_VLC | vlc
@@ -23,6 +23,11 @@ mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl | - 
 # Need the owner's machine, never a runner: mstsc of Windows, his Windows PC
 # in the LAN, the xrdp container started by hand (.github/ci/never does not exist).
 owner    | .github/ci/never | - | rdp-mstsc rdpc-windows rdpc-xrdp smb files-smb-drag
+# proton-cef: Roman's CEF build of Rupor (a tar of F:\cef-test into
+# build/test/host-files/cef-test.tar) exists only on his PC - on a runner the
+# host site answers 404 (run 50254064790); the scenario is also known to fail
+# until the CEF thread stack overflow under Wine is fixed (ROADMAP).
+owner-cef | .github/ci/never | - | proton-cef
 # The real update servers sign with the release key (build/keys on the owner's
 # PC); a runner's image carries random keys and must refuse that index (17.12).
 # driver-github (18.12): the driver catalogue of GitHub Releases is signed by

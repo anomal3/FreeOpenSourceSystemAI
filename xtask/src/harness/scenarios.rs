@@ -17357,7 +17357,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "proton-tmnf",
-        about: "Proton уже установлен (после `proton-gl`): настоящая игра (12.11, шаг 8) - Trackmania Nations Forever (DirectX 9, 32 бита) ставится своим установщиком в префикс WoW64 и запускается через DXVK на lavapipe.",
+        about: "Proton уже установлен (после `proton-gl`): настоящая игра (12.11, шаг 8) - Trackmania Nations Forever (DirectX 9, 32 бита) ставится своим установщиком в префикс WoW64 и запускается так, как её запускает `tmnf` без видеокарты: Direct3D 9 через wined3d на llvmpipe (с 18.11; DXVK на lavapipe - только `--dxvk`).",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -17395,7 +17395,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("tmnf: prefix ready", 3_600_000),
             Step::Await("tmnf: installed", 3_600_000),
             Step::Await("tmnf: starting TmForever.exe", 60_000),
-            Step::Await("info:  Game: TmForever.exe", 900_000),
+            // 18.12 (cloud runs 50237448549, 50254064790): without a render
+            // node `tmnf` picks wined3d since 18.11 ("tmnf: renderer wined3d
+            // (no /dev/dri/renderD128 ...)"), and "info:  Game: TmForever.exe"
+            // is a DXVK line - it never came, the game was meanwhile at its
+            // network check. Wait for the game's first window instead.
+            Step::Await("desktop     : opened 'TmForever Network check'", 900_000),
             Step::Wait(240_000),
             Step::Painted("tmnf"),
             Step::Wait(120_000),
@@ -17527,7 +17532,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "proton-tmnf-run",
-        about: "Trackmania уже установлена (после `proton-tmnf`): запуск без установки, Enter закрывает проверку сети - дальше меню игры (Direct3D 9 через DXVK на lavapipe).",
+        about: "Trackmania уже установлена (после `proton-tmnf`): запуск без установки, Enter закрывает проверку сети - дальше меню игры (Direct3D 9 через wined3d на llvmpipe, как `tmnf` выбирает без видеокарты).",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -17558,8 +17563,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("screen off: never", 15_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/tmnf/bin/tmnf"),
             Step::Await("tmnf: starting TmForever.exe", 120_000),
-            Step::Await("info:  Game: TmForever.exe", 900_000),
-            Step::Await("desktop     : opened 'TmForever Network check'", 600_000),
+            // No "info:  Game: TmForever.exe" (a DXVK line): without a render
+            // node the game runs on wined3d, see `proton-tmnf` (18.12).
+            Step::Await("desktop     : opened 'TmForever Network check'", 900_000),
             Step::Wait(10_000),
             Step::Painted("tmnf-network"),
             // Первый запуск только настраивает сеть и выходит (и по Ok, и по
@@ -17607,6 +17613,12 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
+            // The boot chime (C E G C', 523..1047 Hz) is in the WAV too: under
+            // KVM `Tone` heard 466 / 476 Hz, 4318 ms loud for the 4 s tone
+            // (cloud runs 50254064790, 50237448549) - the 440 Hz is looked
+            // for only after the chime, as in `sdl` (17.12).
+            Step::AwaitAny("syssound    : played boot", 60_000),
+            Step::SoundMark,
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/d3dprobe.exe tone 440 4"),
             Step::Await("d3dprobe: start, tone", 900_000),
             Step::Await("waveOut opened", 120_000),
@@ -18060,7 +18072,11 @@ pub const ALL: &[Scenario] = &[
             // Inno Setup: /VERYSILENT - no wizard; the [Run] entry (Updater) is
             // `skipifsilent`, so nothing starts after the install.
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /home/roman/Downloads/RuporSetup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=desktopicon"),
-            Step::AwaitAny("1 on the desktop, 0 uninstall", 1_800_000),
+            // The installer's end, not "1 on the desktop, 0 uninstall" (18.12):
+            // after `winapps-real` that line was already in the output (its
+            // FossDemo shortcut), the wait passed at once and `winapps` ran
+            // while RuporSetup was still installing (cloud run 50254064790).
+            Step::AwaitAny("launch      : 'RuporSetup' ended", 1_800_000),
             Step::Wait(5_000),
             Step::Line("winapps"),
             Step::Await("winapps: 'Rupor.exe' /home/roman/.proton/drive_c/users/steamuser/Desktop/Rupor.exe.lnk -> /home/roman/.proton/drive_c/users/steamuser/AppData/Local/Rupor/Updater.exe [desktop]", 30_000),
@@ -18694,8 +18710,11 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(60_000),
             Step::Move(1, 0),
             Step::Shot("chromium-restored"),
-            // Quit (restored pages may be a second window): Ctrl+Shift+Q.
-            Step::Key("ctrl-shift-q"),
+            // Quit: Alt+F4 of the desktop closes the window (the restored pages
+            // are tabs of it). Chromium 150 ignores Ctrl+Shift+Q (18.12: no
+            // exit and no "hold to quit" bubble, twice pressed too - cloud
+            // runs 50237448549, 50254064790 and the PC alike).
+            Step::Key("alt-f4"),
             Step::Await("/opt/debian/bin/bash: exited with code 0", 120_000),
             // The crash after "Restore" (hw-log20): `wl_pointer.leave` with
             // the destroyed bubble surface - a protocol error for libwayland.

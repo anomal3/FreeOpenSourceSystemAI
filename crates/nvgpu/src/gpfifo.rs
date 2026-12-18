@@ -228,6 +228,22 @@ pub mod ce {
     pub const SET_REMAP_CONST_A: u32 = 0x700;
     pub const SET_REMAP_CONST_B: u32 = 0x704;
     pub const SET_REMAP_COMPONENTS: u32 = 0x708;
+    // Блочная раскладка (BLOCKLINEAR) стороны копии: размер блока (WIDTH 3:0,
+    // HEIGHT 7:4, DEPTH 11:8 - log2 в GOB, GOB_HEIGHT 15:12), ширина в байтах,
+    // высота в строках, глубина, слой (z) и начало (X 15:0 в байтах, Y 31:16).
+    pub const SET_DST_BLOCK_SIZE: u32 = 0x70c;
+    pub const SET_DST_WIDTH: u32 = 0x710;
+    pub const SET_DST_HEIGHT: u32 = 0x714;
+    pub const SET_DST_DEPTH: u32 = 0x718;
+    pub const SET_DST_LAYER: u32 = 0x71c;
+    pub const SET_DST_ORIGIN: u32 = 0x720;
+    pub const SET_SRC_BLOCK_SIZE: u32 = 0x728;
+    pub const SET_SRC_WIDTH: u32 = 0x72c;
+    pub const SET_SRC_HEIGHT: u32 = 0x730;
+    pub const SET_SRC_DEPTH: u32 = 0x734;
+    pub const SET_SRC_LAYER: u32 = 0x738;
+    pub const SET_SRC_ORIGIN: u32 = 0x73c;
+    pub const BLOCK_GOB_HEIGHT_FERMI_8: u32 = 1;
 
     // LAUNCH_DMA
     pub const DMA_TRANSFER_MASK: u32 = 0x3;

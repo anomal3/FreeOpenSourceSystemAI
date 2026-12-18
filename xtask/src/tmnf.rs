@@ -112,7 +112,7 @@ WHY=\n\
 if [ \"$GPU\" = auto ]; then\n\
     if [ \"$FOSSAI_VULKAN\" = lvp ]; then GPU=cpu; WHY=\"FOSSAI_VULKAN=lvp\"\n\
     elif [ ! -e /dev/dri/renderD128 ]; then GPU=cpu; WHY=\"no /dev/dri/renderD128 (GPU driver not attached)\"\n\
-    elif D=$(cat /sys/class/drm/renderD128/device/uevent 2>/dev/null); [ \"${D#*DRIVER=amdgpu}\" != \"$D\" ] && [ -e /opt/proton/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then GPU=radv; WHY=\"AMD render node /dev/dri/renderD128 present\"\n\
+    elif UEV=/sys/class/drm/renderD128/device/uevent; D=; [ -r $UEV ] && D=$(< $UEV); [ \"${D#*DRIVER=amdgpu}\" != \"$D\" ] && [ -e /opt/proton/share/vulkan/icd.d/radeon_icd.x86_64.json ]; then GPU=radv; WHY=\"AMD render node /dev/dri/renderD128 present\"\n\
     elif [ ! -e /opt/proton/share/vulkan/icd.d/nouveau_icd.x86_64.json ]; then GPU=cpu; WHY=\"no NVK driver in the proton package\"\n\
     else GPU=nvk; WHY=\"render node /dev/dri/renderD128 present\"; fi\n\
 else\n\

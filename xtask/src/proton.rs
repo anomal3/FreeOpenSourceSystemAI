@@ -570,7 +570,7 @@ pub fn build(arch: Arch) -> Result<()> {
         \tlvp) export VK_DRIVER_FILES=$V/lvp_icd.x86_64.json ;;\n\
         \tnvk) export VK_DRIVER_FILES=$V/nouveau_icd.x86_64.json ;;\n\
         \tradv) export VK_DRIVER_FILES=$V/radeon_icd.x86_64.json ;;\n\
-        \t*) D=$(cat /sys/class/drm/renderD128/device/uevent 2>/dev/null); if [ -e $V/radeon_icd.x86_64.json ] && [ \"${D#*DRIVER=amdgpu}\" != \"$D\" ]; then\n\
+        \t*) UEV=/sys/class/drm/renderD128/device/uevent; D=; [ -r $UEV ] && D=$(< $UEV); if [ -e $V/radeon_icd.x86_64.json ] && [ \"${D#*DRIVER=amdgpu}\" != \"$D\" ]; then\n\
         \t\texport VK_DRIVER_FILES=$V/radeon_icd.x86_64.json:$V/lvp_icd.x86_64.json\n\
         \telif [ -e /dev/dri/renderD128 ] && [ -e $V/nouveau_icd.x86_64.json ]; then\n\
         \t\texport VK_DRIVER_FILES=$V/nouveau_icd.x86_64.json:$V/lvp_icd.x86_64.json\n\
@@ -710,9 +710,13 @@ fi
 # wined3d и Vulkan/DXVK через win32u) или d3dprobe собираются, и через
 # СЕКУНДЫ в журнал уходит `bench: ПОДПИСЬ avg N fps ...`, программа снимается.
 # `--drive=F:=/usb1` или `--drive F:=Z7S` (20.11) - своя буква тому, см. drives().
-D=; B=; R=wined3d; DRV=()
+# `--fresh` - и здесь (18.12): `--fresh --bench=...` (сценарий `proton-perf`)
+# обрывал этот цикл, `--fresh` снимался ниже, а `--bench=20,warmup` уходил в
+# Wine именем программы («ShellExecuteEx failed: File not found»).
+D=; B=; R=wined3d; DRV=(); FRESH=
 while :; do
     case "$1" in
+        --fresh) FRESH=1; shift ;;
         --desktop=*) D=${1#--desktop=}; shift ;;
         --bench=*) B=${1#--bench=}; shift ;;
         --drive=*) DRV+=("${1#--drive=}"); shift ;;
@@ -1022,7 +1026,8 @@ esac
         n=${WINEPREFIX%/}; n=${n##*/}; n=${n#.}; K=; [ -n \"$S\" ] && K=$S/prefixes/${n:-proton}\n\
         # `--fresh` - начать с нового префикса (у `rm` оболочки FossAi нет `-r`);\n\
         # на живой флешке - и без его сохранённого реестра и папок C:.\n\
-        case \"$1\" in --fresh) shift; LD_LIBRARY_PATH= rm -rf \"$WINEPREFIX\"; [ -n \"$K\" ] && LD_LIBRARY_PATH= rm -rf \"$K\" ;; esac\n\
+        case \"$1\" in --fresh) shift; FRESH=1 ;; esac\n\
+        if [ -n \"$FRESH\" ]; then LD_LIBRARY_PATH= rm -rf \"$WINEPREFIX\"; [ -n \"$K\" ] && LD_LIBRARY_PATH= rm -rf \"$K\"; fi\n\
         case \"$1\" in --server-debug=*) LD_LIBRARY_PATH= mkdir -p \"$WINEPREFIX\"; $P/bin/wineserver -d\"${1#--server-debug=}\"; shift ;; esac\n\
         # `--dxvk` - Direct3D 8-11 через DXVK (Vulkan), как в Proton: DLL DXVK\n\
         # кладутся в префикс поверх wined3d и включаются как native.\n\
@@ -1052,6 +1057,9 @@ esac
                     # префикс заново (+3,5 мин в QEMU, 17.11).\n\
                     echo \"fossai-proton: prefix from template\"\n\
                 else\n\
+                    # Каталог - свой (18.12, `proton-hw21`): префикс в /tmp Wine\n\
+                    # сам не создаёт («'/tmp' is not owned by you»).\n\
+                    LD_LIBRARY_PATH= mkdir -p \"$WINEPREFIX\"\n\
                     $P/lib/wine/x86_64-unix/wine wineboot -i\n\
                     $P/bin/wineserver -w\n\
                 fi\n\
@@ -1456,7 +1464,9 @@ P=/opt/proton/bin/fossai-proton
 B=/opt/debian/bin/bash
 X=/opt/proton/share/fossai/d3dprobe.exe
 # Только NVK (fossai-proton читает FOSSAI_VULKAN до разбора `--env=`).
-D=$(cat /sys/class/drm/renderD128/device/uevent 2>/dev/null)
+# `$(< …)` of bash, not `cat` (18.12): under the Proton LD_LIBRARY_PATH the
+# Debian `cat` exits 127 and an amdgpu node looked like none.
+UEV=/sys/class/drm/renderD128/device/uevent; D=; [ -r $UEV ] && D=$(< $UEV)
 if [ "${D#*DRIVER=amdgpu}" != "$D" ]; then export FOSSAI_VULKAN=radv; VKNAME=RADV; GPUFLAG=--radv; else export FOSSAI_VULKAN=nvk; VKNAME=NVK; GPUFLAG=--nvk; fi
 NVK=
 WHAT=${1:-all}
