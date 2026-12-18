@@ -1155,7 +1155,17 @@ fn run_builtin(line: &str) -> bool {
         "date" => date(),
         // `free` — привычное имя из Unix, и под ним команда стоит на быстрой
         // кнопке экранной клавиатуры телефона.
-        "mem" | "free" => memory(),
+        "mem" | "free" => {
+            // `mem drop` (18.12) - like Linux `drop_caches`: the pages of
+            // files only the page cache holds go back first, then the same
+            // report. Without it «frames used» before and after a big
+            // `mmap` differ by the cache (`filemap-big`), not by a leak.
+            if argument.trim() == "drop" {
+                let freed = mm::pagecache::shrink(usize::MAX);
+                sprintln!("  cache    {freed} page(s) dropped");
+            }
+            memory();
+        }
         "input" => {
             let stats = input::stats();
             sprintln!(
@@ -2994,7 +3004,11 @@ fn memory() {
     let cached = crate::block::cache::held_frames();
     sprintln!(
         "  frames   {} of {} used, {} MiB free, {} MiB block cache",
-        frames.used().saturating_sub(cached),
+        // Кэш страниц файлов (18.12) - туда же, как `Cached` у Linux: это
+        // строка `cache` ниже, отдаётся по требованию (`mem drop`). Иначе
+        // «занято» до и после `mmap` большого файла расходилось на кэш, а не
+        // на утечку (`filemap-big`: 15221 -> 15222 при кэше 92 -> 93).
+        frames.used().saturating_sub(cached).saturating_sub(mm::pagecache::pages()),
         frames.total,
         frames.free_bytes() / (1024 * 1024),
         cached * 4 / 1024

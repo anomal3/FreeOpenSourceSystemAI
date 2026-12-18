@@ -1373,6 +1373,18 @@ pub fn place_media_file(disk_path: &Path, name: &str, data: &[u8]) -> Result<()>
     fs.flush_everywhere(&mut dev).map_err(|err| anyhow::anyhow!("не удалось сбросить корневой раздел: {err}"))?;
     fs.mark_clean(&mut dev).map_err(|err| anyhow::anyhow!("не удалось пометить том чистым: {err}"))?;
     dev.flush().map_err(|err| anyhow::anyhow!("не удалось сбросить образ: {err}"))?;
+    // `/media` of the state partition (18.12): the installer puts the
+    // packages there since 14.12 and the kernel lays it over the slot's
+    // `/media` - a file placed only in the slot was not what the guest saw
+    // (cloud run 50274178664: `ldhost-wifi-hwsim` got the installer's wired
+    // `ldhost-net` instead of the harness's hwsim one).
+    let mut state = crate::statefs::StateVolume::open(disk_path)?;
+    if state.lookup_path("media")?.is_some() {
+        state.remove_path(&target)?;
+        state.write_file_path(&target, data, 0o644, 0, 0)?;
+        say!("стенд: и на разделе состояния /{target}");
+    }
+    state.finish()?;
     Ok(())
 }
 

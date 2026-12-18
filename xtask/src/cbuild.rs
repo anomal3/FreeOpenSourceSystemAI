@@ -307,21 +307,23 @@ pub fn mono_bcl_dir() -> PathBuf {
 /// Bitstream Vera с дополнениями), широкий по охвату и есть почти в любом
 /// Linux. Кладёт его `cargo xtask thirdparty` в [`fonts_dir`]. Список обязан
 /// совпадать с `FONTS` в `crates/installer/src/payload.rs`.
-pub const FONTS: [(&str, &str, &str); 3] = [
+pub const FONTS: [(&str, &str, &str); 2] = [
     ("DejaVuSans.ttf", "usr/share/fonts/dejavu", "DEJAVU.TTF"),
     // Лицензия шрифта едет рядом с ним: этого она и требует.
     ("DejaVu-LICENSE", "usr/share/fonts/dejavu", "DEJAVU.TXT"),
-    // Настройка fontconfig (фаза 61b): где шрифты и кеш, какие имена чем
-    // заменять. В образе, а не в `/etc` — почему, сказано у fontconfig в
-    // `xtask/src/thirdparty.rs`.
-    ("fonts.conf", "usr/share/fontconfig", "FONTS.CNF"),
 ];
 
 /// Шрифты системы (02.11, Блокнот): TrueType из `assets/fonts` — в
 /// репозитории, поэтому едут всегда. Рисует их своя растеризация
 /// (`crates/ttf`). Список обязан совпадать с `SYSTEM_FONTS` в
 /// `crates/installer/src/payload.rs`.
-pub const SYSTEM_FONTS: [(&str, &str, &str); 24] = [
+pub const SYSTEM_FONTS: [(&str, &str, &str); 25] = [
+    // Настройка fontconfig (фаза 61b): где шрифты и кеш, какие имена чем
+    // заменять. В образе, а не в `/etc` — почему, сказано у fontconfig в
+    // `xtask/src/thirdparty.rs`. С 18.12 своя, из `assets/fonts`, а не
+    // стоковая из сборки fontconfig: та не знает обобщённых семейств, и
+    // `sans-serif` доставался первому встреченному шрифту (Fira Code).
+    ("fonts.conf", "usr/share/fontconfig", "FONTS.CNF"),
     ("Inter.ttf", "usr/share/fonts/fossai", "INTER.TTF"),
     ("Inter-OFL.txt", "usr/share/fonts/fossai", "INTEROFL.TXT"),
     ("JetBrainsMono.ttf", "usr/share/fonts/fossai", "JBMONO.TTF"),

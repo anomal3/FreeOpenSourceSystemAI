@@ -154,6 +154,7 @@ jobs:
           cargo xtask sdk
 
       - name: Чужие проекты (лёгкие)
+        id: ports
         if: steps.toolchain.outputs.cache-hit != 'true'
         run: |
           failed=""
@@ -166,6 +167,10 @@ jobs:
             echo "::endgroup::"
           done
           echo "не собрались:${failed:- ничего}"
+          # Кеш набора с дырой не сохраняется (18.12): прогон 50092758211 не
+          # скачал freetype (savannah молчал), кеш сохранился без freetype,
+          # fontconfig и cairo, и все прогоны после него шли без cdraw.
+          echo "failed=$failed" >> "$GITHUB_OUTPUT"
           ls build/toolchain/sysroot/$ARCH/bin || true
 
       - name: Исходники std для freeos
@@ -257,7 +262,7 @@ jobs:
                ! -name 'screenrec-media-*' ! -name 'openh264-*' ! -name 'opus-*' -exec rm -rf {} +
           du -sh build/toolchain build/rust-std/src || true
       - uses: actions/cache/save@v4
-        if: steps.toolchain.outputs.cache-hit != 'true'
+        if: steps.toolchain.outputs.cache-hit != 'true' && steps.ports.outputs.failed == ''
         with:
           path: |
             build/toolchain

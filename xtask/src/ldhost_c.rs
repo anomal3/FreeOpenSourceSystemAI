@@ -42,7 +42,39 @@ fn host_dir() -> PathBuf {
 /// and mac80211_hwsim (the scenario `ldhost-wifi-hwsim`). The wired host
 /// rides in every initrd and stays small without them.
 fn wifi_mode() -> Option<String> {
+    if let Some(mode) = WIFI_OVERRIDE.with(std::cell::Cell::get) {
+        return mode.map(str::to_string);
+    }
     std::env::var("FOSSAI_LDHOST_WIFI").ok().filter(|v| !v.is_empty() && v != "0")
+}
+
+thread_local! {
+    /// [`with_wifi`]: the variant this thread builds, over the environment.
+    static WIFI_OVERRIDE: std::cell::Cell<Option<Option<&'static str>>> = const { std::cell::Cell::new(None) };
+}
+
+/// One build of the host at a time: the variants share the cargo target of
+/// `ldhost` (the binary is overwritten by the next variant).
+static VARIANT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Run `build` with the Wi-Fi modules `mode` (`None` - the wired host,
+/// `Some("hwsim")`, `Some("1")`) whatever `FOSSAI_LDHOST_WIFI` says (18.12):
+/// the harness builds the `ldhost-net` of `ldhost-wifi-hwsim` itself, so the
+/// scenario runs from the ordinary build (CI, a regression run) and leaves
+/// the wired host to the other `ldhost-*` scenarios. Builds of the host
+/// through here are serialized.
+pub fn with_wifi<T>(mode: Option<&'static str>, build: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _one = VARIANT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let before = WIFI_OVERRIDE.with(|cell| cell.replace(Some(mode)));
+    let result = build();
+    WIFI_OVERRIDE.with(|cell| cell.set(before));
+    result
+}
+
+/// [`with_wifi`] with what `FOSSAI_LDHOST_WIFI` says (the run's own host).
+pub fn with_wifi_env<T>(build: impl FnOnce() -> Result<T>) -> Result<T> {
+    let _one = VARIANT_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    build()
 }
 /// One module of Linux: its name (`KBUILD_MODNAME`), directory, sources.
 struct Module {
@@ -241,8 +273,15 @@ fn common_flags(arch: Arch, release: bool) -> Vec<String> {
 /// Where the objects and the archive for `arch` go.
 fn out_dir(arch: Arch, release: bool) -> PathBuf {
     let triple = freeos_cc::triple(cbuild::c_target(arch));
+    // hwsim apart from all of Wi-Fi (18.12): another set of modules - the
+    // objects of one must not stand in the archive of the other.
+    let variant = match wifi_mode().as_deref() {
+        None => "ldhost/c",
+        Some("hwsim") => "ldhost/c-hwsim",
+        Some(_) => "ldhost/c-wifi",
+    };
     paths::target_dir()
-        .join(if wifi_mode().is_some() { "ldhost/c-wifi" } else { "ldhost/c" })
+        .join(variant)
         .join(triple)
         .join(paths::profile_dir_name(release))
 }

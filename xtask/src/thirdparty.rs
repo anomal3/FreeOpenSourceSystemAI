@@ -924,6 +924,22 @@ pub fn build_all(arches: &[Arch], refresh: bool, only: &[String]) -> Result<()> 
     Ok(())
 }
 
+/// Адрес архива и его зеркала, по порядку (18.12). Те же файлы: архив всё
+/// равно сверяется по SHA-256.
+fn mirrors(url: &str) -> Vec<String> {
+    const SAME: [(&str, &[&str]); 1] = [(
+        "https://download.savannah.gnu.org/releases/",
+        &["https://download-mirror.savannah.gnu.org/releases/", "https://mirrors.kernel.org/nongnu/"],
+    )];
+    let mut out = vec![url.to_string()];
+    for (prefix, others) in SAME {
+        if let Some(rest) = url.strip_prefix(prefix) {
+            out.extend(others.iter().map(|other| format!("{other}{rest}")));
+        }
+    }
+    out
+}
+
 /// Принести архив и распаковать его. Возвращает каталог с исходниками.
 ///
 /// Распакованное дерево считается **эталонным и неприкосновенным**: собирается
@@ -945,19 +961,33 @@ fn fetch(project: &Project, refresh: bool) -> Result<PathBuf> {
     // Имя — из адреса: архивы бывают и `.tar.gz`, и `.tar.xz`.
     let archive = root.join(project.url.rsplit('/').next().unwrap_or(project.name));
     if !archive.is_file() || refresh {
-        say!("> curl {}", project.url);
-        let status = Command::new("curl")
-            .arg("--location")
-            .arg("--fail")
-            .arg("--silent")
-            .arg("--show-error")
-            .arg("--output")
-            .arg(&archive)
-            .arg(project.url)
-            .status()
-            .context("не удалось запустить curl — нет доступа в сеть?")?;
-        if !status.success() {
-            bail!("не скачался {} ({status})", project.url);
+        // Зеркала (18.12): download.savannah.gnu.org не ответил раннеру GitHub
+        // (curl 28 через 134 с, прогон 50092758211) - freetype, а за ним
+        // fontconfig и cairo не собрались, и кеш набора CI остался без них.
+        // Архив сверяется по SHA-256 ниже, так что откуда он - неважно.
+        let mut failed = Vec::new();
+        for url in mirrors(project.url) {
+            say!("> curl {url}");
+            let status = Command::new("curl")
+                .arg("--location")
+                .arg("--fail")
+                .arg("--silent")
+                .arg("--show-error")
+                .args(["--connect-timeout", "30", "--retry", "3", "--retry-delay", "5"])
+                .arg("--output")
+                .arg(&archive)
+                .arg(&url)
+                .status()
+                .context("не удалось запустить curl — нет доступа в сеть?")?;
+            if status.success() {
+                failed.clear();
+                break;
+            }
+            let _ = fs::remove_file(&archive);
+            failed.push(format!("{url} ({status})"));
+        }
+        if !failed.is_empty() {
+            bail!("не скачался {}: {}", project.name, failed.join("; "));
         }
     }
 
