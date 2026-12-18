@@ -345,7 +345,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 90] = [
+const PROGRAMS: [(&CStr16, &str); 91] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -410,6 +410,8 @@ const PROGRAMS: [(&CStr16, &str); 90] = [
     // Файл больше 4 ГиБ на btrfs (02.11) — проверяется как раз на
     // установленной системе.
     (cstr16!("\\FREEOS\\BIN\\BIGFILE"), "bigfile"),
+    // Обрыв питания посреди фиксации btrfs (18.12, `btrfs-powercut`).
+    (cstr16!("\\FREEOS\\BIN\\PWRCUT"), "pwrcut"),
     // Номеронабиратель (03.11): на телефоне — значок «Телефон» и трубка в доке.
     (cstr16!("\\FREEOS\\BIN\\PHONE"), "phone"),
     // Значки программ Windows из префиксов Proton: PNG -> FIMG (18.11, P12).

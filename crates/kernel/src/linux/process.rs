@@ -427,7 +427,13 @@ fn exec_linux(frame: &mut crate::arch::TrapFrame, linux: String, args: Vec<Vec<u
                 Error::NoFilesystem => -e::ENOENT,
                 Error::OutOfMemory | Error::Map(_) => -e::ENOMEM,
                 Error::TooManyTasks | Error::AlreadyRunning => -e::EAGAIN,
-                Error::Elf(_) | Error::WriteExecute(_) | Error::TooManySegments => -ENOEXEC,
+                err @ (Error::Elf(_) | Error::WriteExecute(_) | Error::TooManySegments) => {
+                    // 18.12 (CI 50325562008): why, and what the file starts with - a
+                    // bare -8 did not tell a damaged program from a damaged loader.
+                    let shown = &head[..read.min(8)];
+                    crate::kprintln!("  linux       : execve '{linux}': {err} (the file starts {shown:02x?})");
+                    -ENOEXEC
+                }
             }
         }
     }

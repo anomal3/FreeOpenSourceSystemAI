@@ -3979,7 +3979,13 @@ fn load(
         #[cfg(target_arch = "x86_64")]
         crate::linux::mapnames::remember(&interp_node, interp_path);
         let (interp_header, interp_len) = read_header(&*interp_node)?;
-        let interp = elf::Image::parse(&interp_header, interp_len).map_err(Error::Elf)?;
+        // 18.12 (CI 50325562008): a loader that is not an ELF came back as a bare
+        // -8 naming the program - say which loader and what it starts with.
+        let interp = elf::Image::parse(&interp_header, interp_len).map_err(|err| {
+            let head = &interp_header[..interp_header.len().min(8)];
+            crate::kprintln!("  user        : loader {interp_path} ({interp_len} bytes, starts {head:02x?}): {err}");
+            Error::Elf(err)
+        })?;
         if !interp.position_independent || interp.interp().is_some() {
             return Err(Error::Elf(elf::ElfError::Unsupported));
         }

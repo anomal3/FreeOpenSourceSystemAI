@@ -1545,3 +1545,201 @@ fn a_package_remove_sticks_with_the_same_writer() {
 fn a_package_remove_sticks_with_a_reopened_writer() {
     package_remove_sticks(true);
 }
+
+// --- 18.12: файлы, которых никто не писал (CI 50325562008) -----------------------
+//
+// В цепочке proton-tmnf -> proton-perf -> proton-tmnf-run `/opt/proton/lib/wine/x86_64-unix/wine`
+// после proton-perf перестал запускаться (ENOEXEC), хотя proton-perf его не писал: он
+// стирал и заново создавал префикс `~/.proton` (тысячи файлов) на томе с большим
+// деревом ФС, которое писатель держит в памяти по листьям. Здесь то же в малом: после
+// любой череды фиксаций и после обрыва на любой записи файл, который никто не трогал,
+// читается байт в байт.
+
+/// Каталог `/opt/proton`: (путь, содержимое) всех файлов, `wine` - среди них.
+fn install_proton(disk: &mut dyn BlockDevice) -> Vec<(String, Vec<u8>)> {
+    let mut writer = Writer::open(disk, 0).unwrap();
+    writer.set_loaded_limit(64);
+    let mut files = Vec::new();
+    let sizes = [120usize, 3000, 9000, 40_000, 5000, 700];
+    for d in 0..24u32 {
+        let dir = format!("/opt/proton/lib/d{d:02}");
+        writer.create_dir_path(disk, &dir, &dir_attrs()).unwrap();
+        for n in 0..70u32 {
+            let path = format!("{dir}/f{n:03}.so");
+            let body = pattern(sizes[((d + n) % 6) as usize], (d * 7 + n) as u8);
+            writer.write_file_path(disk, &path, &body, &attrs()).unwrap();
+            files.push((path, body));
+            if files.len() % 300 == 0 {
+                writer.commit(disk).unwrap();
+            }
+        }
+        if d == 11 {
+            let wine = pattern(700_000, 77);
+            writer.create_dir_path(disk, "/opt/proton/lib/wine/x86_64-unix", &dir_attrs()).unwrap();
+            writer.write_file_path(disk, "/opt/proton/lib/wine/x86_64-unix/wine", &wine, &attrs()).unwrap();
+            files.push((String::from("/opt/proton/lib/wine/x86_64-unix/wine"), wine));
+        }
+    }
+    writer.create_dir_path(disk, "/home/roman", &dir_attrs()).unwrap();
+    writer.commit(disk).unwrap();
+    files
+}
+
+/// Один «прогон Wine»: `rm -rf ~/.proton`, затем новый префикс - файлы, дописывания
+/// кусками, перезаписи и удаления, с фиксациями, как у службы раз в 5 с.
+fn wineboot_round(writer: &mut Writer, disk: &mut dyn BlockDevice, round: u32) -> crate::Result<()> {
+    let home = writer.resolve(disk, "/home/roman")?;
+    if let Ok(prefix) = writer.resolve(disk, "/home/roman/.proton") {
+        let mut stack = alloc::vec![(home, prefix, String::from(".proton"))];
+        let mut order = Vec::new();
+        while let Some((parent, dir, name)) = stack.pop() {
+            for entry in writer.list(disk, dir)? {
+                if entry.name == "." || entry.name == ".." {
+                    continue;
+                }
+                if entry.kind == FileType::Directory {
+                    stack.push((dir, entry.inode, entry.name.clone()));
+                } else {
+                    writer.unlink(disk, dir, &entry.name, LATER)?;
+                }
+            }
+            order.push((parent, name));
+        }
+        for (parent, name) in order.into_iter().rev() {
+            writer.remove_directory(disk, parent, &name, LATER)?;
+        }
+        writer.commit(disk)?;
+    }
+    let prefix = writer.create_directory(disk, home, ".proton", &dir_attrs())?;
+    for d in 0..6u32 {
+        let dir = writer.create_directory(disk, prefix, &format!("sys{d}"), &dir_attrs())?;
+        for n in 0..90u32 {
+            let len = [64usize, 4096, 13_000, 150_000, 900][((n + round) % 5) as usize];
+            let number = writer.create_file(disk, dir, &format!("x{n:03}.dll"), &[], &attrs())?;
+            let body = pattern(len, (round * 13 + d * 5 + n) as u8);
+            for (k, piece) in body.chunks(32 * 1024).enumerate() {
+                writer.write_at(disk, number, (k * 32 * 1024) as u64, piece, LATER)?;
+            }
+            if n % 7 == 3 {
+                // Перезапись середины (реестр, журналы).
+                let patch = pattern(len.min(2000), 200);
+                writer.write_at(disk, number, (len / 3) as u64, &patch, LATER)?;
+            }
+            if n % 11 == 5 {
+                writer.unlink(disk, dir, &format!("x{n:03}.dll"), LATER)?;
+            }
+            if n % 30 == 29 {
+                writer.commit(disk)?;
+            }
+        }
+    }
+    writer.commit(disk)
+}
+
+fn assert_untouched(disk: &mut MemDisk, files: &[(String, Vec<u8>)], when: &str) {
+    let mut fs = Btrfs::mount(disk, 0).unwrap_or_else(|err| panic!("{when}: том не монтируется: {err}"));
+    for (path, body) in files {
+        let node = fs.resolve(disk, path).unwrap_or_else(|err| panic!("{when}: {path}: {err}"));
+        let got = fs.read_file(disk, &node).unwrap_or_else(|err| panic!("{when}: {path}: {err}"));
+        assert!(got == *body, "{when}: {path} изменился, хотя его никто не писал");
+    }
+}
+
+#[test]
+fn paged_edits_never_change_a_file_nobody_wrote() {
+    let mut disk = fresh_volume(256);
+    let files = install_proton(&mut disk);
+    assert_untouched(&mut disk, &files, "после установки");
+    for round in 0..3u32 {
+        // Каждая загрузка - новый писатель, дерево ФС по листьям.
+        let mut writer = Writer::open(&mut disk, 0).unwrap();
+        writer.set_loaded_limit(1);
+        wineboot_round(&mut writer, &mut disk, round).unwrap();
+        drop(writer);
+        assert_untouched(&mut disk, &files, &format!("после прогона {round}"));
+        assert_clean(&mut disk);
+    }
+}
+
+/// Устройство, на которое после `cut` записей не попадает ничего: так диск видит
+/// выключение питания (или `kill` QEMU).
+struct PowerCut {
+    inner: MemDisk,
+    writes: usize,
+    cut: usize,
+}
+
+impl BlockDevice for PowerCut {
+    fn sector_size(&self) -> u32 {
+        self.inner.sector_size()
+    }
+
+    fn sector_count(&self) -> u64 {
+        self.inner.sector_count()
+    }
+
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> core::result::Result<(), disk::Error> {
+        self.inner.read(lba, buf)
+    }
+
+    fn write(&mut self, lba: u64, buf: &[u8]) -> core::result::Result<(), disk::Error> {
+        self.writes += 1;
+        if self.writes > self.cut {
+            return Err(disk::Error::OutOfRange);
+        }
+        self.inner.write(lba, buf)
+    }
+
+    fn flush(&mut self) -> core::result::Result<(), disk::Error> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn a_power_cut_during_a_prefix_rebuild_keeps_untouched_files() {
+    // Том после установки и одного прогона; затем второй прогон на одном писателе
+    // (как у ядра: десятки фиксаций), и питание пропадает после `cut` записей.
+    let mut base = fresh_volume(256);
+    let files = install_proton(&mut base);
+    {
+        let mut writer = Writer::open(&mut base, 0).unwrap();
+        writer.set_loaded_limit(1);
+        wineboot_round(&mut writer, &mut base, 0).unwrap();
+    }
+    let pristine = base.into_vec();
+
+    // Сколько записей делает прогон целиком.
+    let total = {
+        let mut dev = PowerCut { inner: MemDisk::from_vec(pristine.clone()).unwrap(), writes: 0, cut: usize::MAX };
+        let mut writer = Writer::open(&mut dev, 0).unwrap();
+        writer.set_loaded_limit(1);
+        wineboot_round(&mut writer, &mut dev, 1).unwrap();
+        dev.writes
+    };
+    assert!(total > 100, "прогон сделал всего {total} записей");
+
+    let mut generations = alloc::collections::BTreeSet::new();
+    let step = (total / 97).max(1);
+    let mut cut = 0;
+    while cut <= total {
+        let mut dev = PowerCut { inner: MemDisk::from_vec(pristine.clone()).unwrap(), writes: 0, cut };
+        {
+            let mut writer = Writer::open(&mut dev, 0).unwrap();
+            writer.set_loaded_limit(1);
+            // Ошибка записи обрывает прогон: дальше на диск не попадает ничего - как
+            // при `kill` QEMU.
+            let _ = wineboot_round(&mut writer, &mut dev, 1);
+        }
+        let mut disk = dev.inner;
+        let generation = Btrfs::mount(&mut disk, 0)
+            .unwrap_or_else(|err| panic!("обрыв после {cut} из {total}: том не монтируется: {err}"))
+            .generation();
+        generations.insert(generation);
+        assert_untouched(&mut disk, &files, &format!("обрыв после {cut} из {total}"));
+        let mut fs = Btrfs::mount(&mut disk, 0).unwrap();
+        let report = fs.check(&mut disk).expect("проверка не дошла до конца");
+        assert!(report.is_clean(), "обрыв после {cut} из {total}: {:?}", report.problems);
+        cut += step;
+    }
+    assert!(generations.len() > 3, "обрывы не попали между фиксациями: {generations:?}");
+}
