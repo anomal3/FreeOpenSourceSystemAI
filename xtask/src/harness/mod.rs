@@ -374,7 +374,9 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         if plan.is_empty() {
             say!("стенд: this shard / segment has nothing to run");
             if let Some(path) = &opts.results {
-                std::fs::write(path, "").with_context(|| format!("не удалось записать {}", path.display()))?;
+                // Through write_results: it makes build/test, which a fresh runner with
+                // nothing to run has not got (18.12, run 50292892190: shard 6 red).
+                write_results(path, &[])?;
             }
             return Ok(());
         }
