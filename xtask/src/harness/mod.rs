@@ -2526,7 +2526,12 @@ fn play(
 
 /// Файл звука гостя для прогона с этим префиксом (фаза 67e).
 fn sound_file(prefix: &str) -> PathBuf {
-    paths::test_dir().join(format!("{prefix}-sound.wav"))
+    // QEMU's wav backend does not create the directory: on a fresh CI runner
+    // (a chain segment's first scenario, 18.12) `build/test` did not exist
+    // yet, the guest's sound card never answered and csound/sdl/chda failed.
+    let dir = paths::test_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{prefix}-sound.wav"))
 }
 
 /// Назвать вслух снимок, который делался неприлично долго.

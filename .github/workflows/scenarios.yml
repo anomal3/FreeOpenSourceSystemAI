@@ -499,6 +499,9 @@ jobs:
           # Один гость на раннере (-j 1), а сроки ожиданий - как при -j 2,
           # под которые они выверены в шардах.
           echo "FREEOS_TEST_PATIENCE=2" >> "$GITHUB_ENV"
+          # Шаг цепочки дольше 15 мин под KVM - зависание (самый долгий
+          # удачный - ~5 мин; прогон 50237448549: три по 25 мин в отрезке 7).
+          echo "FREEOS_TEST_STEP_CAP_S=900" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:
@@ -620,6 +623,9 @@ jobs:
           # Один гость на раннере (-j 1), а сроки ожиданий - как при -j 2,
           # под которые они выверены в шардах.
           echo "FREEOS_TEST_PATIENCE=2" >> "$GITHUB_ENV"
+          # Шаг цепочки дольше 15 мин под KVM - зависание (самый долгий
+          # удачный - ~5 мин; прогон 50237448549: три по 25 мин в отрезке 7).
+          echo "FREEOS_TEST_STEP_CAP_S=900" >> "$GITHUB_ENV"
 
       - uses: actions/download-artifact@v4
         with:

@@ -54,8 +54,9 @@ apart proton-prefix | iso-installed-pkgs wayland-wine-monitors proton-gl radv-so
 apart chromium-ready | iso-installed-pkgs chromium-screenshare chromium-screenshare-pick chromium-desktop
 # winapps-real: one prefix only (proton-run makes ~/.p32, wine ~/.wine).
 noafter proton-hw14 wine | proton-gamepad
-# chromium-window counts desktop icons (5 / 4): no Wine shortcuts before it.
-noafter proton-gamepad rupor-linux | chromium-window
+# chromium-window counts desktop icons (5 / 4): no package that adds icons
+# (Wine shortcuts, tmnf, OBS, ...) before it (run 50237448549: after proton-tmnf).
+noafter iso-installed-pkgs wayland-wine-monitors proton-gl radv-soft-vk nvk-soft-vk proton-net proton-tmnf proton-hw14 proton-gamepad proton-cef proton-hw21 obs ai-agents vlc wine rupor-linux | chromium-window
 # Known bug (17.12, open): `pkg remove debian` loses the file removal after a
 # reboot; the next boot's `pkg install` of debian or of anything on it fails
 # with error -14 and waits out its step cap (run 50159771223: 25 min each).
