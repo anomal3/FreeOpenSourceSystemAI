@@ -3719,10 +3719,14 @@ fn fdctl(fd: usize, op: usize, arg: usize) -> i64 {
                 Some(Err(err)) => return errno(err),
                 None => return ERR_NO_PROGRAM,
             }
-        } else if arg != 1 {
+            crate::fs::fsync_all();
+        } else if arg == 1 {
+            // `sync` (18.12): no skipped commit - `pkg` says "synced to
+            // disk" right after it, and the harness pulls the plug then.
+            crate::fs::flush_all();
+        } else {
             return ERR_UNSUPPORTED;
         }
-        crate::fs::fsync_all();
         return 0;
     }
     let result = super::with_current(|program| match op {

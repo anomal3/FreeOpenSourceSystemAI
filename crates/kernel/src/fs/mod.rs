@@ -652,6 +652,14 @@ pub fn fsync_all() {
     }
 }
 
+/// `sync` всей системы (18.12): [`FileSystem::flush_now`] всех томов - к
+/// возврату всё сделанное на носителе, тома остаются открытыми.
+pub fn flush_all() {
+    for (_, fs) in distinct(true) {
+        let _ = fs.flush_now();
+    }
+}
+
 /// Служебная задача: раз в 5 секунд сбрасывает отложенные записи.
 pub fn writeback_task() {
     loop {

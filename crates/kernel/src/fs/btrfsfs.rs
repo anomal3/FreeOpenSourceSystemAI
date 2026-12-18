@@ -750,6 +750,24 @@ impl FileSystem for BtrfsMount {
         guard.commit()
     }
 
+    /// `sync` всей системы (18.12): фиксация без порога [`FSYNC_INTERVAL_MS`]
+    /// и сброс кэша диска. С порогом `pkg remove` писал «synced to disk», а
+    /// фиксации не было (прошлая - меньше 2 с назад); выключение сразу после
+    /// теряло всё удаление - или и хвост установки до него, и тогда на томе
+    /// оставались файлы пакета без записи реестра (CI 50159771223: `pkg
+    /// install` после этого - «cannot write /opt/debian/bin/bash»).
+    fn flush_now(&self) -> VfsResult<()> {
+        self.0.write_back_portions()?;
+        let mut guard = self.0.inner.lock();
+        if guard.writer.is_none() {
+            return Ok(());
+        }
+        if guard.pending > 0 {
+            guard.commit()?;
+        }
+        guard.disk.flush().map_err(|_| VfsError::Io)
+    }
+
     /// Жёсткая ссылка (14.12): номера — внутри правки, как у [`Self::rename`].
     fn link(&self, old: &str, new: &str) -> VfsResult<()> {
         let (new_parent, new_name) = split_parent(new)?;

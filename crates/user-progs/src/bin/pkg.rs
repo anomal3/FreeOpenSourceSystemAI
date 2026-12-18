@@ -490,6 +490,7 @@ fn install_file(path: &str) -> i64 {
     let base = root.len();
     let mut files = 0u64;
     let mut bytes = 0u64;
+    let mut leftovers = 0u64;
 
     for entry in manifest.files() {
         let Ok(entry) = entry else {
@@ -526,7 +527,16 @@ fn install_file(path: &str) -> i64 {
             remove(root.as_str());
         }
 
-        let written = copy_out(fd, header.payload_offset() + entry.offset, entry.size, root.as_str(), entry.mode);
+        let mut written = copy_out(fd, header.payload_offset() + entry.offset, entry.size, root.as_str(), entry.mode);
+        // 18.12 (CI 50159771223): a file on a path of the package under
+        // /opt/<name> while the package is not installed belongs to no
+        // package - a remove that did not reach the disk left it. Taking it
+        // for someone else's file blocked every later install (`ERR_EXISTS`,
+        // "error -14"). Only a plain file is replaced, never a directory.
+        if written == user_abi::ERR_EXISTS && !updating && is_plain_file(root.as_str()) && remove(root.as_str()) >= 0 {
+            leftovers += 1;
+            written = copy_out(fd, header.payload_offset() + entry.offset, entry.size, root.as_str(), entry.mode);
+        }
         if written < 0 {
             Line::new()
                 .str("pkg: cannot write ")
@@ -547,6 +557,16 @@ fn install_file(path: &str) -> i64 {
     }
 
     close(fd);
+
+    if leftovers > 0 {
+        Line::new()
+            .str("pkg: ")
+            .str(name)
+            .str(": ")
+            .num(leftovers)
+            .str(" leftover file(s) of no package replaced")
+            .end();
+    }
 
     if let Some(old) = &previous {
         if !replace_files(name, &manifest, base) {
@@ -1131,6 +1151,11 @@ fn ensure_parents(path: &str, base: usize) -> bool {
 fn exists(path: &str) -> bool {
     let mut info = Stat::default();
     stat(path, &mut info) == 0
+}
+
+fn is_plain_file(path: &str) -> bool {
+    let mut info = Stat::default();
+    stat(path, &mut info) == 0 && info.kind == user_abi::KIND_FILE
 }
 
 /// Installed = the registry entry AND the package's /opt/<name> tree. A

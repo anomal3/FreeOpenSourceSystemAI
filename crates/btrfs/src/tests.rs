@@ -1459,3 +1459,89 @@ fn churn_of_small_files_keeps_every_commit_working() {
     let report = assert_clean(&mut disk);
     assert_eq!(report.files, files.len() as u64);
 }
+
+/// 18.12 (CI 50159771223, сценарий `pkg-remove-reset`): `pkg remove debian`
+/// на разделе состояния - 216 файлов в дереве каталогов, затем каталоги
+/// снизу вверх, затем запись реестра в другом каталоге, одна фиксация. В CI
+/// после сброса запись реестра пропала, а файлы остались; писатель здесь ни
+/// при чём (причина - пропущенная фиксация `sync`, `flush_now` в
+/// `kernel/src/fs/btrfsfs.rs`), проверка остаётся сторожем писателя.
+/// `reopen` - писатель открыт заново после установки (подгружаемое дерево
+/// ФС), иначе тот же, что ставил.
+fn package_remove_sticks(reopen: bool) {
+    let mut disk = fresh_volume(256);
+    let mut writer = Writer::open(&mut disk, 0).unwrap();
+    let opt = writer.create_directory(&mut disk, 256, "opt", &dir_attrs()).unwrap();
+    let var = writer.create_directory(&mut disk, 256, "var", &dir_attrs()).unwrap();
+    let lib = writer.create_directory(&mut disk, var, "lib", &dir_attrs()).unwrap();
+    let registry = writer.create_directory(&mut disk, lib, "pkg", &dir_attrs()).unwrap();
+    // Соседи: прочее состояние (/etc, /home) и другие записи реестра.
+    let etc = writer.create_directory(&mut disk, 256, "etc", &dir_attrs()).unwrap();
+    for n in 0..300u32 {
+        writer.create_file(&mut disk, etc, &format!("conf{n:03}"), &pattern(300, n as u8), &attrs()).unwrap();
+    }
+    for name in ["drivers.pkg", "vlc.pkg"] {
+        writer.create_file(&mut disk, registry, name, b"name=x\n", &attrs()).unwrap();
+    }
+    writer.commit(&mut disk).unwrap();
+
+    // Установка: каталоги и файлы так, как их пишет ядро (пустой файл, потом
+    // куски по 128 КиБ).
+    let root = writer.create_directory(&mut disk, opt, "debian", &dir_attrs()).unwrap();
+    let mut dirs: Vec<(u64, u64, String)> = Vec::new(); // (родитель, номер, имя)
+    let mut files: Vec<(u64, String)> = Vec::new();
+    let mut parent = root;
+    for (d, name) in ["bin", "usr", "lib", "x86_64-linux-gnu", "share", "doc"].iter().enumerate() {
+        let dir = writer.create_directory(&mut disk, if d % 2 == 0 { root } else { parent }, name, &dir_attrs()).unwrap();
+        dirs.push((if d % 2 == 0 { root } else { parent }, dir, String::from(*name)));
+        parent = dir;
+        for n in 0..36u32 {
+            let file = format!("{name}-{n:02}");
+            let number = writer.create_file(&mut disk, dir, &file, &[], &attrs()).unwrap();
+            let len = [200usize, 9000, 140_000, 300_000][(n % 4) as usize];
+            let body = pattern(len, (d as u32 * 31 + n) as u8);
+            for (k, piece) in body.chunks(128 * 1024).enumerate() {
+                writer.write_at(&mut disk, number, (k * 128 * 1024) as u64, piece, LATER).unwrap();
+            }
+            files.push((dir, file));
+        }
+    }
+    writer.create_file(&mut disk, registry, "debian.pkg", b"name=debian\n", &attrs()).unwrap();
+    writer.commit(&mut disk).unwrap();
+    if reopen {
+        writer = Writer::open(&mut disk, 0).unwrap();
+        writer.set_loaded_limit(1);
+    }
+
+    // Удаление по порядку `pkg remove`.
+    for (dir, file) in &files {
+        writer.unlink(&mut disk, *dir, file, LATER + 1).unwrap_or_else(|err| panic!("{file}: {err}"));
+    }
+    for (parent, dir, name) in dirs.iter().rev() {
+        let _ = dir;
+        writer.remove_directory(&mut disk, *parent, name, LATER + 1).unwrap_or_else(|err| panic!("{name}: {err}"));
+    }
+    writer.remove_directory(&mut disk, opt, "debian", LATER + 1).unwrap();
+    writer.unlink(&mut disk, registry, "debian.pkg", LATER + 1).unwrap();
+    writer.commit(&mut disk).unwrap();
+    drop(writer);
+
+    let mut fs = Btrfs::mount(&mut disk, 0).unwrap();
+    assert_eq!(fs.resolve(&mut disk, "/var/lib/pkg/debian.pkg").err(), Some(Error::NotFound));
+    assert_eq!(fs.resolve(&mut disk, "/opt/debian/bin/bin-00").err(), Some(Error::NotFound), "файл пакета пережил удаление");
+    assert_eq!(fs.resolve(&mut disk, "/opt/debian").err(), Some(Error::NotFound), "каталог пакета пережил удаление");
+    assert!(fs.resolve(&mut disk, "/var/lib/pkg/vlc.pkg").is_ok());
+    drop(fs);
+    let report = assert_clean(&mut disk);
+    assert_eq!(report.files, 302);
+}
+
+#[test]
+fn a_package_remove_sticks_with_the_same_writer() {
+    package_remove_sticks(false);
+}
+
+#[test]
+fn a_package_remove_sticks_with_a_reopened_writer() {
+    package_remove_sticks(true);
+}
