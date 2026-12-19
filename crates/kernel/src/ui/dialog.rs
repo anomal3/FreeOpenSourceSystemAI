@@ -567,18 +567,7 @@ fn paragraph(ctx: Ctx, s: &mut Surface, role: Role, x: i32, y: &mut i32, width: 
 fn draw_about(ctx: Ctx, s: &mut Surface, x: i32, y: &mut i32, width: u32, facts: &AboutFacts) {
     let p = ctx.palette;
     paint::text(ctx, s, Role::Heading, x, *y, &format!("FossAi {}", facts.version), p.ink);
-    *y += line(ctx, Role::Heading) + ctx.px(4) as i32;
-    paragraph(
-        ctx,
-        s,
-        Role::Body,
-        x,
-        y,
-        width,
-        "Операционная система, написанная на Rust с пустого места.",
-        p.ink3,
-    );
-    *y += ctx.px(14) as i32;
+    *y += line(ctx, Role::Heading) + ctx.px(14) as i32;
 
     let label_w = ctx.px(128);
     let value_w = width.saturating_sub(label_w);
