@@ -408,6 +408,18 @@ int netif_receive_skb(struct sk_buff *skb)
 	return NET_RX_SUCCESS;
 }
 
+void netif_receive_skb_list(struct list_head *head)
+{
+	struct sk_buff *skb, *next;
+
+	/* Until 19.12 this was empty: every data frame mac80211 received (EAPOL
+	 * of the handshake too) was lost. */
+	list_for_each_entry_safe(skb, next, head, list) {
+		list_del_init(&skb->list);
+		deliver(skb);
+	}
+}
+
 struct sk_buff *napi_get_frags(struct napi_struct *napi)
 {
 	if (!napi->skb)

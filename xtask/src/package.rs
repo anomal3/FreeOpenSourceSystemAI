@@ -178,6 +178,10 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         samples.push((Box::leak(crate::ldnetfw::file_name().into_boxed_str()), firmware));
     }
     samples.push((LDHOST_NET_FILE, ldhost_net(arch, release, with_firmware)?));
+    // The host with the Wi-Fi drivers of Linux (19.12): x86-64, when asked.
+    if arch == Arch::X86_64 && ldhost_wifi_wanted() {
+        samples.push((LDHOST_WIFI_FILE, ldhost_wifi(arch, release)?));
+    }
     if let Some(game) = freedoom(arch)? {
         samples.push(("freedoom-0.13.fpk", game));
     }
@@ -632,6 +636,68 @@ pub fn ldhost_net(arch: Arch, release: bool, with_firmware: bool) -> Result<Vec<
     if with_firmware {
         package.requires(crate::ldnetfw::PACKAGE);
     }
+    package.file(&Entry { path: String::from("bin/ldhost"), mode: 0o755, uid: 0, gid: 0, data: host_bytes });
+    package.file(&Entry { path: String::from("share/licenses/ldhost/LICENSE"), mode: 0o644, uid: 0, gid: 0, data: license });
+    let mut bytes = package.finish();
+    crate::keys::sign(&mut bytes, &crate::keys::release()?);
+    Ok(bytes)
+}
+
+/// The Linux driver host with the Wi-Fi drivers of Linux (19.12).
+pub const LDHOST_WIFI: &str = "ldhost-wifi";
+/// Its file name and 8.3 name on the medium.
+pub const LDHOST_WIFI_FILE: &str = "ldhost-wifi-1.0.fpk";
+pub const LDHOST_WIFI_ESP: &str = "LDHOSTWF";
+
+/// Is the package `ldhost-wifi` built in this run: `FOSSAI_LDHOST_WIFI_PACKAGE=1`
+/// (the release sets it). Every image of every scenario would otherwise build
+/// iwlwifi and rtw88 and link the host twice.
+pub fn ldhost_wifi_wanted() -> bool {
+    std::env::var("FOSSAI_LDHOST_WIFI_PACKAGE").is_ok_and(|v| v == "1")
+}
+
+/// The Linux driver host with cfg80211/mac80211 and the Wi-Fi drivers of Linux
+/// v6.12 (iwlwifi+iwlmvm, rtw88; `linux/MODULES.wifi`) as a driver package
+/// (19.12). `drives` - the cards of `drivers/net/wireless` (hwsim has no PCI
+/// id); `drvd` starts it for a card the kernel has no driver of its own for
+/// (rtw88) or one `/etc/drivers.cfg` gives to the layer (`linux:8086:a370` -
+/// Intel, whose native driver is the default). The Intel firmware is the
+/// package `wifi-iwlwifi` (`/opt/wifi-iwlwifi/firmware`, `compat/src/mm.c`).
+///
+/// Builds the host with all Wi-Fi modules and links the run's own variant back.
+pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
+    let (host_bytes, drives) = crate::ldhost_c::with_wifi(Some("1"), || {
+        let host = build::build_ldhost(arch, release)?;
+        let bytes = fs::read(&host).with_context(|| format!("не удалось прочитать {}", host.display()))?;
+        let mut drives = Vec::new();
+        for module in crate::ldhost_c::pci_ids(arch, release)? {
+            if !module.dir.starts_with("drivers/net/wireless") {
+                continue;
+            }
+            for id in module.ids {
+                if !drives.contains(&id) {
+                    drives.push(id);
+                }
+            }
+        }
+        Ok((bytes, drives))
+    })?;
+    // The binary of the run back to what the environment says (a relink).
+    crate::ldhost_c::with_wifi_env(|| build::build_ldhost(arch, release))?;
+    if drives.is_empty() {
+        bail!("драйвер-хост Wi-Fi: ни один модуль drivers/net/wireless не назвал карт (pci_device_id)");
+    }
+    let license_path = paths::workspace_root().join("tools/ldhost/LICENSE");
+    let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
+    let drives: Vec<String> = drives.iter().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
+    let mut package = Builder::new(Kind::Package, LDHOST_WIFI, "1.0");
+    package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi, rtw88): they run in a program, outside the kernel (GPL-2.0-only)");
+    package.field("caption", "Драйверы Wi-Fi из Linux");
+    package.field("about", "Wi-Fi-карты Intel и Realtek драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
+    package.field("permissions", "devices");
+    package.field("drives", &drives.join(" "));
+    package.field("driver", "bin/ldhost");
+    package.requires(crate::iwlfw::PACKAGE);
     package.file(&Entry { path: String::from("bin/ldhost"), mode: 0o755, uid: 0, gid: 0, data: host_bytes });
     package.file(&Entry { path: String::from("share/licenses/ldhost/LICENSE"), mode: 0o644, uid: 0, gid: 0, data: license });
     let mut bytes = package.finish();

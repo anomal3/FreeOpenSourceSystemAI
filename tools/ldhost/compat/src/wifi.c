@@ -173,7 +173,9 @@ int ldh_wifi_connect(void *netdev, const u8 *bssid, u32 freq, const u8 *ssid, u3
 		    nla_put_u32(msg, NL80211_ATTR_CIPHER_SUITE_GROUP, group) ||
 		    (akm && nla_put(msg, NL80211_ATTR_AKM_SUITES, 4, &akm)) ||
 		    nla_put_flag(msg, NL80211_ATTR_CONTROL_PORT) ||
-		    nla_put_u16(msg, NL80211_ATTR_CONTROL_PORT_ETHERTYPE, htons(ETH_P_PAE)))
+		    // Host order: nl80211 turns it with cpu_to_be16 itself (htons here
+		    // made 0x8e88 and mac80211 dropped every EAPOL frame, 19.12).
+		    nla_put_u16(msg, NL80211_ATTR_CONTROL_PORT_ETHERTYPE, ETH_P_PAE))
 			goto toolong;
 	}
 	if (ie_len && nla_put(msg, NL80211_ATTR_IE, (int)ie_len, ie))

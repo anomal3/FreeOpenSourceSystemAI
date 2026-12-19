@@ -203,7 +203,20 @@ pub fn probe_request(own: &[u8; 6], ssid: &[u8], five_ghz: bool, ht: Option<&[u8
 /// Authentication frame.
 #[must_use]
 pub fn auth(own: &[u8; 6], bssid: &[u8; 6], algorithm: u16, transaction: u16, status: u16, body: &[u8], seq: u16) -> Vec<u8> {
-    let mut out = mgmt_header(kind::AUTH, bssid, own, bssid, seq);
+    auth_from(own, bssid, bssid, algorithm, transaction, status, body, seq)
+}
+
+/// Authentication frame of an access point to a station: the BSSID (addr3)
+/// is the access point's own address (mac80211 drops an answer whose BSSID
+/// is not the one it authenticates with, 19.12).
+#[must_use]
+pub fn auth_reply(bssid: &[u8; 6], sta: &[u8; 6], algorithm: u16, transaction: u16, status: u16, body: &[u8], seq: u16) -> Vec<u8> {
+    auth_from(bssid, sta, bssid, algorithm, transaction, status, body, seq)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn auth_from(from: &[u8; 6], to: &[u8; 6], bssid: &[u8; 6], algorithm: u16, transaction: u16, status: u16, body: &[u8], seq: u16) -> Vec<u8> {
+    let mut out = mgmt_header(kind::AUTH, to, from, bssid, seq);
     out.extend_from_slice(&algorithm.to_le_bytes());
     out.extend_from_slice(&transaction.to_le_bytes());
     out.extend_from_slice(&status.to_le_bytes());

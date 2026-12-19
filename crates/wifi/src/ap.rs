@@ -238,7 +238,7 @@ impl AccessPoint {
             self.clients.push(new_client(sta));
             self.log.push(String::from("ap: open authentication"));
             let seq = self.next_seq();
-            air.push(frame::auth(&bssid, &sta, frame::AUTH_OPEN, 2, 0, &[], seq));
+            air.push(frame::auth_reply(&bssid, &sta, frame::AUTH_OPEN, 2, 0, &[], seq));
             return;
         }
         if wpa3 && auth.algorithm == frame::AUTH_SAE {
@@ -250,7 +250,7 @@ impl AccessPoint {
                     let Ok(mut sae) = Sae::new(&password, &bssid, &sta, &mut rng) else { return };
                     if sae.process_commit(auth.body).is_err() {
                         let seq = self.next_seq();
-                        air.push(frame::auth(&bssid, &sta, frame::AUTH_SAE, 1, 1, &[], seq));
+                        air.push(frame::auth_reply(&bssid, &sta, frame::AUTH_SAE, 1, 1, &[], seq));
                         return;
                     }
                     let commit = sae.commit(&[]);
@@ -260,7 +260,7 @@ impl AccessPoint {
                     self.clients.push(client);
                     self.log.push(String::from("ap: SAE commit"));
                     let seq = self.next_seq();
-                    air.push(frame::auth(&bssid, &sta, frame::AUTH_SAE, 1, 0, &commit, seq));
+                    air.push(frame::auth_reply(&bssid, &sta, frame::AUTH_SAE, 1, 0, &commit, seq));
                 }
                 2 => {
                     let Some(client) = self.client(&sta) else { return };
@@ -268,21 +268,21 @@ impl AccessPoint {
                     if sae.check_confirm(auth.body).is_err() {
                         self.log.push(String::from("ap: SAE confirm mismatch (wrong password)"));
                         let seq = self.next_seq();
-                        air.push(frame::auth(&bssid, &sta, frame::AUTH_SAE, 2, 15, &[], seq));
+                        air.push(frame::auth_reply(&bssid, &sta, frame::AUTH_SAE, 2, 15, &[], seq));
                         return;
                     }
                     let confirm = sae.confirm();
                     client.pmk = sae.pmk;
                     self.log.push(String::from("ap: SAE confirmed"));
                     let seq = self.next_seq();
-                    air.push(frame::auth(&bssid, &sta, frame::AUTH_SAE, 2, 0, &confirm, seq));
+                    air.push(frame::auth_reply(&bssid, &sta, frame::AUTH_SAE, 2, 0, &confirm, seq));
                 }
                 _ => {}
             }
             return;
         }
         let seq = self.next_seq();
-        air.push(frame::auth(&bssid, &sta, auth.algorithm, auth.transaction + 1, 13, &[], seq));
+        air.push(frame::auth_reply(&bssid, &sta, auth.algorithm, auth.transaction + 1, 13, &[], seq));
     }
 
     fn on_assoc(&mut self, now: u64, data: &[u8], air: &mut Vec<Vec<u8>>) {

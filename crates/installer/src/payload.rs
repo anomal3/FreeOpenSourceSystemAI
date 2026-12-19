@@ -717,7 +717,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 33] = [
+const PACKAGES: [(&CStr16, &str); 34] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Requires a package no medium carries: `pkg` refuses it (13.12).
@@ -741,6 +741,9 @@ const PACKAGES: [(&CStr16, &str); 33] = [
     // kernel has no driver of its own for.
     (cstr16!("\\FREEOS\\PKG\\LDHOSTNT.FPK"), "ldhost-net-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\LDHNETFW.FPK"), "ldhost-net-firmware-20261124.fpk"),
+    // The host with the Wi-Fi drivers of Linux (19.12): Realtek rtw88 cards,
+    // Intel when `/etc/drivers.cfg` gives the card to the layer.
+    (cstr16!("\\FREEOS\\PKG\\LDHOSTWF.FPK"), "ldhost-wifi-1.0.fpk"),
     // Doom на SDL2 с данными Freedoom (фаза 68d) — едет, только если собран
     // `cargo xtask thirdparty`.
     (cstr16!("\\FREEOS\\PKG\\FREEDOOM.FPK"), "freedoom-0.13.fpk"),

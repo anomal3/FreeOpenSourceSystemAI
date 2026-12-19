@@ -202,6 +202,7 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
                     // The Linux driver host and its firmware (13.12): packages
                     // of the medium only (`\FREEOS\PKG\LDHOSTNT.FPK`, `LDHNETFW.FPK`).
                     || package.file_name == crate::package::LDHOST_NET_FILE
+                    || package.file_name == crate::package::LDHOST_WIFI_FILE
                     || package.file_name == crate::ldnetfw::file_name()
                 {
                     continue;

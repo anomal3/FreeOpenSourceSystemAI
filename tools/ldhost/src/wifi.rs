@@ -222,6 +222,13 @@ struct Bridge {
     /// Something went to the kernel since the last doorbell.
     pending: bool,
     dropped_events: u64,
+    /// The air, counted (19.12): frames in (whole), out, lost in reassembly,
+    /// refused by hwsim; and how many unicast frames in were written out.
+    air_in: u64,
+    air_out: u64,
+    air_torn: u64,
+    air_refused: u64,
+    air_told: u8,
 }
 
 struct Global(UnsafeCell<Bridge>);
@@ -241,6 +248,11 @@ static BRIDGE: Global = Global(UnsafeCell::new(Bridge {
     rx_id: None,
     pending: false,
     dropped_events: 0,
+    air_in: 0,
+    air_out: 0,
+    air_torn: 0,
+    air_refused: 0,
+    air_told: 0,
 }));
 
 fn bridge() -> &'static mut Bridge {
@@ -314,6 +326,7 @@ extern "C" fn ldh_host_air_tx(frame: *const u8, len: u32, freq: u32) {
     let frame = unsafe { core::slice::from_raw_parts(frame, len as usize) };
     br.air_id = br.air_id.wrapping_add(1);
     let id = br.air_id;
+    br.air_out += 1;
     let parts = frame.len().div_ceil(AIR_CHUNK).max(1);
     let mut eth = [0u8; AIR_HEADER + AIR_CHUNK];
     for n in 0..parts {
@@ -346,17 +359,22 @@ fn air_rx(eth: &[u8]) {
     }
     let (channel, signal, id, part, last) = (eth[18], eth[19] as i8, eth[20], eth[21], eth[22] != 0);
     if part == 0 {
+        if br.rx_id.is_some() {
+            br.air_torn += 1;
+        }
         br.rx_len = 0;
         br.rx_id = Some(id);
         br.rx_next = 0;
     }
     if br.rx_id != Some(id) || part != br.rx_next {
         br.rx_id = None;
+        br.air_torn += 1;
         return;
     }
     let body = &eth[AIR_HEADER..];
     if br.rx_len + body.len() > br.rx_buf.len() {
         br.rx_id = None;
+        br.air_torn += 1;
         return;
     }
     br.rx_buf[br.rx_len..br.rx_len + body.len()].copy_from_slice(body);
@@ -366,8 +384,34 @@ fn air_rx(eth: &[u8]) {
         br.rx_id = None;
         let len = br.rx_len;
         let ptr = br.rx_buf.as_ptr();
+        br.air_in += 1;
         // SAFETY: the reassembled frame; hwsim copies it into an sk_buff.
-        unsafe { ldh_hwsim_rx(ptr, len as u32, freq_of(channel), c_int::from(signal)) };
+        let code = unsafe { ldh_hwsim_rx(ptr, len as u32, freq_of(channel), c_int::from(signal)) };
+        if code < 0 {
+            br.air_refused += 1;
+        }
+        // The first unicast frames (not beacons) in, one line each: where an
+        // answer of the access point goes.
+        let unicast = len >= 10 && br.rx_buf[4] & 1 == 0;
+        if unicast && br.air_told < 16 {
+            br.air_told += 1;
+            let mut addr = [0u8; 6];
+            addr.copy_from_slice(&br.rx_buf[4..10]);
+            let mut text = [0u8; 17];
+            let mut fc = [0u8; 16];
+            Line::new()
+                .str("ldhost: air in fc ")
+                .str(crate::hex(u64::from(br.rx_buf[0]), 2, &mut fc))
+                .str(" to ")
+                .str(crate::mac_text(&addr, &mut text))
+                .str(" ch ")
+                .num(u64::from(channel))
+                .str(" len ")
+                .num(len as u64)
+                .str(" -> hwsim ")
+                .signed(i64::from(code))
+                .end();
+        }
     }
 }
 
@@ -605,6 +649,14 @@ pub fn run(handle: usize, wdev: NetDev, air: Option<NetDev>) -> ! {
                 .str(", down ")
                 .num(tx)
                 .str(if br.dropped_events > 0 { ", events lost" } else { "" })
+                .str("; air in ")
+                .num(br.air_in)
+                .str(", out ")
+                .num(br.air_out)
+                .str(", torn ")
+                .num(br.air_torn)
+                .str(", refused by hwsim ")
+                .num(br.air_refused)
                 .end();
         }
     }

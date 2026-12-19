@@ -1100,7 +1100,8 @@ int netif_receive_skb(struct sk_buff *skb);
 #define netif_receive_skb_core netif_receive_skb
 #define netif_rx(skb) netif_receive_skb(skb)
 #define netif_rx_ni(skb) netif_receive_skb(skb)
-#define netif_receive_skb_list(head) do { } while (0)
+/* mac80211 hands received data up as a list (ieee80211_rx_napi without NAPI). */
+void netif_receive_skb_list(struct list_head *head);
 #define dev_queue_xmit(skb) (kfree_skb(skb), NET_XMIT_DROP)
 #define skb_gro_receive(...) (-EINVAL)
 
