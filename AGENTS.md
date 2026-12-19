@@ -19,6 +19,7 @@
 - Установщик в стиле Windows 11 с выбором компонентов — `crates/installer`.
 - **Разметка диска** (14.12): слоты A=B фиксированного размера (`disk::gpt::slot_bytes`: диск/16 в пределах max(2 ГиБ, система x3)..5 ГиБ, состоянию не меньше 40 %), состояние - остальное; пакеты `.fpk` установщик кладёт на раздел состояния (`/media` там), ядро накладывает его на `/media` слота (`kernel/src/fs/union.rs`, `main.rs` `mount_state_media`); «Расширить» в ручной разметке серая с пометкой, [14.12](docs/roadmap/2026-12-14.md).
 - Экран установщика: все GOP-хэндлы, вывод через GOP Blt, на 4K пиксели вдвое, отчёт `\FREEOS\GOP.TXT` на ESP - `crates/installer/src/screen.rs`, [docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md). Режим не больше панели по EDID (`fit`, `panel_target`) - [08.12](docs/roadmap/2026-12-08.md).
+- **32-битный UEFI (`BOOTIA32.EFI`)** (19.12, Atom Cherry Trail, Compute Stick): `boot-uefi` под `i686-unknown-uefi` сам переходит в long mode и грузит ядро x86-64 - `crates/boot-uefi/src/long_mode.rs`, в ISO `EFI/BOOT/BOOTIA32.EFI` (сразу Live), прошивка стенда `firmware::prepare_ia32`, сценарии `iso-ia32`, `iso-ia32-usb`, [19.12](docs/roadmap/2026-12-19.md).
 - Live из окна выбора: экран «Подготовка FossAi к запуску» с полосой, тихий загрузчик (`LiveSplash` в load options) - `crates/installer/src/choice.rs`, `crates/boot-uefi/src/splash.rs`, [08.12](docs/roadmap/2026-12-08.md).
 - Первая настройка (OOBE), экран блокировки, вход по паролю и ПИН-коду — `crates/kernel/src/ui/{oobe,lock}.rs`, `user/signin.rs`.
 

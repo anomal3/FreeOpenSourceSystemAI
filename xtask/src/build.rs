@@ -307,6 +307,22 @@ pub fn build_component(component: Component, arch: Arch, release: bool) -> Resul
     Ok(artifact)
 }
 
+/// The loader for 64-bit processors with a 32-bit UEFI (19.12): `boot-uefi`
+/// built for `i686-unknown-uefi`, `EFI/BOOT/BOOTIA32.EFI` of the release ISO.
+/// It switches to long mode itself (`boot-uefi/src/long_mode.rs`) and loads
+/// the same x86-64 kernel.
+pub const IA32_TRIPLE: &str = "i686-unknown-uefi";
+
+pub fn build_boot_ia32(release: bool) -> Result<PathBuf> {
+    let mut cmd = cargo();
+    cmd.arg("build").arg("--package").arg(Component::BootUefi.package()).arg("--target").arg(IA32_TRIPLE);
+    if release {
+        cmd.arg("--release");
+    }
+    run_cargo(&mut cmd, "build", Component::BootUefi, IA32_TRIPLE)?;
+    locate_artifact(&paths::artifact_dir(IA32_TRIPLE, release), Component::BootUefi)
+}
+
 /// Убедиться, что ядро собрано позиционно-независимым.
 ///
 /// # Зачем проверять то, что задано в `.cargo/config.toml`

@@ -97,6 +97,34 @@ fn search_dirs(qemu_exe: Option<&Path>) -> Vec<PathBuf> {
     dirs
 }
 
+/// The 32-bit (IA32) OVMF for a 64-bit processor (19.12, `BOOTIA32.EFI`, like
+/// the Atom Compute Stick): `edk2-i386-*` of QEMU builds, `OVMF32_*` of
+/// Debian's `ovmf-ia32`. NVRAM fresh on every run (`vars-ia32.fd`).
+pub fn prepare_ia32(qemu_exe: Option<&Path>) -> Result<PreparedFirmware> {
+    const PAIRS: [(&str, &str); 3] = [
+        ("edk2-i386-code.fd", "edk2-i386-vars.fd"),
+        ("OVMF32_CODE_4M.fd", "OVMF32_VARS_4M.fd"),
+        ("OVMF32_CODE.fd", "OVMF32_VARS.fd"),
+    ];
+    let dirs = search_dirs(qemu_exe);
+    let Some((code, vars)) = dirs.iter().find_map(|dir| {
+        PAIRS.iter().map(|(c, v)| (dir.join(c), dir.join(v))).find(|(c, v)| c.is_file() && v.is_file())
+    }) else {
+        bail!("нет 32-битной прошивки UEFI (edk2-i386-code.fd + edk2-i386-vars.fd, OVMF32_CODE*.fd): нужна для сценариев BOOTIA32.EFI");
+    };
+    let vars_path = paths::firmware_dir(Arch::X86_64).join("vars-ia32.fd");
+    util::copy_file(&vars, &vars_path)?;
+    Ok(PreparedFirmware {
+        args: vec![
+            "-drive".to_string(),
+            format!("if=pflash,unit=0,format=raw,readonly=on,file={}", util::qemu_path(&code)?),
+            "-drive".to_string(),
+            format!("if=pflash,unit=1,format=raw,file={}", util::qemu_path(&vars_path)?),
+        ],
+        description: format!("pflash IA32: код {} + NVRAM {}", code.display(), vars_path.display()),
+    })
+}
+
 /// Находит прошивку для архитектуры.
 pub fn resolve(arch: Arch, qemu_exe: Option<&Path>) -> Result<Firmware> {
     // 1. Явное переопределение переменными окружения имеет высший приоритет.

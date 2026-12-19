@@ -72,7 +72,7 @@ pub unsafe fn record(info: *mut BootInfo) -> u64 {
 /// ядро сделает позже.
 #[must_use]
 fn counter() -> u64 {
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
     {
         let low: u32;
         let high: u32;

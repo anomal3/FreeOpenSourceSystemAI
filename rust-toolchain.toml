@@ -6,6 +6,12 @@ targets = [
     # Boot stage: UEFI applications (bootloader + installer).
     "x86_64-unknown-uefi",
     "aarch64-unknown-uefi",
+    # BOOTIA32.EFI (19.12): the live loader for 64-bit processors with a
+    # 32-bit UEFI (Atom sticks and tablets). Adding a target here to the
+    # floating "nightly" made rustup update the whole channel on 19.12 and the
+    # update broke half-way: on a machine without it run
+    # `rustup target add i686-unknown-uefi` outside this directory first.
+    "i686-unknown-uefi",
     # Runtime stage: freestanding kernel.
     #
     # AArch64 uses the softfloat variant deliberately. The plain

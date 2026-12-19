@@ -32,9 +32,9 @@
 use core::mem;
 use core::ptr::NonNull;
 
-use boot_info::{
-    BootInfo, KernelEntry, KernelSegment, MemoryKind, MemoryMap as BootMemoryMap, MemoryRegion,
-};
+#[cfg(not(target_arch = "x86"))]
+use boot_info::KernelEntry;
+use boot_info::{BootInfo, KernelSegment, MemoryKind, MemoryMap as BootMemoryMap, MemoryRegion};
 use uefi::boot::{self, AllocateType, MemoryType, PAGE_SIZE};
 use uefi::mem::memory_map::{MemoryMap, MemoryMapOwned};
 
@@ -239,13 +239,28 @@ impl Handoff {
 /// загрузчика остаётся нашим до самого прыжка; в ядро уходит только адрес
 /// блока `Handoff`.
 pub fn exit_and_jump(handoff: Handoff, entry: u64, overrides: &[Override]) -> ! {
-    let entry_ptr = entry as usize as *const ();
-    // SAFETY: `entry` вычислен из `e_entry` загруженного образа и проверен на
-    // принадлежность ему. Контракт [`boot_info::KernelEntry`] обязывает ядро
-    // экспортировать точку входа именно как `extern "C" fn(*const BootInfo) -> !`,
-    // так что ABI совпадает. Указатель на функцию имеет тот же размер, что и
-    // `*const ()`, и заведомо не нулевой.
-    let kernel_main = unsafe { mem::transmute::<*const (), KernelEntry>(entry_ptr) };
+    #[cfg(not(target_arch = "x86"))]
+    let kernel_main = {
+        let entry_ptr = entry as usize as *const ();
+        // SAFETY: `entry` вычислен из `e_entry` загруженного образа и проверен на
+        // принадлежность ему. Контракт [`boot_info::KernelEntry`] обязывает ядро
+        // экспортировать точку входа именно как `extern "C" fn(*const BootInfo) -> !`,
+        // так что ABI совпадает. Указатель на функцию имеет тот же размер, что и
+        // `*const ()`, и заведомо не нулевой.
+        unsafe { mem::transmute::<*const (), KernelEntry>(entry_ptr) }
+    };
+    // The 32-bit loader: the page tables of the switch, while allocation and
+    // output still work.
+    #[cfg(target_arch = "x86")]
+    let long_mode = match crate::long_mode::LongMode::prepare() {
+        Ok(long_mode) if entry < 0xFFFF_F000 => long_mode,
+        _ => {
+            println!("  [ia32] cannot prepare the switch to long mode, stopping");
+            loop {
+                core::hint::spin_loop();
+            }
+        }
+    };
 
     let info = handoff.info.as_ptr();
     let regions = handoff.regions.as_ptr();
@@ -288,7 +303,14 @@ pub fn exit_and_jump(handoff: Handoff, entry: u64, overrides: &[Override]) -> ! 
         (*info).memory_map = BootMemoryMap { ptr: regions as usize as u64, len: len as u64 };
     }
 
-    kernel_main(info)
+    #[cfg(target_arch = "x86")]
+    {
+        long_mode.enter(entry, info as usize as u64)
+    }
+    #[cfg(not(target_arch = "x86"))]
+    {
+        kernel_main(info)
+    }
 }
 
 /// Конвертирует дескрипторы UEFI в [`MemoryRegion`], сортирует и сливает

@@ -33,7 +33,8 @@ const EM_X86_64: u16 = 62;
 const EM_AARCH64: u16 = 183;
 
 /// Тип машины, который обязан быть у ядра для этой сборки загрузчика.
-const EXPECTED_MACHINE: u16 = if cfg!(target_arch = "x86_64") {
+/// The 32-bit loader (`i686-unknown-uefi`) loads the x86-64 kernel too.
+const EXPECTED_MACHINE: u16 = if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
     EM_X86_64
 } else {
     EM_AARCH64
@@ -42,7 +43,7 @@ const EXPECTED_MACHINE: u16 = if cfg!(target_arch = "x86_64") {
 /// `R_X86_64_RELATIVE` (8) либо `R_AARCH64_RELATIVE` (1027) — единственный тип
 /// релокаций, который может встретиться в статически слинкованном PIE без
 /// внешних символов.
-const R_RELATIVE: u32 = if cfg!(target_arch = "x86_64") { 8 } else { 1027 };
+const R_RELATIVE: u32 = if cfg!(any(target_arch = "x86_64", target_arch = "x86")) { 8 } else { 1027 };
 
 /// `R_*_NONE` на обеих архитектурах равен нулю и означает «ничего не делать»:
 /// линкер оставляет такие записи как заглушки на месте вычеркнутых.

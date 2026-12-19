@@ -51,6 +51,8 @@ mod initrd;
 mod isovol;
 mod kernel_image;
 mod live_keys;
+#[cfg(target_arch = "x86")]
+mod long_mode;
 mod menu;
 mod slot;
 mod splash;
@@ -66,8 +68,11 @@ use uefi::{Status, boot, entry, system};
 use handoff::{Handoff, Override};
 
 /// Единственная арх-специфичная строчка в крейте: всё остальное обязано быть
-/// общим для `x86_64-unknown-uefi` и `aarch64-unknown-uefi`.
-const ARCH: Arch = if cfg!(target_arch = "x86_64") {
+/// общим для `x86_64-unknown-uefi` и `aarch64-unknown-uefi`. Сборка под
+/// `i686-unknown-uefi` (19.12, `BOOTIA32.EFI` для машин с 32-битной прошивкой
+/// и 64-битным процессором, Atom Cherry Trail) грузит то же ядро x86-64: её
+/// архитектура для ядра - x86-64, а в long mode её переводит [`long_mode`].
+const ARCH: Arch = if cfg!(any(target_arch = "x86_64", target_arch = "x86")) {
     Arch::X86_64
 } else {
     Arch::AArch64
@@ -76,9 +81,14 @@ const ARCH: Arch = if cfg!(target_arch = "x86_64") {
 /// `ARCH` молча схлопывается в `AArch64` на любой третьей архитектуре, поэтому
 /// запрещаем сборку под неё явно.
 const _: () = assert!(
-    cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64"),
-    "boot-uefi supports only the x86_64-unknown-uefi and aarch64-unknown-uefi targets"
+    cfg!(target_arch = "x86_64") || cfg!(target_arch = "aarch64") || cfg!(target_arch = "x86"),
+    "boot-uefi supports only the x86_64-, i686- and aarch64-unknown-uefi targets"
 );
+
+/// The hand-off block must look the same to the 64-bit kernel whatever width
+/// the loader has (`BootInfo` has only fixed-width fields; this catches a
+/// `usize` or a pointer slipping in).
+const _: () = assert!(core::mem::size_of::<BootInfo>() == 2224);
 
 /// Сколько секунд держать сообщение об ошибке на экране, прежде чем вернуть
 /// управление прошивке: иначе меню boot manager'а затрёт диагностику мгновенно.

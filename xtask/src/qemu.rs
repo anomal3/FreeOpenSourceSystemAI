@@ -70,6 +70,9 @@ pub struct RunOptions {
     /// None - nothing added. The harness sets it from
     /// `FREEOS_QEMU_INSTALL_DRIVE` for the installer scenarios (CI).
     pub drive_extra: Option<String>,
+    /// The 32-bit UEFI (IA32 OVMF) on the 64-bit machine (19.12): the
+    /// firmware starts `BOOTIA32.EFI`.
+    pub firmware_ia32: bool,
 }
 
 /// Каким контроллером подключены носители.
@@ -202,6 +205,7 @@ impl Default for RunOptions {
             direct_kernel: None,
             direct_initrd: None,
             drive_extra: None,
+            firmware_ia32: false,
         }
     }
 }
@@ -566,6 +570,11 @@ pub fn command(opts: &RunOptions, built: &Built) -> Result<Command> {
         Some(_) => {
             say!("прошивка: нет, ядро входит по договору Linux");
             Vec::new()
+        }
+        None if opts.firmware_ia32 => {
+            let fw = firmware::prepare_ia32(Some(qemu.as_path()))?;
+            say!("прошивка: {}", fw.description);
+            fw.args
         }
         None => {
             let fw = firmware::resolve(arch, Some(qemu.as_path()))?;

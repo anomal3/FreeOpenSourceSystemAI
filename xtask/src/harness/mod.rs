@@ -1151,6 +1151,9 @@ fn kvm_pv_tlb_flush(extra: &mut Vec<String>, arch: Arch) {
 
 /// `base=YYYY-MM-DDTHH:MM:SS` for `-rtc`: the present UTC moved `shift`
 /// seconds east - a firmware clock kept in local time of that zone.
+/// A scenario's `extra` word that asks for the 32-bit UEFI (`BOOTIA32.EFI`).
+pub const IA32_FIRMWARE: &str = "{ia32-firmware}";
+
 fn rtc_base_utc_plus(shift: i64) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1340,7 +1343,10 @@ fn execute(
     } else {
         (None, String::new())
     };
-    extra.extend(scenario.extra.iter().map(|s| {
+    // `{ia32-firmware}` in `extra` (19.12): not a QEMU argument - the machine
+    // starts with the 32-bit UEFI (`RunOptions::firmware_ia32`).
+    let firmware_ia32 = scenario.extra.contains(&IA32_FIRMWARE);
+    extra.extend(scenario.extra.iter().filter(|s| **s != IA32_FIRMWARE).map(|s| {
         // `-rtc base=localtime` (clock-rtc) meant "the firmware clock runs
         // ahead of UTC" on Roman's PC (UTC+4). A GitHub runner lives in UTC:
         // the clock was right, NTP had nothing to move back, and the
@@ -1416,6 +1422,7 @@ fn execute(
             Target::DeviceTree => built.initrd().map(Path::to_path_buf),
             _ => None,
         },
+        firmware_ia32,
         // FREEOS_QEMU_INSTALL_DRIVE (CI, 15.12): extra `-drive` options for
         // the installer scenarios, e.g. `throttling.bps-write=3000000`. Under
         // KVM the copy is over in seconds and the progress window with its

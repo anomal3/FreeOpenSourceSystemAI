@@ -30,7 +30,7 @@ runs:
       run: |
         rustup toolchain install "$RUST_NIGHTLY" --profile minimal \
           --component rust-src --component llvm-tools \
-          --target x86_64-unknown-uefi --target aarch64-unknown-uefi \
+          --target x86_64-unknown-uefi --target aarch64-unknown-uefi --target i686-unknown-uefi \
           --target x86_64-unknown-none --target aarch64-unknown-none-softfloat --target aarch64-unknown-none
         rustc -vV
         # build-std следит за временем файлов rust-src, а rustup ставит их со

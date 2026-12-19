@@ -432,6 +432,15 @@ fn collect_release(built: &Built) -> Result<Vec<Payload>> {
             None => payload.push(file),
         }
     }
+    // A 32-bit UEFI (Atom sticks and tablets, 19.12) starts only
+    // `\EFI\BOOT\BOOTIA32.EFI`: the live loader built for i686 - straight
+    // into the live system, without the start window (the installer app is
+    // x86-64 only).
+    if arch == Arch::X86_64 {
+        let source = crate::build::build_boot_ia32(built.release)?;
+        let data = fs::read(&source).with_context(|| format!("не удалось прочитать {}", source.display()))?;
+        payload.push(Payload { path: String::from("EFI/BOOT/BOOTIA32.EFI"), data, source });
+    }
     Ok(payload)
 }
 
