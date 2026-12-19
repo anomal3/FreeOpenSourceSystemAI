@@ -109,6 +109,18 @@ static DEPTH: AtomicU32 = AtomicU32::new(32);
 /// Таблица «цвет 5:5:5 → пиксель палитры» для 8 и 4 бит (32768 точек).
 static LUT: SpinLock<Vec<u32>> = SpinLock::new(Vec::new());
 
+/// Эффекты выбраны человеком (14.12): строка `look=` в `desktop.cfg`,
+/// «Оформление» или `ui look`, а не умолчание образа. Явно включённую
+/// анимацию цена кадра отменяет только при совсем плохом выводе
+/// (`ui::animations_allowed`).
+static CHOSEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Выбраны ли эффекты человеком.
+#[must_use]
+pub fn chosen() -> bool {
+    CHOSEN.load(Ordering::Relaxed)
+}
+
 /// Включён ли эффект.
 #[must_use]
 pub fn on(flag: Flag) -> bool {
@@ -122,6 +134,7 @@ pub fn set(flag: Flag, enabled: bool) {
     } else {
         FLAGS.fetch_and(!flag.bit(), Ordering::Relaxed);
     }
+    CHOSEN.store(true, Ordering::Relaxed);
     sync_classic();
 }
 
@@ -148,6 +161,7 @@ pub fn apply_preset(preset: Preset) {
         Preset::Simple => FLAGS.store(SIMPLE, Ordering::Relaxed),
         Preset::Custom => {}
     }
+    CHOSEN.store(true, Ordering::Relaxed);
     sync_classic();
 }
 
@@ -225,6 +239,7 @@ pub fn adopt(text: &str, path: &str) {
             }
         }
         FLAGS.store(bits, Ordering::Relaxed);
+        CHOSEN.store(true, Ordering::Relaxed);
         sync_classic();
         kprintln!("  desktop     : look {} ({}) from {}", list.trim(), preset().tag(), path);
     }

@@ -510,7 +510,7 @@ pub static WIZ_RUSSIAN: Wiz = Wiz {
                данные с него будет нельзя.",
     d_format: "При форматировании будут удалены все данные этого раздела. Раздел будет отформатирован при установке.",
     d_format_planned: "Этот раздел создаёт FossAi — он будет отформатирован при установке и так.",
-    d_extend: "Раздел займёт соседнее незанятое пространство.",
+    d_extend: "«Расширить» пока не работает: FossAi ставится на весь диск.",
 
     comp_heading: "Выберите компоненты",
     comp_body: "Отметьте, что установить вместе с системой. Остальное можно доустановить позже из «Установки программ».",
@@ -668,7 +668,7 @@ pub static WIZ_ENGLISH: Wiz = Wiz {
                cannot be recovered.",
     d_format: "Formatting erases all data on this partition. It will be formatted during installation.",
     d_format_planned: "FossAi creates this partition - it is formatted during installation anyway.",
-    d_extend: "The partition will take the free space next to it.",
+    d_extend: "\"Extend\" does not work yet: FossAi is installed on the whole disk.",
 
     comp_heading: "Select components",
     comp_body: "Check what to install with the system. Everything else can be added later from Programs.",

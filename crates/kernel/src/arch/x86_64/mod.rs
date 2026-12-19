@@ -11,6 +11,7 @@ pub mod i8042;
 pub mod input;
 pub mod interrupts;
 pub mod ioapic;
+pub mod kvm;
 pub mod paging;
 pub mod smp;
 pub mod tsc;

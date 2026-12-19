@@ -398,6 +398,18 @@ pub trait FileSystem: Send + Sync {
         self.writeback()
     }
 
+    /// `sync` всей системы (18.12): всё, что сделано до вызова, - на
+    /// носителе к возврату, без пропусков, которые позволяет себе
+    /// [`fsync`]; том остаётся открытым и не помечается чистым (это дело
+    /// [`sync`] перед выключением). Зовут `pkg` после установки и удаления и
+    /// `sync` родных программ. По умолчанию - [`fsync`].
+    ///
+    /// [`fsync`]: FileSystem::fsync
+    /// [`sync`]: FileSystem::sync
+    fn flush_now(&self) -> VfsResult<()> {
+        self.fsync()
+    }
+
     /// Переименовать: то же содержимое под другим именем.
     ///
     /// Метод файловой системы, а не узла, и это не мелочь. Переименование
@@ -410,6 +422,14 @@ pub trait FileSystem: Send + Sync {
     /// Права на каталоги спрашивает вызывающий ([`crate::fs::rename_as`]): здесь
     /// личности сеанса нет, как её нет и у остальных методов этого трейта.
     fn rename(&self, _old: &str, _new: &str) -> VfsResult<()> {
+        Err(VfsError::Unsupported)
+    }
+
+    /// Жёсткая ссылка (14.12): второе имя `new` того же файла `old`, счётчик
+    /// ссылок +1. Метод файловой системы по той же причине, что и
+    /// [`FileSystem::rename`]. Занятое имя — [`VfsError::Exists`], каталог —
+    /// [`VfsError::WrongKind`]; не умеет — [`VfsError::Unsupported`].
+    fn link(&self, _old: &str, _new: &str) -> VfsResult<()> {
         Err(VfsError::Unsupported)
     }
 }

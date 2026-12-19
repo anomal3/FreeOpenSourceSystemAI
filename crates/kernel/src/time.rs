@@ -178,6 +178,26 @@ pub fn uptime_ns() -> u64 {
     base + (u128::from(elapsed) * 1_000_000_000 / u128::from(hz)) as u64
 }
 
+/// A deadline `ms` milliseconds from **this instant**, in [`uptime_ms`] units
+/// (17.12.2026).
+///
+/// `uptime_ms() + ms` is not that: [`uptime_ms`] rounds the present down, so
+/// a wait started at 0.9 ms into a millisecond ended up to 1 ms early. Under
+/// KVM in CI `wait_for(50 ms)` of `cxxdemo` woke after 49.48 ms by
+/// `steady_clock` (run 49572124681); TCG hid it behind its own slowness.
+/// Here the present is taken in nanoseconds and the sum rounded **up**:
+/// `uptime_ms() >= deadline_ms(ms)` means at least `ms` have passed.
+#[must_use]
+pub fn deadline_ms(ms: u64) -> u64 {
+    deadline_after_ns(ms.saturating_mul(1_000_000))
+}
+
+/// The same as [`deadline_ms`] for a wait given in nanoseconds.
+#[must_use]
+pub fn deadline_after_ns(ns: u64) -> u64 {
+    uptime_ns().saturating_add(ns).div_ceil(1_000_000)
+}
+
 /// Время работы по тикам таймера — то, чем оно было до появления счётчика.
 fn uptime_from_ticks() -> u64 {
     irq::ticks() * 1000 / u64::from(irq::TIMER_HZ)

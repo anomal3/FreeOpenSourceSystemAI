@@ -89,10 +89,16 @@ struct VirtioSnd {
     started: bool,
 }
 
-/// Есть ли звук.
+/// Устройство подключено (17.12). Отдельно от [`SND`]: тот держит, пока
+/// играет период, и программа со своим потоком звука (SDL) не отпускает его
+/// почти никогда, а значок звука на панели спрашивает о нём на каждой
+/// перерисовке — стол ждал мьютекс и вставал вместе с вводом (sopwith).
+static PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Есть ли звук. Не ждёт устройство, занятое игрой.
 #[must_use]
 pub fn present() -> bool {
-    SND.lock().is_some()
+    PRESENT.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Найти устройство и подготовить выходной поток.
@@ -116,6 +122,7 @@ pub unsafe fn probe(root: &pci::Root) -> bool {
                 snd.stream
             );
             *SND.lock() = Some(snd);
+            PRESENT.store(true, core::sync::atomic::Ordering::Release);
             true
         }
         Err(err) => {

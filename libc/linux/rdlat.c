@@ -8,7 +8,8 @@
  *      descriptor, again and again; the main thread meanwhile does 3000
  *      getpid() + lseek(other fd) and times each - average, worst, how many
  *      took over 1 ms; and the average read.
- *      Check: the worst short call is well below one read.
+ *      Check: at most 1 % of short calls take half a read or longer (17.12;
+ *      was "the worst one", which a host preempting the vCPU breaks).
  *   2. position semantics on a shared descriptor: four threads read the
  *      program's own file (/proc/self/exe) in 700-byte pieces through one fd
  *      until the end - together exactly the file's size and byte sum (no
@@ -49,6 +50,8 @@ enum {
 #define WORKERS 4
 #define READ_BYTES (16L << 20)
 #define SHORT_CALLS 3000
+/* Each short call's time, ns - for the share of slow ones. */
+static i64 short_ns[SHORT_CALLS];
 #define PIECE 700
 #define RECORDS 300
 #define RECORD 64
@@ -159,7 +162,11 @@ static int start_threads(void (*fn)(void), int count) {
 }
 
 /* ---- 1. long reads vs short calls ---- */
-static volatile u32 stop, alive;
+/* `alive` - threads in their loop; `finished` - threads done with it (17.12):
+ * waiting for `alive` to drop to zero returned early in CI when one thread had
+ * not even started yet (KVM, 8 vCPUs on 4 host cores: the 4th writer ran
+ * after the other three had finished) - its 300 records looked "overwritten". */
+static volatile u32 stop, alive, finished;
 static int zero_fd;
 static volatile i64 reads, read_ns;
 
@@ -175,6 +182,7 @@ void reader_main(void) {
         __atomic_add_fetch(&reads, 1, __ATOMIC_ACQ_REL);
     }
     __atomic_sub_fetch(&alive, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&finished, 1, __ATOMIC_ACQ_REL);
 }
 
 /* ---- 2. shared position, reads ---- */
@@ -193,6 +201,7 @@ void piece_main(void) {
         __atomic_add_fetch(&got_sum, sum, __ATOMIC_ACQ_REL);
     }
     __atomic_sub_fetch(&alive, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&finished, 1, __ATOMIC_ACQ_REL);
 }
 
 /* ---- 3. shared position, writes ---- */
@@ -207,10 +216,12 @@ void writer_main(void) {
     __atomic_add_fetch(&alive, 1, __ATOMIC_ACQ_REL);
     for (int i = 0; i < RECORDS; i++) sys3(SYS_write, out_fd, record, RECORD);
     __atomic_sub_fetch(&alive, 1, __ATOMIC_ACQ_REL);
+    __atomic_add_fetch(&finished, 1, __ATOMIC_ACQ_REL);
 }
 
-static void wait_gone(void) {
-    for (int i = 0; i < 4000 && load(&alive) > 0; i++) nap_ms(5);
+/* Until all `count` started threads are done (at most 20 s). */
+static void wait_gone(int count) {
+    for (int i = 0; i < 4000 && (int)load(&finished) < count; i++) nap_ms(5);
 }
 
 void start_c(u64 *sp) {
@@ -222,7 +233,9 @@ void start_c(u64 *sp) {
     zero_fd = (int)sys6(SYS_openat, -100, (i64)"/dev/zero", 0, 0, 0, 0);
     int other_fd = (int)sys6(SYS_openat, -100, (i64)"/proc/self/exe", 0, 0, 0, 0);
     check(zero_fd >= 0 && other_fd >= 0, "/dev/zero and /proc/self/exe open");
-    check(start_threads(reader_main, READERS) == READERS, "2 reader threads start");
+    finished = 0;
+    int readers = start_threads(reader_main, READERS);
+    check(readers == READERS, "2 reader threads start");
     for (int i = 0; i < 400 && load(&alive) < READERS; i++) nap_ms(5);
     nap_ms(30);
     i64 sum = 0, worst = 0, over_ms = 0;
@@ -231,12 +244,13 @@ void start_c(u64 *sp) {
         sys3(SYS_getpid, 0, 0, 0);
         sys3(SYS_lseek, other_fd, 0, 1);
         i64 took = ns() - t0;
+        short_ns[i] = took;
         sum += took;
         if (took > worst) worst = took;
         if (took > 1000000L) over_ms++;
     }
     __atomic_store_n(&stop, 1, __ATOMIC_RELEASE);
-    wait_gone();
+    wait_gone(readers);
     check(load(&alive) == 0, "reader threads exit");
     i64 n = reads ? reads : 1;
     i64 read_avg = read_ns / n;
@@ -250,7 +264,17 @@ void start_c(u64 *sp) {
     } else if (read_avg < 2000000L) {
         check(1, "short calls vs long read: inconclusive, the read is shorter than 2 ms");
     } else {
-        check(worst < read_avg / 2, "short calls do not wait for a read on another thread");
+        /* Not the single worst call (17.12): under KVM with more vCPUs than
+         * host cores the host takes this vCPU off its core for milliseconds
+         * now and then (CI: 1 call of 3000 over 1 ms, worst 2.1 ms against a
+         * 2.6 ms read). Calls that really waited for the readers would be
+         * slow nearly all - the readers read without a break. */
+        i64 slow = 0;
+        for (int i = 0; i < SHORT_CALLS; i++) {
+            if (short_ns[i] >= read_avg / 2) slow++;
+        }
+        number("rdlat: short calls slower than half a read ", slow, "");
+        check(slow <= SHORT_CALLS / 100, "short calls do not wait for a read on another thread");
     }
 
     /* 2. */
@@ -269,9 +293,10 @@ void start_c(u64 *sp) {
         }
     }
     alive = 0;
-    check(start_threads(piece_main, WORKERS) == WORKERS, "4 piece readers start");
-    nap_ms(20);
-    wait_gone();
+    finished = 0;
+    int pieces = start_threads(piece_main, WORKERS);
+    check(pieces == WORKERS, "4 piece readers start");
+    wait_gone(pieces);
     number("rdlat: shared fd read bytes ", got_bytes, "");
     number("rdlat: file size ", size, "");
     check(size > 0 && got_bytes == size, "four threads on one fd read the file exactly once (size)");
@@ -295,9 +320,10 @@ void start_c(u64 *sp) {
     check(out_fd >= 0, "a scratch file opens for writing");
     if (out_fd >= 0) {
         alive = 0;
-        check(start_threads(writer_main, WORKERS) == WORKERS, "4 writers start");
-        nap_ms(20);
-        wait_gone();
+        finished = 0;
+        int writers = start_threads(writer_main, WORKERS);
+        check(writers == WORKERS, "4 writers start");
+        wait_gone(writers);
         i64 end = sys3(SYS_lseek, out_fd, 0, 2);
         number("rdlat: shared fd written bytes ", end, "");
         check(end == (i64)WORKERS * RECORDS * RECORD, "four writers on one fd: no record overwritten");

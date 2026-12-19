@@ -59,7 +59,7 @@ pub mod rfx;
 pub mod tls;
 pub mod zgfx;
 
-pub use client::{Client, Closed, Config, Event, Security};
+pub use client::{Client, Closed, Config, Event, GfxHealth, Security};
 pub use credssp::Wrap;
 pub use pdu::Input;
 

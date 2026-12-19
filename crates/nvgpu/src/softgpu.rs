@@ -603,6 +603,68 @@ impl CeAddr {
     }
 }
 
+/// Сторона копии CE: строки с шагом (PITCH) или блочная раскладка
+/// (BLOCKLINEAR, 18.12: NVK Mesa 25 кладёт так кадр vkcube - SoftGpu
+/// убивал канал, `nvk-soft-vk` падал на `demo_draw`).
+#[derive(Clone, Copy)]
+enum CeSide {
+    Pitch { base: CeAddr, pitch: u64 },
+    Block(CeBlock),
+}
+
+/// Поверхность в блочной раскладке: GOB - 64 байта на 8 строк (512 байт),
+/// блок - один GOB в ширину, `2^bh` GOB в высоту и `2^bd` в глубину; блоки
+/// идут по строкам поверхности, затем по срезам глубины.
+#[derive(Clone, Copy)]
+struct CeBlock {
+    base: CeAddr,
+    /// Ширина в байтах, высота в строках, глубина в срезах.
+    width: u64,
+    height: u64,
+    bh: u32,
+    bd: u32,
+    /// Начало копии: X в байтах, Y - строка, Z - срез (слой).
+    x: u64,
+    y: u64,
+    z: u64,
+}
+
+impl CeBlock {
+    /// Смещение байта (`x` в байтах, строка `y`, срез `z`) от начала поверхности.
+    fn offset(&self, x: u64, y: u64, z: u64) -> u64 {
+        let gobs_x = self.width.div_ceil(64).max(1);
+        let rows = 8u64 << self.bh;
+        let blocks_y = self.height.div_ceil(rows).max(1);
+        let depth = 1u64 << self.bd;
+        let block = 512u64 << (self.bh + self.bd);
+        let index = ((z / depth) * blocks_y + y / rows) * gobs_x + x / 64;
+        let inner = ((z % depth) << self.bh) + (y % rows) / 8;
+        let (xb, yb) = (x % 64, y % 8);
+        let swizzle = ((xb / 32) << 8) | ((yb / 2) << 6) | (((xb % 32) / 16) << 5) | ((yb % 2) << 4) | (xb % 16);
+        index * block + inner * 512 + swizzle
+    }
+}
+
+impl CeSide {
+    /// Куски строки `line` от байта `off` длиной `len`: (адрес, длина) подряд
+    /// лежащих байтов. У блочной раскладки подряд - не больше 16 байт.
+    fn pieces(&self, line: u64, off: u64, len: u64, mut each: impl FnMut(CeAddr, u64, u64) -> Result<(), Fault>) -> Result<(), Fault> {
+        match *self {
+            CeSide::Pitch { base, pitch } => each(base.add(line * pitch + off), 0, len),
+            CeSide::Block(b) => {
+                let mut done = 0;
+                while done < len {
+                    let x = b.x + off + done;
+                    let n = (16 - x % 16).min(len - done);
+                    each(b.base.add(b.offset(x, b.y + line, b.z)), done, n)?;
+                    done += n;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
 /// Редукция семафора (общая для хоста и CE: IMIN..DEC = 0..7).
 fn reduce(op: u32, old: u64, val: u64, signed: bool, wide: bool) -> u64 {
     let mask = if wide { u64::MAX } else { u32::MAX as u64 };
@@ -912,28 +974,55 @@ impl Exec<'_> {
         let fault = |f: Fault| format!("CE {:#x}: {}", f.0, f.1);
 
         if flags & ce::DMA_TRANSFER_MASK != ce::DMA_TRANSFER_NONE {
-            if flags & ce::DMA_SRC_PITCH == 0 || flags & ce::DMA_DST_PITCH == 0 {
-                return Err(String::from("CE: блочная раскладка (BLOCKLINEAR) не поддержана в SoftGpu"));
-            }
             let len = r(ce::LINE_LENGTH_IN) as u64;
             let (lines, pin, pout) = if flags & ce::DMA_MULTI_LINE != 0 {
                 (r(ce::LINE_COUNT) as u64, r(ce::PITCH_IN) as u64, r(ce::PITCH_OUT) as u64)
             } else {
                 (1, 0, 0)
             };
+            // Блочная сторона: SET_{SRC,DST}_BLOCK_SIZE .. _ORIGIN (шаг у неё не нужен).
+            let side = |pitch_flag: u32, base: CeAddr, pitch: u64, regs: [u32; 6]| -> Result<CeSide, String> {
+                if flags & pitch_flag != 0 {
+                    return Ok(CeSide::Pitch { base, pitch });
+                }
+                let [size, width, height, _depth, layer, origin] = regs.map(r);
+                if size & 0xf != 0 || (size >> 12) & 0xf != ce::BLOCK_GOB_HEIGHT_FERMI_8 {
+                    return Err(format!("CE: блок {size:#x} (ширина не в один GOB или GOB не 8 строк) не поддержан в SoftGpu"));
+                }
+                Ok(CeSide::Block(CeBlock {
+                    base,
+                    width: width as u64,
+                    height: height as u64,
+                    bh: (size >> 4) & 0xf,
+                    bd: (size >> 8) & 0xf,
+                    x: (origin & 0xffff) as u64,
+                    y: (origin >> 16) as u64,
+                    z: layer as u64,
+                }))
+            };
+            let s = side(
+                ce::DMA_SRC_PITCH,
+                src,
+                pin,
+                [ce::SET_SRC_BLOCK_SIZE, ce::SET_SRC_WIDTH, ce::SET_SRC_HEIGHT, ce::SET_SRC_DEPTH, ce::SET_SRC_LAYER, ce::SET_SRC_ORIGIN],
+            )?;
+            let d = side(
+                ce::DMA_DST_PITCH,
+                dst,
+                pout,
+                [ce::SET_DST_BLOCK_SIZE, ce::SET_DST_WIDTH, ce::SET_DST_HEIGHT, ce::SET_DST_DEPTH, ce::SET_DST_LAYER, ce::SET_DST_ORIGIN],
+            )?;
             for l in 0..lines {
-                let s = src.add(l * pin);
-                let d = dst.add(l * pout);
                 if flags & ce::DMA_REMAP != 0 {
-                    self.ce_remap_line(ch, s, d, len).map_err(fault)?;
+                    self.ce_remap_line(ch, &s, &d, l, len).map_err(fault)?;
                 } else {
                     // Кусками по 64 КиБ: строки бывают большими.
                     let mut off = 0;
                     let mut buf = vec![0u8; len.min(0x10000) as usize];
                     while off < len {
                         let n = (len - off).min(0x10000) as usize;
-                        ce_read(self.vram, self.host, self.pd3, s.add(off), &mut buf[..n]).map_err(fault)?;
-                        ce_write(self.vram, self.host, self.pd3, d.add(off), &buf[..n]).map_err(fault)?;
+                        self.side_read(&s, l, off, &mut buf[..n]).map_err(fault)?;
+                        self.side_write(&d, l, off, &buf[..n]).map_err(fault)?;
                         off += n as u64;
                     }
                     self.stats.ce_bytes += len;
@@ -967,8 +1056,21 @@ impl Exec<'_> {
         Ok(())
     }
 
-    /// Одна строка с REMAP: `len` — в элементах.
-    fn ce_remap_line(&mut self, ch: &Chan, src: CeAddr, dst: CeAddr, len: u64) -> Result<(), Fault> {
+    /// Прочитать `buf.len()` байт строки `line` стороны `side` с байта `off`.
+    fn side_read(&mut self, side: &CeSide, line: u64, off: u64, buf: &mut [u8]) -> Result<(), Fault> {
+        let len = buf.len() as u64;
+        side.pieces(line, off, len, |a, at, n| ce_read(self.vram, self.host, self.pd3, a, &mut buf[at as usize..(at + n) as usize]))
+    }
+
+    /// Записать `data` в строку `line` стороны `side` с байта `off`.
+    fn side_write(&mut self, side: &CeSide, line: u64, off: u64, data: &[u8]) -> Result<(), Fault> {
+        side.pieces(line, off, data.len() as u64, |a, at, n| {
+            ce_write(self.vram, self.host, self.pd3, a, &data[at as usize..(at + n) as usize])
+        })
+    }
+
+    /// Одна строка `line` с REMAP: `len` — в элементах.
+    fn ce_remap_line(&mut self, ch: &Chan, src: &CeSide, dst: &CeSide, line: u64, len: u64) -> Result<(), Fault> {
         let comp = ch.ce.regs[(ce::SET_REMAP_COMPONENTS / 4) as usize];
         let csize = (((comp >> ce::REMAP_COMPONENT_SIZE_SHIFT) & 3) + 1) as usize;
         let nsrc = (((comp >> ce::REMAP_NUM_SRC_SHIFT) & 3) + 1) as usize;
@@ -984,11 +1086,11 @@ impl Exec<'_> {
             let n = (len - x).min(CHUNK) as usize;
             let mut sbuf = vec![0u8; if needs_src { n * spx } else { 0 }];
             if needs_src {
-                ce_read(self.vram, self.host, self.pd3, src.add(x * spx as u64), &mut sbuf)?;
+                self.side_read(src, line, x * spx as u64, &mut sbuf)?;
             }
             let mut dbuf = vec![0u8; n * dpx];
             if needs_dst {
-                ce_read(self.vram, self.host, self.pd3, dst.add(x * dpx as u64), &mut dbuf)?;
+                self.side_read(dst, line, x * dpx as u64, &mut dbuf)?;
             }
             for p in 0..n {
                 for (j, &s) in sel.iter().enumerate() {
@@ -1005,7 +1107,7 @@ impl Exec<'_> {
                     }
                 }
             }
-            ce_write(self.vram, self.host, self.pd3, dst.add(x * dpx as u64), &dbuf)?;
+            self.side_write(dst, line, x * dpx as u64, &dbuf)?;
             self.stats.ce_bytes += (n * dpx) as u64;
             x += n as u64;
         }
@@ -1546,6 +1648,42 @@ mod tests {
             assert!(m[i * 32..i * 32 + 8].chunks(4).all(|c| c == 0xdead_beefu32.to_le_bytes()), "строка {i}");
             assert!(m[i * 32 + 8..i * 32 + 32].iter().all(|&x| x == 0));
         }
+    }
+
+    /// Блочная раскладка (18.12): 128x16 байт в блоки по 2 GOB в высоту и
+    /// обратно; байт (70, 9) лежит там, где его кладёт GPU.
+    #[test]
+    fn ce_blocklinear_roundtrip() {
+        let (_h, gpu, vm, ch) = setup();
+        let buf = gpu.bo_alloc(4 * PAGE, Place::Sysmem).unwrap();
+        gpu.vm_map(vm, 0x5_0000, buf, 0, 4 * PAGE, 0).unwrap();
+        gpu.chan_obj(ch, class::AMPERE_DMA_COPY_B).unwrap();
+        let (w, h) = (128u32, 16u32);
+        let pat: Vec<u8> = (0..w * h).map(|i| (i * 13 + i / 128) as u8).collect();
+        gpu.bo_write(buf, 0, &pat).unwrap();
+        // Блок: ширина 1 GOB, высота 2^1 GOB, глубина 1, GOB 8 строк.
+        let block = (1 << 4) | (ce::BLOCK_GOB_HEIGHT_FERMI_8 << 12);
+        let mut p = PushBuilder::new();
+        p.set_object(4, class::AMPERE_DMA_COPY_B);
+        // Строки с шагом из 0x5_0000 -> блочная поверхность в 0x5_1000.
+        p.inc(4, ce::OFFSET_IN_UPPER, &[0, 0x5_0000, 0, 0x5_1000]);
+        p.inc(4, ce::PITCH_IN, &[w, 0, w, h]);
+        p.inc(4, ce::SET_DST_BLOCK_SIZE, &[block, w, h, 1, 0, 0]);
+        p.inc(4, ce::LAUNCH_DMA, &[ce::DMA_TRANSFER_NON_PIPELINED | ce::DMA_SRC_PITCH | ce::DMA_MULTI_LINE]);
+        // И обратно в 0x5_2000.
+        p.inc(4, ce::OFFSET_IN_UPPER, &[0, 0x5_1000, 0, 0x5_2000]);
+        p.inc(4, ce::PITCH_IN, &[0, w, w, h]);
+        p.inc(4, ce::SET_SRC_BLOCK_SIZE, &[block, w, h, 1, 0, 0]);
+        p.inc(4, ce::LAUNCH_DMA, &[ce::DMA_TRANSFER_NON_PIPELINED | ce::DMA_DST_PITCH | ce::DMA_MULTI_LINE]);
+        submit(&gpu, vm, ch, 0x100_0000, &p).unwrap();
+        assert_eq!(gpu.chan_killed(ch), None);
+        let mut tiled = vec![0u8; (w * h) as usize];
+        gpu.bo_read(buf, 0x1000, &mut tiled).unwrap();
+        // (70, 9): блок 1 (второй по X), второй GOB блока, внутри GOB 16 + 6.
+        assert_eq!(tiled[1024 + 512 + 22], pat[9 * 128 + 70]);
+        let mut back = vec![0u8; (w * h) as usize];
+        gpu.bo_read(buf, 0x2000, &mut back).unwrap();
+        assert_eq!(back, pat);
     }
 
     #[test]

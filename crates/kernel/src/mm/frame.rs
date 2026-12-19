@@ -69,6 +69,10 @@ const _: () = assert!(align_of::<RawRegion>() == align_of::<boot_info::MemoryReg
 
 const KIND_USABLE: u32 = MemoryKind::Usable as u32;
 
+/// Регион не-памяти больше этого - окно устройства, карта кадров его не
+/// покрывает (как `LARGE_DEVICE_WINDOW` прямого отображения).
+const DEVICE_WINDOW: u64 = 64 * 1024 * 1024;
+
 /// Сколько записей карты памяти ядро согласно обойти.
 ///
 /// Реальные карты UEFI — десятки, изредка сотни записей. Абсурдное `len`
@@ -225,7 +229,20 @@ impl BitmapFrameAllocator {
             let Some(end) = region.start.checked_add(region.len) else {
                 continue;
             };
-            top = top.max(end.min(MAX_TRACKED_PHYS));
+            // Окна устройств (18.12) - не память, и карта кадров их не
+            // покрывает: то же правило, что у прямого отображения
+            // (`paging.rs`, `LARGE_DEVICE_WINDOW`). Прошивка раннера GitHub
+            // описала 64-битное окно PCI 0xfd00000000 + 12 ГиБ - до самого
+            // `MAX_TRACKED_PHYS`, и карта на 1 ТиБ съела 32 МиБ из 109 МиБ
+            // машины `filemap-big`: virtio-blk не нашёл 24 МиБ под кольца,
+            // и система осталась на RAM-диске (облако 50274178664).
+            let initrd = info.initrd.is_present()
+                && region.start <= info.initrd.base
+                && info.initrd.base.saturating_add(info.initrd.size) <= end;
+            let window = region.kind != KIND_USABLE && region.len > DEVICE_WINDOW && !initrd;
+            if !window {
+                top = top.max(end.min(MAX_TRACKED_PHYS));
+            }
             if region.kind == KIND_USABLE {
                 usable_top = usable_top.max(end.min(MAX_TRACKED_PHYS));
             }

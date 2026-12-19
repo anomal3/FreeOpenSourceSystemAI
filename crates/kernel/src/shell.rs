@@ -79,6 +79,12 @@ fn cwd() -> String {
     if now.is_empty() { ui::context::home_dir() } else { now }
 }
 
+/// The current directory of the terminal tab of the calling task (14.12,
+/// `SYSTEXT_CWD`: `cd /opt/x && dotnet X.dll`).
+pub fn current_dir() -> String {
+    cwd()
+}
+
 /// Ширина окна оболочки в символах; ноль — окна нет (серийная консоль).
 fn shell_cols() -> usize {
     if ui::is_active() { ui::shell_size().0 as usize } else { 0 }
@@ -338,6 +344,12 @@ macro_rules! sprintln {
 /// истечении времени без ввода.
 pub fn task() {
     run(true);
+    // Сеанс кончился - зафиксировать тома сразу (18.12, CI 50325562008 persist):
+    // после последней задачи планировщик останавливает машину, и служебная
+    // фиксация раз в 5 с уже не наступит. `writeback` после каждой команды
+    // фиксирует btrfs не чаще раза в секунду, поэтому `rm` сразу за `echo`
+    // терялся: после перезагрузки удалённый файл был на месте.
+    crate::fs::flush_all();
     // Сеанс кончился — вкладки уходят вместе с ним.
     session::close_all();
 }
@@ -356,7 +368,21 @@ fn next_key(primary: bool, me: usize) -> Option<KeyEvent> {
         return session::next(me);
     }
     loop {
-        let event = input::next_event()?;
+        let Some(event) = input::next_event() else {
+            // Очередь пуста — следующая порция вставки (14.12): столько,
+            // сколько примут очередь ввода, очередь видимой вкладки и
+            // терминал её программы.
+            let active = ui::active_session();
+            let mut room = input::queue_free();
+            if active != 0 && session::alive(active) {
+                room = room.min(session::room(active));
+            }
+            room = room.min(tty::room(active));
+            if ui::feed_paste(room) {
+                continue;
+            }
+            return None;
+        };
         LAST_KEY_MS.store(time::uptime_ms(), core::sync::atomic::Ordering::Relaxed);
         let Some(event) = ui::dispatch(event) else {
             continue;
@@ -430,6 +456,10 @@ fn run(primary: bool) {
         // открывается по времени, а не по событию (см. `ui::hover_tick`).
         if primary && ui::is_active() && ui::hover_pending() {
             ui::hover_tick();
+        }
+        // Выделение тянут за край терминала — вид едет (14.12).
+        if primary && ui::select_scroll_pending() {
+            ui::select_scroll_tick();
         }
         if primary {
             for request in ui::take_tab_requests() {
@@ -537,6 +567,9 @@ fn run(primary: bool) {
                     return;
                 }
                 Edit::Full => {
+                    // Вставка длиннее строки: остаток не набирается (иначе
+                    // по сообщению на каждый лишний знак).
+                    ui::cancel_paste();
                     sprintln!();
                     sprintln!("  the line is full ({} bytes)", input::line::MAX_LINE);
                     show_prompt(&mut editor);
@@ -591,7 +624,7 @@ fn run(primary: bool) {
         // машину десять раз в секунду ради них — трата, ради устранения
         // которой всё это и написано. Раз в две секунды — чтобы предел простоя
         // сеанса всё-таки срабатывал.
-        let period = if ui::animating() {
+        let period = if ui::animating() || ui::paste_pending() || ui::select_scroll_pending() {
             FRAME_PERIOD_MS
         } else if crate::power::screen_is_off() {
             DARK_POLL_PERIOD_MS
@@ -1128,7 +1161,17 @@ fn run_builtin(line: &str) -> bool {
         "date" => date(),
         // `free` — привычное имя из Unix, и под ним команда стоит на быстрой
         // кнопке экранной клавиатуры телефона.
-        "mem" | "free" => memory(),
+        "mem" | "free" => {
+            // `mem drop` (18.12) - like Linux `drop_caches`: the pages of
+            // files only the page cache holds go back first, then the same
+            // report. Without it «frames used» before and after a big
+            // `mmap` differ by the cache (`filemap-big`), not by a leak.
+            if argument.trim() == "drop" {
+                let freed = mm::pagecache::shrink(usize::MAX);
+                sprintln!("  cache    {freed} page(s) dropped");
+            }
+            memory();
+        }
         "input" => {
             let stats = input::stats();
             sprintln!(
@@ -1181,7 +1224,7 @@ fn run_builtin(line: &str) -> bool {
                 }
             );
         }
-        "usb" => usb_status(),
+        "usb" => usb_command(argument),
         "dmesg" => kernel_log(argument),
         // System sounds (29.11, `ui::sounds`): on/off as in «Параметрах»,
         // or play one now.
@@ -1628,11 +1671,22 @@ fn run_builtin(line: &str) -> bool {
                 sprintln!("  (no window to clear; output goes to the serial console)");
             }
         }
+        // 14.12: `ls -l` (also `-la`, `-al`, `-a`) - a long listing in the
+        // Unix form; before, `-l` was taken for a name.
         "ls" => {
-            let Some(path) = human_path(if argument.is_empty() { "." } else { argument }) else {
+            let (flags, rest) = split_flags(argument);
+            if let Some(bad) = flags.chars().find(|flag| !matches!(flag, 'l' | 'a' | 'h')) {
+                sprintln!("  ls: unknown option -{bad} (known: -l, -a, -h)");
+                return false;
+            }
+            let Some(path) = human_path(if rest.is_empty() { "." } else { rest }) else {
                 return false;
             };
-            list(&path);
+            if flags.contains('l') {
+                list_long(&path);
+            } else {
+                list(&path);
+            }
         }
         "stat" => {
             if argument.is_empty() {
@@ -1874,25 +1928,49 @@ fn run_builtin(line: &str) -> bool {
             }
             None => sprintln!("  {argument}"),
         },
+        // 14.12: `mkdir -p` and `rm -f`/`-r`/`-R`, several names, names in
+        // quotes; before, the flags were taken for names (`rm /home/x/-f`).
+        // Without flags and quotes the rest of the line is one name, as
+        // before (`mkdir /home/roman/My Videos`).
         "mkdir" => {
-            if argument.is_empty() {
-                sprintln!("  usage: mkdir <path>");
-            } else if let Some(argument) = human_path(argument) {
-                match fs::mkdir_as(user::session::credentials(), &argument, 0o755) {
-                    Some(Ok(())) => sprintln!("  created {argument}"),
-                    Some(Err(err)) => sprintln!("  mkdir {argument}: {err}"),
-                    None => sprintln!("  no filesystem is mounted"),
+            let (flags, names) = flags_and_names(argument);
+            if let Some(bad) = flags.chars().find(|flag| *flag != 'p') {
+                sprintln!("  mkdir: unknown option -{bad} (known: -p)");
+            } else if names.is_empty() {
+                sprintln!("  usage: mkdir [-p] <path>...");
+            } else {
+                for name in &names {
+                    if let Some(path) = human_path(name) {
+                        make_dir(&path, flags.contains('p'));
+                    }
                 }
             }
         }
         "rm" => {
-            if argument.is_empty() {
-                sprintln!("  usage: rm <path>");
-            } else if let Some(argument) = human_path(argument) {
-                match fs::remove_as(user::session::credentials(), &argument) {
-                    Some(Ok(())) => sprintln!("  removed {argument}"),
-                    Some(Err(err)) => sprintln!("  rm {argument}: {err}"),
-                    None => sprintln!("  no filesystem is mounted"),
+            let (flags, names) = flags_and_names(argument);
+            if let Some(bad) = flags.chars().find(|flag| !matches!(flag, 'f' | 'r' | 'R')) {
+                sprintln!("  rm: unknown option -{bad} (known: -f, -r, -R)");
+            } else if names.is_empty() {
+                if !flags.contains('f') {
+                    sprintln!("  usage: rm [-f] [-r] <path>...");
+                }
+            } else {
+                // `rm a b` without flags: one name with a space when there is
+                // such a file, else two names.
+                let names = if flags.is_empty() && names.len() == 1 && names[0].contains(' ') && !argument.contains('"') {
+                    match human_path(&names[0]) {
+                        Some(path) if !matches!(fs::resolve_as(user::session::credentials(), &path, Access::NONE), Some(Ok(_))) => {
+                            names[0].split_whitespace().map(String::from).collect()
+                        }
+                        _ => names,
+                    }
+                } else {
+                    names
+                };
+                for name in &names {
+                    if let Some(path) = human_path(name) {
+                        remove_path(&path, flags.contains('f'), flags.contains('r') || flags.contains('R'));
+                    }
                 }
             }
         }
@@ -1914,9 +1992,12 @@ fn run_builtin(line: &str) -> bool {
         "ip" => ip(argument),
         // Intel e1000e/igb card diagnostics (11.12, I219 on the ThinkPad P52):
         // link, registers, card counters, what the bring-up saw.
+        // 14.12: Atheros atl1c too — negotiated speed/duplex and why.
         "nic" => match argument.trim() {
             "" => {
-                for line in crate::net::intel_gbe::report() {
+                let atheros = crate::net::atl1c::report();
+                let lines = if atheros.is_empty() { crate::net::intel_gbe::report() } else { atheros };
+                for line in lines {
                     sprintln!("{line}");
                 }
             }
@@ -2005,6 +2086,210 @@ fn run_builtin(line: &str) -> bool {
         }
     }
     false
+}
+
+/// Leading `-xyz` words of a builtin's argument (14.12): the letters, and
+/// the rest of the line. `--` ends the flags.
+fn split_flags(argument: &str) -> (String, &str) {
+    let mut flags = String::new();
+    let mut rest = argument.trim_start();
+    while let Some(word) = rest.strip_prefix('-') {
+        let (word, tail) = word.split_once(char::is_whitespace).unwrap_or((word, ""));
+        rest = tail.trim_start();
+        if word == "-" {
+            break;
+        }
+        if word.is_empty() {
+            // A lone `-` is a name.
+            return (flags, argument.trim_start());
+        }
+        flags.push_str(word);
+    }
+    (flags, rest)
+}
+
+/// Flags and names of `mkdir`/`rm` (14.12). Names: the rest of the line as
+/// one name when it has no flags and no quotes (as before), else words -
+/// `"…"` one word (empty kept), `~` expanded.
+fn flags_and_names(argument: &str) -> (String, alloc::vec::Vec<String>) {
+    let (flags, rest) = split_flags(argument);
+    if rest.is_empty() {
+        return (flags, alloc::vec::Vec::new());
+    }
+    if flags.is_empty() && !rest.contains('"') {
+        return (flags, alloc::vec![String::from(rest)]);
+    }
+    let names = shell_words(rest).into_iter().filter(|word| !word.is_empty()).collect();
+    (flags, names)
+}
+
+/// Words of a line as sh splits them (14.12): whitespace between words,
+/// `"…"` keeps spaces and may be empty (`-N ""`), an unquoted `~` or `~/…`
+/// at the start of a word is the home directory.
+fn shell_words(line: &str) -> alloc::vec::Vec<String> {
+    let mut words = alloc::vec::Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            ch if ch.is_whitespace() && !quoted => {
+                if in_word {
+                    words.push(core::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            '~' if !quoted && !in_word && chars.peek().is_none_or(|next| *next == '/' || next.is_whitespace()) => {
+                let home = ui::context::home_dir();
+                let home = home.trim_end_matches('/');
+                word.push_str(if home.is_empty() { "/" } else { home });
+                in_word = true;
+            }
+            ch => {
+                word.push(ch);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        words.push(word);
+    }
+    words
+}
+
+/// The launch line with `~` expanded (14.12): an unquoted `~` or `~/…` at
+/// the start of a word becomes the home directory, as in sh. Before, a
+/// program got `~/.ssh/id_ed25519` as is (ssh-keygen: "Saving key
+/// "~/.ssh/id_ed25519" failed"). Quotes and spacing stay as they were:
+/// the line is still split by the task that runs the program.
+fn expand_tilde(line: &str) -> String {
+    let home = ui::context::home_dir();
+    let home = home.trim_end_matches('/');
+    let home = if home.is_empty() { "/" } else { home };
+    let mut out = String::new();
+    let mut quoted = false;
+    let mut at_start = true;
+    let mut chars = line.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                quoted = !quoted;
+                at_start = false;
+                out.push(ch);
+            }
+            '~' if !quoted && at_start && chars.peek().is_none_or(|next| *next == '/' || next.is_whitespace() || *next == '|') => {
+                out.push_str(home);
+                at_start = false;
+            }
+            ch => {
+                at_start = ch.is_whitespace() && !quoted || ch == '|' && !quoted || ch == '=' && !quoted && at_assignment(&out);
+                out.push(ch);
+            }
+        }
+    }
+    out
+}
+
+/// Is the text after the last space a `NAME` of `NAME=value` (`VAR=~/x`)?
+fn at_assignment(out: &str) -> bool {
+    let word = out.rsplit(char::is_whitespace).next().unwrap_or("");
+    is_assignment(&alloc::format!("{word}="))
+}
+
+/// `mkdir [-p]` of one path (14.12).
+fn make_dir(path: &str, parents: bool) {
+    let cred = user::session::credentials();
+    if parents {
+        // Every missing directory from the root; an existing one is fine.
+        let mut done = String::new();
+        for part in path.split('/').filter(|part| !part.is_empty()) {
+            done.push('/');
+            done.push_str(part);
+            match fs::resolve_as(cred, &done, Access::NONE) {
+                Some(Ok(node)) if node.metadata().kind == NodeKind::Directory => continue,
+                Some(Ok(_)) => {
+                    sprintln!("  mkdir {done}: not a directory");
+                    return;
+                }
+                _ => {}
+            }
+            match fs::mkdir_as(cred, &done, 0o755) {
+                Some(Ok(())) | Some(Err(VfsError::Exists)) => {}
+                Some(Err(err)) => {
+                    sprintln!("  mkdir {done}: {err}");
+                    return;
+                }
+                None => {
+                    sprintln!("  no filesystem is mounted");
+                    return;
+                }
+            }
+        }
+        sprintln!("  created {path}");
+        return;
+    }
+    match fs::mkdir_as(cred, path, 0o755) {
+        Some(Ok(())) => sprintln!("  created {path}"),
+        Some(Err(err)) => sprintln!("  mkdir {path}: {err}"),
+        None => sprintln!("  no filesystem is mounted"),
+    }
+}
+
+/// `rm [-f] [-r]` of one path (14.12): `-f` - a missing name is not an
+/// error; `-r` - a directory with everything in it.
+fn remove_path(path: &str, force: bool, recursive: bool) {
+    let cred = user::session::credentials();
+    let kind = match fs::resolve_as(cred, path, Access::NONE) {
+        Some(Ok(node)) => node.metadata().kind,
+        Some(Err(VfsError::NotFound)) if force => return,
+        Some(Err(err)) => {
+            sprintln!("  rm {path}: {err}");
+            return;
+        }
+        None => {
+            sprintln!("  no filesystem is mounted");
+            return;
+        }
+    };
+    if kind == NodeKind::Directory && recursive {
+        if let Err(err) = remove_tree(cred, path, 0) {
+            sprintln!("  rm {path}: {err}");
+            return;
+        }
+        sprintln!("  removed {path}");
+        return;
+    }
+    match fs::remove_as(cred, path) {
+        Some(Ok(())) => sprintln!("  removed {path}"),
+        Some(Err(VfsError::NotFound)) if force => {}
+        Some(Err(err)) => sprintln!("  rm {path}: {err}"),
+        None => sprintln!("  no filesystem is mounted"),
+    }
+}
+
+/// A directory and everything in it, children first.
+fn remove_tree(cred: crate::vfs::perm::Credentials, path: &str, depth: usize) -> Result<(), VfsError> {
+    if depth > 64 {
+        return Err(VfsError::Unsupported);
+    }
+    let entries = fs::list(path).ok_or(VfsError::NotFound)??;
+    for entry in entries {
+        if entry.name == "." || entry.name == ".." {
+            continue;
+        }
+        let child = alloc::format!("{}/{}", path.trim_end_matches('/'), entry.name);
+        if entry.kind == NodeKind::Directory {
+            remove_tree(cred, &child, depth + 1)?;
+        } else {
+            fs::remove_as(cred, &child).ok_or(VfsError::NotFound)??;
+        }
+    }
+    fs::remove_as(cred, path).ok_or(VfsError::NotFound)?
 }
 
 /// Программа по имени (24.11): `/bin/<name>`, затем `bin` пакетов —
@@ -2254,6 +2539,11 @@ fn ip(argument: &str) {
         status.sockets.0,
         status.sockets.1
     );
+    // Whose sockets they are (17.12): the kernel's own `lan` keeps three for
+    // good (discovery, NetBIOS, LLMNR), a leak shows as an extra line.
+    for (port, owner) in crate::net::socket_owners() {
+        sprintln!("  socket   udp {port} task #{}", owner.as_u32());
+    }
     sprintln!(
         "  tcp      {} in, {} out, {} retransmitted, {} reset, {} timed out",
         status.counters.tcp_in,
@@ -2512,7 +2802,11 @@ fn kernel_log(argument: &str) {
     } else {
         match argument.parse() {
             Ok(n) if n > 0 => (n, ""),
-            _ => (40, argument),
+            // `dmesg usb 150` (14.12): слово и сколько строк.
+            _ => match argument.rsplit_once(' ').map(|(word, n)| (word.trim(), n.parse::<usize>())) {
+                Some((word, Ok(n))) if n > 0 && !word.is_empty() => (n, word),
+                _ => (40, argument),
+            },
         }
     };
     // Снимок до печати: то, что команда напечатает сама, в него уже не войдёт.
@@ -2530,6 +2824,17 @@ fn kernel_log(argument: &str) {
     let start = lines.len().saturating_sub(wanted);
     for line in &lines[start..] {
         sprintln!("{line}");
+    }
+    // `dmesg usb` (14.12): подробные строки отказов USB живут отдельно от
+    // кольца журнала — оно перезаписывается быстрее, чем их успевают снять.
+    if word.eq_ignore_ascii_case("usb") {
+        let failures = usb::events::failures();
+        if !failures.is_empty() {
+            sprintln!("  usb-failures: {} kept, newest last", failures.len());
+            for line in failures {
+                sprintln!("  usb-failure : {line}");
+            }
+        }
     }
 }
 
@@ -2705,7 +3010,11 @@ fn memory() {
     let cached = crate::block::cache::held_frames();
     sprintln!(
         "  frames   {} of {} used, {} MiB free, {} MiB block cache",
-        frames.used().saturating_sub(cached),
+        // Кэш страниц файлов (18.12) - туда же, как `Cached` у Linux: это
+        // строка `cache` ниже, отдаётся по требованию (`mem drop`). Иначе
+        // «занято» до и после `mmap` большого файла расходилось на кэш, а не
+        // на утечку (`filemap-big`: 15221 -> 15222 при кэше 92 -> 93).
+        frames.used().saturating_sub(cached).saturating_sub(mm::pagecache::pages()),
         frames.total,
         frames.free_bytes() / (1024 * 1024),
         cached * 4 / 1024
@@ -2722,6 +3031,20 @@ fn memory() {
         "  dma      {used} of {total} bytes in use, {} peak",
         crate::mm::dma::peak()
     );
+}
+
+/// `usb` — сводка; `usb fault N` (14.12, тест) — следующие N попыток выдать
+/// адрес на xHCI «не удаются» с ошибкой транзакции.
+fn usb_command(argument: &str) {
+    let mut words = argument.split_whitespace();
+    match words.next() {
+        Some("fault") => {
+            let count = words.next().and_then(|n| n.parse().ok()).unwrap_or(1);
+            usb::xhci::inject_faults(count);
+            sprintln!("  usb      the next {count} xHCI addressing attempt(s) will fail (test)");
+        }
+        _ => usb_status(),
+    }
 }
 
 fn usb_status() {
@@ -2741,6 +3064,10 @@ fn usb_status() {
             event.place,
             event.detail
         );
+    }
+    // Подробности отказов (14.12): по строке на попытку.
+    for line in usb::events::failures() {
+        sprintln!("  failure  {line}");
     }
     match usb::xhci::summary() {
         Some(usb) => {
@@ -3587,6 +3914,8 @@ fn resolve_command(command: &str) -> String {
 /// Строку об окончании печатает сама задача программы, а не оболочка: у
 /// фоновой программы к тому моменту никакой оболочки может уже и не быть.
 fn run_program(argument: &str) {
+    let expanded = expand_tilde(argument);
+    let argument = expanded.as_str();
     let (line, background) = match argument.strip_prefix("-b ") {
         Some(rest) => (rest.trim(), true),
         None => (argument, false),
@@ -3776,6 +4105,9 @@ fn foreground(id: sched::TaskId, label: &str) {
         if primary && ui::is_active() && ui::hover_pending() {
             ui::hover_tick();
         }
+        if primary && ui::select_scroll_pending() {
+            ui::select_scroll_tick();
+        }
         if ui::animating() || now.saturating_sub(status_at) >= STATUS_PERIOD_MS {
             status_at = now;
             if primary {
@@ -3828,15 +4160,16 @@ fn foreground(id: sched::TaskId, label: &str) {
                     // Перевод строки уезжает вместе со строкой: программа,
                     // читающая построчно, отличает конец строки именно по нему,
                     // а не по тому, что байты кончились.
-                    let mut line = [0u8; input::line::MAX_LINE + 1];
-                    let text = editor.as_str().as_bytes();
-                    line[..text.len()].copy_from_slice(text);
-                    line[text.len()] = b'\n';
-                    tty::push(&line[..text.len() + 1]);
+                    // В куче (14.12): строка до 4 КиБ на стеке задачи в 64 КиБ.
+                    let mut line = alloc::vec::Vec::with_capacity(editor.len() + 1);
+                    line.extend_from_slice(editor.as_str().as_bytes());
+                    line.push(b'\n');
+                    tty::push(&line);
                     editor.clear();
                 }
                 Edit::EndOfInput => tty::push_eof(),
                 Edit::Full => {
+                    ui::cancel_paste();
                     sprintln!();
                     sprintln!("  the line is full ({} bytes)", input::line::MAX_LINE);
                 }
@@ -3856,7 +4189,7 @@ fn foreground(id: sched::TaskId, label: &str) {
         // задержки перед возвратом приглашения, и она незаметна.
         // Во время анимации — кадр в шестнадцать миллисекунд, иначе прежний
         // опрос: будить стол чаще без дела значит отнимать процессор у всех.
-        let period = if ui::animating() { FRAME_PERIOD_MS } else { POLL_PERIOD_MS };
+        let period = if ui::animating() || ui::paste_pending() || ui::select_scroll_pending() { FRAME_PERIOD_MS } else { POLL_PERIOD_MS };
         // Срок — во времени, а не в тиках: тики теряются (см.
         // `sched::block_on_irq_until`).
         let deadline = time::uptime_ms() + period;
@@ -3921,7 +4254,7 @@ fn replay_pending(editor: &mut LineEditor) -> Replay {
     let mut ran = false;
 
     loop {
-        let mut pending = [0u8; input::line::MAX_LINE];
+        let mut pending = alloc::vec![0u8; input::line::MAX_LINE];
         let taken = tty::take_all(&mut pending);
         if taken == 0 {
             break;
@@ -3937,7 +4270,7 @@ fn replay_pending(editor: &mut LineEditor) -> Replay {
             // одну команду, а прервало её только то, что программа в этот
             // момент закончилась.
             let head = editor.as_str();
-            let mut line = [0u8; input::line::MAX_LINE];
+            let mut line = alloc::vec![0u8; input::line::MAX_LINE];
             let mut len = head.len().min(line.len());
             line[..len].copy_from_slice(&head.as_bytes()[..len]);
             let tail = &pending[start..at];
@@ -4114,6 +4447,60 @@ fn list(path: &str) {
         Some(Err(err)) => sprintln!("  {path}: {err}"),
         None => sprintln!("  no filesystem is mounted"),
     }
+}
+
+/// `ls -l` (14.12): type and permission letters, owner, size, date, name -
+/// the Unix long form.
+fn list_long(path: &str) {
+    match fs::list(path) {
+        Some(Ok(mut entries)) => {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            sprintln!("  total {}", entries.len());
+            for entry in entries {
+                sprintln!(
+                    "  {} {:>5} {:>5} {:>9} {} {}",
+                    mode_text(entry.kind, entry.mode),
+                    entry.uid,
+                    entry.gid,
+                    entry.size,
+                    time::stamp_text(entry.mtime),
+                    entry.name,
+                );
+            }
+        }
+        // A file, not a directory: its own line.
+        Some(Err(VfsError::WrongKind)) => match fs::resolve_as(user::session::credentials(), path, Access::NONE) {
+            Some(Ok(node)) => {
+                let meta = node.metadata();
+                let name = path.rsplit('/').next().unwrap_or(path);
+                sprintln!(
+                    "  {} {:>5} {:>5} {:>9} {} {}",
+                    mode_text(meta.kind, meta.mode),
+                    meta.uid,
+                    meta.gid,
+                    meta.size,
+                    time::stamp_text(meta.mtime),
+                    name,
+                );
+            }
+            Some(Err(err)) => sprintln!("  {path}: {err}"),
+            None => sprintln!("  no filesystem is mounted"),
+        },
+        Some(Err(err)) => sprintln!("  {path}: {err}"),
+        None => sprintln!("  no filesystem is mounted"),
+    }
+}
+
+/// `drwxr-xr-x` of a kind and mode.
+fn mode_text(kind: NodeKind, mode: u16) -> String {
+    let mut text = String::from(if kind == NodeKind::Directory { "d" } else { "-" });
+    for shift in [6, 3, 0] {
+        let bits = (mode >> shift) & 7;
+        text.push(if bits & 4 != 0 { 'r' } else { '-' });
+        text.push(if bits & 2 != 0 { 'w' } else { '-' });
+        text.push(if bits & 1 != 0 { 'x' } else { '-' });
+    }
+    text
 }
 
 /// Напечатать файл.

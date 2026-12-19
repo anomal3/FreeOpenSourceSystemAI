@@ -1734,8 +1734,13 @@ pub const CLIP_DRAG: usize = 6;
 /// one per line, ended by a zero byte or the length; the buffer is reused
 /// for the answer. Answer: the length of the folder written to the buffer
 /// (the desktop folder, or a folder icon on the desktop) - the program puts
-/// the things there itself; zero - not dropped on the desktop.
+/// the things there itself; zero - not dropped on the desktop. 14.12: the
+/// answer [`DROP_TYPED`] - released over a terminal window, the desktop
+/// typed the paths into its line; the program does nothing more.
 pub const CLIP_DROP: usize = 7;
+/// The [`CLIP_DROP`] answer "typed into the terminal" (14.12): not a path
+/// (paths start with `/`).
+pub const DROP_TYPED: &str = ":typed";
 /// [`SYS_CLIPBOARD`] (27.11): did the desktop drop its icons on a program
 /// window? The answer (written to the buffer, its length returned; zero -
 /// nothing): `c` (Ctrl - copy), `M` (Shift - move) or `m` (as the program's
@@ -2081,6 +2086,11 @@ pub const SYSTEXT_ARCH: usize = 1;
 pub const SYSTEXT_HOSTNAME: usize = 2;
 /// [`SYS_SYSTEXT`]: имя того, кто вошёл (`root` у живой системы).
 pub const SYSTEXT_USER: usize = 3;
+/// [`SYS_SYSTEXT`] (14.12): the current directory of the program - the
+/// directory of the Linux layer when the program changed it (or got it from a
+/// Linux parent), otherwise the directory of the terminal tab it was started
+/// from; empty for a program started from the desktop.
+pub const SYSTEXT_CWD: usize = 4;
 
 /// PCI configuration space of a device the program holds (11.12, the Linux
 /// driver host `ldhost`, `docs/LINUX_DRIVER_HOST.md`).

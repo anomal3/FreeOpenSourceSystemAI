@@ -383,6 +383,8 @@ impl SettingsView {
             let (chip, tone) = match state {
                 "active" => (driver, Tone::Ok),
                 "idle" => ("НЕ ЗАНЯТ", Tone::Muted),
+                // 14.12: драйвер взял устройство и не смог запустить.
+                "failed" => ("СБОЙ ЗАПУСКА", Tone::Warn),
                 _ => ("НЕТ ДРАЙВЕРА", Tone::Warn),
             };
             let chip = chip.to_uppercase();
@@ -2139,10 +2141,17 @@ pub(super) fn update_moved() -> bool {
 /// Серверы обновлений из `update.cfg` — в том порядке, в каком их пробует
 /// `sysupdate`.
 pub(super) fn update_servers() -> Vec<String> {
-    let Some((bytes, _)) = config::read("update.cfg", 4096) else {
+    let Some((bytes, _)) = config::read("update.cfg", 8192) else {
         return Vec::new();
     };
-    let text = String::from_utf8_lossy(&bytes).to_string();
+    let mut text = String::from_utf8_lossy(&bytes).to_string();
+    // 14.12: an /etc copy of older defaults gives way to the image's order,
+    // as in `sysupdate` (`osupdate::servers::is_stock`).
+    if osupdate::servers::is_stock(&text) {
+        if let Some(Ok((stock, _))) = fs::read("/usr/share/defaults/etc/update.cfg", 8192) {
+            text = String::from_utf8_lossy(&stock).to_string();
+        }
+    }
     text.lines()
         .filter_map(|line| line.trim().strip_prefix("server="))
         .map(|value| value.to_string())

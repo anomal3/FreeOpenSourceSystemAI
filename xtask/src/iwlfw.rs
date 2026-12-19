@@ -69,6 +69,10 @@ pub fn fetch() -> Result<PathBuf> {
         } else {
             format!("{}/{}", iwlwifi::ids::LINUX_FIRMWARE_DIR, file.name)
         };
+        if crate::linuxfw::from_local(&path, &to) && good(&to, file) {
+            continue;
+        }
+        let _ = fs::remove_file(&to);
         let mirrors = [
             format!("https://gitlab.com/kernel-firmware/linux-firmware/-/raw/{tag}/{path}"),
             format!("https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/{path}?h={tag}"),
@@ -77,7 +81,9 @@ pub fn fetch() -> Result<PathBuf> {
         for url in &mirrors {
             say!("> curl {url}");
             let status = std::process::Command::new("curl")
-                .args(["-sSfL", "--retry", "3", "-o"])
+                .args(["-sSfL"])
+                .args(crate::linuxfw::CURL_RETRY)
+                .arg("-o")
                 .arg(&to)
                 .arg(url)
                 .status()

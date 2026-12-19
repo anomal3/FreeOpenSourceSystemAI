@@ -196,10 +196,13 @@ impl Card {
         Ok(())
     }
 
-    /// `iwl_mvm_add_aux_sta`: the station and queue firmware scans use.
+    /// `iwl_mvm_add_aux_sta` → `iwl_mvm_add_int_sta_with_queue`: the queue is
+    /// mapped to its FIFO first (`SCD_QUEUE_CFG`), then the station that uses
+    /// it is added. The 9560 asserted on this `ADD_STA` while the queue was
+    /// only in the host's scheduler registers (14.12).
     fn add_aux_sta1(&mut self) -> Result<(), String> {
         self.alloc_queue1(gen1::DQA_AUX_QUEUE, 8, 256)?;
-        self.txq_enable1(gen1::DQA_AUX_QUEUE, gen1::TX_FIFO_MCAST);
+        self.enable_queue1(gen1::DQA_AUX_QUEUE, gen1::AUX_STA, gen1::TID_MGMT_QUEUE, gen1::TX_FIFO_MCAST)?;
         let kind = if self.has_api(gen1::API_STA_TYPE) { 4 } else { 0 };
         let sta = gen1::Sta {
             id: gen1::AUX_STA,
@@ -209,9 +212,45 @@ impl Card {
             kind,
             ..gen1::Sta::default()
         };
-        self.add_sta_cmd1(&sta)?;
+        if let Err(e) = self.add_sta_cmd1(&sta) {
+            if !self.dead {
+                self.disable_queue1(gen1::DQA_AUX_QUEUE, gen1::AUX_STA, gen1::TID_MGMT_QUEUE);
+            }
+            return Err(e);
+        }
         self.g1.aux_added = true;
+        log!("auxiliary station {} on queue {} (FIFO {})", gen1::AUX_STA, gen1::DQA_AUX_QUEUE, gen1::TX_FIFO_MCAST);
         Ok(())
+    }
+
+    /// `iwl_mvm_enable_txq` of a DQA firmware: the ring starts at sequence 0
+    /// on the host side (`iwl_trans_txq_enable_cfg` without a configuration),
+    /// then `SCD_QUEUE_CFG` tells the firmware the queue's station, TID, FIFO
+    /// and window. A firmware without DQA (not a 9000 one) gets the old
+    /// register writes.
+    fn enable_queue1(&mut self, id: u16, sta_id: u8, tid: u8, fifo: u8) -> Result<(), String> {
+        if !self.has_capa(capa::DQA_SUPPORT) {
+            self.txq_enable1(id, fifo);
+            return Ok(());
+        }
+        let ssn = 0u16;
+        self.txq_enable_dqa1(id, ssn);
+        let payload = gen1::scd_queue_cfg(id, gen1::SCD_CFG_ENABLE_QUEUE, sta_id, tid, fifo, gen1::FRAME_LIMIT, ssn);
+        self.send(0, gen1::SCD_QUEUE_CFG, &payload)
+            .map(|_| ())
+            .map_err(|e| alloc::format!("SCD_QUEUE_CFG (queue {id}, station {sta_id}, TID {tid}, FIFO {fifo}): {e}"))
+    }
+
+    /// `iwl_mvm_disable_txq`: the ring dropped, then `SCD_QUEUE_CFG` with
+    /// `SCD_CFG_DISABLE_QUEUE` for the queue's station and TID.
+    fn disable_queue1(&mut self, id: u16, sta_id: u8, tid: u8) {
+        self.txq_disable1(id);
+        if self.has_capa(capa::DQA_SUPPORT) {
+            let payload = gen1::scd_queue_cfg(id, gen1::SCD_CFG_DISABLE_QUEUE, sta_id, tid, 0, 0, 0);
+            if let Err(e) = self.send(0, gen1::SCD_QUEUE_CFG, &payload) {
+                log!("queue {id} not disabled: {e}");
+            }
+        }
     }
 
     fn has_api(&self, bit: u32) -> bool {
@@ -300,14 +339,22 @@ impl Card {
         self.bound = Some(channel);
         self.quota1()?;
         self.mac_ctx(cmd::ACTION_MODIFY, conf.bssid, Some((conf, 0, false)))?;
-        // Queues first (mapped to FIFOs), then the station that uses them.
-        self.alloc_queue1(MGMT_Q, DATA_WINDOW, 2560)?;
-        self.alloc_queue1(DATA_Q, DATA_WINDOW, 2560)?;
-        self.txq_enable1(MGMT_Q, gen1::TX_FIFO_VO);
-        self.txq_enable1(DATA_Q, gen1::TX_FIFO_BE);
-        let sta = self.ap_sta(conf.bssid, 0, false, false);
+        // As Linux with DQA (`iwl_mvm_add_sta`, then `iwl_mvm_sta_alloc_queue`
+        // per TID): the station without queues, then each queue mapped by
+        // `SCD_QUEUE_CFG` to this station, then the station modified with
+        // `STA_MODIFY_QUEUES`. Management (TID 8) on the VO FIFO, data (TID 0)
+        // on BE.
+        let mut sta = self.ap_sta(conf.bssid, 0, false, false);
+        sta.queues = 0;
         self.add_sta_cmd1(&sta)?;
         self.sta_added = true;
+        self.alloc_queue1(MGMT_Q, DATA_WINDOW, 2560)?;
+        self.alloc_queue1(DATA_Q, DATA_WINDOW, 2560)?;
+        self.enable_queue1(MGMT_Q, gen1::AP_STA, gen1::TID_MGMT_QUEUE, gen1::TX_FIFO_VO)?;
+        self.enable_queue1(DATA_Q, gen1::AP_STA, 0, gen1::TX_FIFO_BE)?;
+        let mut sta = self.ap_sta(conf.bssid, 0, true, false);
+        sta.modify_mask = gen1::STA_MODIFY_QUEUES;
+        self.add_sta_cmd1(&sta)?;
         self.bss = Some(conf.clone());
         log!("joining {}: channel {}, queues mgmt {MGMT_Q} data {DATA_Q}", super::mvm::mac_text(conf.bssid), channel.number);
         Ok(())
@@ -348,11 +395,15 @@ impl Card {
 
     pub(super) fn leave1(&mut self) {
         if self.sta_added {
+            // `iwl_mvm_rm_sta`: the queues first (`iwl_mvm_disable_sta_queues`),
+            // then the station.
+            for (q, tid) in [(MGMT_Q, gen1::TID_MGMT_QUEUE), (DATA_Q, 0)] {
+                if self.g1.q[usize::from(q)].is_some() {
+                    self.disable_queue1(q, gen1::AP_STA, tid);
+                }
+            }
             let _ = self.send(0, cmd::REMOVE_STA, &cmd::remove_sta(gen1::AP_STA));
             self.sta_added = false;
-            for q in [MGMT_Q, DATA_Q] {
-                self.txq_disable1(q);
-            }
         }
         if self.bound.take().is_some() {
             let _ = self.binding1(cmd::ACTION_REMOVE);

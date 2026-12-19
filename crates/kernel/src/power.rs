@@ -535,6 +535,13 @@ pub fn screen_is_off() -> bool {
     SCREEN_OFF.load(Ordering::Relaxed)
 }
 
+/// Когда человек последний раз что-то сделал, мс от запуска (14.12: курсор
+/// терминала мигает от этой отметки).
+#[must_use]
+pub fn last_input_ms() -> u64 {
+    LAST_INPUT_MS.load(Ordering::Relaxed)
+}
+
 /// Сколько секунд никто ничего не делал.
 #[must_use]
 pub fn idle_seconds() -> u64 {

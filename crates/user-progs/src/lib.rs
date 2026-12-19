@@ -427,13 +427,23 @@ unsafe impl GlobalAlloc for ProgramHeap {
         // один, и живёт она только внутри этого вызова.
         let heap = unsafe { &mut *self.inner.get() };
         if heap.size() == 0 {
-            let bytes = HEAP_WANTED.load(core::sync::atomic::Ordering::Relaxed);
-            let base = mmap(bytes, 0);
+            // Просили больше обычного ([`heap_size`]) и столько уже нет -
+            // вдвое меньше, до обычного мегабайта (17.12: `wallconv` мерил
+            // кучу пробным `mmap`, отдавал его, и за это время кадры забирал
+            // стол - на машине в 512 МБ куча не заводилась вовсе, и первое же
+            // выделение в 39 байт роняло программу).
+            let mut bytes = HEAP_WANTED.load(core::sync::atomic::Ordering::Relaxed);
+            let mut base = mmap(bytes, 0);
+            while base < 0 && bytes > HEAP_BYTES {
+                bytes = (bytes / 2).max(HEAP_BYTES);
+                base = mmap(bytes, 0);
+            }
             if base < 0 {
                 // Памяти нет — отказ, а не паника: решать, что делать без
                 // кучи, обязан тот, кто её просил.
                 return core::ptr::null_mut();
             }
+            HEAP_WANTED.store(bytes, core::sync::atomic::Ordering::Relaxed);
             // SAFETY: ядро только что выдало эту область этой программе
             // целиком; она не пересекается ни с чем и живёт до её конца.
             unsafe { heap.init(base as usize as *mut u8, bytes) };

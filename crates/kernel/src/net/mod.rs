@@ -971,6 +971,11 @@ pub fn status() -> Option<Status> {
     })
 }
 
+/// Открытые сокеты UDP: локальный порт и задача-владелец (`ip`, 17.12).
+pub fn socket_owners() -> alloc::vec::Vec<(u16, crate::sched::TaskId)> {
+    INTERFACE.lock().as_ref().map(|iface| iface.sockets.owners()).unwrap_or_default()
+}
+
 /// Интерфейс так, как его видят программы Linux (netlink, ioctl `SIOCGIF*`,
 /// `/proc/net`, `/sys/class/net`) — 16.11.2026.
 #[derive(Clone, Copy)]

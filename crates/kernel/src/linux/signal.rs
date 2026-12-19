@@ -545,8 +545,7 @@ pub fn sigtimedwait(set: usize, info: usize, timeout: usize, size: usize) -> i64
         if seconds < 0 || !(0..1_000_000_000).contains(&nanos) {
             return -e::EINVAL;
         }
-        let ms = (seconds as u64).saturating_mul(1000).saturating_add((nanos as u64).div_ceil(1_000_000));
-        Some(crate::time::uptime_ms().saturating_add(ms))
+        Some(crate::time::deadline_after_ns((seconds as u64).saturating_mul(1_000_000_000).saturating_add(nanos as u64)))
     };
     let slot = sched::current_slot();
     enum Woke {

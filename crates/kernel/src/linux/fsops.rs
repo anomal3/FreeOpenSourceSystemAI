@@ -163,7 +163,8 @@ pub fn mkdir(dir: usize, ptr: usize, mode: usize) -> i64 {
         return -e::EEXIST;
     }
     let path = place(&linux);
-    match crate::fs::mkdir_as(crate::user::credentials(), &path, (mode as u16) & 0o777) {
+    // Less the program's umask (14.12), as Linux.
+    match crate::fs::mkdir_as(crate::user::credentials(), &path, (mode as u16) & 0o777 & !super::current_umask()) {
         Some(Ok(())) => {
             // A new directory is empty: links the table still has below this
             // path are left from a removed one (a kernel before 28.11 kept
@@ -204,6 +205,76 @@ pub fn rename(old_dir: usize, old: usize, new_dir: usize, new: usize, flags: usi
             super::links::rename_under(&linux_from, &linux_to);
             0
         }
+        Some(Err(err)) => vfs_errno(err),
+        None => -e::ENOENT,
+    }
+}
+
+/// `link`/`linkat` (14.12): a hard link where the file system has them
+/// (ext2, btrfs). Before, every `link` answered `EPERM`: ssh could not
+/// update `known_hosts` (`link` to `known_hosts.old`, then `rename`) and
+/// its ControlMaster could not name its socket (`muxserver_listen` binds a
+/// temporary name and `link`s it to the control path).
+///
+/// As Linux: the last component of `old` is not followed without
+/// `AT_SYMLINK_FOLLOW` (a link of the layer gets a second name of the same
+/// text), a taken `new` is `EEXIST`, a directory `EPERM`, another mount
+/// `EXDEV`, a file system without hard links (FAT, exFAT) `EPERM`.
+pub fn link(old_dir: usize, old: usize, new_dir: usize, new: usize, flags: usize) -> i64 {
+    const AT_SYMLINK_FOLLOW: usize = 0x400;
+    const AT_EMPTY_PATH: usize = 0x1000;
+    if flags & !(AT_SYMLINK_FOLLOW | AT_EMPTY_PATH) != 0 {
+        return -e::EINVAL;
+    }
+    let (from, to) = match (linux_path(old_dir, old), linux_path(new_dir, new)) {
+        (Ok(from), Ok(to)) => (from, to),
+        (Err(err), _) | (_, Err(err)) => return err,
+    };
+    let cred = crate::user::credentials();
+    let to_native = place(&to);
+    let taken = super::links::target(&to).is_some()
+        || matches!(crate::fs::resolve_as(cred, &to_native, crate::vfs::perm::Access::NONE), Some(Ok(_)));
+    if taken {
+        return -e::EEXIST;
+    }
+    let from = if flags & AT_SYMLINK_FOLLOW != 0 {
+        super::links::follow(&from)
+    } else if super::links::target(&from).is_some() {
+        // A link of the layer: the new name is a link with the same text.
+        return super::links::copy(&from, &to);
+    } else {
+        // Links in the middle of the path are followed, the last name is not.
+        match from.rsplit_once('/') {
+            Some((parent, name)) if !parent.is_empty() => {
+                let mut joined = super::links::follow(parent);
+                joined.push('/');
+                joined.push_str(name);
+                joined
+            }
+            _ => from,
+        }
+    };
+    let from_native = crate::linux_path::resolve(&from, cred);
+    match crate::fs::resolve_as(cred, &from_native, crate::vfs::perm::Access::NONE) {
+        Some(Ok(node)) if node.metadata().kind == crate::vfs::NodeKind::Directory => return -e::EPERM,
+        Some(Ok(_)) => {}
+        Some(Err(err)) => return vfs_errno(err),
+        None => return -e::ENOENT,
+    }
+    if !crate::fs::same_mount(&from_native, &to_native) {
+        return -e::EXDEV;
+    }
+    match crate::fs::link_as(cred, &from_native, &to_native) {
+        Some(Ok(())) => {
+            // A listening socket answers under the new name too.
+            super::ipc::link_socket(&from, &to);
+            0
+        }
+        Some(Err(crate::vfs::VfsError::Exists)) => -e::EEXIST,
+        Some(Err(crate::vfs::VfsError::WrongKind)) => -e::EPERM,
+        // The file system has no hard links (FAT, exFAT, network).
+        Some(Err(crate::vfs::VfsError::Unsupported)) => -e::EPERM,
+        Some(Err(crate::vfs::VfsError::NoSpace)) => -e::EMLINK,
         Some(Err(err)) => vfs_errno(err),
         None => -e::ENOENT,
     }

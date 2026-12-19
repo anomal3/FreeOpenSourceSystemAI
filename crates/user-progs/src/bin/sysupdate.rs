@@ -12,6 +12,24 @@
 //!                            положить в /var/cache/drivers/catalogue (03.12)
 //! ```
 //!
+//! # GitHub основным, докачка (14.12)
+//!
+//! Роман: «качает freeos-0.9.1251-x86_64.fpk (231 МБ) со своего сервера и
+//! встаёт на 10–22 % — "сервер замолчал", каждый повтор с нуля». Теперь:
+//!
+//! * **Все** репозитории из `update.cfg` спрашиваются о подписанном индексе;
+//!   берётся самая новая версия, при равных — первый по списку (GitHub в
+//!   эталоне первым). Старая копия умолчаний в `/etc` уступает эталону
+//!   (`osupdate::servers::is_stock`).
+//! * Файл качается со **всех** репозиториев, предлагающих тот же файл (имя,
+//!   размер и SHA-256 из подписанного индекса — доверие на нём, а не на
+//!   зеркале). Оборвалось или замолчало — недокачанное остаётся
+//!   (`system.fpk.part` и записка `system.fpk.want`: какой файл качается), и
+//!   загрузка продолжается запросом `Range` с того же места, с паузой и, если
+//!   зеркало не двигается, с другого зеркала. Каждый обрыв — строкой в
+//!   журнале: где, почему и откуда дальше. Зеркало, отдавшее индекс, но не
+//!   файл, не держит машину: пробуется следующее предложение.
+//!
 //! # Драйверы (веха «драйверы по VID:PID», Д4)
 //!
 //! Рядом с индексом в репозитории лежит каталог драйверов (`drivers` и
@@ -336,27 +354,24 @@ fn servers(override_path: Option<&str>) -> Option<Servers> {
             .end();
         return None;
     };
-    let fd = open(path.as_str());
-    if fd < 0 {
-        Line::to_log()
-            .str("sysupdate: не прочитать ")
-            .str(path.as_str())
-            .end();
-        return None;
+    let mut text = read_config(path.as_str())?;
+    // 14.12: a copy of an older image's defaults in /etc (only the official
+    // repositories, our server first) is not the person's choice - the new
+    // order of the image (GitHub first) wins over it.
+    if path.as_str().starts_with(user_progs::CONFIG_ETC) && osupdate::servers::is_stock(text) {
+        let mut stock = user_progs::Path::from(user_progs::CONFIG_DEFAULTS)?;
+        if stock.join(CONFIG) {
+            if let Some(defaults) = read_config(stock.as_str()) {
+                Line::new()
+                    .str("sysupdate: ")
+                    .str(path.as_str())
+                    .str(" повторяет старые умолчания — порядок серверов из ")
+                    .str(stock.as_str())
+                    .end();
+                text = defaults;
+            }
+        }
     }
-    // SAFETY: статик читается и разбирается только здесь, и только этой задачей:
-    // программа однопоточная, а до второй копии себя ей не дотянуться.
-    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
-    let got = read(fd, buffer);
-    close(fd);
-    if got <= 0 {
-        error("sysupdate: файл настроек пуст\n");
-        return None;
-    }
-    let Ok(text) = core::str::from_utf8(&buffer[..got as usize]) else {
-        error("sysupdate: файл настроек — не текст\n");
-        return None;
-    };
 
     let mut out = Servers {
         list: [const { Server { base: Text::new() } }; MAX_SERVERS],
@@ -451,6 +466,31 @@ fn servers(override_path: Option<&str>) -> Option<Servers> {
     Some(out)
 }
 
+/// Прочитать файл настроек в общий буфер.
+fn read_config(path: &str) -> Option<&'static str> {
+    let fd = open(path);
+    if fd < 0 {
+        Line::to_log().str("sysupdate: не прочитать ").str(path).end();
+        return None;
+    }
+    // SAFETY: статик читается и разбирается только здесь, и только этой задачей:
+    // программа однопоточная, а до второй копии себя ей не дотянуться.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
+    let got = read(fd, buffer);
+    close(fd);
+    if got <= 0 {
+        error("sysupdate: файл настроек пуст\n");
+        return None;
+    }
+    match core::str::from_utf8(&buffer[..got as usize]) {
+        Ok(text) => Some(text),
+        Err(_) => {
+            error("sysupdate: файл настроек — не текст\n");
+            None
+        }
+    }
+}
+
 /// Прочитать `ca.pem` и построить хранилище корней.
 ///
 /// Отсутствие файла — не ошибка: репозиторий по обычному HTTP работает и без
@@ -488,6 +528,7 @@ fn trusted_roots() -> Option<x509::Store<'static>> {
 }
 
 /// Что предлагает сервер.
+#[derive(Clone, Copy)]
 struct Offer {
     version: [u8; 32],
     version_len: usize,
@@ -500,6 +541,8 @@ struct Offer {
 }
 
 impl Offer {
+    const EMPTY: Self = Self { version: [0; 32], version_len: 0, file: [0; 64], file_len: 0, size: 0, sha256: [0; 32], server: 0 };
+
     fn version(&self) -> &str {
         // SAFETY: копировалось из `&str`.
         unsafe { core::str::from_utf8_unchecked(&self.version[..self.version_len]) }
@@ -509,16 +552,59 @@ impl Offer {
         // SAFETY: копировалось из `&str`.
         unsafe { core::str::from_utf8_unchecked(&self.file[..self.file_len]) }
     }
+
+    /// Тот же самый файл (14.12): версия, имя, размер и SHA-256 из
+    /// подписанного индекса. Такие предложения — зеркала друг друга: хеш
+    /// проверяется по подписанному, и откуда приехал кусок, неважно.
+    fn same_file(&self, other: &Self) -> bool {
+        self.version() == other.version() && self.file() == other.file() && self.size == other.size && self.sha256 == other.sha256
+    }
 }
 
-/// Обойти репозитории по очереди и взять предложение у первого, кто ответил.
+/// Все годные предложения — по одному с репозитория, в порядке `update.cfg`.
+struct Offers {
+    list: [Offer; MAX_SERVERS],
+    len: usize,
+}
+
+impl Offers {
+    /// Номера предложений от лучшего (14.12): версия выше — раньше, при
+    /// равных — как в `update.cfg` (сортировка устойчивая).
+    fn ranked(&self) -> [usize; MAX_SERVERS] {
+        let mut order = [0usize; MAX_SERVERS];
+        for (at, slot) in order.iter_mut().enumerate().take(self.len) {
+            *slot = at;
+        }
+        for at in 1..self.len {
+            let mut j = at;
+            while j > 0 && osupdate::newer(self.list[order[j]].version(), self.list[order[j - 1]].version()) {
+                order.swap(j, j - 1);
+                j -= 1;
+            }
+        }
+        order
+    }
+
+    fn best(&self) -> &Offer {
+        &self.list[self.ranked()[0]]
+    }
+}
+
+/// Спросить **все** репозитории и собрать их предложения (14.12).
+///
+/// Раньше бралось первое ответившее, и машина, у которой первым стоял
+/// медленный сервер, качала с него, даже когда второй отдавал то же быстрее.
+/// Теперь индекс спрашивается у каждого: лучшее предложение — самая новая
+/// версия (при равных — первый по списку), а все, кто предлагает тот же файл,
+/// становятся зеркалами для загрузки.
 ///
 /// Порядок обязателен: **сначала подпись, потом содержимое**. Разобрать сначала,
 /// а проверить потом — значит принять решение по неподписанным данным и
 /// объяснять потом, почему машина полезла качать файл, которого никто не
 /// подписывал.
-fn offer(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option<Offer> {
+fn offers(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option<Offers> {
     let trusted = trusted_keys()?;
+    let mut out = Offers { list: [Offer::EMPTY; MAX_SERVERS], len: 0 };
 
     for index in 0..servers.len {
         let server = &servers.list[index];
@@ -547,15 +633,7 @@ fn offer(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option<
             continue;
         }
 
-        let mut offer = Offer {
-            version: [0; 32],
-            version_len: 0,
-            file: [0; 64],
-            file_len: 0,
-            size: image.size,
-            sha256: image.sha256,
-            server: index,
-        };
+        let mut offer = Offer { size: image.size, sha256: image.sha256, server: index, ..Offer::EMPTY };
         if image.version.len() > offer.version.len() || image.file.len() > offer.file.len() {
             error("sysupdate: запись индекса слишком длинная, чтобы быть настоящей\n");
             continue;
@@ -564,11 +642,38 @@ fn offer(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option<
         offer.version[..offer.version_len].copy_from_slice(image.version.as_bytes());
         offer.file_len = image.file.len();
         offer.file[..offer.file_len].copy_from_slice(image.file.as_bytes());
-        return Some(offer);
+        Line::new()
+            .str("sysupdate: в репозитории ")
+            .str(server.base.as_str())
+            .str(" — FossAi ")
+            .str(offer.version())
+            .str(", ")
+            .num(mib(offer.size))
+            .str(" МБ")
+            .end();
+        out.list[out.len] = offer;
+        out.len += 1;
     }
 
-    println("sysupdate: ни один репозиторий не ответил — проверить обновления не удалось");
-    None
+    if out.len == 0 {
+        println("sysupdate: ни один репозиторий не ответил — проверить обновления не удалось");
+        return None;
+    }
+    if servers.len > 1 {
+        let best = out.best();
+        Line::new()
+            .str("sysupdate: выбрано FossAi ")
+            .str(best.version())
+            .str(" из ")
+            .str(servers.list[best.server].base.as_str())
+            .str(" (ответили ")
+            .num(out.len as u64)
+            .str(" из ")
+            .num(servers.len as u64)
+            .str(")")
+            .end();
+    }
+    Some(out)
 }
 
 /// Подписанный файл репозитория: имена двух файлов и как считать хеш.
@@ -794,10 +899,11 @@ fn check(path: Option<&str>) -> i64 {
         report("failed", "", 0, "Нет настроек серверов обновлений (update.cfg)");
         return 1;
     };
-    let Some(offer) = offer(&servers, &mut trust) else {
+    let Some(offers) = offers(&servers, &mut trust) else {
         report("failed", "", 0, "Не удалось связаться с сервером обновлений");
         return 1;
     };
+    let offer = offers.best();
 
     Line::new()
         .str("sysupdate: сервер предлагает FossAi ")
@@ -873,29 +979,26 @@ fn fetch_update(path: Option<&str>) -> Result<(), i64> {
         report("failed", "", 0, "Нет настроек серверов обновлений (update.cfg)");
         return Err(1);
     };
-    let Some(offer) = offer(&servers, &mut trust) else {
+    let Some(offers) = offers(&servers, &mut trust) else {
         report("failed", "", 0, "Не удалось связаться с сервером обновлений");
         return Err(1);
     };
-
-    match installed_version() {
-        Some(installed) if !osupdate::newer(offer.version(), installed.as_str()) => {
-            Line::new()
-                .str("sysupdate: сервер предлагает ")
-                .str(offer.version())
-                .str(", а установлена ")
-                .str(installed.as_str())
-                .end();
-            println("sysupdate: новее ничего нет — делать нечего");
-            report("uptodate", installed.as_str(), 0, "");
-            return Err(3);
-        }
-        Some(_) => {}
-        None => {
-            println("sysupdate: система не знает своей версии (/os-release) — отказ");
-            report("failed", "", 0, "Система не знает своей версии (/os-release)");
-            return Err(1);
-        }
+    let Some(installed) = installed_version() else {
+        println("sysupdate: система не знает своей версии (/os-release) — отказ");
+        report("failed", "", 0, "Система не знает своей версии (/os-release)");
+        return Err(1);
+    };
+    let best = offers.best();
+    if !osupdate::newer(best.version(), installed.as_str()) {
+        Line::new()
+            .str("sysupdate: сервер предлагает ")
+            .str(best.version())
+            .str(", а установлена ")
+            .str(installed.as_str())
+            .end();
+        println("sysupdate: новее ничего нет — делать нечего");
+        report("uptodate", installed.as_str(), 0, "");
+        return Err(3);
     }
 
     // Каталог заводится молча: он мог остаться от прошлого раза, и это не
@@ -904,152 +1007,514 @@ fn fetch_update(path: Option<&str>) -> Result<(), i64> {
     let _ = user_progs::mkdir(CACHE_DIR, 0o755);
     let _ = user_progs::mkdir(CACHE_UPDATES, 0o755);
 
-    // Образ берётся у **того же** репозитория, который отдал подписанный индекс:
-    // взять индекс у одного, а файл у другого значило бы проверять хеш не того,
-    // что качали.
-    report("downloading", offer.version(), offer.size, "");
-    let server = &servers.list[offer.server];
-    if let Err(reason) = download(server, offer.file(), offer.size, &offer.sha256, CACHE_FILE, &mut trust, true) {
-        report("failed", offer.version(), offer.size, reason);
-        return Err(1);
+    // Предложения — от лучшего. Образ берётся у всех репозиториев, которые
+    // предлагают **тот же** файл (хеш из подписанного индекса); не отдали его
+    // ни одни — следующее предложение, если оно ещё новее установленного
+    // (14.12: сервер, отдающий индекс, но не файл, больше не держит машину).
+    let order = offers.ranked();
+    let mut reason = "Загрузка не удалась ни с одного сервера обновлений";
+    for rank in 0..offers.len {
+        let offer = &offers.list[order[rank]];
+        if order[..rank].iter().any(|earlier| offers.list[*earlier].same_file(offer)) {
+            continue;
+        }
+        if !osupdate::newer(offer.version(), installed.as_str()) {
+            break;
+        }
+        if rank > 0 {
+            Line::new().str("sysupdate: пробуем следующее предложение: FossAi ").str(offer.version()).end();
+        }
+        let mut mirrors = [0usize; MAX_SERVERS];
+        let mut count = 0;
+        for other in &offers.list[..offers.len] {
+            if other.same_file(offer) {
+                mirrors[count] = other.server;
+                count += 1;
+            }
+        }
+        report("downloading", offer.version(), offer.size, "");
+        match download(&servers, &mirrors[..count], offer.file(), offer.size, &offer.sha256, &SYSTEM_TARGET, &mut trust, true) {
+            Ok(()) => {
+                Line::new()
+                    .str("sysupdate: скачано и проверено: FossAi ")
+                    .str(offer.version())
+                    .str(" → ")
+                    .str(CACHE_FILE)
+                    .end();
+                report("verifying", offer.version(), offer.size, "");
+                return Ok(());
+            }
+            Err(Failure::Fatal(why)) => {
+                report("failed", offer.version(), offer.size, why);
+                return Err(1);
+            }
+            Err(Failure::Mirrors(why)) => {
+                Line::to_log()
+                    .str("sysupdate: FossAi ")
+                    .str(offer.version())
+                    .str(" не скачать ни с одного зеркала: ")
+                    .str(why)
+                    .end();
+                reason = why;
+            }
+        }
     }
-
-    Line::new()
-        .str("sysupdate: скачано и проверено: FossAi ")
-        .str(offer.version())
-        .str(" → ")
-        .str(CACHE_FILE)
-        .end();
-    report("verifying", offer.version(), offer.size, "");
-    Ok(())
+    report("failed", best.version(), best.size, reason);
+    Err(1)
 }
 
-/// Скачать файл репозитория в `target` и сверить с подписанной записью.
+/// Куда кладётся скачиваемое (14.12): готовый файл, недокачанная часть и
+/// записка о том, какой файл качается (имя, размер, SHA-256), — по ней часть
+/// докачивается только тем же файлом.
+struct Target {
+    file: &'static str,
+    part: &'static str,
+    want: &'static str,
+}
+
+const SYSTEM_TARGET: Target = Target {
+    file: CACHE_FILE,
+    part: "/var/cache/updates/system.fpk.part",
+    want: "/var/cache/updates/system.fpk.want",
+};
+
+const DRIVER_TARGET: Target = Target {
+    file: DRIVER_FILE,
+    part: "/var/cache/drivers/driver.fpk.part",
+    want: "/var/cache/drivers/driver.fpk.want",
+};
+
+/// Чем кончилась загрузка, если не удалась.
+enum Failure {
+    /// Дальше пробовать бессмысленно: место на диске кончилось, файл не
+    /// записать.
+    Fatal(&'static str),
+    /// Ни одно зеркало не отдало файл; недокачанное осталось на диске, и
+    /// следующая попытка (или следующее предложение) продолжит.
+    Mirrors(&'static str),
+}
+
+/// Сколько попыток подряд без единого нового байта, прежде чем сдаться.
+const MAX_IDLE: u32 = 10;
+
+/// Сколько попыток всего — предел на случай зеркала, которое каждый раз
+/// отдаёт немного и замолкает.
+const MAX_ATTEMPTS: u32 = 400;
+
+/// Пауза перед повтором: после обрыва посреди тела — секунда (зеркало живое,
+/// замолчало соединение), без продвижения — 2, 4, 8, 16, 30 секунд.
+fn backoff_ms(idle: u32) -> u64 {
+    if idle == 0 { 1_000 } else { ((1u64 << idle.min(5)) * 1_000).min(30_000) }
+}
+
+/// Скачать файл репозитория в `target.file` и сверить с подписанной записью.
 ///
-/// Размер и SHA-256 — из подписанного индекса или каталога. Не сошлось или
-/// оборвалось — файл убирается и возвращается причина словами: оставленный,
-/// он выглядел бы как готовая загрузка. `tell` — сообщать ход ядру для
-/// «Параметров» (образ системы; драйверы качает служба, не человек).
+/// Размер и SHA-256 — из подписанного индекса или каталога. Качается с
+/// `mirrors` (номера в `servers`, по порядку), с докачкой (14.12): обрыв,
+/// молчание сервера, сброс — недокачанное остаётся в `target.part`, и
+/// следующий запрос идёт с `Range` с того же места; зеркало, которое не
+/// продвигается, уступает следующему. Не сошлось с хешем — файл убирается:
+/// оставленный, он выглядел бы как готовая загрузка. `tell` — сообщать ход
+/// ядру для «Параметров» (образ системы; драйверы качает служба, не человек).
 #[allow(clippy::too_many_arguments)]
 fn download(
-    server: &Server,
+    servers: &Servers,
+    mirrors: &[usize],
     file: &str,
     size: u64,
     sha256: &[u8; 32],
-    target: &str,
+    target: &Target,
     trust: &mut Option<http::Trust<'static>>,
     tell: bool,
-) -> Result<(), &'static str> {
-    let fd = create_truncated(target);
-    if fd < 0 {
-        Line::to_log()
-            .str("sysupdate: не записать ")
-            .str(target)
-            .end();
-        return Err("Не удалось записать файл на диск (/var)");
+) -> Result<(), Failure> {
+    match download_once(servers, mirrors, file, size, sha256, target, trust, tell) {
+        Ok(()) => Ok(()),
+        Err(Once::Failed(failure)) => Err(failure),
+        Err(Once::Corrupt(false)) => Err(Failure::Mirrors(CORRUPT)),
+        // The part kept from before did not add up with what came now: once
+        // more from the very first byte, the leftovers out of the way.
+        Err(Once::Corrupt(true)) => {
+            println("sysupdate: недокачанная часть оказалась испорчена — качаю файл заново целиком");
+            match download_once(servers, mirrors, file, size, sha256, target, trust, tell) {
+                Ok(()) => Ok(()),
+                Err(Once::Failed(failure)) => Err(failure),
+                Err(Once::Corrupt(_)) => Err(Failure::Mirrors(CORRUPT)),
+            }
+        }
     }
+}
 
-    let mut url = Text::new();
-    if !server.url(file, &mut url) {
-        error("sysupdate: путь слишком длинный\n");
-        close(fd);
-        return Err("Адрес файла обновления слишком длинный");
+const CORRUPT: &str = "Скачанный файл не совпал с контрольной суммой — загрузка испорчена";
+
+/// Чем кончилась одна загрузка, если не удалась: обычный отказ или «хеш
+/// целого файла не сошёлся» (`true` — часть была с прошлого раза).
+enum Once {
+    Failed(Failure),
+    Corrupt(bool),
+}
+
+impl From<Failure> for Once {
+    fn from(failure: Failure) -> Self {
+        Self::Failed(failure)
     }
+}
 
-    Line::new()
-        .str("sysupdate: скачивание ")
-        .str(file)
-        .str(" (")
-        .num(mib(size))
-        .str(" МБ)")
-        .end();
+#[allow(clippy::too_many_arguments)]
+fn download_once(
+    servers: &Servers,
+    mirrors: &[usize],
+    file: &str,
+    size: u64,
+    sha256: &[u8; 32],
+    target: &Target,
+    trust: &mut Option<http::Trust<'static>>,
+    tell: bool,
+) -> Result<(), Once> {
+    let mut want = Text::new();
+    let noted = want.push("file=")
+        && want.push(file)
+        && want.push("\nsize=")
+        && want.push_u64(size)
+        && want.push("\nsha256=")
+        && push_hex(&mut want, sha256)
+        && want.push("\n");
+    if !noted || mirrors.is_empty() {
+        return Err(Failure::Mirrors("Адрес файла обновления слишком длинный").into());
+    }
 
     let mut hasher = fpk::Hasher::new();
-    let mut written = 0u64;
-    let mut failed = false;
-    // Ход — строкой, переписываемой на месте (03.12), на каждый новый
-    // процент: молчащая на десять минут программа неотличима от повисшей.
-    let mut shown = u64::MAX;
+    let Some(mut have) = resume_part(target, want.as_str(), size, &mut hasher) else {
+        return Err(Failure::Fatal("Не удалось записать файл на диск (/var)").into());
+    };
+    let resumed = have > 0;
+    let mut fd = user_progs::open_write(target.part, true, false);
+    if fd < 0 || user_progs::seek(fd, have as i64, user_progs::SEEK_SET) != have as i64 {
+        close(fd);
+        Line::to_log().str("sysupdate: не записать ").str(target.part).end();
+        return Err(Failure::Fatal("Не удалось записать файл на диск (/var)").into());
+    }
+    // Места — сколько осталось докачать и ещё мегабайт: узнать это до
+    // загрузки дешевле, чем после двадцати минут сети.
+    if let Some(free) = free_bytes(target.part) {
+        if free < size.saturating_sub(have) + 1024 * 1024 {
+            close(fd);
+            Line::new()
+                .str("sysupdate: на разделе состояния свободно ")
+                .num(mib(free))
+                .str(" МБ, а нужно ")
+                .num(mib(size.saturating_sub(have)) + 1)
+                .end();
+            return Err(Failure::Fatal("Не хватает места на диске для загрузки").into());
+        }
+    }
+
+    {
+        let mut line = Line::new();
+        line.str("sysupdate: скачивание ").str(file).str(" (").num(mib(size)).str(" МБ");
+        if have > 0 {
+            line.str(", докачка с ").num(have).str(" байт");
+        }
+        line.str(")").end();
+    }
+
     // SAFETY: статик принадлежит этой задаче: программа однопоточная, и буфер
     // нужен только на время этой загрузки.
     let mut output = FileWriter::new(fd, unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) });
-    let mut result = with_buffers(|io| {
-        http::get(url.as_str(), trust.as_mut(), io, &mut |chunk: &[u8]| {
-            // Хеш считается **по дороге**, а не по записанному файлу: второй
-            // проход означал бы прочитать двадцать пять мегабайт ещё раз — и
-            // проверить не то, что приехало, а то, что прочиталось со своего же
-            // диска.
-            hasher.update(chunk);
-            if !output.push(chunk) {
-                failed = true;
-                return false;
-            }
-            written += chunk.len() as u64;
-            let percent = if size == 0 { 100 } else { written.min(size) * 100 / size };
-            if percent != shown {
-                shown = percent;
-                progress_line(
-                    Line::new()
-                        .str("\rСкачивание: ")
-                        .num(percent)
-                        .str("% (")
-                        .num(written / (1024 * 1024))
-                        .str(" из ")
-                        .num(mib(size))
-                        .str(" МБ)"),
-                );
-                if tell {
-                    report_bytes(written, size);
-                }
-            }
-            true
-        })
-    });
-    // The progress line ends here: what follows starts on a line of its own.
-    println("");
-    // Хвост из буфера — до закрытия: недописанный, он выглядел бы как
-    // обрыв загрузки, а размер сошёлся бы.
-    if result.is_ok() && !output.flush() {
-        failed = true;
-        result = Err(http::Error::SinkFailed);
-    }
-    close(fd);
+    let mut at = 0usize;
+    let mut dead = [false; MAX_SERVERS];
+    // Зеркала, ответившие на `Range` целым файлом: пока есть часть, они идут
+    // последними — иначе каждый обрыв у них опять начинал бы с нуля.
+    let mut no_range = [false; MAX_SERVERS];
+    let mut idle = 0u32;
+    let mut attempts = 0u32;
+    let mut last: &'static str = "Загрузка оборвалась: сервер обновлений не отвечает";
+    // Ход — строкой, переписываемой на месте (03.12), на каждый новый
+    // процент: молчащая на десять минут программа неотличима от повисшей.
+    let mut shown = u64::MAX;
 
-    if let Err(err) = result {
-        // Недокачанный файл убирается: оставленный, он выглядит как готовое
-        // обновление, и следующий `apply` наткнётся на него, а не на отказ.
-        let _ = user_progs::remove(target);
-        if failed {
-            println("sysupdate: запись в /var не удалась — хватает ли места на диске?");
-            return Err("Не хватает места на диске для загрузки");
+    while have < size {
+        let alive = |pos: &usize| !dead[*pos];
+        let resumable = |pos: &usize| !dead[*pos] && (have == 0 || !no_range[*pos]);
+        let ring = || (0..mirrors.len()).map(|step| (at + step) % mirrors.len());
+        let Some(pos) = ring().find(resumable).or_else(|| ring().find(alive)) else {
+            close(fd);
+            return Err(Failure::Mirrors(last).into());
+        };
+        at = pos;
+        let server = &servers.list[mirrors[pos]];
+        let mut url = Text::new();
+        if !server.url(file, &mut url) {
+            dead[pos] = true;
+            last = "Адрес файла обновления слишком длинный";
+            continue;
         }
-        complain(file, err);
-        return Err(match err {
+        attempts += 1;
+        let from = have;
+        let mut sink_failed = false;
+        let mut too_long = false;
+        let result = with_buffers(|io| {
+            http::get_from(url.as_str(), from, size, trust.as_mut(), io, &mut |chunk: &[u8]| {
+                // Больше, чем обещал подписанный индекс, — не тот файл; лишнее
+                // не пишется, и часть остаётся ровно `have` байт.
+                if chunk.len() as u64 > size - have {
+                    too_long = true;
+                    return false;
+                }
+                // Хеш считается **по дороге**, а не по записанному файлу:
+                // второй проход означал бы прочитать сотни мегабайт ещё раз.
+                hasher.update(chunk);
+                if !output.push(chunk) {
+                    sink_failed = true;
+                    return false;
+                }
+                have += chunk.len() as u64;
+                let percent = if size == 0 { 100 } else { have.min(size) * 100 / size };
+                if percent != shown {
+                    shown = percent;
+                    progress_line(
+                        Line::new()
+                            .str("\rСкачивание: ")
+                            .num(percent)
+                            .str("% (")
+                            .num(have / (1024 * 1024))
+                            .str(" из ")
+                            .num(mib(size))
+                            .str(" МБ)"),
+                    );
+                    if tell {
+                        report_bytes(have, size);
+                    }
+                }
+                true
+            })
+        });
+        // What came is on the disk before anything else: the part is exactly
+        // `have` bytes long whatever happens next.
+        if !output.flush() {
+            sink_failed = true;
+        }
+        if sink_failed {
+            println("");
+            close(fd);
+            let _ = user_progs::remove(target.part);
+            let _ = user_progs::remove(target.want);
+            println("sysupdate: запись в /var не удалась — хватает ли места на диске?");
+            return Err(Failure::Fatal("Не хватает места на диске для загрузки").into());
+        }
+        let err = match result {
+            _ if too_long => http::Error::BadRange,
+            Ok(_) if have == size => break,
+            // The server's whole answer ended before the file did.
+            Ok(_) => http::Error::Short { got: have, want: size },
+            Err(err) => err,
+        };
+        // The progress line ends here: what follows starts on a line of its own.
+        println("");
+
+        if err == http::Error::RangeIgnored {
+            Line::to_log()
+                .str("sysupdate: ")
+                .str(server.base.as_str())
+                .str(" не умеет докачку (на Range ответил 200) — файл заново с начала")
+                .end();
+            no_range[pos] = true;
+            // The part starts over and is cut to nothing: a longer stale tail
+            // left behind would be taken for downloaded bytes next time.
+            close(fd);
+            fd = create_truncated(target.part);
+            if fd < 0 {
+                Line::to_log().str("sysupdate: не записать ").str(target.part).end();
+                return Err(Failure::Fatal("Не удалось записать файл на диск (/var)").into());
+            }
+            // SAFETY: as above - the buffer belongs to this download.
+            output = FileWriter::new(fd, unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) });
+            hasher = fpk::Hasher::new();
+            have = 0;
+            shown = u64::MAX;
+            if attempts >= MAX_ATTEMPTS {
+                close(fd);
+                return Err(Failure::Mirrors(last).into());
+            }
+            continue;
+        }
+
+        let moved = have > from;
+        last = match err {
             http::Error::Status(_) => "Сервер обновлений отказал в загрузке файла",
             http::Error::Tls(_) => "Не удалось установить защищённое соединение с сервером",
             _ => "Загрузка оборвалась: сервер обновлений не отвечает",
-        });
-    }
-
-    if written != size {
-        Line::new()
-            .str("sysupdate: получено ")
-            .num(written)
-            .str(" байт, а индекс обещал ")
-            .num(size)
+        };
+        {
+            let mut line = Line::to_log();
+            line.str("sysupdate: загрузка прервалась на ")
+                .num(have)
+                .str(" байт из ")
+                .num(size)
+                .str(" (")
+                .num(if size == 0 { 100 } else { have * 100 / size })
+                .str("%): ")
+                .str(err.text_ru());
+            if let http::Error::Status(code) = err {
+                line.str(" (").signed(i64::from(code)).str(")");
+            }
+            line.str(" — ").str(server.base.as_str()).end();
+        }
+        if !err.is_transient() {
+            // «No such file», a refused certificate, a wrong part: asking
+            // this mirror again changes nothing.
+            dead[pos] = true;
+            at = pos + 1;
+            Line::to_log().str("sysupdate: этот файл у ").str(server.base.as_str()).str(" больше не спрашиваем").end();
+            continue;
+        }
+        if moved {
+            idle = 0;
+        } else {
+            // A mirror that gave nothing this time makes way for the next one.
+            idle += 1;
+            at = pos + 1;
+        }
+        if idle >= MAX_IDLE || attempts >= MAX_ATTEMPTS {
+            close(fd);
+            Line::to_log()
+                .str("sysupdate: попыток без продвижения: ")
+                .num(u64::from(idle))
+                .str(" — сдаюсь; скачанные ")
+                .num(have)
+                .str(" байт остаются, следующий запуск докачает")
+                .end();
+            return Err(Failure::Mirrors(last).into());
+        }
+        let wait = backoff_ms(idle);
+        // The same choice the top of the loop makes, named in the log.
+        let ring = || (0..mirrors.len()).map(|step| (at + step) % mirrors.len());
+        let next = ring()
+            .find(|pos| !dead[*pos] && (have == 0 || !no_range[*pos]))
+            .or_else(|| ring().find(|pos| !dead[*pos]))
+            .unwrap_or(pos);
+        Line::to_log()
+            .str("sysupdate: повтор через ")
+            .num(wait / 1000)
+            .str(" с: докачка с ")
+            .num(have)
+            .str(" байт, ")
+            .str(servers.list[mirrors[next]].base.as_str())
             .end();
-        let _ = user_progs::remove(target);
-        return Err("Размер скачанного не совпал с подписанным индексом");
+        if tell {
+            report_bytes(have, size);
+        }
+        sleep_ms(wait);
     }
+    println("");
+    close(fd);
+
     if hasher.finish() != *sha256 {
         // Подпись контейнера проверит ядро (или `pkg` у драйвера), но сказать
         // об этом надо здесь и сейчас: хеш из **подписанного** индекса не
         // сошёлся, значит по дороге приехало не то, что выложили.
         println("sysupdate: скачанное не сходится с SHA-256 из подписанного индекса");
-        let _ = user_progs::remove(target);
-        return Err("Скачанный файл не совпал с контрольной суммой — загрузка испорчена");
+        let _ = user_progs::remove(target.part);
+        let _ = user_progs::remove(target.want);
+        return Err(Once::Corrupt(resumed));
     }
+    let _ = user_progs::remove(target.file);
+    if user_progs::rename(target.part, target.file) < 0 {
+        Line::to_log().str("sysupdate: не переименовать ").str(target.part).str(" в ").str(target.file).end();
+        return Err(Failure::Fatal("Не удалось записать файл на диск (/var)").into());
+    }
+    let _ = user_progs::remove(target.want);
     Ok(())
+}
+
+/// Недокачанная часть прошлого раза (14.12): если записка рядом называет
+/// **тот же** файл (имя, размер, SHA-256), часть перечитывается с диска в
+/// `hasher` и загрузка продолжается с её конца. Иначе часть стирается и
+/// записка пишется заново. `None` — записку не записать.
+fn resume_part(target: &Target, want: &str, size: u64, hasher: &mut fpk::Hasher) -> Option<u64> {
+    let mut known = [0u8; 512];
+    let fd = open(target.want);
+    let same = fd >= 0 && {
+        let got = read(fd, &mut known);
+        close(fd);
+        got > 0 && &known[..got as usize] == want.as_bytes()
+    };
+    let mut info = user_abi::Stat::default();
+    let part = if user_progs::stat(target.part, &mut info) == 0 { info.size } else { 0 };
+    if same && part > 0 && part <= size {
+        Line::new()
+            .str("sysupdate: найдена недокачанная часть: ")
+            .num(mib(part))
+            .str(" МБ из ")
+            .num(mib(size))
+            .str(" — проверяю её")
+            .end();
+        let fd = open(target.part);
+        let mut done = 0u64;
+        if fd >= 0 {
+            // SAFETY: статик принадлежит этой задаче; загрузка ещё не началась.
+            let buffer = unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) };
+            loop {
+                let got = read(fd, buffer);
+                if got <= 0 {
+                    break;
+                }
+                hasher.update(&buffer[..got as usize]);
+                done += got as u64;
+            }
+            close(fd);
+        }
+        if done == part {
+            Line::to_log().str("sysupdate: докачка с ").num(done).str(" байт").end();
+            return Some(done);
+        }
+        *hasher = fpk::Hasher::new();
+    }
+    let _ = user_progs::remove(target.part);
+    let fd = create_truncated(target.want);
+    if fd < 0 {
+        return None;
+    }
+    let ok = user_progs::write(fd, want.as_bytes()) == want.len() as i64;
+    close(fd);
+    ok.then_some(0)
+}
+
+/// SHA-256 шестнадцатеричными цифрами, как в индексе.
+fn push_hex(out: &mut Text, bytes: &[u8]) -> bool {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        let pair = [DIGITS[usize::from(byte >> 4)], DIGITS[usize::from(byte & 15)]];
+        // SAFETY: two ASCII digits.
+        if !out.push(unsafe { core::str::from_utf8_unchecked(&pair) }) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Свободно на томе, где лежит `path` (`SYS_MOUNTS`: точка, ФС, всего,
+/// свободно). `None` — том о месте не знает.
+fn free_bytes(path: &str) -> Option<u64> {
+    // SAFETY: статик принадлежит этой задаче; сейчас он никем не занят.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) };
+    let got = user_progs::mounts(buffer);
+    if got <= 0 {
+        return None;
+    }
+    let text = core::str::from_utf8(&buffer[..(got as usize).min(buffer.len())]).ok()?;
+    let mut best: Option<(usize, u64)> = None;
+    for line in text.lines() {
+        let mut fields = line.split('\t');
+        let (Some(point), Some(_), Some(_), Some(free)) = (fields.next(), fields.next(), fields.next(), fields.next()) else {
+            continue;
+        };
+        let inside = point == "/" || path == point || (path.starts_with(point) && path.as_bytes().get(point.len()) == Some(&b'/'));
+        let Ok(free) = free.parse::<u64>() else { continue };
+        if inside && best.is_none_or(|(len, _)| point.len() > len) {
+            best = Some((point.len(), free));
+        }
+    }
+    best.map(|(_, free)| free)
 }
 
 /// `driver`: скачать драйвер устройства из каталога драйверов (Д4).
@@ -1096,7 +1561,7 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
         let _ = user_progs::mkdir(CACHE_DIR, 0o755);
         let _ = user_progs::mkdir(CACHE_DRIVERS, 0o755);
         // Пакет — у того же репозитория, что отдал подписанный каталог.
-        if download(server, found.file, found.size, &found.sha256, DRIVER_FILE, &mut trust, false).is_err() {
+        if download(&servers, &[index], found.file, found.size, &found.sha256, &DRIVER_TARGET, &mut trust, false).is_err() {
             continue;
         }
         Line::new()

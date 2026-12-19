@@ -12,7 +12,10 @@ type = "dotnet"
 runtime = "clr"
 # Main assembly - the project name. / Главная сборка - имя проекта.
 bin = "FossAiApp.dll"
-# Console program: not in the Start menu; run in the Terminal:
-# Консольная программа: в «Пуске» её нет, запуск в Терминале:
-# /bin/dotnet /opt/fossaipkgname/FossAiApp.dll
+# Console program: Start opens it in the Terminal (or run there:
+# /bin/dotnet /opt/fossaipkgname/FossAiApp.dll).
+# Консольная программа: «Пуск» открывает её в Терминале (или запуск там:
+# /bin/dotnet /opt/fossaipkgname/FossAiApp.dll).
 console = true
+# An icon on the desktop (console default: false). / Значок на рабочем столе.
+desktop = false

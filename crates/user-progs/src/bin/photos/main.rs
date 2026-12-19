@@ -1673,12 +1673,20 @@ fn probe(dir: &str, budget: usize) -> i64 {
 
 /// Take as much heap as the machine gives (one piece, before any
 /// allocation): photos are large.
+///
+/// The probe asks for [`HEAP_HEADROOM`] more than the heap it picks (17.12):
+/// the heap is mapped eagerly, and a heap of all free memory (256 of ~300
+/// MiB on a 512 MB machine) left no frames for the window's own surface
+/// (`FAILED opening the window: -16`) nor for `wallconv` making the picture
+/// the desktop background.
 fn take_heap() -> usize {
+    const HEAP_HEADROOM: usize = 64 * 1024 * 1024;
     for mib in [384usize, 256, 192, 128, 96, 64] {
         let bytes = mib * 1024 * 1024;
-        let base = mmap(bytes, 0);
+        let probe = bytes + HEAP_HEADROOM;
+        let base = mmap(probe, 0);
         if base >= 0 {
-            munmap(base as usize, bytes);
+            munmap(base as usize, probe);
             if heap_size(bytes) {
                 return bytes;
             }

@@ -13,8 +13,9 @@ use crate::input::KeyEvent;
 use crate::sched::{self, MAX_SESSIONS};
 use crate::sync::SpinLock;
 
-/// Сколько клавиш вкладка держит непрочитанными.
-const KEYS_MAX: usize = 64;
+/// Сколько клавиш вкладка держит непрочитанными (14.12: было 64 — вставка
+/// в вкладку теряла хвост; вставку подают с оглядкой на [`room`]).
+const KEYS_MAX: usize = 512;
 
 static KEYS: [SpinLock<VecDeque<KeyEvent>>; MAX_SESSIONS] = [const { SpinLock::new(VecDeque::new()) }; MAX_SESSIONS];
 static SEQ: [AtomicU64; MAX_SESSIONS] = [const { AtomicU64::new(0) }; MAX_SESSIONS];
@@ -36,6 +37,15 @@ pub fn push(session: usize, event: KeyEvent) {
     SEQ[session].fetch_add(1, Ordering::Release);
     crate::power::note_input();
     sched::wake_input();
+}
+
+/// Сколько клавиш ещё примет вкладка `session`.
+#[must_use]
+pub fn room(session: usize) -> usize {
+    if session >= MAX_SESSIONS {
+        return 0;
+    }
+    KEYS_MAX.saturating_sub(KEYS[session].lock().len())
 }
 
 /// Следующая клавиша вкладки `session`.

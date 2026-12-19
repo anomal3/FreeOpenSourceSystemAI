@@ -182,6 +182,8 @@ struct Undriven {
     place: String,
     id: String,
     what: String,
+    /// The driver of the census (`-` — none).
+    driver: String,
     /// Driver there, card not used (the stack runs one card).
     idle: bool,
 }
@@ -199,14 +201,91 @@ fn undriven() -> Vec<Undriven> {
             if f.len() < 6 || f[0] != "pci" || !(f[3].contains("ethernet") || f[3].contains("network")) {
                 return None;
             }
-            match f[5] {
-                "none" => Some(Undriven { place: f[1].to_string(), id: f[2].to_string(), what: f[3].to_string(), idle: false }),
-                "idle" => Some(Undriven { place: f[1].to_string(), id: f[2].to_string(), what: f[3].to_string(), idle: true }),
-                _ => None,
-            }
+            let idle = match f[5] {
+                "none" => false,
+                "idle" => true,
+                _ => return None,
+            };
+            Some(Undriven { place: f[1].to_string(), id: f[2].to_string(), what: f[3].to_string(), driver: f[4].to_string(), idle })
         })
         .collect()
 }
+
+/// The adapters the stack does not use now (14.12, `netcfg list`): the card
+/// waiting by priority, the Wi-Fi radio, a Wi-Fi card that did not start,
+/// hosted cards of the Linux driver. `adapter` names which.
+fn others() -> Vec<Info> {
+    let Ok(text) = netcfg("list") else { return Vec::new() };
+    let mut out = Vec::new();
+    let mut block = String::new();
+    for line in text.lines().chain(core::iter::once("--")) {
+        if line.trim() == "--" {
+            if let Some(info) = Info::parse(&block) {
+                if !info.get("adapter").is_empty() {
+                    out.push(info);
+                }
+            }
+            block.clear();
+        } else {
+            block.push_str(line);
+            block.push('\n');
+        }
+    }
+    out
+}
+
+/// The second line of the tile of an adapter the stack does not use.
+fn other_state(info: &Info) -> String {
+    match info.get("adapter") {
+        "wifi" => {
+            if !info.enabled() {
+                String::from("Отключено")
+            } else if !info.get("ssid").is_empty() {
+                if info.get("role") == "standby" {
+                    format!("{} · ждёт: работает сетевой кабель", info.get("ssid"))
+                } else {
+                    String::from(info.get("ssid"))
+                }
+            } else if !info.get("joining").is_empty() {
+                format!("Подключение к {}…", info.get("joining"))
+            } else {
+                String::from("Нет подключения")
+            }
+        }
+        "wifi-pending" => match info.get("stage") {
+            "unsupported" => String::from("Нет драйвера"),
+            "found" | "starting" => String::from("Wi-Fi запускается…"),
+            _ => {
+                let why = if info.get("reason").is_empty() { info.get("stage_words") } else { info.get("reason") };
+                format!("Wi-Fi не запустился: {why}")
+            }
+        },
+        _ if info.cable_out() => String::from("Сетевой кабель не подключен"),
+        _ => String::from("Не используется: работает другая карта"),
+    }
+}
+
+/// Is a card of the census the same as an adapter of [`others`] (a Wi-Fi
+/// card that did not start is both a census line and a `wifi-pending`).
+fn same_card(card: &Undriven, other: &Info) -> bool {
+    other.get("kind") == "wireless" && ((card.driver != "-" && card.driver == other.get("driver")) || other.get("device").contains(card.id.as_str()))
+}
+
+/// A tile of the window.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Tile {
+    /// The card the stack holds (`netcfg`).
+    Main,
+    /// `others[n]`.
+    Other(usize),
+    /// `cards[n]`: a card without a driver.
+    Card(usize),
+}
+
+/// The address bar's parts: «Панель управления › Сеть и Интернет › Сетевые
+/// подключения»; what a click on a part opens (14.12: the parts looked like
+/// links and did nothing).
+const CRUMBS: [&str; 3] = ["Панель управления", "Сеть и Интернет", "Сетевые подключения"];
 
 // ---------------------------------------------------------------------------
 // Words
@@ -410,6 +489,12 @@ enum Act {
     Rename,
     Props,
     DevMgr,
+    /// Wi-Fi not in use (14.12): switch it, its page of «Параметры», its
+    /// hardware properties; a card that did not start — start it again.
+    WifiToggle,
+    WifiPage,
+    WifiProps,
+    Retry,
 }
 
 struct Menu {
@@ -419,9 +504,20 @@ struct Menu {
 
 struct Ncpa {
     info: Option<Info>,
+    /// Adapters the stack does not use now (14.12).
+    others: Vec<Info>,
     cards: Vec<Undriven>,
-    /// 0 — the adapter (when there is one), then the cards without a driver.
+    /// Index into [`Ncpa::tiles`]: the adapter (when there is one), the
+    /// others, then the cards without a driver.
     selected: Option<usize>,
+    /// The address bar's part under the pointer (clickable ones only).
+    hover_crumb: Option<usize>,
+    /// What the list said last time in the log (said again when it changes).
+    said: String,
+    /// `/bin/admin` («Панель управления») is in this build.
+    control_panel: bool,
+    /// The address bar's parts were put in the log (the bench aims by them).
+    crumbs_said: core::cell::Cell<bool>,
     dialogs: Vec<Dialog>,
     menu: Option<Menu>,
     rename: Option<Line>,
@@ -498,6 +594,8 @@ struct Plan {
     refresh: Rect,
     buttons: Vec<(Rect, Act)>,
     tiles: Vec<Rect>,
+    /// The address bar's parts: rect, index into [`CRUMBS`].
+    crumbs: Vec<(Rect, usize)>,
     status: Rect,
 }
 
@@ -539,8 +637,19 @@ impl Ncpa {
     fn new(open: Option<&str>) -> Self {
         let mut app = Self {
             info: netcfg("").ok().and_then(|text| Info::parse(&text)),
+            others: others(),
             cards: undriven(),
             selected: None,
+            hover_crumb: None,
+            control_panel: {
+                let fd = user_progs::open("/bin/admin");
+                if fd >= 0 {
+                    user_progs::close(fd);
+                }
+                fd >= 0
+            },
+            said: String::new(),
+            crumbs_said: core::cell::Cell::new(false),
             dialogs: Vec::new(),
             menu: None,
             rename: None,
@@ -552,7 +661,7 @@ impl Ncpa {
             solo: false,
             building: false,
         };
-        if app.info.is_some() || !app.cards.is_empty() {
+        if app.tile_count() > 0 {
             app.selected = Some(0);
         }
         match &app.info {
@@ -570,6 +679,7 @@ impl Ncpa {
         for card in &app.cards {
             println(&format!("ncpa: card without a driver {} {} {}", card.place, card.id, card.what));
         }
+        app.say_list();
         match open {
             Some("--status") => app.open_status(),
             Some("--details") => {
@@ -590,17 +700,120 @@ impl Ncpa {
         app
     }
 
+    /// The tiles in order: the stack's adapter, the others, the cards
+    /// without a driver (less the ones an other already shows).
+    fn tiles(&self) -> Vec<Tile> {
+        let mut out = Vec::new();
+        if self.info.is_some() {
+            out.push(Tile::Main);
+        }
+        out.extend((0..self.others.len()).map(Tile::Other));
+        for (n, card) in self.cards.iter().enumerate() {
+            if !self.others.iter().any(|other| same_card(card, other)) {
+                out.push(Tile::Card(n));
+            }
+        }
+        out
+    }
+
     fn tile_count(&self) -> usize {
-        usize::from(self.info.is_some()) + self.cards.len()
+        self.tiles().len()
+    }
+
+    fn selected_tile(&self) -> Option<Tile> {
+        self.selected.and_then(|n| self.tiles().get(n).copied())
     }
 
     /// Is the selected tile the adapter (not a card without a driver).
     fn adapter_selected(&self) -> bool {
-        self.info.is_some() && self.selected == Some(0)
+        self.selected_tile() == Some(Tile::Main)
+    }
+
+    /// The selected adapter the stack does not use.
+    fn selected_other(&self) -> Option<&Info> {
+        match self.selected_tile() {
+            Some(Tile::Other(n)) => self.others.get(n),
+            _ => None,
+        }
     }
 
     fn reload(&mut self) {
         self.info = netcfg("").ok().and_then(|text| Info::parse(&text));
+        self.others = others();
+        let count = self.tile_count();
+        if let Some(n) = self.selected {
+            self.selected = if count == 0 { None } else { Some(n.min(count - 1)) };
+        }
+        self.say_list();
+    }
+
+    /// The other adapters and the count in the log, when they change.
+    fn say_list(&mut self) {
+        let mut text = String::new();
+        for other in &self.others {
+            text.push_str(&format!(
+                "ncpa: adapter '{}' {} kind={} role={} state='{}'\n",
+                other.get("name"),
+                other.get("driver"),
+                other.get("kind"),
+                other.get("adapter"),
+                other_state(other)
+            ));
+        }
+        text.push_str(&format!("ncpa: items {}", self.tile_count()));
+        if text != self.said {
+            for line in text.lines() {
+                println(line);
+            }
+            self.said = text;
+        }
+    }
+
+    /// Ask the desktop for a window (`ui open …`).
+    fn desktop(&mut self, request: &str) -> bool {
+        let mut buffer = vec![0u8; user_abi::KERNEL_COMMAND_OUT];
+        let mut got = kernel_command(request, &mut buffer);
+        let until = monotonic_ms() + 3_000;
+        while got == user_abi::ERR_AGAIN && monotonic_ms() < until {
+            user_progs::sleep_ms(50);
+            got = kernel_command(request, &mut buffer);
+        }
+        let text = if got >= 0 { String::from_utf8_lossy(&buffer[..got as usize]).to_string() } else { String::new() };
+        let ok = got >= 0 && !text.contains("FAILED");
+        println(&format!("ncpa: {request}: {}", if ok { "ok" } else { "failed" }));
+        if !ok {
+            self.message = Some((String::from("Окно не открылось: стол не ответил"), false));
+        }
+        ok
+    }
+
+    /// Can a part of the address bar be clicked (the last one is «here»).
+    fn crumb_target(&self, index: usize) -> bool {
+        match index {
+            // «Панель управления» — our «Администрирование» (`control` of
+            // «Выполнить» starts it too); a build without it — plain text.
+            0 => self.control_panel,
+            // «Сеть и Интернет» — the page «Сеть» of «Параметры».
+            1 => !self.solo,
+            _ => false,
+        }
+    }
+
+    fn open_crumb(&mut self, index: usize) {
+        println(&format!("ncpa: breadcrumb '{}'", CRUMBS[index]));
+        match index {
+            0 => {
+                let pid = user_progs::spawn("/bin/admin");
+                println(&format!("ncpa: started /bin/admin as {pid}"));
+                if pid < 0 {
+                    self.message = Some((format!("«Панель управления» не открылась: код {pid}"), false));
+                }
+            }
+            1 => {
+                self.desktop("ui open settings network");
+            }
+            _ => {}
+        }
     }
 
     fn push(&mut self, dialog: Dialog) {
@@ -704,29 +917,87 @@ impl Ncpa {
             Act::DevMgr => {
                 user_progs::spawn("/bin/devmgr");
             }
+            Act::WifiToggle => {
+                let on = self.selected_other().is_some_and(Info::enabled);
+                if on {
+                    self.change("wifi off", "Беспроводная сеть отключена");
+                } else {
+                    self.change("wifi on", "Беспроводная сеть включена");
+                }
+            }
+            Act::WifiPage => {
+                self.desktop("ui open settings wifi");
+            }
+            Act::WifiProps => {
+                self.desktop("ui open settings wifi-properties");
+            }
+            Act::Retry => {
+                self.change("wifi retry", "Адаптер Wi-Fi запускается заново");
+            }
+        }
+    }
+
+    /// Enter or a double click on the selected tile.
+    fn open_selected(&mut self) {
+        match self.selected_tile() {
+            Some(Tile::Main) => match self.info.as_ref().map(Info::enabled) {
+                Some(true) => self.open_status(),
+                Some(false) => self.toggle(),
+                None => {}
+            },
+            Some(Tile::Other(n)) => match self.others.get(n).map(|o| (o.get("adapter").to_string(), o.enabled())) {
+                // Wi-Fi: its page of «Параметры» — networks, connect, state.
+                Some((kind, true)) if kind == "wifi" => self.act(Act::WifiPage),
+                Some((kind, false)) if kind == "wifi" => self.act(Act::WifiToggle),
+                Some((kind, _)) if kind == "wifi-pending" => self.act(Act::WifiPage),
+                Some(_) => self.act(Act::DevMgr),
+                None => {}
+            },
+            Some(Tile::Card(_)) => self.act(Act::DevMgr),
+            None => {}
+        }
+    }
+
+    /// Alt+Enter, «Свойства».
+    fn props_selected(&mut self) {
+        match self.selected_other().map(|o| o.get("adapter").to_string()) {
+            Some(kind) if kind == "wifi" => self.act(Act::WifiProps),
+            Some(kind) if kind == "wifi-pending" => self.act(Act::WifiPage),
+            Some(_) => self.act(Act::DevMgr),
+            None if self.adapter_selected() => self.open_props(),
+            None if self.selected.is_some() => self.act(Act::DevMgr),
+            None => {}
         }
     }
 
     fn acts(&self) -> Vec<Act> {
-        if self.adapter_selected() {
-            vec![Act::Toggle, Act::Status, Act::Diag, Act::Rename, Act::Props]
-        } else if self.selected.is_some() {
-            vec![Act::DevMgr]
-        } else {
-            Vec::new()
+        match self.selected_tile() {
+            Some(Tile::Main) => vec![Act::Toggle, Act::Status, Act::Diag, Act::Rename, Act::Props],
+            Some(Tile::Other(n)) => match self.others.get(n).map(|o| o.get("adapter")) {
+                Some("wifi") => vec![Act::WifiToggle, Act::WifiPage, Act::WifiProps],
+                Some("wifi-pending") => vec![Act::Retry, Act::WifiPage, Act::DevMgr],
+                _ => vec![Act::DevMgr],
+            },
+            Some(Tile::Card(_)) => vec![Act::DevMgr],
+            None => Vec::new(),
         }
     }
 
     fn act_title(&self, act: Act) -> &'static str {
         let on = self.info.as_ref().is_some_and(Info::enabled);
+        let other_on = self.selected_other().is_some_and(Info::enabled);
         match act {
             Act::Toggle if on => "Отключить",
             Act::Toggle => "Включить",
             Act::Status => "Состояние",
             Act::Diag => "Диагностика",
             Act::Rename => "Переименовать",
-            Act::Props => "Свойства",
+            Act::Props | Act::WifiProps => "Свойства",
             Act::DevMgr => "Диспетчер устройств",
+            Act::WifiToggle if other_on => "Отключить",
+            Act::WifiToggle => "Включить",
+            Act::WifiPage => "Подключение к сети",
+            Act::Retry => "Запустить снова",
         }
     }
 
@@ -734,6 +1005,8 @@ impl Ncpa {
         let on = self.info.as_ref().is_some_and(Info::enabled);
         match act {
             Act::Status | Act::Diag => on,
+            Act::WifiPage => self.selected_other().is_none_or(|o| o.get("adapter") != "wifi" || o.enabled()),
+            Act::Retry => self.selected_other().is_some_and(|o| matches!(o.get("stage"), "failed" | "nofirmware")),
             _ => true,
         }
     }
@@ -760,7 +1033,19 @@ impl Ncpa {
                 Rect::new(body.x + (col * px(TILE_W + 8)) as i32, body.y + (row * px(TILE_H + 6)) as i32, px(TILE_W), px(TILE_H))
             })
             .collect();
-        Plan { addr, cmd, refresh, buttons, tiles, status }
+        // The address bar's parts, as drawn: icon, then part › part › part.
+        let mut crumbs = Vec::new();
+        let mut cx = addr.x + px(14 + 18 + 10) as i32;
+        for (index, part) in CRUMBS.iter().enumerate() {
+            if index > 0 {
+                cx += px(12 + 8) as i32;
+            }
+            let role = if index == CRUMBS.len() - 1 { Role::Strong } else { Role::Body };
+            let w = ctx.face(role).width(part);
+            crumbs.push((Rect::new(cx - px(4) as i32, addr.y + px(6) as i32, w + px(8), addr.h.saturating_sub(px(12))), index));
+            cx += (w + px(8)) as i32;
+        }
+        Plan { addr, cmd, refresh, buttons, tiles, crumbs, status }
     }
 
     fn menu_entries(&self, acts: &[Act]) -> Vec<Entry<'static>> {
@@ -774,6 +1059,10 @@ impl Ncpa {
                     Act::Rename => entry.group(1),
                     Act::Props => entry.icon(Icon::Shield).group(2),
                     Act::DevMgr => entry.icon(Icon::Devices),
+                    Act::WifiToggle => entry.icon(Icon::Shield),
+                    Act::WifiPage => entry.bold(),
+                    Act::WifiProps => entry.group(2),
+                    Act::Retry => entry.bold(),
                 }
             })
             .collect()
@@ -1497,13 +1786,8 @@ impl App for Ncpa {
         }
         let count = self.tile_count();
         match code {
-            ENTER if mods & WIN_MOD_ALT != 0 => self.open_props(),
-            ENTER => match self.info.as_ref().map(Info::enabled) {
-                Some(true) if self.adapter_selected() => self.open_status(),
-                Some(false) if self.adapter_selected() => self.toggle(),
-                _ if self.selected.is_some() => self.act(Act::DevMgr),
-                _ => {}
-            },
+            ENTER if mods & WIN_MOD_ALT != 0 => self.props_selected(),
+            ENTER => self.open_selected(),
             F2 if self.adapter_selected() => self.start_rename(),
             F5 => {
                 self.reload();
@@ -1546,6 +1830,10 @@ impl App for Ncpa {
         if plan.refresh.contains(x, y) {
             self.reload();
             self.cards = undriven();
+            return true;
+        }
+        if let Some((_, index)) = plan.crumbs.iter().find(|(rect, index)| rect.contains(x, y) && self.crumb_target(*index)) {
+            self.open_crumb(*index);
             return true;
         }
         if let Some((_, act)) = plan.buttons.iter().find(|(rect, _)| rect.contains(x, y)) {
@@ -1592,6 +1880,27 @@ impl App for Ncpa {
 
     fn step(&mut self) -> bool {
         self.diag_step()
+    }
+
+    /// The address bar's parts light up under the pointer and show a hand,
+    /// as Explorer's (14.12).
+    fn hover(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
+        if self.solo || !self.dialogs.is_empty() || self.menu.is_some() {
+            return false;
+        }
+        let plan = self.plan(ctx, area);
+        let hit = plan.crumbs.iter().find(|(rect, index)| rect.contains(x, y) && self.crumb_target(*index)).map(|(_, index)| *index);
+        app::set_cursor(if hit.is_some() { user_abi::WIN_CURSOR_HAND } else { user_abi::WIN_CURSOR_ARROW });
+        if hit == self.hover_crumb {
+            return false;
+        }
+        self.hover_crumb = hit;
+        true
+    }
+
+    fn leave(&mut self) -> bool {
+        app::set_cursor(user_abi::WIN_CURSOR_ARROW);
+        self.hover_crumb.take().is_some()
     }
 
     fn tick(&mut self, _info: &SysInfo) -> bool {
@@ -1657,20 +1966,34 @@ impl App for Ncpa {
 
         // Address bar: where we are, as in Explorer.
         let bar = kit::toolbar(ctx, s, plan.addr);
-        let mut x = plan.addr.x + px(14) as i32;
         let g = px(18);
-        iconset::draw(s, Fi::NetworkWired, x, plan.addr.y + (plan.addr.h as i32 - g as i32) / 2, g, p.acc, 255);
-        x += (g + px(10)) as i32;
+        iconset::draw(s, Fi::NetworkWired, plan.addr.x + px(14) as i32, plan.addr.y + (plan.addr.h as i32 - g as i32) / 2, g, p.acc, 255);
         let base = paint::baseline(bar, Role::Body, plan.addr);
-        for (index, part) in ["Панель управления", "Сеть и Интернет", "Сетевые подключения"].iter().enumerate() {
+        for (index, part) in CRUMBS.iter().enumerate() {
+            let (rect, _) = plan.crumbs[index];
             if index > 0 {
                 let a = px(12);
-                iconset::draw(s, Fi::ChevronRight, x, plan.addr.y + (plan.addr.h as i32 - a as i32) / 2, a, p.ink4, 255);
-                x += (a + px(8)) as i32;
+                iconset::draw(s, Fi::ChevronRight, rect.x - px(12 + 4) as i32, plan.addr.y + (plan.addr.h as i32 - a as i32) / 2, a, p.ink4, 255);
             }
-            x += paint::text(bar, s, if index == 2 { Role::Strong } else { Role::Body }, x, base, part, if index == 2 { p.ink } else { p.ink3 }) as i32;
-            x += px(8) as i32;
+            let last = index == CRUMBS.len() - 1;
+            let link = self.crumb_target(index);
+            if link && self.hover_crumb == Some(index) {
+                paint::row(bar, s, rect, paint::RowState::Hover);
+            }
+            // A part that opens something is ink; one that does not (no
+            // target in this build) is greyer, and has no hover.
+            let ink = if last { p.ink } else if link { p.ink2 } else { p.ink4 };
+            paint::text(bar, s, if last { Role::Strong } else { Role::Body }, rect.x + px(4) as i32, base, part, ink);
+            if !self.crumbs_said.get() {
+                println(&format!(
+                    "ncpa: crumb {index} '{part}' {} at {},{}",
+                    if link { "link" } else { "text" },
+                    rect.x - area.x + rect.w as i32 / 2,
+                    rect.y - area.y + rect.h as i32 / 2
+                ));
+            }
         }
+        self.crumbs_said.set(true);
         paint::button(bar, s, plan.refresh, Weight::Ghost, "", false);
         iconset::draw(s, Fi::Refresh, plan.refresh.x + (plan.refresh.w as i32 - px(16) as i32) / 2, plan.refresh.y + (plan.refresh.h as i32 - px(16) as i32) / 2, px(16), p.ink2, 255);
 
@@ -1692,6 +2015,10 @@ impl App for Ncpa {
                 Act::Rename => Fi::Rename,
                 Act::Props => Fi::ShieldAdmin,
                 Act::DevMgr => Fi::Layers,
+                Act::WifiToggle => Fi::ShieldAdmin,
+                Act::WifiPage => Fi::Wifi,
+                Act::WifiProps => Fi::Info,
+                Act::Retry => Fi::Refresh,
             };
             let ink = if enabled { p.ink } else { p.ink5 };
             let ix = rect.x + px(10) as i32;
@@ -1706,9 +2033,32 @@ impl App for Ncpa {
             let cross = info.enabled() && !info.connected();
             tiles.push((String::from(info.get("name")), info.state_text(), String::from(info.get("device")), art, !info.enabled(), cross));
         }
-        for card in &self.cards {
-            let state = if card.idle { "Не используется: работает другая карта" } else { "Нет драйвера" };
-            tiles.push((format!("Сетевой адаптер {}", card.id), String::from(state), format!("PCI {} · {}", card.place, card.what), "network", card.idle, !card.idle));
+        for tile in self.tiles() {
+            match tile {
+                Tile::Main => {}
+                Tile::Other(n) => {
+                    let other = &self.others[n];
+                    let wireless = other.get("kind") == "wireless";
+                    let (grey, cross) = match other.get("adapter") {
+                        "wifi" => (!other.enabled(), other.enabled() && other.get("ssid").is_empty()),
+                        "wifi-pending" => (!matches!(other.get("stage"), "found" | "starting"), true),
+                        _ => (false, other.cable_out()),
+                    };
+                    tiles.push((
+                        String::from(other.get("name")),
+                        other_state(other),
+                        String::from(other.get("device")),
+                        if wireless { "wifi" } else { "network" },
+                        grey,
+                        cross,
+                    ));
+                }
+                Tile::Card(n) => {
+                    let card = &self.cards[n];
+                    let state = if card.idle { "Не используется: работает другая карта" } else { "Нет драйвера" };
+                    tiles.push((format!("Сетевой адаптер {}", card.id), String::from(state), format!("PCI {} · {}", card.place, card.what), "network", card.idle, !card.idle));
+                }
+            }
         }
         for (index, (rect, (name, state, device, art, grey, cross))) in plan.tiles.iter().zip(tiles.iter()).enumerate() {
             let on = self.selected == Some(index);

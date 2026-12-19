@@ -155,6 +155,12 @@ pub enum Error {
     NoRandom,
     /// TLS не договорился.
     Tls(tls::Error),
+    /// Просили продолжение файла (`Range`), а сервер отдаёт его целиком
+    /// (`200`): докачки он не умеет, начинать придётся с нуля (14.12).
+    RangeIgnored,
+    /// Сервер ответил `206`, но не тем куском: `Content-Range` начинается не
+    /// там, где просили, или общий размер не тот, что обещан.
+    BadRange,
 }
 
 impl Error {
@@ -181,6 +187,8 @@ impl Error {
             Self::NoTrust => "https was asked for and this system was given no trusted roots",
             Self::NoRandom => "the kernel gave no random bytes; refusing to make a key without them",
             Self::Tls(inner) => inner.text(),
+            Self::RangeIgnored => "the server ignored the range and sends the whole file",
+            Self::BadRange => "the server sent a different part of the file than asked",
         }
     }
 
@@ -209,6 +217,34 @@ impl Error {
             Self::NoTrust => "нужен https, а доверенных корней (ca.pem) нет",
             Self::NoRandom => "ядро не дало случайных байт для ключа соединения",
             Self::Tls(_) => "защищённое соединение не установлено",
+            Self::RangeIgnored => "сервер не умеет докачку и отдаёт файл целиком",
+            Self::BadRange => "сервер прислал не тот кусок файла",
+        }
+    }
+
+    /// Стоит ли спросить ещё раз (14.12, докачка `sysupdate`): связь
+    /// оборвалась, сервер замолчал или занят. Нет — то, что от повтора не
+    /// изменится: «нет такого файла», неверный адрес, отказ сертификата.
+    #[must_use]
+    pub const fn is_transient(self) -> bool {
+        match self {
+            Self::NoSocket
+            | Self::NoAnswer
+            | Self::Reset
+            | Self::NotHttp
+            | Self::HugeHeader
+            | Self::Short { .. }
+            | Self::Timeout
+            | Self::NoAddress
+            | Self::NoRandom => true,
+            // 408 Request Timeout, 429 Too Many Requests, 5xx: the server is
+            // busy or broken right now, not «there is no such file».
+            Self::Status(code) => code == 408 || code == 429 || code >= 500,
+            // A TLS session cut in the middle (a reset under the record layer)
+            // reads as a TLS error; a refused certificate does not change on
+            // a retry, but the attempt costs one handshake.
+            Self::Tls(_) => true,
+            _ => false,
         }
     }
 }
@@ -339,6 +375,25 @@ pub fn get(
     io: &mut Buffers<'_>,
     sink: &mut impl FnMut(&[u8]) -> bool,
 ) -> Result<Response, Error> {
+    get_from(url, 0, 0, trust, io, sink)
+}
+
+/// То же, но с байта `start` (14.12, докачка): `Range: bytes=start-`.
+///
+/// При `start > 0` годится только `206` с `Content-Range`, начинающимся с
+/// `start`; `total` (если не ноль) — каким обязан быть весь файл. Ответ `200`
+/// — [`Error::RangeIgnored`], и тело тогда **не** отдаётся в `sink`: вызывающий
+/// сам решит, начинать ли с нуля. Диапазон уходит и по всем переадресациям
+/// (GitHub -> хранилище ассетов, оно `Range` понимает).
+pub fn get_from(
+    url: &str,
+    start: u64,
+    total: u64,
+    trust: Option<&mut Trust<'_>>,
+    io: &mut Buffers<'_>,
+    sink: &mut impl FnMut(&[u8]) -> bool,
+) -> Result<Response, Error> {
+    let range = Range { start, total };
     let mut current = Location::new();
     if !current.set(url) {
         return Err(Error::BadUrl);
@@ -362,11 +417,11 @@ pub fn get(
         let mut next = Location::new();
         let outcome = if parsed.secure {
             match trust.as_mut() {
-                Some(trust) => once(parsed, address, Some(&mut **trust), io, sink, &mut next)?,
+                Some(trust) => once(parsed, address, Some(&mut **trust), range, io, sink, &mut next)?,
                 None => return Err(Error::NoTrust),
             }
         } else {
-            once(parsed, address, None, io, sink, &mut next)?
+            once(parsed, address, None, range, io, sink, &mut next)?
         };
         match outcome {
             Some(response) => return Ok(response),
@@ -389,12 +444,13 @@ fn once(
     url: Url<'_>,
     address: u32,
     trust: Option<&mut Trust<'_>>,
+    range: Range,
     io: &mut Buffers<'_>,
     sink: &mut impl FnMut(&[u8]) -> bool,
     next: &mut Location,
 ) -> Result<Option<Response>, Error> {
     let socket = Socket::open()?;
-    let result = exchange(&socket, url, address, trust, io, sink, next);
+    let result = exchange(&socket, url, address, trust, range, io, sink, next);
     socket.close();
     result
 }
@@ -498,11 +554,35 @@ impl Socket {
     }
 }
 
+/// С какого байта просить файл и каким он обязан быть целиком.
+#[derive(Clone, Copy)]
+struct Range {
+    start: u64,
+    total: u64,
+}
+
+/// Десятичная запись числа в буфер вызывающего.
+fn decimal(mut value: u64, out: &mut [u8; 20]) -> &str {
+    let mut at = out.len();
+    loop {
+        at -= 1;
+        out[at] = b'0' + (value % 10) as u8;
+        value /= 10;
+        if value == 0 {
+            break;
+        }
+    }
+    // SAFETY: only ASCII digits were written.
+    unsafe { core::str::from_utf8_unchecked(&out[at..]) }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exchange(
     socket: &Socket,
     url: Url<'_>,
     address: u32,
     trust: Option<&mut Trust<'_>>,
+    range: Range,
     io: &mut Buffers<'_>,
     sink: &mut impl FnMut(&[u8]) -> bool,
     next: &mut Location,
@@ -529,12 +609,22 @@ fn exchange(
     // форматированием, которого у программы без кучи нет. По обычному HTTP их
     // всё равно склеит TCP; по TLS каждый кусок стал бы отдельной записью с
     // двадцатью байтами накладных, поэтому там запрос собирается в одну.
+    let mut digits = [0u8; 20];
+    let (range_head, range_value, range_tail) = if range.start > 0 {
+        ("Range: bytes=", decimal(range.start, &mut digits), "-\r\n")
+    } else {
+        ("", "", "")
+    };
     let parts = [
         "GET ",
         url.path,
         " HTTP/1.1\r\nHost: ",
         url.host,
-        "\r\nUser-Agent: FossAi-sysupdate/1\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        "\r\nUser-Agent: FossAi-sysupdate/1\r\nAccept: */*\r\n",
+        range_head,
+        range_value,
+        range_tail,
+        "Connection: close\r\n\r\n",
     ];
     wire.request(&parts, io.wire)?;
     // Сказать «я всё» нельзя: половина закрывается вместе с возможностью
@@ -566,7 +656,22 @@ fn exchange(
         }
         return Ok(None);
     }
-    if status != 200 {
+    let mut expected = None;
+    if range.start > 0 {
+        match status {
+            // The whole file instead of its tail: nothing goes to the sink.
+            200 => return Err(Error::RangeIgnored),
+            206 => {
+                let (first, last, whole) =
+                    answer.head.value("content-range").and_then(http::content_range).ok_or(Error::BadRange)?;
+                if first != range.start || last.checked_add(1) != Some(whole) || (range.total != 0 && whole != range.total) {
+                    return Err(Error::BadRange);
+                }
+                expected = Some(whole - first);
+            }
+            _ => return Err(Error::Status(status)),
+        }
+    } else if status != 200 {
         return Err(Error::Status(status));
     }
     let length = match answer.body(http::Method::Get) {
@@ -578,6 +683,9 @@ fn exchange(
         Ok(_) => return Err(Error::NoLength),
         Err(_) => return Err(Error::NotHttp),
     };
+    if expected.is_some_and(|expected| expected != length) {
+        return Err(Error::BadRange);
+    }
 
     // Хвост, приехавший вместе с заголовком, — это уже тело. Потерять его —
     // классическая ошибка такого разбора: файл оказывается короче ровно на то,

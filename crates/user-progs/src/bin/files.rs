@@ -56,6 +56,10 @@ mod props;
 /// «Сеть» (24.11): `/net`, shared folders over SMB — `files/net.rs`.
 #[path = "files/net.rs"]
 mod net;
+/// «Копирование» (14.12, `files --copy`): копирование своей задачей и своим
+/// окном — `files/copy.rs`.
+#[path = "files/copy.rs"]
+mod copy;
 use net::{is_net, net_level, net_title, volume_art};
 
 use alloc::collections::BTreeSet;
@@ -1092,8 +1096,11 @@ struct Files {
     pop: Option<(Command, usize)>,
     /// Вырезанное или скопированное: полные пути и «вырезано ли».
     clip: Option<(Vec<String>, bool)>,
-    /// Идущее копирование.
+    /// Идущее копирование — только без окна (`files --paste`); у окна
+    /// копирование идёт отдельной задачей со своим окном (14.12, `copy.rs`).
     job: Option<CopyJob>,
+    /// Без окна (`files --paste`): копировать здесь же.
+    headless: bool,
     /// Перетаскивание строк мышью (02.11): откуда, где сейчас, куда бросить.
     drag: Option<Drag>,
     /// Прокрутка списка и плитки (20.11): колесо и полоса двигают вид, а не
@@ -1462,6 +1469,194 @@ struct CopyJob {
 /// Сколько байт копировать за виток цикла.
 const COPY_STEP: usize = 512 * 1024;
 
+impl CopyJob {
+    /// Копирование (`cut` — перенос) `paths` в `dir`: переименования на
+    /// том же томе делаются сразу (их число — второе в ответе), остальное —
+    /// задание; `None` — копировать нечего.
+    fn plan(paths: &[String], dir: &str, cut: bool, home: &str) -> (Option<CopyJob>, usize) {
+        let mut ops = Vec::new();
+        let mut remove_after = Vec::new();
+        let mut moved = 0usize;
+        for src in paths {
+            let name = src.rsplit('/').next().unwrap_or(src).to_string();
+            // Перенос в ту же папку — ничего не делать; копия — «— копия».
+            if cut && parent_of(src) == dir {
+                continue;
+            }
+            let dst = unique_name(dir, &name);
+            // Перенос на том же томе — переименование, мгновенно.
+            if cut && rename(src, &dst) >= 0 {
+                moved += 1;
+                continue;
+            }
+            expand(src, &dst, &mut ops, 0);
+            if cut {
+                remove_after.push(src.clone());
+            }
+        }
+        if ops.is_empty() {
+            return (None, moved);
+        }
+        let total = ops.iter().map(|op| if let Op::File { size, .. } = op { *size } else { 0 }).sum();
+        let label = |path: &str| -> String { place_title(path, home).rsplit('/').next().unwrap_or(path).to_string() };
+        let from = paths.first().map(|path| label(&parent_of(path))).unwrap_or_default();
+        let job = CopyJob {
+            ops,
+            next: 0,
+            files: None,
+            total,
+            done: 0,
+            paused: false,
+            remove_after,
+            items: paths.len(),
+            from,
+            to: label(dir),
+            dest: String::from(dir),
+            current: String::new(),
+            error: None,
+            meter: mini_ui::transfer::Meter::new(monotonic_ms()),
+            slow: {
+                let mut info = Stat::default();
+                stat("/tmp/.files-slow-copy", &mut info) >= 0
+            },
+        };
+        (Some(job), moved)
+    }
+
+    /// Всё скопировано.
+    fn finished(&self) -> bool {
+        self.next >= self.ops.len()
+    }
+
+    /// Кусок копирования (не больше [`COPY_STEP`]). `true` — перерисовать.
+    fn advance(&mut self) -> bool {
+        if self.paused || self.error.is_some() || self.finished() {
+            return false;
+        }
+        let mut budget = if self.slow { 16 * 1024 } else { COPY_STEP };
+        let mut buffer = alloc::vec![0u8; 64 * 1024];
+        while budget > 0 {
+            let Some(op) = self.ops.get(self.next) else {
+                break;
+            };
+            match op {
+                Op::Dir(dst) => {
+                    let code = mkdir(dst, 0o755);
+                    if code < 0 && code != user_abi::ERR_EXISTS {
+                        self.error = Some(format!("Не создать папку {dst}: {}", error_text(code)));
+                        return true;
+                    }
+                    self.next += 1;
+                }
+                Op::File { src, dst, .. } => {
+                    let (from, to) = match self.files {
+                        Some(pair) => pair,
+                        None => {
+                            self.current = src.rsplit('/').next().unwrap_or(src).to_string();
+                            let from = open(src);
+                            if from < 0 {
+                                self.error = Some(format!("Не открыть {src}: {}", error_text(from)));
+                                return true;
+                            }
+                            let to = open_write(dst, true, true);
+                            if to < 0 {
+                                close(from);
+                                self.error = Some(format!("Не записать {dst}: {}", error_text(to)));
+                                return true;
+                            }
+                            self.files = Some((from, to));
+                            (from, to)
+                        }
+                    };
+                    let got = read(from, &mut buffer[..budget.min(64 * 1024)]);
+                    if got < 0 {
+                        self.error = Some(format!("Ошибка чтения {}: {}", self.current, error_text(got)));
+                        return true;
+                    }
+                    if got == 0 {
+                        close(from);
+                        close(to);
+                        self.files = None;
+                        self.next += 1;
+                        continue;
+                    }
+                    let mut written = 0usize;
+                    while written < got as usize {
+                        let step = write(to, &buffer[written..got as usize]);
+                        if step <= 0 {
+                            self.error = Some(format!("Ошибка записи {}: {}", self.current, error_text(step)));
+                            return true;
+                        }
+                        written += step as usize;
+                    }
+                    self.done += got as u64;
+                    budget = budget.saturating_sub(got as usize);
+                }
+            }
+        }
+        true
+    }
+
+    /// После ошибки «Продолжить» — пропустить файл; иначе пауза/дальше.
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused && self.error.is_none();
+        if self.error.is_some() {
+            self.error = None;
+            if let Some((from, to)) = self.files.take() {
+                close(from);
+                close(to);
+            }
+            self.next += 1;
+        }
+    }
+
+    /// Всё скопировано: перенос стирает источники.
+    fn finish(&mut self) {
+        for src in core::mem::take(&mut self.remove_after) {
+            remove_tree(&src, 0);
+        }
+    }
+
+    /// Отмена: открытое закрыть, недописанный файл стереть.
+    fn cancel(&mut self) {
+        if let Some((from, to)) = self.files.take() {
+            close(from);
+            close(to);
+            if let Some(Op::File { dst, .. }) = self.ops.get(self.next) {
+                remove(dst);
+            }
+        }
+    }
+
+    /// Окно хода как в Windows 11 (29.11): «37% завершено», график скорости,
+    /// время и объекты, «Подробнее/Меньше», пауза, отмена.
+    fn draw(&self, ctx: Ctx, s: &mut Surface, plan: &mini_ui::transfer::Plan, expanded: bool) {
+        let now = monotonic_ms();
+        let permille = if self.total == 0 { 1000 } else { (self.done.saturating_mul(1000) / self.total) as u32 };
+        let files_total = self.ops.iter().filter(|op| matches!(op, Op::File { .. })).count();
+        let files_done = self.ops.iter().take(self.next).filter(|op| matches!(op, Op::File { .. })).count();
+        let left = self.total.saturating_sub(self.done);
+        let what = format!("{} {} из «{}» в «{}»", self.items, items_word(self.items), self.from, self.to);
+        let current = if self.current.is_empty() { self.to.clone() } else { self.current.clone() };
+        let transfer = mini_ui::transfer::Transfer {
+            verb: if self.remove_after.is_empty() { "Копирование" } else { "Перемещение" },
+            what: &what,
+            permille,
+            speed: self.meter.speed(),
+            samples: &self.meter.samples,
+            left_ms: self.meter.left_ms(now, self.done, left),
+            items_left: Some((files_total.saturating_sub(files_done), files_total)),
+            bytes_left: Some(left),
+            current: &current,
+            paused: self.paused,
+            can_pause: true,
+            error: self.error.as_deref(),
+            expanded,
+        };
+        mini_ui::transfer::draw(ctx, s, plan, &transfer);
+    }
+}
+
 impl Files {
     fn new(path: String, home: String) -> Self {
         let trash = format!("{home}/.local/share/Trash");
@@ -1474,6 +1669,7 @@ impl Files {
             pop: None,
             clip: None,
             job: None,
+            headless: false,
             drag: None,
             scroll: kit::Scroll::new(),
             hscroll: kit::Scroll::new(),
@@ -1968,162 +2164,117 @@ impl Files {
             self.note = Some(String::from("Буфер пуст: сначала «Копировать» или «Вырезать»"));
             return true;
         };
-        let mut ops = Vec::new();
-        let mut remove_after = Vec::new();
-        let mut moved = 0usize;
+        // Папку в саму себя — нельзя (проверка без обращения к тому).
         for src in &paths {
-            let name = src.rsplit('/').next().unwrap_or(src).to_string();
             if dir == *src || dir.starts_with(&format!("{src}/")) {
+                let name = src.rsplit('/').next().unwrap_or(src);
                 self.note = Some(format!("Нельзя вставить «{name}» в саму себя"));
                 return true;
-            }
-            // Перенос в ту же папку — ничего не делать; копия — «— копия».
-            if cut && parent_of(src) == dir {
-                continue;
-            }
-            let dst = unique_name(&dir, &name);
-            // Перенос на том же томе — переименование, мгновенно.
-            if cut && rename(src, &dst) >= 0 {
-                moved += 1;
-                continue;
-            }
-            expand(src, &dst, &mut ops, 0);
-            if cut {
-                remove_after.push(src.clone());
             }
         }
         if cut {
             self.clip = None;
         }
-        if ops.is_empty() {
+        // 14.12 (Роман, п.19): у окна копирование идёт отдельной задачей со
+        // своим окном «Копирование» (`files --copy`, `copy.rs`): чтение с
+        // общей папки SMB отвечает медленно, и шаги копирования здесь держали
+        // «Файлы» («Не отвечает»). Перенос на том же томе — переименование,
+        // мгновенно, — остаётся здесь.
+        if !self.headless {
+            return self.hand_copy(paths, dir, cut);
+        }
+        let (job, moved) = CopyJob::plan(&paths, &dir, cut, &self.home);
+        match job {
+            None => {
+                println(&format!("files: pasted {moved} item(s) into {dir}"));
+                self.note = Some(format!("Перенесено объектов: {moved}"));
+                self.reload();
+            }
+            Some(job) => {
+                println(&format!("files: copying {} item(s), {} byte(s) into {dir}", paths.len(), job.total));
+                self.job = Some(job);
+            }
+        }
+        true
+    }
+
+    /// Копирование окна (14.12): переименования на том же томе — здесь, всё
+    /// остальное — задаче `files --copy СПИСОК` с её окном. Список — файлом:
+    /// строка запуска короче путей.
+    fn hand_copy(&mut self, paths: Vec<String>, dir: String, cut: bool) -> bool {
+        let mut rest: Vec<String> = Vec::new();
+        let mut moved = 0usize;
+        for src in paths {
+            if cut && parent_of(&src) == dir {
+                continue;
+            }
+            if cut && !is_net(&src) && !is_net(&dir) {
+                let name = src.rsplit('/').next().unwrap_or(&src).to_string();
+                if rename(&src, &unique_name(&dir, &name)) >= 0 {
+                    moved += 1;
+                    continue;
+                }
+            }
+            rest.push(src);
+        }
+        if rest.is_empty() {
             println(&format!("files: pasted {moved} item(s) into {dir}"));
             self.note = Some(format!("Перенесено объектов: {moved}"));
             self.reload();
             return true;
         }
-        let total = ops.iter().map(|op| if let Op::File { size, .. } = op { *size } else { 0 }).sum();
-        let home = self.home.clone();
-        let label = |path: &str| -> String { place_title(path, &home).rsplit('/').next().unwrap_or(path).to_string() };
-        let from = paths.first().map(|path| label(&parent_of(path))).unwrap_or_default();
-        let to = label(&dir);
-        println(&format!("files: copying {} item(s), {total} byte(s) into {dir}", paths.len()));
-        self.job = Some(CopyJob {
-            ops,
-            next: 0,
-            files: None,
-            total,
-            done: 0,
-            paused: false,
-            remove_after,
-            items: paths.len(),
-            from,
-            to,
-            dest: dir.clone(),
-            current: String::new(),
-            error: None,
-            meter: mini_ui::transfer::Meter::new(monotonic_ms()),
-            slow: {
-                let mut info = Stat::default();
-                stat("/tmp/.files-slow-copy", &mut info) >= 0
-            },
-        });
+        if moved > 0 {
+            self.reload();
+        }
+        let list = format!("{}\n{dir}\n{}\n", if cut { 'm' } else { 'c' }, rest.join("\n"));
+        let stamp = monotonic_ms();
+        let written = ["/tmp", self.home.as_str()].iter().map(|place| format!("{}/.files-copy-{stamp}", place.trim_end_matches('/'))).find(|file| write_file(file, list.as_bytes()).is_ok());
+        let started = written.as_ref().map(|file| (file.clone(), spawn(&format!("/bin/files --copy {file}"))));
+        match started {
+            Some((file, id)) if id >= 0 => {
+                println(&format!("files: copying {} item(s) into {dir} in its own window as #{id} ({file})", rest.len()));
+                let to = place_title(&dir, &self.home).rsplit('/').next().unwrap_or(&dir).to_string();
+                self.note = Some(format!("{} в «{to}» — в окне «Копирование»", if cut { "Перемещение" } else { "Копирование" }));
+            }
+            other => {
+                // Нет записываемого места или задача не завелась — копировать
+                // здесь, как до 14.12.
+                if let Some((file, id)) = other {
+                    println(&format!("files: cannot start the copy window: error {id}"));
+                    remove(&file);
+                }
+                let (job, _) = CopyJob::plan(&rest, &dir, cut, &self.home);
+                if let Some(job) = job {
+                    println(&format!("files: copying {} item(s), {} byte(s) into {dir}", rest.len(), job.total));
+                    self.job = Some(job);
+                }
+            }
+        }
         true
     }
 
-    /// Шаг копирования. `true` — перерисовать.
+    /// Шаг копирования без окна. `true` — перерисовать.
     fn copy_step(&mut self) -> bool {
         let Some(job) = self.job.as_mut() else {
             return false;
         };
-        if job.paused || job.error.is_some() {
-            return false;
-        }
-        let mut budget = if job.slow { 16 * 1024 } else { COPY_STEP };
-        let mut buffer = alloc::vec![0u8; 64 * 1024];
-        while budget > 0 {
-            let Some(op) = job.ops.get(job.next) else {
-                break;
-            };
-            match op {
-                Op::Dir(dst) => {
-                    let code = mkdir(dst, 0o755);
-                    if code < 0 && code != user_abi::ERR_EXISTS {
-                        job.error = Some(format!("Не создать папку {dst}: {}", error_text(code)));
-                        return true;
-                    }
-                    job.next += 1;
-                }
-                Op::File { src, dst, .. } => {
-                    let (from, to) = match job.files {
-                        Some(pair) => pair,
-                        None => {
-                            job.current = src.rsplit('/').next().unwrap_or(src).to_string();
-                            let from = open(src);
-                            if from < 0 {
-                                job.error = Some(format!("Не открыть {src}: {}", error_text(from)));
-                                return true;
-                            }
-                            let to = open_write(dst, true, true);
-                            if to < 0 {
-                                close(from);
-                                job.error = Some(format!("Не записать {dst}: {}", error_text(to)));
-                                return true;
-                            }
-                            job.files = Some((from, to));
-                            (from, to)
-                        }
-                    };
-                    let got = read(from, &mut buffer[..budget.min(64 * 1024)]);
-                    if got < 0 {
-                        job.error = Some(format!("Ошибка чтения {}: {}", job.current, error_text(got)));
-                        return true;
-                    }
-                    if got == 0 {
-                        close(from);
-                        close(to);
-                        job.files = None;
-                        job.next += 1;
-                        continue;
-                    }
-                    let mut written = 0usize;
-                    while written < got as usize {
-                        let step = write(to, &buffer[written..got as usize]);
-                        if step <= 0 {
-                            job.error = Some(format!("Ошибка записи {}: {}", job.current, error_text(step)));
-                            return true;
-                        }
-                        written += step as usize;
-                    }
-                    job.done += got as u64;
-                    budget = budget.saturating_sub(got as usize);
-                }
-            }
-        }
-        if job.next >= job.ops.len() {
-            let remove_after = core::mem::take(&mut job.remove_after);
+        let changed = job.advance();
+        if job.finished() {
             let items = job.items;
             let dir = job.dest.clone();
-            for src in &remove_after {
-                remove_tree(src, 0);
-            }
+            job.finish();
             self.job = None;
             println(&format!("files: pasted {items} item(s) into {dir}"));
             self.note = Some(format!("Готово: объектов {items}"));
             self.reload();
         }
-        true
+        changed
     }
 
     /// Остановить копирование: открытое закрыть, недописанный файл стереть.
     fn cancel_copy(&mut self) {
-        if let Some(job) = self.job.take() {
-            if let Some((from, to)) = job.files {
-                close(from);
-                close(to);
-                if let Some(Op::File { dst, .. }) = job.ops.get(job.next) {
-                    remove(dst);
-                }
-            }
+        if let Some(mut job) = self.job.take() {
+            job.cancel();
             println("files: copying cancelled");
             self.note = Some(String::from("Копирование отменено"));
             self.reload();
@@ -2482,6 +2633,26 @@ impl Files {
                 return true;
             }
             println(&format!("files: cannot start '{line}': error {id}"));
+        }
+        // 14.12 (Roman, п.22): no program for this type - «Открыть с
+        // помощью», as Windows asks «Как открыть этот файл?»; the built-in
+        // view of the first 8 KiB showed a binary file as empty. The view is
+        // left for a file nothing at all can open.
+        let index = self.selected;
+        let progs = load_progs(&target);
+        if !progs.is_empty() {
+            println(&format!("files: no program opens '{name}': choose one ({} listed)", progs.len()));
+            self.menu = Some(Menu {
+                x: 0,
+                y: 0,
+                items: Vec::new(),
+                selected: 0,
+                mode: MenuMode::Choose(Chooser { progs, selected: 0, first: 0, always: false }),
+                target: Some(index),
+                place: None,
+            });
+            self.note = None;
+            return true;
         }
         self.preview = Some(read_preview(&name, &target));
         true
@@ -3929,14 +4100,8 @@ impl Files {
             }
             if pause.contains(x, y) {
                 if let Some(job) = self.job.as_mut() {
-                    job.paused = !job.paused;
+                    job.toggle_pause();
                     println(&format!("files: copying {}", if job.paused { "paused" } else { "resumed" }));
-                    if job.error.is_some() {
-                        // После ошибки «Продолжить» — пропустить файл.
-                        job.error = None;
-                        job.files = None;
-                        job.next += 1;
-                    }
                 }
                 return true;
             }
@@ -4457,6 +4622,12 @@ impl Files {
             // same volume moves, another copies, Ctrl copies, Shift moves.
             if drag.out && !paths.is_empty() {
                 if let Some(dir) = drop_target(&paths) {
+                    // 14.12: over a terminal window - the desktop typed the
+                    // paths into its line, nothing to copy or move.
+                    if dir == user_abi::DROP_TYPED {
+                        println(&format!("files: {} path(s) typed into the terminal", paths.len()));
+                        return true;
+                    }
                     let copy = self.drag_copies(&drag, &dir);
                     println(&format!("files: dropped {} item(s) on the desktop into {dir}{}", paths.len(), if copy { " (copy)" } else { "" }));
                     if !copy && dir.trim_end_matches('/') == self.path.trim_end_matches('/') {
@@ -4891,30 +5062,8 @@ impl Files {
         let Some(job) = &self.job else {
             return;
         };
-        let now = monotonic_ms();
         let job_plan = self.job_plan(ctx, plan);
-        let permille = if job.total == 0 { 1000 } else { (job.done.saturating_mul(1000) / job.total) as u32 };
-        let files_total = job.ops.iter().filter(|op| matches!(op, Op::File { .. })).count();
-        let files_done = job.ops.iter().take(job.next).filter(|op| matches!(op, Op::File { .. })).count();
-        let left = job.total.saturating_sub(job.done);
-        let what = format!("{} {} из «{}» в «{}»", job.items, items_word(job.items), job.from, job.to);
-        let current = if job.current.is_empty() { job.to.clone() } else { job.current.clone() };
-        let transfer = mini_ui::transfer::Transfer {
-            verb: if job.remove_after.is_empty() { "Копирование" } else { "Перемещение" },
-            what: &what,
-            permille,
-            speed: job.meter.speed(),
-            samples: &job.meter.samples,
-            left_ms: job.meter.left_ms(now, job.done, left),
-            items_left: Some((files_total.saturating_sub(files_done), files_total)),
-            bytes_left: Some(left),
-            current: &current,
-            paused: job.paused,
-            can_pause: true,
-            error: job.error.as_deref(),
-            expanded: self.job_expanded,
-        };
-        mini_ui::transfer::draw(ctx, s, &job_plan, &transfer);
+        job.draw(ctx, s, &job_plan, self.job_expanded);
         // The buttons — said for the bench (29.11).
         let said = self.said_spots.get();
         let centre = |r: Rect| (r.x + r.w as i32 / 2, r.y + r.h as i32 / 2);
@@ -7060,6 +7209,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         net::netlist_main(&args);
     }
 
+    // `files --copy СПИСОК` (14.12): копирование в своём окне.
+    if args.get(1) == Some("--copy") {
+        user_progs::heap_size(FILES_HEAP);
+        copy::run(args.get(2));
+    }
+
     // `files --paste DIR` (24.11): файлы из буфера обмена — в DIR без окна.
     // Так вставляет стол (Ctrl+V, «Вставить»): копирование идёт отдельной
     // задачей и стол не держит.
@@ -7114,6 +7269,7 @@ fn paste_headless(dir: String) -> i64 {
         return 2;
     }
     let mut view = Files::new(dir.clone(), home_dir());
+    view.headless = true;
     if user_progs::clipboard_get_files().is_none() {
         println("files: paste: no files on the clipboard");
         return 1;

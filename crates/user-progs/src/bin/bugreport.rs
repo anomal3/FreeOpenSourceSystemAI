@@ -15,7 +15,15 @@
 //!   bugreport ping            a test report: the tracker answers, keeps nothing
 //!   bugreport show [kind]     print the JSON that would be sent, send nothing
 //!   bugreport flush           send what waits in /var/spool/bugreport
+//!   bugreport usb             a USB device was not recognised (14.12): the
+//!                             USB log and failure details; sent if the
+//!                             network works, always saved as a signed .fbr
+//!                             to the Desktop and to a mounted USB stick
 //! ```
+//!
+//! Manual and hardware reports carry `log` (14.12): the tail of the kernel
+//! log, scrubbed, at most [`KLOG_MAX`] bytes. Without it a report from
+//! "Settings → Privacy" told the developer nothing about what had happened.
 //!
 //! # Where to and why there
 //!
@@ -94,6 +102,15 @@ const PANIC_SENT: &str = "/var/crash/panic.sent";
 const DUMP_MAX: usize = 400 * 1024;
 /// The log of what was sent keeps its tail.
 const LOG_MAX: usize = 256 * 1024;
+/// The kernel log a report carries (14.12). The kernel's ring is 32 KiB, so
+/// this is a cap, not a target; the tracker clips stored text at 64 KiB.
+const KLOG_MAX: usize = 256 * 1024;
+/// `<unix time>` of the last USB report sent (its own gate, 14.12: the hour
+/// of the Settings button must not block it).
+const LAST_USB: &str = "/var/lib/bugreport/last-usb";
+/// The USB report goes to the tracker at most this often; the file is
+/// always written.
+const USB_RATE_SECS: u64 = 60;
 /// Crash reports per boot at most: a program crashing in a loop is one
 /// problem, not a hundred reports.
 const CRASHES_PER_BOOT: usize = 10;
@@ -149,6 +166,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "report" => report_now(),
         // Report without a network (07.12): a signed .fbr file for the Desktop.
         "save" => save_file(args.get(2)),
+        "usb" => usb_report(),
         "fbr-check" => fbr_check(args.get(2).unwrap_or("")),
         "fbr-hex" => fbr_hex(args.get(2).unwrap_or("")),
         "machineid" => {
@@ -452,7 +470,7 @@ fn selftest() -> i64 {
 }
 
 fn usage() -> i64 {
-    println("usage: bugreport [boot] | hw | panic | crash <line> | manual <text> | report | save [dir] | fbr-check <file> | fbr-hex <file> | ping | machineid | selftest | uistate <sending|ok|dup|wait|error> | show [hw|panic|crash|manual] | flush");
+    println("usage: bugreport [boot] | hw | panic | crash <line> | manual <text> | report | save [dir] | usb | fbr-check <file> | fbr-hex <file> | ping | machineid | selftest | uistate <sending|ok|dup|wait|error> | show [hw|panic|crash|manual] | flush");
     println("  reports go to the server= of /etc/bugreport.cfg (or the image defaults)");
     2
 }
@@ -487,6 +505,9 @@ struct Report {
     dump_len: usize,
     /// MD5 of the content without the volatile parts (empty for a queued one).
     hash: String,
+    /// Bytes of kernel log in the JSON (14.12; shown as a size in the log of
+    /// what was sent and in `show`).
+    log_len: usize,
 }
 
 /// Build a report. `detail` is the crash line or the person's text.
@@ -561,8 +582,55 @@ fn report(kind: Kind, detail: Option<&str>) -> Report {
     if let Some(dump) = &dump {
         j.str("dump", dump);
     }
+    // The kernel log (14.12) - the last field, after the hash: it changes
+    // with every second of uptime and must not make every report new.
+    let log = if matches!(kind, Kind::Manual | Kind::Hardware) { kernel_log_tail() } else { String::new() };
+    let log_len = log.len();
+    if !log.is_empty() {
+        j.str("log", &log);
+    }
     j.close();
-    Report { kind, title, json: j.out, dump_len, hash }
+    Report { kind, title, json: j.out, dump_len, hash, log_len }
+}
+
+/// The tail of the kernel log for a report (14.12): scrubbed like the free
+/// text, lines that may name the machine itself (serials, UUIDs) left out,
+/// MAC addresses cut to the vendor prefix, at most [`KLOG_MAX`] bytes.
+fn kernel_log_tail() -> String {
+    let mut text = String::new();
+    for line in kernel_lines("dmesg 100000") {
+        let lower = line.to_lowercase();
+        if lower.contains("serial") || lower.contains("uuid") {
+            continue;
+        }
+        text.push_str(&scrub(&line));
+        text.push('\n');
+    }
+    if text.len() > KLOG_MAX {
+        let mut cut = text.len() - KLOG_MAX;
+        while !text.is_char_boundary(cut) {
+            cut += 1;
+        }
+        text = text[cut..].to_string();
+    }
+    text
+}
+
+/// The report as people read it (the log of what was sent, `show`): the
+/// dump and the kernel log by their size.
+fn json_for_people(report: &Report) -> String {
+    let mut json = report.json.clone();
+    if report.log_len > 0 {
+        if let Some((head, _)) = json.split_once("\"log\":\"") {
+            json = format!("{head}\"log\":\"<{} bytes of the kernel log>\"\n}}", report.log_len);
+        }
+    }
+    if report.dump_len > 0 {
+        if let Some((head, _)) = json.split_once("\"dump\":\"") {
+            json = format!("{head}\"dump\":\"<{} bytes of the kernel's panic dump>\"}}", report.dump_len);
+        }
+    }
+    json
 }
 
 struct Os {
@@ -810,7 +878,21 @@ fn scrub_word(word: &str) -> String {
     if looks_like_ipv4(word.trim_matches(|c: char| !c.is_ascii_digit() && c != '.')) {
         return String::from("<address>");
     }
+    // A MAC address keeps only its vendor prefix (14.12: the kernel log
+    // goes with reports now).
+    let core = word.trim_matches(|c: char| !c.is_ascii_hexdigit() && c != ':' && c != '-');
+    if looks_like_mac(core) {
+        if let Some(at) = word.find(core) {
+            return format!("{}{}:xx:xx:xx{}", &word[..at], &core[..8], &word[at + core.len()..]);
+        }
+    }
     word.to_string()
+}
+
+fn looks_like_mac(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    bytes.len() == 17
+        && bytes.iter().enumerate().all(|(i, b)| if i % 3 == 2 { matches!(b, b':' | b'-') } else { b.is_ascii_hexdigit() })
 }
 
 fn looks_like_ipv4(text: &str) -> bool {
@@ -1022,6 +1104,141 @@ fn save_file(dir: Option<&str>) -> i64 {
     0
 }
 
+// ── USB report (14.12) ───────────────────────────────────────────────────────
+
+/// `bugreport usb`: the button of the notification "Устройство USB не
+/// опознано". What the kernel knows about the USB failures (`usb`: bus
+/// events and the kept failure details, `dmesg usb 150`), as a manual report
+/// with the kernel log; sent when the network works (its own one-minute
+/// gate, not the hour of Settings), and always saved as a signed `.fbr` on
+/// the Desktop and on every mounted USB stick - the machine where USB fails
+/// is often the one without a network.
+fn usb_report() -> i64 {
+    let usb = kernel_lines("usb");
+    let failed: Vec<&String> = usb.iter().filter(|line| line.starts_with("change") && line.contains(" failed ")).collect();
+    // `change #11 failed xhci failed 0406:2814 root port 1 addressing ...`
+    let mut ids: Vec<String> = Vec::new();
+    for line in &failed {
+        if let Some(id) = line.split_whitespace().find(|w| w.len() == 9 && w.as_bytes()[4] == b':') {
+            if !ids.iter().any(|known| known == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    let first = match ids.last() {
+        Some(id) => format!("USB-устройство не опознано: {id}"),
+        None => String::from("USB-устройство не опознано"),
+    };
+    let mut text = first;
+    text.push_str("\nОтчёт кнопки «Сохранить отчёт» уведомления «Устройство USB не опознано» (bugreport usb).");
+    if let Some(last) = failed.last() {
+        text.push_str("\nОшибка: ");
+        text.push_str(&scrub(last));
+    }
+    if !ids.is_empty() {
+        text.push_str("\nУстройства: ");
+        text.push_str(&ids.join(", "));
+    }
+    text.push_str("\n\n== usb ==");
+    for line in &usb {
+        text.push('\n');
+        text.push_str(&scrub(line));
+    }
+    text.push_str("\n\n== dmesg usb ==");
+    for line in kernel_lines("dmesg usb 150") {
+        text.push('\n');
+        text.push_str(&scrub(&line));
+    }
+    // The tracker keeps 64 KiB of text.
+    if text.len() > 60 * 1024 {
+        let mut cut = 60 * 1024;
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+    }
+    let rep = report(Kind::Manual, Some(&text));
+    let now = user_progs::time_now();
+
+    // To the tracker, if it answers.
+    let last = read_text(LAST_USB, 32).and_then(|t| t.trim().parse::<u64>().ok()).unwrap_or(0);
+    let sent = if now > 0 && last > 0 && now >= last && now - last < USB_RATE_SECS {
+        println("bugreport: a USB report went less than a minute ago; only the file this time");
+        String::from("не отправлен (меньше минуты с прошлого)")
+    } else {
+        match post(&rep.json) {
+            Outcome::Sent(answer) => {
+                println(&format!("bugreport: sent {} '{}' ({answer})", rep.kind.name(), rep.title));
+                log_sent(&rep, &answer);
+                make_dirs();
+                let _ = save(LAST_USB, format!("{now}").as_bytes());
+                format!("отправлен ({answer})")
+            }
+            Outcome::Dup => {
+                println("bugreport: the tracker already has this USB report");
+                String::from("такой уже есть на сервере")
+            }
+            Outcome::Refused(code) => {
+                println(&format!("bugreport: the tracker refused the USB report ({code})"));
+                format!("сервер не принял ({code})")
+            }
+            Outcome::Offline | Outcome::Later => {
+                println("bugreport: no answer from the tracker; the USB report is saved as a file only");
+                String::from("нет сети")
+            }
+        }
+    };
+
+    // Always as a file: the Desktop, then each mounted USB stick.
+    let mut nonce = [0u8; 16];
+    if !user_progs::random(&mut nonce) {
+        nonce = md5_hex(format!("{now}{}", rep.json.len()).as_bytes()).as_bytes()[..16].try_into().unwrap_or([7; 16]);
+    }
+    let Some(file) = fbr_encode(&rep.json, &nonce, now) else {
+        println("bugreport: the USB report file could not be made (no build key, or too large)");
+        let _ = user_progs::notify_post("Отчёт USB не сохранён", &format!("Файл отчёта не удалось подготовить. На сервер: {sent}."));
+        return 1;
+    };
+    let name = fbr_name(&machine_id(), now).replacen("FossAi-report-", "FossAi-usb-report-", 1);
+    let mut saved: Vec<String> = Vec::new();
+    let desktop = "/root/Desktop";
+    mkdir_all(desktop);
+    let path = format!("{desktop}/{name}");
+    match save(&path, &file) {
+        Ok(()) => {
+            let _ = user_progs::chmod(&path, 0o666);
+            println(&format!("bugreport: USB report file {path} ({} bytes)", file.len()));
+            saved.push(path);
+        }
+        Err(code) => println(&format!("bugreport: cannot write {path}: error {code}")),
+    }
+    for stick in ["/usb", "/usb1", "/usb2", "/usb3"] {
+        let fd = open(stick);
+        if fd < 0 {
+            continue;
+        }
+        close(fd);
+        let path = format!("{stick}/{name}");
+        match save(&path, &file) {
+            Ok(()) => {
+                println(&format!("bugreport: USB report file {path} ({} bytes)", file.len()));
+                saved.push(path);
+            }
+            Err(code) => println(&format!("bugreport: the stick {stick} took no file (error {code}; read-only?)")),
+        }
+    }
+    if saved.is_empty() {
+        let _ = user_progs::notify_post("Отчёт USB не сохранён", &format!("Не удалось записать файл. На сервер: {sent}."));
+        return 1;
+    }
+    println(&format!("bugreport: USB report saved: {}; tracker: {sent}", saved.join(", ")));
+    let _ = user_progs::notify_post(
+        "Отчёт USB сохранён",
+        &format!("{}. На сервер: {sent}. Файл можно прикрепить на https://game.blueboxproduction.ru/bugs/", saved.join(", ")),
+    );
+    0
+}
+
 // ── Sending ──────────────────────────────────────────────────────────────────
 
 enum Outcome {
@@ -1209,7 +1426,8 @@ fn flush() -> (usize, usize) {
             .unwrap_or("")
             .to_string();
         let dump_len = json.split_once("\"dump\":\"").map_or(0, |(_, rest)| rest.len());
-        let report = Report { kind, title, json, dump_len, hash: String::new() };
+        let log_len = json.split_once("\"log\":\"").map_or(0, |(_, rest)| rest.len());
+        let report = Report { kind, title, json, dump_len, hash: String::new(), log_len };
         match post(&report.json) {
             Outcome::Sent(answer) => {
                 println(&format!("bugreport: queued {} '{}' sent ({answer})", kind.name(), report.title));
@@ -1236,14 +1454,7 @@ fn flush() -> (usize, usize) {
 fn log_sent(report: &Report, answer: &str) {
     make_dirs();
     let old = read_text(LOG, LOG_MAX * 2).unwrap_or_default();
-    let json = if report.dump_len > 0 {
-        match report.json.split_once("\"dump\":\"") {
-            Some((head, _)) => format!("{head}\"dump\":\"<{} bytes of the kernel's panic dump>\"}}", report.dump_len),
-            None => report.json.clone(),
-        }
-    } else {
-        report.json.clone()
-    };
+    let json = json_for_people(report);
     let entry = format!(
         "==== {} · {} · {} · {answer}\n{json}\n\n",
         date_text(),
@@ -1410,7 +1621,7 @@ fn show(kind: &str) -> i64 {
     };
     let report = report(kind, sample);
     println(&format!("bugreport: this {} report would be sent ({} bytes):", kind.name(), report.json.len()));
-    for line in report.json.lines() {
+    for line in json_for_people(&report).lines() {
         println(line);
     }
     println(&format!("bugreport: diagnostics are {}", if diagnostics_on() { "on" } else { "off" }));

@@ -67,7 +67,7 @@
 pub mod regs;
 pub mod ring;
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use crate::acpi::AcpiError;
 use crate::input;
@@ -158,8 +158,50 @@ const TRANSFER_TIMEOUT_MS: u64 = 500;
 /// Сколько ждать окончания сброса порта.
 const PORT_RESET_TIMEOUT_MS: u64 = 500;
 /// Пауза после сброса порта: спецификация USB требует дать устройству время на
-/// восстановление, прежде чем обращаться к нему.
-const PORT_RECOVERY_MS: u64 = 20;
+/// восстановление, прежде чем обращаться к нему (TRSTRCY, 10 мс).
+///
+/// 14.12: 50 мс, как у Linux (`hub_port_reset`: «TRSTRCY = 10 ms; plus some
+/// extra»). Дешёвый приёмник 2,4 ГГц (0406:2814) на xHCI ThinkPad P52 через
+/// 20 мс отвечал на `Address Device` ошибкой транзакции.
+const PORT_RECOVERY_MS: u64 = 50;
+/// Дебаунс подключения как у Linux (`hub_port_debounce`): подключение должно
+/// простоять [`DEBOUNCE_STABLE_MS`] без `CSC`, шаг опроса
+/// [`DEBOUNCE_STEP_MS`], ждём не дольше [`DEBOUNCE_TIMEOUT_MS`].
+const DEBOUNCE_STABLE_MS: u64 = 100;
+const DEBOUNCE_STEP_MS: u64 = 25;
+const DEBOUNCE_TIMEOUT_MS: u64 = 1500;
+/// После `SET_ADDRESS` (Address Device с BSR=0) устройству дают
+/// успокоиться; USB 2.0 9.2.6.3 требует 2 мс, Linux ждёт 10.
+const SET_ADDRESS_SETTLE_MS: u64 = 10;
+/// Сколько раз пробовать поднять устройство на корневом порту, прежде чем
+/// сказать «не опознано» (Linux `PORT_INIT_TRIES`).
+const ATTACH_TRIES: u8 = 4;
+/// Пауза между попытками (после Disable Slot и выключения порта).
+const ATTACH_RETRY_MS: u64 = 150;
+
+/// `Address Device`, бит 9: Block Set Address Request (xHCI 6.4.3.4).
+const TRB_BSR: u32 = 1 << 9;
+
+/// Тестовый крючок (14.12, сценарий `usb-retry`): столько ближайших попыток
+/// выдать адрес «не удаются» с кодом 4 (USB transaction error), как на P52.
+/// Ставит команда оболочки `usb fault N`.
+static FAULT_ATTEMPTS: AtomicU32 = AtomicU32::new(0);
+
+/// Сделать следующие `count` попыток адресации неудачными (тест).
+pub fn inject_faults(count: u32) {
+    FAULT_ATTEMPTS.store(count, Ordering::Relaxed);
+}
+
+/// Снять одну заказанную неудачу, если она есть.
+fn take_fault() -> bool {
+    // Подъём устройств идёт одной задачей: гонки здесь нет.
+    let left = FAULT_ATTEMPTS.load(Ordering::Relaxed);
+    if left == 0 {
+        return false;
+    }
+    FAULT_ATTEMPTS.store(left - 1, Ordering::Relaxed);
+    true
+}
 /// Интервал дебаунса USB 2.0 — сколько подключение обязано простоять, прежде чем
 /// его сбрасывают (USB 2.0, 7.1.7.3).
 ///
@@ -215,6 +257,8 @@ pub enum XhciError {
     NoDevice,
     /// Порт не вышел из сброса.
     PortResetTimeout(u8),
+    /// Подключение на порту не устоялось за время дебаунса (14.12).
+    Unstable(u8),
     /// Передача по управляющей точке не удалась.
     TransferFailed { code: u32 },
     /// Передача не завершилась за отведённое время.
@@ -270,6 +314,10 @@ impl core::fmt::Display for XhciError {
             ),
             Self::NoDevice => f.write_str("no device is attached to any root port"),
             Self::PortResetTimeout(port) => write!(f, "port {port} did not leave reset"),
+            Self::Unstable(port) => write!(
+                f,
+                "the connection on port {port} did not stay put for {DEBOUNCE_STABLE_MS} ms within {DEBOUNCE_TIMEOUT_MS} ms"
+            ),
             Self::TransferFailed { code } => {
                 write!(f, "control transfer failed: {} ({code})", ring::completion_name(*code))
             }
@@ -362,6 +410,9 @@ struct Device {
     interface: (u8, u8),
     /// Interrupt OUT endpoint of an Xbox pad (24.11.2026): init, acks, LEDs.
     out: Option<OutPipe>,
+    /// Размер пакета управляющей точки, записанный в контекст сейчас (14.12):
+    /// с двухшаговой адресацией это уже не значение по скорости.
+    max_packet0: u16,
 }
 
 impl Device {
@@ -395,6 +446,21 @@ const fn failure_kind(err: &XhciError) -> &'static str {
         XhciError::NoHid | XhciError::UnknownHid | XhciError::SuperSpeedHub | XhciError::TooDeep => "unsupported",
         _ => "failed",
     }
+}
+
+/// Is another bring-up attempt worth it (14.12)? Not for a device the kernel
+/// has no driver for, not without memory: the answer would be the same.
+const fn retriable(err: &XhciError) -> bool {
+    !matches!(
+        err,
+        XhciError::NoHid
+            | XhciError::UnknownHid
+            | XhciError::SuperSpeedHub
+            | XhciError::TooDeep
+            | XhciError::Dma(_)
+            | XhciError::NoDevice
+            | XhciError::Unstable(_)
+    )
 }
 
 /// An interrupt OUT endpoint: its ring, doorbell target and a page of
@@ -721,6 +787,8 @@ pub struct Controller {
     /// Vendor and product of the last device whose bring-up failed (03.12):
     /// the bus event of a failed root port names it.
     failed_identity: (u16, u16),
+    /// Слот последнего неудавшегося подъёма (14.12) — для строки отказа.
+    failed_slot: u8,
 }
 
 impl Controller {
@@ -849,6 +917,7 @@ impl Controller {
             failed_ports: Vec::new(),
             ports_changed: false,
             failed_identity: (0, 0),
+            failed_slot: 0,
             connected: 0,
         };
 
@@ -1174,7 +1243,10 @@ impl Controller {
     /// # Safety
     ///
     /// Окно регистров должно быть отображено.
-    unsafe fn reset_port(&mut self, port: u8) -> Result<u32, XhciError> {
+    ///
+    /// `force` (14.12) — сбрасывать и порт SuperSpeed, уже включённый
+    /// контроллером: повторная попытка подъёма (горячий сброс) после отказа.
+    unsafe fn reset_port(&mut self, port: u8, force: bool) -> Result<u32, XhciError> {
         // SAFETY: номер порта проверен вызывающим.
         let status = unsafe { self.regs.read_portsc(port) };
 
@@ -1197,7 +1269,7 @@ impl Controller {
         // SAFETY: см. выше.
         let status = unsafe { self.regs.read_portsc(port) };
         let speed = (status >> regs::PORTSC_SPEED_SHIFT) & regs::PORTSC_SPEED_MASK;
-        if status & regs::PORTSC_ENABLED != 0 && speed >= regs::SPEED_SUPER {
+        if status & regs::PORTSC_ENABLED != 0 && speed >= regs::SPEED_SUPER && !force {
             // SuperSpeed: обучение линии контроллер проводит сам, порт включается
             // без участия драйвера, и сброс здесь только сломал бы уже
             // установленное соединение. Признак подключения снимается и
@@ -1333,7 +1405,19 @@ impl Controller {
                 && status & regs::PORTSC_CONNECTED != 0
                 && self.devices.iter().any(|device| device.port == port)
             {
-                replugged |= 1 << (port - 1);
+                // 14.12, как Linux (`hub_port_connect_change`, «Try to
+                // resuscitate an existing device»): `CSC` при подключённом
+                // и **включённом** порте USB 2 — не переподключение.
+                // Настоящее отключение выключает порт (PED = 0), и новое
+                // устройство остаётся выключенным до нашего сброса. Раньше
+                // такой ложный `CSC` отбирал слот у работающего устройства.
+                // У SuperSpeed порт включает сам контроллер — там верить `CSC`.
+                let speed = (status >> regs::PORTSC_SPEED_SHIFT) & regs::PORTSC_SPEED_MASK;
+                if status & regs::PORTSC_ENABLED != 0 && speed < regs::SPEED_SUPER {
+                    kprintln!("  usb         : root port {port}: connect change on a working device ignored (port still enabled, PORTSC {status:#010x})");
+                } else {
+                    replugged |= 1 << (port - 1);
+                }
             }
             // SAFETY: см. выше; пишутся единицы только в признаки изменений,
             // `PED` (тоже RW1C) вычищен — иначе запись выключила бы порт.
@@ -1398,11 +1482,27 @@ impl Controller {
                     mouse |= m;
                     self.failed_ports.retain(|(p, _, _)| *p != port);
                 }
+                Err((_, XhciError::NoDevice)) => {
+                    // Ушло во время подъёма (дебаунс увидел отключение): не
+                    // отказ и не новость.
+                    kprintln!("  usb         : root port {port}: the device left before it was brought up");
+                    self.failed_identity = (0, 0);
+                }
                 Err((stage, err)) => {
-                    // Пауза растёт: 2, 4, 8 … до минуты.
+                    // Пауза растёт: 2, 4, 8 … до минуты. Устройство, для
+                    // которого нет драйвера (14.12: камера, сканер отпечатков,
+                    // Bluetooth Intel на P52), не повторяется вовсе — до
+                    // следующего подключения: каждая попытка сбрасывала бы
+                    // порт ради того же ответа.
                     let tries = tries.saturating_add(1);
+                    let unsupported = failure_kind(&err) == "unsupported";
                     let pause = (2000u64 << tries.min(5)).min(60_000);
-                    kprintln!("  usb         : port {port} failed while {stage}: {err} (try {tries}, next in {pause} ms)");
+                    if unsupported {
+                        kprintln!("  usb         : port {port} failed while {stage}: {err} (no retry until it is replugged)");
+                    } else {
+                        kprintln!("  usb         : port {port} failed while {stage}: {err} (try {tries}, next in {pause} ms)");
+                    }
+                    let pause = if unsupported { u64::MAX - now } else { pause };
                     if tries == 1 {
                         // Once per plug: the retries of a device that never
                         // comes up (15.11, B840) are not news.
@@ -1612,14 +1712,139 @@ impl Controller {
         // попытки. Разница между «не дошли до порта» и «застряли на порте»
         // стоит одной строки.
         kprintln!("  usb         : root port {port} occupied, resetting");
+        self.failed_identity = (0, 0);
+        // Дебаунс (14.12, Linux `hub_port_debounce`): подключение должно
+        // простоять 100 мс без `CSC`, прежде чем порт сбрасывают. Дешёвые
+        // приёмники «дребезжат» контактом сразу после вставки.
         // SAFETY: контракт функции.
-        let speed = unsafe { self.reset_port(port) }.map_err(|err| (Stage::Reset, err))?;
-        kprintln!(
-            "  usb         : device on root port {port}, {}",
-            regs::speed_name(speed)
-        );
-        // SAFETY: порт сброшен.
-        unsafe { self.attach_device(port, Place::default(), speed) }
+        unsafe { self.debounce_port(port) }.map_err(|err| (Stage::Reset, err))?;
+
+        // До [`ATTACH_TRIES`] попыток, как `hub_port_connect` у Linux: между
+        // ними слот уже возвращён (Disable Slot — в `attach_device`), порт
+        // выключается, пауза, новый сброс. Со второй попытки адрес выдаётся
+        // в два шага (BSR=1, см. `address_two_step`). «Не опознано» — только
+        // когда не вышло ни разу: решает вызывающий.
+        let mut last = (Stage::Reset, XhciError::NoDevice);
+        for attempt in 1..=ATTACH_TRIES {
+            if attempt > 1 {
+                // SAFETY: см. выше.
+                unsafe { self.disable_port(port) };
+                sleep_ms(ATTACH_RETRY_MS);
+                // SAFETY: см. выше.
+                if unsafe { self.regs.read_portsc(port) } & regs::PORTSC_CONNECTED == 0 {
+                    kprintln!("  usb         : root port {port}: the device left between attempts");
+                    return Err((Stage::Reset, XhciError::NoDevice));
+                }
+            }
+            // SAFETY: см. выше.
+            let before = unsafe { self.regs.read_portsc(port) };
+            // SAFETY: см. выше.
+            let reset = unsafe { self.reset_port(port, attempt > 1) };
+            // SAFETY: см. выше.
+            let after = unsafe { self.regs.read_portsc(port) };
+            let speed = (after >> regs::PORTSC_SPEED_SHIFT) & regs::PORTSC_SPEED_MASK;
+            let two_step = attempt > 1;
+            self.failed_slot = 0;
+            let result = match reset {
+                Ok(speed) => {
+                    kprintln!(
+                        "  usb         : device on root port {port}, {}{}",
+                        regs::speed_name(speed),
+                        if two_step { ", two-step addressing (BSR=1)" } else { "" }
+                    );
+                    // SAFETY: порт сброшен.
+                    unsafe { self.attach_device(port, Place::default(), speed, two_step) }
+                }
+                Err(err) => Err((Stage::Reset, err)),
+            };
+            match result {
+                Ok(found) => {
+                    if attempt > 1 {
+                        kprintln!("  usb         : root port {port} came up on attempt {attempt} of {ATTACH_TRIES}");
+                    }
+                    return Ok(found);
+                }
+                Err((stage, err)) => {
+                    let (vendor, product) = self.failed_identity;
+                    let line = alloc::format!(
+                        "root port {port} attempt {attempt}/{ATTACH_TRIES} failed while {stage}: {err}; {vendor:04x}:{product:04x}, speed {}, PORTSC {before:#010x} before reset, {after:#010x} after, slot {}",
+                        regs::speed_name(speed),
+                        self.failed_slot,
+                    );
+                    kprintln!("  usb         : {line}");
+                    super::events::note_failure(line);
+                    last = (stage, err);
+                    if !retriable(&err) {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    /// Дождаться, пока подключение на порту устоится (14.12, как
+    /// `hub_port_debounce` у Linux): [`DEBOUNCE_STABLE_MS`] подряд без `CSC`
+    /// и без смены признака подключения, не дольше [`DEBOUNCE_TIMEOUT_MS`].
+    /// Возвращает `PORTSC`; устройство ушло — [`XhciError::NoDevice`].
+    ///
+    /// # Safety
+    ///
+    /// Окно регистров должно быть отображено.
+    unsafe fn debounce_port(&mut self, port: u8) -> Result<u32, XhciError> {
+        let mut stable = 0u64;
+        let mut waited = 0u64;
+        // SAFETY: контракт функции.
+        let mut connection = unsafe { self.regs.read_portsc(port) } & regs::PORTSC_CONNECTED;
+        loop {
+            // SAFETY: см. выше.
+            let status = unsafe { self.regs.read_portsc(port) };
+            let changed = status & regs::PORTSC_CONNECT_CHANGE != 0;
+            if changed {
+                // SAFETY: см. выше; пишется единица только в `CSC`.
+                unsafe {
+                    self.regs.write_portsc(port, (status & !regs::PORTSC_RW1C_MASK) | regs::PORTSC_CONNECT_CHANGE);
+                }
+            }
+            if !changed && status & regs::PORTSC_CONNECTED == connection {
+                stable += DEBOUNCE_STEP_MS;
+                if stable >= DEBOUNCE_STABLE_MS {
+                    if connection == 0 {
+                        return Err(XhciError::NoDevice);
+                    }
+                    if waited > DEBOUNCE_STABLE_MS {
+                        kprintln!("  usb         : root port {port}: connection settled after {waited} ms");
+                    }
+                    return Ok(status);
+                }
+            } else {
+                stable = 0;
+                connection = status & regs::PORTSC_CONNECTED;
+            }
+            if waited >= DEBOUNCE_TIMEOUT_MS {
+                return Err(XhciError::Unstable(port));
+            }
+            sleep_ms(DEBOUNCE_STEP_MS);
+            waited += DEBOUNCE_STEP_MS;
+        }
+    }
+
+    /// Выключить порт перед повторной попыткой (14.12): запись единицы в
+    /// `PED`. Порт SuperSpeed не трогается — выключенный, он выходит только
+    /// через смену состояния линии; ему достаточно горячего сброса.
+    ///
+    /// # Safety
+    ///
+    /// Окно регистров должно быть отображено; слот устройства уже возвращён.
+    unsafe fn disable_port(&mut self, port: u8) {
+        // SAFETY: контракт функции.
+        let status = unsafe { self.regs.read_portsc(port) };
+        let speed = (status >> regs::PORTSC_SPEED_SHIFT) & regs::PORTSC_SPEED_MASK;
+        if status & regs::PORTSC_ENABLED == 0 || speed >= regs::SPEED_SUPER {
+            return;
+        }
+        // SAFETY: см. выше; `PED` — RW1C, единица выключает порт.
+        unsafe { self.regs.write_portsc(port, (status & !regs::PORTSC_RW1C_MASK) | regs::PORTSC_ENABLED) };
     }
 
     /// Подключить одно устройство: слот, адрес, дескрипторы, конфигурация. Хаб
@@ -1629,11 +1854,16 @@ impl Controller {
     ///
     /// Контроллер должен работать, порт (корневой или хаба) — сброшен и
     /// разрешён.
+    ///
+    /// `two_step` (14.12) — выдавать адрес в два шага (BSR=1, дескриптор,
+    /// Evaluate Context, BSR=0): так Linux поднимает устройства, которые на
+    /// прямой `Address Device` отвечают ошибкой транзакции.
     unsafe fn attach_device(
         &mut self,
         port: u8,
         place: Place,
         speed: u32,
+        two_step: bool,
     ) -> Result<(bool, bool), (Stage, XhciError)> {
         // SAFETY: контракт функции.
         let event = unsafe {
@@ -1645,13 +1875,29 @@ impl Controller {
         }
         .map_err(|err| (Stage::Address, err))?;
         let slot = event.slot_id();
+        self.failed_slot = slot;
 
         let allocate = |bytes| dma::alloc(bytes).map_err(|err| (Stage::Address, err.into()));
-        let context = allocate(self.regs.context_size * 32)?;
-        let input = allocate(self.regs.context_size * 33)?;
-        let ep0 = Ring::new(allocate(RING_ENTRIES * ring::TRB_LEN)?);
-        let interrupt = Ring::new(allocate(RING_ENTRIES * ring::TRB_LEN)?);
-        let report = allocate(PAGE_SIZE)?;
+        let buffers = (|| -> Result<(DmaBuffer, DmaBuffer, Ring, Ring, DmaBuffer), (Stage, XhciError)> {
+            Ok((
+                allocate(self.regs.context_size * 32)?,
+                allocate(self.regs.context_size * 33)?,
+                Ring::new(allocate(RING_ENTRIES * ring::TRB_LEN)?),
+                Ring::new(allocate(RING_ENTRIES * ring::TRB_LEN)?),
+                allocate(PAGE_SIZE)?,
+            ))
+        })();
+        let (context, input, ep0, interrupt, report) = match buffers {
+            Ok(buffers) => buffers,
+            Err(failure) => {
+                // 14.12: слот не теряется и при нехватке памяти (повторные
+                // попытки выделяют его заново). Выделенное до отказа не
+                // возвращается — окно DMA почти исчерпано, и это мелочь.
+                // SAFETY: слот выдан только что, контекст ему не сообщён.
+                unsafe { self.release_slot(slot) };
+                return Err(failure);
+            }
+        };
 
         // Массив контекстов: контроллер узнаёт из него, где лежит состояние
         // устройства этого слота.
@@ -1687,16 +1933,19 @@ impl Controller {
             described_by: 0,
             interface: (0, 0),
             out: None,
+            max_packet0: regs::default_max_packet_size(speed),
         };
 
         // SAFETY: контракт функции; контексты выделены и обнулены.
-        match unsafe { self.bring_up(&mut device) } {
+        match unsafe { self.bring_up(&mut device, two_step) } {
             Ok(_) => {}
             Err(failure) => {
                 // Слот возвращается и при отказе: за хабом устройств бывает
                 // больше, чем при одном корневом порте, и потерянные слоты
                 // кончились бы.
-                self.failed_identity = device.identity;
+                if device.identity != (0, 0) {
+                    self.failed_identity = device.identity;
+                }
                 // SAFETY: устройство не в списке, звонков ему не будет.
                 unsafe {
                     self.release_slot(slot);
@@ -1743,10 +1992,25 @@ impl Controller {
     /// # Safety
     ///
     /// См. [`Controller::attach_device`]; слот выделен.
-    unsafe fn bring_up(&mut self, device: &mut Device) -> Result<u8, (Stage, XhciError)> {
+    unsafe fn bring_up(&mut self, device: &mut Device, two_step: bool) -> Result<u8, (Stage, XhciError)> {
         let (slot, speed) = (device.slot, device.speed);
-        // SAFETY: контракт функции; контексты выделены и обнулены.
-        unsafe { self.address_device(device, speed) }.map_err(|err| (Stage::Address, err))?;
+        if take_fault() {
+            kprintln!("  usb         : slot {slot}: test fault injected (usb fault), Address Device reported as failed");
+            return Err((
+                Stage::Address,
+                XhciError::CommandFailed { command: ring::TRB_ADDRESS_DEVICE, code: 4 },
+            ));
+        }
+        if two_step {
+            // SAFETY: контракт функции; контексты выделены и обнулены.
+            unsafe { self.address_two_step(device) }.map_err(|err| (Stage::Address, err))?;
+        } else {
+            let packet = regs::default_max_packet_size(speed);
+            // SAFETY: контракт функции; контексты выделены и обнулены.
+            unsafe { self.address_device(device, speed, false, packet) }.map_err(|err| (Stage::Address, err))?;
+        }
+        // SET_ADDRESS settle (14.12, как Linux `hub_set_address`).
+        sleep_ms(SET_ADDRESS_SETTLE_MS);
         kprintln!("  usb         : slot {slot} addressed");
 
         // SAFETY: устройство отвечает на управляющей точке.
@@ -2532,8 +2796,44 @@ impl Controller {
             regs::speed_name(speed),
             if place.tt.0 != 0 { ", through the hub's translator" } else { "" }
         );
+        self.failed_identity = (0, 0);
+        self.failed_slot = 0;
         // SAFETY: порт хаба сброшен и разрешён.
-        match unsafe { self.attach_device(root, place, speed) } {
+        let mut outcome = unsafe { self.attach_device(root, place, speed, false) };
+        // Повторы, как у корневого порта (14.12): новый сброс порта хаба и
+        // адрес в два шага.
+        let mut attempt = 1u8;
+        while let Err((stage, err)) = outcome {
+            let line = alloc::format!(
+                "hub {hub} port {port} attempt {attempt}/{ATTACH_TRIES} failed while {stage}: {err}; {:04x}:{:04x}, speed {}, slot {}",
+                self.failed_identity.0,
+                self.failed_identity.1,
+                regs::speed_name(speed),
+                self.failed_slot,
+            );
+            kprintln!("  usb         : {line}");
+            super::events::note_failure(line);
+            if attempt >= ATTACH_TRIES || !retriable(&err) {
+                break;
+            }
+            attempt += 1;
+            sleep_ms(ATTACH_RETRY_MS);
+            // SAFETY: см. выше.
+            let speed = match unsafe { self.reset_hub_port(hub, port) } {
+                Ok(speed) => speed,
+                Err(err) => {
+                    outcome = Err((Stage::Reset, err));
+                    break;
+                }
+            };
+            let Some(place) = self.find(hub).map(|d| Place::child(d, port, speed)) else {
+                break;
+            };
+            self.failed_slot = 0;
+            // SAFETY: порт хаба сброшен заново.
+            outcome = unsafe { self.attach_device(root, place, speed, true) };
+        }
+        match outcome {
             Ok((keyboard, mouse)) => (keyboard, mouse, true),
             Err((stage, err)) => {
                 kprintln!("  usb         : hub {hub} port {port} failed while {stage}: {err}");
@@ -2696,7 +2996,11 @@ impl Controller {
     /// # Safety
     ///
     /// Слот должен быть выделен, а контексты — принадлежать этому слоту.
-    unsafe fn address_device(&mut self, device: &mut Device, speed: u32) -> Result<(), XhciError> {
+    ///
+    /// `bsr` (14.12) — Block Set Address Request: контроллер готовит слот,
+    /// но `SET_ADDRESS` устройству не шлёт (оно остаётся на адресе 0);
+    /// `max_packet` — размер пакета управляющей точки для контекста.
+    unsafe fn address_device(&mut self, device: &mut Device, speed: u32, bsr: bool, max_packet: u16) -> Result<(), XhciError> {
         // SAFETY: контракт функции.
         unsafe { self.clear_input(device) };
 
@@ -2727,8 +3031,10 @@ impl Controller {
         // Контекст управляющей точки. `CErr = 3` — сколько раз контроллер
         // повторит передачу при ошибке шины; ноль означал бы «не повторять», и
         // единственная помеха на линии выглядела бы как отказ устройства.
-        let max_packet = regs::default_max_packet_size(speed);
-        let dequeue = device.ep0.phys() | if device.ep0.initial_cycle() { 1 } else { 0 };
+        // Указатель — туда, где кольцо сейчас (14.12): после шага с BSR=1
+        // по нему уже прошла передача, а второй `Address Device` заново
+        // берёт точку из входного контекста.
+        let dequeue = device.ep0.enqueue_pointer();
         // SAFETY: см. выше.
         unsafe {
             self.write_context(&device.input, 2, 1, (u32::from(max_packet) << 16) | (4 << 3) | (3 << 1));
@@ -2745,10 +3051,62 @@ impl Controller {
                 parameter: device.input.phys().as_u64(),
                 status: 0,
                 control: (ring::TRB_ADDRESS_DEVICE << ring::TRB_TYPE_SHIFT)
-                    | (u32::from(device.slot) << 24),
+                    | (u32::from(device.slot) << 24)
+                    | if bsr { TRB_BSR } else { 0 },
             })
         }?;
+        device.max_packet0 = max_packet;
         Ok(())
+    }
+
+    /// Адрес в два шага (14.12), как Linux поднимает устройство на xHCI
+    /// «новой схемой» (`hub_port_init`, `use_new_scheme`):
+    ///
+    /// 1. `Address Device` с BSR=1 — слот в состоянии Default, устройство на
+    ///    адресе 0, `SET_ADDRESS` не уходит;
+    /// 2. `GET_DESCRIPTOR(DEVICE)` на 64 байта (low speed — 8): из первых
+    ///    восьми — настоящий размер пакета управляющей точки;
+    /// 3. `Evaluate Context` с ним;
+    /// 4. `Address Device` с BSR=0 — теперь `SET_ADDRESS`.
+    ///
+    /// Устройство, у которого `SET_ADDRESS` первым запросом после сброса не
+    /// проходит (ошибка транзакции), так обычно поднимается.
+    ///
+    /// # Safety
+    ///
+    /// См. [`Controller::address_device`].
+    unsafe fn address_two_step(&mut self, device: &mut Device) -> Result<(), XhciError> {
+        let speed = device.speed;
+        // Full speed — 64, как у Linux: устройство с пакетом 8 ответит
+        // коротким пакетом, и первых восьми байт хватит.
+        let guess = if speed == regs::SPEED_FULL { 64 } else { regs::default_max_packet_size(speed) };
+        // SAFETY: контракт функции.
+        unsafe { self.address_device(device, speed, true, guess) }?;
+        let want = if speed == regs::SPEED_LOW { 8 } else { 64 };
+        // SAFETY: слот в Default, точка 0 сообщена контроллеру.
+        let read = unsafe { self.get_descriptor(device, usb::DESC_DEVICE, 0, want) }?;
+        if read < 8 {
+            return Err(XhciError::ShortDescriptor);
+        }
+        // SAFETY: буфер выделен на страницу, прочитано не больше `want`.
+        let raw = unsafe { device.report.as_ptr::<u8>().add(7).read_volatile() };
+        let packet = if speed >= regs::SPEED_SUPER {
+            1u16 << raw.min(15)
+        } else if matches!(raw, 8 | 16 | 32 | 64) {
+            u16::from(raw)
+        } else {
+            regs::default_max_packet_size(speed)
+        };
+        kprintln!(
+            "  usb         : slot {}: BSR=1 step read {read} byte(s) at address 0, {packet}-byte control packets",
+            device.slot
+        );
+        if packet != guess {
+            // SAFETY: слот в Default — Evaluate Context разрешён.
+            unsafe { self.update_max_packet(device, packet) }?;
+        }
+        // SAFETY: см. выше.
+        unsafe { self.address_device(device, speed, false, packet) }
     }
 
     /// Прочитать дескрипторы и понять, хаб это или HID.
@@ -2796,7 +3154,7 @@ impl Controller {
         // значением, которое было записано в контекст (см. `address_device`), а
         // не с чем-то отдельно взятым: расхождение возможно только у low- и
         // full-speed, где предполагалось 8, а разрешены и 16, 32, 64.
-        if max_packet != regs::default_max_packet_size(speed) {
+        if max_packet != device.max_packet0 {
             // SAFETY: см. выше.
             unsafe { self.update_max_packet(device, max_packet) }?;
         }
@@ -2920,6 +3278,7 @@ impl Controller {
                     | (u32::from(device.slot) << 24),
             })
         }?;
+        device.max_packet0 = size;
         Ok(())
     }
 
@@ -3688,6 +4047,16 @@ impl Controller {
         }
         if !compare_mask {
             return false;
+        }
+        // Срок повтора отказавшего порта (14.12): на тихой шине ни события,
+        // ни разницы маски не будет, и без этой проверки порт, не
+        // поднявшийся один раз, ждал бы, пока на шине что-нибудь случится.
+        let now = crate::time::uptime_ms();
+        let connected = self.connected;
+        if self.failed_ports.iter().any(|(port, retry_at, _)| {
+            now >= *retry_at && connected & 1u32.checked_shl(u32::from(*port) - 1).unwrap_or(0) != 0
+        }) {
+            return true;
         }
         let known = self.connected;
         // SAFETY: контракт функции.

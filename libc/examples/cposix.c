@@ -209,7 +209,9 @@ static void check_process(void) {
     struct rlimit stack;
     struct rlimit files;
     int limits = getrlimit(RLIMIT_STACK, &stack) == 0 && stack.rlim_cur >= 1024 * 1024 &&
-                 getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur == 35; /* 3 + 32, фаза 65a */
+                 getrlimit(RLIMIT_NOFILE, &files) == 0 && files.rlim_cur == 3 + 1024;
+    /* 3 + 32 с фазы 65a, 3 + 1024 с 10.11 (OBSOS/Servo упирались в EMFILE,
+     * `FREEOS_MAX_OPEN_FILES`); проверка отставала до 18.12. */
     printf("cposix: stack limit %lu, open files %lu\n", (unsigned long)stack.rlim_cur,
            (unsigned long)files.rlim_cur);
     check(limits, "getrlimit tells the real stack and file limits");

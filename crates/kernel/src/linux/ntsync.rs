@@ -646,8 +646,8 @@ fn wait(dev: &Arc<Device>, arg: usize, all: bool) -> i64 {
                     });
                     continue;
                 }
-                let ms = (at - now).div_ceil(1_000_000) as u64;
-                Some(crate::time::uptime_ms().saturating_add(ms.max(1)))
+                // Absolute deadline rounded up (17.12), never early.
+                Some(at.div_ceil(1_000_000) as u64)
             }
         };
         crate::sched::block_on_futex(key, until, || waiter.signaled.load(Ordering::Acquire) != -1);

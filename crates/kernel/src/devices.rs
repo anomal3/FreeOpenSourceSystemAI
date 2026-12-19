@@ -328,6 +328,15 @@ pub fn report() -> String {
                     device.subclass,
                     device.prog_if,
                 );
+                // Поле 11 (14.12) — причина словами у драйвера, который есть,
+                // но устройство не поднял (`failed`): Intel Wi-Fi с упавшей
+                // микропрограммой. Строка без причины остаётся из десяти полей.
+                if state == "failed" {
+                    let note = if driver == "iwlwifi" { crate::net::iwlwifi::census_note(device.address) } else { None };
+                    let note = note.unwrap_or_else(|| String::from("the driver could not start the device"));
+                    out.pop();
+                    let _ = writeln!(out, "\t{note}");
+                }
             }
         }
     }
@@ -398,6 +407,12 @@ pub fn census_text() -> String {
         let verdict = match state {
             "active" => alloc::format!("{driver}, working"),
             "idle" => alloc::format!("{driver} is in this kernel, but not on this device"),
+            // 14.12: the driver took the device and failed to start it.
+            "failed" => {
+                without += 1;
+                let why = if driver == "iwlwifi" { crate::net::iwlwifi::census_note(device.address) } else { None };
+                alloc::format!("{driver} took this device but could not start it: {}", why.as_deref().unwrap_or("see the log"))
+            }
             "not-needed" => String::from("set up by the firmware, no driver needed"),
             "firmware" => {
                 without += 1;

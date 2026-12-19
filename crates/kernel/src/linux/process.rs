@@ -282,7 +282,8 @@ const MAX_VECTOR: usize = 1900;
 const MAX_VECTOR_BYTES: usize = 44 * 1024;
 
 /// Вектор строк `argv`/`envp` из памяти программы; `NULL` — пустой.
-fn user_vector(ptr: usize, bytes: &mut usize) -> Result<Vec<String>, i64> {
+/// Строки — байтами, как у Linux (14.12, см. `user_arg_string`).
+fn user_vector(ptr: usize, bytes: &mut usize) -> Result<Vec<Vec<u8>>, i64> {
     let mut out = Vec::new();
     if ptr == 0 {
         return Ok(out);
@@ -300,7 +301,7 @@ fn user_vector(ptr: usize, bytes: &mut usize) -> Result<Vec<String>, i64> {
         if string == 0 {
             break;
         }
-        let text = super::user_string(string)?;
+        let text = super::user_arg_string(string)?;
         *bytes += text.len() + 1;
         if *bytes > MAX_VECTOR_BYTES {
             return Err(-E2BIG);
@@ -339,7 +340,7 @@ pub fn execve(frame: &mut crate::arch::TrapFrame, path: usize, argv: usize, envp
     // Аргументы — в журнал (фаза 71j): процессы Wine все зовутся `wine`, а
     // программа Windows — в `argv[1]`; без этого не видно, кто кого плодит.
     if args.len() > 1 {
-        let mut line = args[1..].join(" ");
+        let mut line = args[1..].iter().map(|arg| String::from_utf8_lossy(arg)).collect::<Vec<_>>().join(" ");
         if line.len() > 160 {
             let mut cut = 160;
             while !line.is_char_boundary(cut) {
@@ -347,7 +348,7 @@ pub fn execve(frame: &mut crate::arch::TrapFrame, path: usize, argv: usize, envp
             }
             line.truncate(cut);
         }
-        let debug = env.iter().find(|var| var.starts_with("WINEDEBUG=")).map_or("", |var| var.as_str());
+        let debug = env.iter().find(|var| var.starts_with(b"WINEDEBUG=")).map_or(alloc::borrow::Cow::Borrowed(""), |var| String::from_utf8_lossy(var));
         crate::kprintln!("  linux       : {} execve '{shown}' with {line} {debug}", crate::sched::current());
     }
     let result = exec_linux(frame, linux, args, &env, 0);
@@ -361,7 +362,7 @@ pub fn execve(frame: &mut crate::arch::TrapFrame, path: usize, argv: usize, envp
 
 /// `execve` по пути Linux: сценарий с `#!` — через его интерпретатор,
 /// остальное — в ядро ([`crate::user::exec`]).
-fn exec_linux(frame: &mut crate::arch::TrapFrame, linux: String, args: Vec<String>, env: &[String], depth: usize) -> i64 {
+fn exec_linux(frame: &mut crate::arch::TrapFrame, linux: String, args: Vec<Vec<u8>>, env: &[Vec<u8>], depth: usize) -> i64 {
     let cred = crate::user::credentials();
     let native = crate::linux_path::resolve(&linux, cred);
     let node = match crate::fs::resolve_as(cred, &native, Access::SEARCH) {
@@ -399,23 +400,26 @@ fn exec_linux(frame: &mut crate::arch::TrapFrame, linux: String, args: Vec<Strin
         if next.try_reserve(args.len() + 3).is_err() {
             return -e::ENOMEM;
         }
-        next.push(String::from(interp));
+        next.push(interp.as_bytes().to_vec());
         if let Some(extra) = extra.filter(|extra| !extra.is_empty()) {
-            next.push(String::from(extra));
+            next.push(extra.as_bytes().to_vec());
         }
-        next.push(linux);
+        next.push(linux.into_bytes());
         next.extend(args.into_iter().skip(1));
         return exec_linux(frame, String::from(interp), next, env, depth + 1);
     }
 
-    let argv: Vec<&str> = args.iter().map(String::as_str).collect();
-    let envp: Vec<&str> = env.iter().map(String::as_str).collect();
+    let argv: Vec<&[u8]> = args.iter().map(Vec::as_slice).collect();
+    let envp: Vec<&[u8]> = env.iter().map(Vec::as_slice).collect();
     match crate::user::exec(frame, &native, &argv, &envp) {
         Ok(()) => {
             exec_done(own_pid());
             0
         }
         Err(crate::user::ExecError::Busy) => -e::EAGAIN,
+        // The strings do not fit the new program's stack (14.12): before,
+        // what did not fit was dropped without a word.
+        Err(crate::user::ExecError::TooBig) => -E2BIG,
         Err(crate::user::ExecError::Load(err)) => {
             use crate::user::Error;
             match err {
@@ -423,7 +427,13 @@ fn exec_linux(frame: &mut crate::arch::TrapFrame, linux: String, args: Vec<Strin
                 Error::NoFilesystem => -e::ENOENT,
                 Error::OutOfMemory | Error::Map(_) => -e::ENOMEM,
                 Error::TooManyTasks | Error::AlreadyRunning => -e::EAGAIN,
-                Error::Elf(_) | Error::WriteExecute(_) | Error::TooManySegments => -ENOEXEC,
+                err @ (Error::Elf(_) | Error::WriteExecute(_) | Error::TooManySegments) => {
+                    // 18.12 (CI 50325562008): why, and what the file starts with - a
+                    // bare -8 did not tell a damaged program from a damaged loader.
+                    let shown = &head[..read.min(8)];
+                    crate::kprintln!("  linux       : execve '{linux}': {err} (the file starts {shown:02x?})");
+                    -ENOEXEC
+                }
             }
         }
     }

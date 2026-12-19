@@ -226,7 +226,59 @@ pub enum Scheme {
     /// обе операции. Корни равны по размеру намеренно: образ, поместившийся в
     /// один слот, обязан помещаться и во второй, иначе откат оказался бы
     /// возможен не всегда.
-    Slots,
+    ///
+    /// `slot_bytes` — размер **каждого** слота (округляется вверх до
+    /// выравнивания); сколько это — решает [`slot_bytes`]. До 14.12 слоты
+    /// брали по трети диска, и человек с диском 40 ГБ получал 13 ГБ под свои
+    /// файлы.
+    Slots { slot_bytes: u64 },
+}
+
+// --- размер системного слота (14.12, решение Романа) --------------------------
+//
+// Слот держит только систему (`/bin`, эталоны, ключи; ядро и initrd - на ESP,
+// пакеты - на разделе состояния): ~0,4 ГБ. Всё остальное диска - человеку.
+// Числа собраны здесь, чтобы их можно было подстроить в одном месте.
+
+const GIB: u64 = 1024 * 1024 * 1024;
+const MIB: u64 = 1024 * 1024;
+
+/// Слот не больше 5 ГиБ: запас на много месяцев обновлений (Роман, 14.12).
+pub const SLOT_MAX_BYTES: u64 = 5 * GIB;
+/// И не меньше 2 ГиБ, если диск это позволяет.
+pub const SLOT_FLOOR_BYTES: u64 = 2 * GIB;
+/// Обычная доля слота - 1/16 диска (40 ГБ -> 2,5 ГиБ).
+pub const SLOT_DISK_SHARE: u64 = 16;
+/// Нижняя граница - и не меньше трёх систем нынешнего размера.
+pub const SLOT_PAYLOAD_TIMES: u64 = 3;
+/// Раздел состояния получает не меньше 40 % диска...
+pub const STATE_MIN_PERCENT: u64 = 40;
+/// ...ради чего слот ужимается, но не ниже двух систем и 256 МиБ сверху.
+pub const SLOT_TIGHT_TIMES: u64 = 2;
+pub const SLOT_TIGHT_HEADROOM: u64 = 256 * MIB;
+
+/// Размер каждого системного слота на диске `disk_bytes` с ESP `esp_bytes`,
+/// когда сама система (то, что ложится в слот) занимает `system_bytes`.
+///
+/// `slot = clamp(disk / 16, max(2 ГиБ, система x 3), 5 ГиБ)`; если после двух
+/// слотов и ESP состоянию остаётся меньше 40 % диска, слоты ужимаются до
+/// того, что 40 % оставляет, но не ниже `система x 2 + 256 МиБ`. Не выходит и
+/// так - `None`: диск слишком мал (установщик говорит это словами).
+/// Результат кратен 1 МиБ.
+#[must_use]
+pub fn slot_bytes(disk_bytes: u64, esp_bytes: u64, system_bytes: u64) -> Option<u64> {
+    let lower = align_up(SLOT_FLOOR_BYTES.max(system_bytes.saturating_mul(SLOT_PAYLOAD_TIMES)), MIB);
+    let mut slot = align_up((disk_bytes / SLOT_DISK_SHARE).min(SLOT_MAX_BYTES), MIB).max(lower);
+    let state_floor = disk_bytes / 100 * STATE_MIN_PERCENT;
+    let room = disk_bytes.checked_sub(esp_bytes)?.checked_sub(state_floor)?;
+    if slot.saturating_mul(2) > room {
+        slot = align_down(room / 2, MIB);
+        let tight = system_bytes.saturating_mul(SLOT_TIGHT_TIMES) + SLOT_TIGHT_HEADROOM;
+        if slot < tight {
+            return None;
+        }
+    }
+    Some(slot)
 }
 
 /// Раскладка разделов на носителе.
@@ -282,17 +334,16 @@ pub fn plan(sector_count: u64, sector: usize, esp_bytes: u64, scheme: Scheme) ->
                 layout.root = Some(Range { first_lba: first, last_lba: last_usable });
             }
         }
-        Scheme::Slots => {
+        Scheme::Slots { slot_bytes } => {
             let first = align_up(esp_last + 1, alignment);
             if first + alignment > last_usable {
                 return Err(Error::TooSmall);
             }
-            let available = last_usable - first + 1;
-            // Треть на каждый корень, остаток — состоянию. Не поровну на три:
-            // остаток от выравнивания обязан достаться **состоянию**, потому
-            // что корни должны быть равны друг другу, а состояние — никому.
-            let slot = align_down(available / 3, alignment);
-            if slot < alignment {
+            // Корни - заданного размера, всё остальное - состоянию (14.12;
+            // раньше по трети на каждый). Корни равны друг другу, остаток от
+            // выравнивания достаётся состоянию.
+            let slot = align_up(slot_bytes.div_ceil(sector as u64), alignment);
+            if slot < alignment || first + 2 * slot > last_usable {
                 return Err(Error::TooSmall);
             }
             let root_a = Range { first_lba: first, last_lba: first + slot - 1 };
@@ -769,7 +820,8 @@ mod tests {
     /// выяснилось бы это ровно тогда, когда откатываться уже нужно.
     #[test]
     fn both_slots_are_the_same_size() {
-        let layout = plan(DISK_SECTORS, SECTOR, 8 * 1024 * 1024, Scheme::Slots).expect("раскладка");
+        let layout = plan(DISK_SECTORS, SECTOR, 8 * 1024 * 1024, Scheme::Slots { slot_bytes: 16 * 1024 * 1024 })
+            .expect("раскладка");
         let (a, b, state) = (
             layout.root.expect("слот A"),
             layout.root_b.expect("слот B"),
@@ -793,9 +845,58 @@ mod tests {
     #[test]
     fn a_disk_too_small_for_slots_is_rejected() {
         assert_eq!(
-            plan(DISK_SECTORS, SECTOR, 60 * 1024 * 1024, Scheme::Slots),
+            plan(DISK_SECTORS, SECTOR, 60 * 1024 * 1024, Scheme::Slots { slot_bytes: 1024 * 1024 }),
             Err(Error::TooSmall)
         );
+        // Слоты, которые вместе больше диска, - тоже отказ, а не обрезанный B.
+        assert_eq!(
+            plan(DISK_SECTORS, SECTOR, 8 * 1024 * 1024, Scheme::Slots { slot_bytes: 30 * 1024 * 1024 }),
+            Err(Error::TooSmall)
+        );
+    }
+
+    /// Размеры слотов на типичных дисках (14.12): система ~0,4 ГБ, ESP 512 МиБ.
+    /// Под данные остаётся всё, кроме ESP и двух слотов.
+    #[test]
+    fn slot_sizes_on_typical_disks() {
+        const SYSTEM: u64 = 400 * MIB;
+        const ESP: u64 = 512 * MIB;
+        for (disk_gib, slot) in [
+            (8u64, 2 * GIB),
+            (16, 2 * GIB),
+            (40, 5 * GIB / 2),
+            (240, 5 * GIB),
+            (1000, 5 * GIB),
+        ] {
+            let disk = disk_gib * GIB;
+            assert_eq!(slot_bytes(disk, ESP, SYSTEM), Some(slot), "диск {disk_gib} ГиБ");
+            // Раскладка честно его выдерживает: A = B, состояние - остаток.
+            let layout = plan(disk / 512, 512, ESP, Scheme::Slots { slot_bytes: slot }).expect("раскладка");
+            let (a, b, state) = (layout.root.unwrap(), layout.root_b.unwrap(), layout.state.unwrap());
+            assert_eq!(a.bytes(512), slot);
+            assert_eq!(b.bytes(512), slot);
+            let state = state.bytes(512);
+            assert!(state * 100 >= disk * STATE_MIN_PERCENT, "диск {disk_gib} ГиБ: состояние {state}");
+            assert!(state + 2 * slot + ESP + 2 * MIB >= disk);
+        }
+        // 40 ГБ: под данные ~34,4 ГиБ (было 13,1 ГБ при третях).
+        let state40 = 40 * GIB - ESP - 2 * (5 * GIB / 2);
+        assert!(state40 > 34 * GIB);
+    }
+
+    /// Мелкий носитель (SD-карта Raspberry Pi на «8 ГБ» = 8·10⁹ байт): слоты
+    /// ужимаются, чтобы состоянию осталось 40 %; совсем мелкий - отказ.
+    #[test]
+    fn small_media_shrink_slots_or_refuse() {
+        const ESP: u64 = 512 * MIB;
+        let card = 8_000_000_000u64;
+        let slot = slot_bytes(card, ESP, 400 * MIB).expect("8 ГБ карта");
+        assert!(slot < 2 * GIB && slot >= 2 * 400 * MIB + SLOT_TIGHT_HEADROOM);
+        assert!(card - ESP - 2 * slot >= card / 100 * STATE_MIN_PERCENT);
+        // 4 ГиБ: две системы по 0,6 ГБ с запасом и 40 % состояния не влезают.
+        assert_eq!(slot_bytes(4 * GIB, ESP, 600 * MIB), None);
+        // Крупная система поднимает нижнюю границу: 1 ГиБ x 3.
+        assert_eq!(slot_bytes(40 * GIB, ESP, GIB), Some(3 * GIB));
     }
 
     #[test]

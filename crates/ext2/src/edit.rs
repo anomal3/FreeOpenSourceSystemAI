@@ -387,6 +387,32 @@ impl Editor {
         Ok(())
     }
 
+    /// Жёсткая ссылка (14.12): ещё одно имя `name` в каталоге `parent` для
+    /// файла `number`, счётчик ссылок inode +1. Каталогу второе имя не
+    /// положено ([`Error::IsADirectory`]); занятое имя — [`Error::Exists`].
+    /// Последнее имя уносит файл в [`Editor::unlink`], как и раньше.
+    pub fn link(&mut self, dev: &mut dyn BlockDevice, number: u32, parent: u32, name: &str) -> Result<()> {
+        /// `EXT2_LINK_MAX` Linux.
+        const LINK_MAX: u16 = 32000;
+        check_name(name)?;
+        let inode = self.read_inode(dev, number)?;
+        if inode.mode & 0xF000 == MODE_DIRECTORY {
+            return Err(Error::IsADirectory);
+        }
+        if inode.links == 0 {
+            return Err(Error::NotFound);
+        }
+        if inode.links >= LINK_MAX {
+            return Err(Error::NoSpace);
+        }
+        if self.lookup(dev, parent, name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        self.mark_dirty(dev)?;
+        self.add_entry(dev, parent, name, number, DIR_TYPE_REGULAR)?;
+        self.bump_links(dev, number, 1)
+    }
+
     /// Лежит ли каталог `dir` внутри `ancestor` (или это он сам) — по цепочке
     /// «..» до корня.
     fn is_within(&mut self, dev: &mut dyn BlockDevice, mut dir: u32, ancestor: u32) -> Result<bool> {
@@ -968,7 +994,9 @@ impl Editor {
         for block in (start..geometry.blocks).chain(geometry.first_data_block..start) {
             let (group, index) = self.locate_block(block);
             if self.take_bit(dev, geometry.block_bitmap_block(group), index)? {
-                self.free_blocks_in_group[group as usize] -= 1;
+                // A volume the kernel wrote may carry a group count of zero
+                // with free bits (14.12, fpk-update): the bit decides.
+                self.free_blocks_in_group[group as usize] = self.free_blocks_in_group[group as usize].saturating_sub(1);
                 self.block_hint = block + 1;
                 if zero {
                     self.zero_block(dev, block)?;
@@ -999,7 +1027,9 @@ impl Editor {
         for number in (start..=total).chain(FIRST_INODE..start) {
             let (group, index) = self.geometry.locate_inode(number)?;
             if self.take_bit(dev, self.geometry.inode_bitmap_block(group), index)? {
-                self.free_inodes_in_group[group as usize] -= 1;
+                // A volume the kernel wrote may carry a group count of zero
+                // with free bits (14.12, fpk-update): the bit decides.
+                self.free_inodes_in_group[group as usize] = self.free_inodes_in_group[group as usize].saturating_sub(1);
                 self.inode_hint = number + 1;
                 return Ok(number);
             }

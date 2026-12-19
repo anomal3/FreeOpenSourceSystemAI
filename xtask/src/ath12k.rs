@@ -114,12 +114,18 @@ pub fn fetch() -> Result<bool> {
         if good(&target, size, digest) {
             continue;
         }
+        if crate::linuxfw::from_local(source, &target) && good(&target, size, digest) {
+            continue;
+        }
+        let _ = fs::remove_file(&target);
         let url = format!(
             "https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/{source}?id={REVISION}"
         );
         say!("> curl {url}");
         let status = Command::new("curl")
-            .args(["--location", "--fail", "--silent", "--show-error", "--retry", "3", "--output"])
+            .args(["--location", "--fail", "--silent", "--show-error"])
+            .args(crate::linuxfw::CURL_RETRY)
+            .arg("--output")
             .arg(&target)
             .arg(&url)
             .status();

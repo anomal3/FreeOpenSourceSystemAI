@@ -152,6 +152,8 @@ pub fn build(source: &Path, work: &Path, arch: Arch) -> Result<()> {
         thirdparty::to_posix(&host.join("include"))
     );
     let host_ld = format!("BUILD_LDFLAGS=-L{}", thirdparty::to_posix(&host.join("lib")));
+    // libpng of the build machine wants libm off Windows (CI on Linux).
+    let host_png = String::from(if cfg!(windows) { "BUILD_LIBPNG_LDFLAGS=-lpng -lz" } else { "BUILD_LIBPNG_LDFLAGS=-lpng -lz -lm" });
     let pkg_config = format!("PKG_CONFIG={triple}-pkg-config");
     let netsurf_prefix = format!("PREFIX={PREFIX}");
     let mut args: Vec<&str> = vec!["-j6", &shell, "TARGET=framebuffer"];
@@ -160,7 +162,7 @@ pub fn build(source: &Path, work: &Path, arch: Arch) -> Result<()> {
         &pkg_config,
         &host_cc,
         &host_ld,
-        "BUILD_LIBPNG_LDFLAGS=-lpng -lz",
+        &host_png,
         &netsurf_prefix,
         // Без JavaScript — так и задумано: Duktape и его привязки (nsgenbind)
         // не собираются вовсе. Без OpenSSL: TLS у libcurl свой (mbedTLS), а
@@ -254,7 +256,12 @@ fn host_libraries(work: &Path) -> Result<PathBuf> {
             let object = objects.join(format!("{name}_{file}.o"));
             let mut cmd = Command::new(&clang);
             cmd.args(["-O2", "-w", "-D_CRT_SECURE_NO_WARNINGS", "-D_CRT_NONSTDC_NO_DEPRECATE"])
-                .arg(format!("-I{}", include.display()))
+                .arg(format!("-I{}", include.display()));
+            // Off Windows zlib reads `lseek` from <unistd.h> (CI on Linux).
+            if !cfg!(windows) {
+                cmd.arg("-DZ_HAVE_UNISTD_H");
+            }
+            cmd
                 .arg("-c")
                 .arg(dir.join(format!("{file}.c")))
                 .arg("-o")
@@ -267,7 +274,8 @@ fn host_libraries(work: &Path) -> Result<PathBuf> {
         }
         let status = Command::new(&ar)
             .arg("rcs")
-            .arg(lib.join(format!("{name}.lib")))
+            // `-lz` finds `z.lib` under MSVC clang and `libz.a` elsewhere.
+            .arg(lib.join(if cfg!(windows) { format!("{name}.lib") } else { format!("lib{name}.a") }))
             .args(&built)
             .status()
             .with_context(|| format!("не удалось запустить {}", ar.display()))?;

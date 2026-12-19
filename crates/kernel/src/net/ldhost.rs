@@ -120,6 +120,10 @@ pub fn linux_chosen(vendor: u16, device: u16) -> bool {
 struct Link {
     /// The kernel's address of the ring (the DMA window).
     base: usize,
+    /// The card's name and address (14.12: «Сетевые подключения» lists a
+    /// hosted card the stack does not use, `netcfg list`).
+    name: &'static str,
+    mac: [u8; 6],
 }
 
 /// The ring of each place (`user::driver::SLOTS`, 13.12: one per card).
@@ -146,12 +150,27 @@ pub fn attach(base: usize, slot: usize, mac: [u8; 6], name: &'static str) -> boo
         if link.is_some() {
             return false;
         }
-        *link = Some(Link { base });
+        *link = Some(Link { base, name, mac });
     }
     // The header words the program shares are read in place; the indexes the
     // kernel owns start where the program left them (zero).
     super::attach_usb(Box::new(HostedNic { name, mac, stats: Stats::default(), slot }));
     true
+}
+
+/// The cards of the driver hosts (14.12, `netcfg list`): name, address and
+/// link (up, Mbit/s) of every place with a ring.
+#[must_use]
+pub fn hosted() -> alloc::vec::Vec<(&'static str, [u8; 6], bool, u32)> {
+    LINKS
+        .iter()
+        .filter_map(|slot| {
+            let guard = slot.lock();
+            let link = guard.as_ref()?;
+            let up = word(link.base, NETRING_LINK_AT).load(Ordering::Acquire) & 1 != 0;
+            Some((link.name, link.mac, up, word(link.base, NETRING_SPEED_AT).load(Ordering::Acquire)))
+        })
+        .collect()
 }
 
 /// The program published frames into the rx ring: wake the network task.

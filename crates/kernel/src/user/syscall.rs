@@ -931,8 +931,13 @@ fn readdir(fd: usize, ptr: usize, len: usize) -> i64 {
 
 /// `close(fd)`.
 fn close(fd: usize) -> i64 {
-    match super::with_current(|program| program.files.close(fd)) {
-        Some(Ok(())) => 0,
+    // 14.12: the file is let go after the process lock (`Table::take`): a
+    // file on a network share is closed on the server, which may take long.
+    match super::with_current(|program| program.files.take(fd)) {
+        Some(Ok(file)) => {
+            drop(file);
+            0
+        }
         Some(Err(err)) => errno(err),
         None => ERR_NO_PROGRAM,
     }
@@ -1552,6 +1557,19 @@ fn systext(key: usize, ptr: usize, len: usize) -> i64 {
             let name = super::session::with_name(|name| alloc::string::String::from(name));
             if name.is_empty() { alloc::string::String::from("root") } else { name }
         }
+        // 14.12: `cd /opt/x && dotnet X.dll` - a native program has no
+        // directory of its own; it is the one of the Linux layer when set
+        // there, else the one of its terminal tab (none from the desktop).
+        user_abi::SYSTEXT_CWD => {
+            let linux = super::with_current(|program| program.linux_cwd.clone()).unwrap_or_default();
+            if !linux.is_empty() && linux != "/" {
+                linux
+            } else if crate::sched::detached() {
+                alloc::string::String::new()
+            } else {
+                crate::shell::current_dir()
+            }
+        }
         _ => return ERR_UNSUPPORTED,
     };
     let count = text.len().min(len);
@@ -1640,8 +1658,11 @@ fn clipboard(action: usize, ptr: usize, len: usize) -> i64 {
                 return if crate::ui::dragdrop::request_ghost(text) { 0 } else { ERR_BAD_PATH };
             }
             let paths: alloc::vec::Vec<alloc::string::String> = text.split('\n').filter(|line| !line.is_empty()).map(alloc::string::String::from).collect();
-            let Some(dir) = crate::ui::dragdrop::take_drop(&paths) else {
-                return 0;
+            let dir = match crate::ui::dragdrop::take_drop(&paths) {
+                Some(crate::ui::dragdrop::Dropped::Folder(dir)) => dir,
+                // 14.12: typed into a terminal window.
+                Some(crate::ui::dragdrop::Dropped::Typed) => alloc::string::String::from(user_abi::DROP_TYPED),
+                None => return 0,
             };
             let count = dir.len();
             if count > len || !space::user_can(ptr, count, PageFlags::WRITE) {
@@ -3324,7 +3345,9 @@ fn futex_wait(addr: usize, expected: u32, timeout_ms: usize) -> i64 {
     let mut slept = true;
     // Срок — от этого мига. Ноль — без срока: так звали вызов до фазы 57, и
     // так зовут его программы на Rust, которым срок не нужен.
-    let until = (timeout_ms != 0).then(|| time::uptime_ms().saturating_add(timeout_ms as u64));
+    // Rounded up from now in ns (17.12): `uptime_ms() + ms` woke up to 1 ms
+    // early (`cxx: wait_for` under KVM).
+    let until = (timeout_ms != 0).then(|| time::deadline_ms(timeout_ms as u64));
     // Сравнение делает замыкание, и делает его **под локом планировщика** —
     // в этом весь смысл вызова. Прочитай мы слово здесь и передай числом,
     // между чтением и сном снова появилась бы щель, ради закрытия которой всё
@@ -3469,7 +3492,7 @@ fn poll(ptr: usize, count: usize, timeout_ms: i64) -> i64 {
         // Отрицательный срок, кроме POLL_FOREVER, ничего не означает.
         return ERR_BAD_ADDRESS;
     } else {
-        Some(time::uptime_ms().saturating_add(timeout_ms as u64))
+        Some(time::deadline_ms(timeout_ms as u64))
     };
 
     loop {
@@ -3696,10 +3719,14 @@ fn fdctl(fd: usize, op: usize, arg: usize) -> i64 {
                 Some(Err(err)) => return errno(err),
                 None => return ERR_NO_PROGRAM,
             }
-        } else if arg != 1 {
+            crate::fs::fsync_all();
+        } else if arg == 1 {
+            // `sync` (18.12): no skipped commit - `pkg` says "synced to
+            // disk" right after it, and the harness pulls the plug then.
+            crate::fs::flush_all();
+        } else {
             return ERR_UNSUPPORTED;
         }
-        crate::fs::fsync_all();
         return 0;
     }
     let result = super::with_current(|program| match op {

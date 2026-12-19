@@ -540,9 +540,25 @@ pub fn set_clipboard(text: String) {
 /// Левую кнопку нажали в терминале и держат: движение мыши тянет выделение.
 static SELECTING: AtomicBool = AtomicBool::new(false);
 
-/// Самое длинное, что вставка набирает за раз: вставка идёт нажатиями
-/// клавиш через очередь ввода, а у очереди есть дно.
-const PASTE_LIMIT: usize = 1000;
+/// Самое длинное, что вставка набирает за раз (14.12: было 1000, длинная
+/// команда `curl … | bash` или ключ API должны помещаться целиком).
+const PASTE_LIMIT: usize = 16384;
+
+/// Вставка в терминал (14.12): знаки ждут здесь и уходят в очередь ввода
+/// порциями, пока в ней (и в очереди вкладки) есть место — см. [`feed_paste`].
+/// Раньше весь текст набирался сразу, очередь ввода в 128 событий
+/// переполнялась, и строка обрывалась на ~58-м знаке.
+static PASTE: SpinLock<alloc::collections::VecDeque<char>> = SpinLock::new(alloc::collections::VecDeque::new());
+
+/// Последняя точка указателя, пока тянут выделение в терминале (14.12).
+static SELECT_POINT: SpinLock<(i32, i32)> = SpinLock::new((0, 0));
+/// Указатель с выделением ушёл за верх или низ текста терминала: вид
+/// прокручивается сам (см. [`select_scroll_tick`]).
+static SELECT_EDGE: AtomicBool = AtomicBool::new(false);
+/// Когда вид последний раз прокручен за выделением, мс.
+static SELECT_SCROLL_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Вид уже прокручивался за этим выделением (журнал — раз на жест).
+static SELECT_SCROLLED: AtomicBool = AtomicBool::new(false);
 
 static LAST_ICON_CLICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static LAST_ICON: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
@@ -1653,6 +1669,10 @@ pub fn add_tab(session: usize) -> bool {
         if added {
             ACTIVE_SESSION.store(session, Ordering::Relaxed);
             kprintln!("  terminal    : tab {} opened", session + 1);
+            // Вкладку завели под консольную программу пакета (14.12).
+            if let Some(line) = TERMINAL_RUN.lock().take() {
+                queue_typing(&line);
+            }
             desktop.refresh_panel(&status_now());
             desktop.present();
         }
@@ -2220,13 +2240,44 @@ static SCREEN_FRAME_NS: AtomicU64 = AtomicU64::new(0);
 /// меньше восьми кадров, и вместо движения вышли бы рывки (1080p в
 /// VirtualBox: три кадра на открытие окна, 24.10). Так же поступает Windows
 /// на медленной машине.
-const ANIMATION_FRAME_BUDGET_NS: u64 = 30_000_000;
+///
+/// 14.12: было 30 мс — на ThinkPad P52 в Live (вывод через GOP, стол ~35
+/// кадров в секунду) анимации не играли вовсе. 60 мс — это ещё четыре кадра
+/// на полёт; включённые человеком явно («Оформление», `ui look`) отменяются
+/// только при совсем плохом выводе, [`ANIMATION_FRAME_VETO_NS`].
+const ANIMATION_FRAME_BUDGET_NS: u64 = 60_000_000;
+
+/// Порог для анимаций, включённых человеком явно: дороже — кадр в 120 мс,
+/// полёт из двух кадров, и анимация хуже её отсутствия.
+const ANIMATION_FRAME_VETO_NS: u64 = 120_000_000;
+
+/// Сколько первых больших кадров не идут в оценку (14.12): после запуска и
+/// смены режима первые кадры собирают всё заново (значки, обои, шрифты) и
+/// стоят в разы дороже обычных — оценка по ним выключала анимации надолго.
+const SCREEN_COST_WARMUP: u32 = 30;
+
+/// Сколько больших кадров пропущено с запуска или смены режима.
+static SCREEN_COST_SKIPPED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Что [`animations_allowed`] ответило в последний раз: 0 — ещё не
+/// спрашивали, 1 — да, 2 — нет (журнал на каждую смену).
+static ANIMATIONS_VERDICT: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+/// Начать оценку цены кадра заново (смена режима экрана).
+pub fn reset_screen_cost() {
+    SCREEN_COST_SKIPPED.store(0, Ordering::Relaxed);
+    SCREEN_FRAME_NS.store(0, Ordering::Relaxed);
+}
 
 /// Учесть кадр: `points` из `screen` точек собрано за `ns`. Кадры меньше
 /// четверти экрана в оценку не идут — их цена складывается из постоянных
 /// расходов больше, чем из площади.
 pub fn note_screen_cost(ns: u64, points: u64, screen: u64) {
     if points == 0 || screen == 0 || points * 4 < screen {
+        return;
+    }
+    if SCREEN_COST_SKIPPED.load(Ordering::Relaxed) < SCREEN_COST_WARMUP {
+        SCREEN_COST_SKIPPED.fetch_add(1, Ordering::Relaxed);
         return;
     }
     let full = ns.saturating_mul(screen) / points;
@@ -2242,8 +2293,27 @@ pub fn animations_allowed() -> bool {
     // отключать её по цене кадра там нельзя.
     // Какая именно анимация — решает «Оформление» (`look`, 20.11): здесь
     // только «включена хоть одна и машина успевает».
-    animations_enabled()
-        && (theme::is_mobile() || SCREEN_FRAME_NS.load(Ordering::Relaxed) <= ANIMATION_FRAME_BUDGET_NS)
+    if !animations_enabled() {
+        return false;
+    }
+    if theme::is_mobile() {
+        return true;
+    }
+    let cost = SCREEN_FRAME_NS.load(Ordering::Relaxed);
+    let budget = if look::chosen() { ANIMATION_FRAME_VETO_NS } else { ANIMATION_FRAME_BUDGET_NS };
+    let allowed = cost <= budget;
+    let verdict = if allowed { 1 } else { 2 };
+    if ANIMATIONS_VERDICT.swap(verdict, Ordering::Relaxed) != verdict {
+        kprintln!(
+            "  desktop     : window animations {} (full frame {}.{} ms, limit {} ms{})",
+            if allowed { "on" } else { "off" },
+            cost / 1_000_000,
+            cost / 100_000 % 10,
+            budget / 1_000_000,
+            if look::chosen() { ", chosen by the user" } else { "" }
+        );
+    }
+    allowed
 }
 
 /// Включена ли анимация окон в «Параметрах» (хоть одна из двух в
@@ -2511,6 +2581,51 @@ pub fn set_screen_off(off: bool) -> bool {
 
 /// Какое состояние Wi-Fi стол показал последним (см. [`tick`]).
 static WIFI_SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Тянут выделение в терминале за край текста (14.12): оболочке будить стол
+/// чаще, вид едет по времени, а не по движению мыши.
+#[must_use]
+pub fn select_scroll_pending() -> bool {
+    SELECT_EDGE.load(Ordering::Relaxed) && SELECTING.load(Ordering::Relaxed)
+}
+
+/// Как часто вид едет за выделением, мс.
+const SELECT_SCROLL_PERIOD_MS: u64 = 50;
+
+/// Шаг прокрутки за выделением (14.12): указатель с нажатой кнопкой выше
+/// текста терминала — вид поднимается, ниже — опускается; чем дальше за
+/// краем, тем больше строк за шаг (как в Windows Terminal). Выделение
+/// тянется до строки у края. Зовёт цикл оболочки.
+pub fn select_scroll_tick() {
+    if !select_scroll_pending() {
+        return;
+    }
+    let now = crate::time::uptime_ms();
+    if now.saturating_sub(SELECT_SCROLL_MS.load(Ordering::Relaxed)) < SELECT_SCROLL_PERIOD_MS {
+        return;
+    }
+    SELECT_SCROLL_MS.store(now, Ordering::Relaxed);
+    let (x, y) = *SELECT_POINT.lock();
+    with_desktop(|desktop| {
+        let Some(window) = desktop.front_terminal().and_then(|app| desktop.find(app)) else {
+            SELECT_EDGE.store(false, Ordering::Relaxed);
+            return;
+        };
+        let beyond = window.term_beyond(y);
+        if beyond == 0 {
+            SELECT_EDGE.store(false, Ordering::Relaxed);
+            return;
+        }
+        let rows = beyond.signum() * beyond.abs().min(10);
+        if window.term_scroll(rows) {
+            window.term_select_to(x, y);
+            if !SELECT_SCROLLED.swap(true, Ordering::Relaxed) {
+                kprintln!("  terminal    : selection scrolls the view {}", if rows > 0 { "up" } else { "down" });
+            }
+            desktop.present();
+        }
+    });
+}
 
 pub fn tick() {
     // Запуски программ Windows (21.11): кончились ли, значки — вне замка
@@ -2839,7 +2954,12 @@ pub fn dispatch(event: KeyEvent) -> Option<KeyEvent> {
         // for the desktop longer instead of landing in the window under Start
         // (Roman: Win, then typing — the letters went to the focused window).
         attempt += 1;
-        let limit = if panel::start_open() { INPUT_TRIES * 8 } else { INPUT_TRIES };
+        // Ctrl+Shift+key (17.12) is the terminal window's own (new/close tab,
+        // copy, paste, scroll): given to the shell it is a bare Ctrl+key of
+        // the line editor and the shortcut is gone (CI: Ctrl+Shift+W right
+        // after a tab printed its prompt never closed the tab).
+        let window_key = event.mods.contains(Modifiers::CTRL) && event.mods.contains(Modifiers::SHIFT);
+        let limit = if panel::start_open() || window_key { INPUT_TRIES * 8 } else { INPUT_TRIES };
         if attempt >= limit {
             break;
         }
@@ -2848,6 +2968,13 @@ pub fn dispatch(event: KeyEvent) -> Option<KeyEvent> {
     }
     // Не дождались. Событие всё-таки уходит оболочке: она есть всегда, а
     // потерять нажатие молча — худшее из возможного.
+    if event.pressed {
+        kprintln!(
+            "  desktop     : busy for {} ms, key {:?} goes to the shell as is",
+            crate::time::uptime_ns().saturating_sub(since) / 1_000_000,
+            event.code
+        );
+    }
     Some(event)
 }
 
@@ -3611,6 +3738,21 @@ fn icon_gesture_end(desktop: &mut Compositor, x: i32, y: i32) {
 /// rule (the same volume moves, Ctrl copies, Shift moves). `false` - not
 /// over a program window: lay them on the grid.
 fn icons_to_window(desktop: &mut Compositor, x: i32, y: i32) -> bool {
+    // Over a terminal window (14.12, ROADMAP 14.12 row 26): the icons stay,
+    // their full paths are typed into its line.
+    if dragdrop::focus_terminal_at(desktop, x, y) {
+        let paths: alloc::vec::Vec<alloc::string::String> = desktop
+            .marked_icons()
+            .into_iter()
+            .filter(|index| matches!(desktop.icon_kind(*index), Some(icons::Kind::File | icons::Kind::Folder)))
+            .filter_map(|index| desktop.icon_path(index))
+            .collect();
+        desktop.cancel_icon_lift();
+        kprintln!("  desktop     : {} icon(s) dropped on the terminal", paths.len());
+        dragdrop::type_paths(&paths);
+        log_focus(desktop);
+        return true;
+    }
     let Some((app, local_x, local_y)) = desktop.program_under(x, y) else {
         return false;
     };
@@ -3807,8 +3949,11 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
     if dx != 0 || dy != 0 {
         hover(desktop, x, y, event.buttons, status);
         if event.buttons.contains(Buttons::LEFT) && SELECTING.load(Ordering::Relaxed) {
+            *SELECT_POINT.lock() = (x, y);
             if let Some(window) = desktop.front_terminal().and_then(|app| desktop.find(app)) {
                 window.term_select_to(x, y);
+                // За краем текста вид едет сам (14.12), см. `select_scroll_tick`.
+                SELECT_EDGE.store(window.term_beyond(y) != 0, Ordering::Relaxed);
             }
         }
         if event.buttons.contains(Buttons::LEFT) {
@@ -3817,6 +3962,14 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
     }
     if event.wheel != 0 {
         wheel(desktop, x, y, event.wheel);
+        // Колесо во время выделения (14.12): вид уехал — выделение тянется
+        // до строки, что теперь под указателем.
+        if event.buttons.contains(Buttons::LEFT) && SELECTING.load(Ordering::Relaxed) {
+            if let Some(window) = desktop.front_terminal().and_then(|app| desktop.find(app)) {
+                window.term_select_to(x, y);
+                desktop.present();
+            }
+        }
     }
 
     if event.pressed(Buttons::LEFT) || event.pressed(Buttons::RIGHT) || event.pressed(Buttons::MIDDLE) {
@@ -4105,8 +4258,15 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
         release_pointer(desktop, x, y, 1, status);
         end_tab_drag();
         if SELECTING.swap(false, Ordering::Relaxed) {
-            if let Some(text) = desktop.front_terminal().and_then(|app| desktop.find(app)).and_then(Window::term_select_end) {
-                kprintln!("  terminal    : selected {} chars", text.chars().count());
+            SELECT_EDGE.store(false, Ordering::Relaxed);
+            let scrolled = SELECT_SCROLLED.swap(false, Ordering::Relaxed);
+            if let Some(window) = desktop.front_terminal().and_then(|app| desktop.find(app)) {
+                if scrolled {
+                    log_terminal_view(window);
+                }
+                if let Some(text) = window.term_select_end() {
+                    kprintln!("  terminal    : selected {} chars", text.chars().count());
+                }
             }
         }
         match desktop.keyboard_release() {
@@ -4225,6 +4385,12 @@ pub(crate) fn type_text(text: &str, capital: bool) {
     let original = keymap::layout();
     let mut current = original;
     for (index, ch) in text.chars().enumerate() {
+        // Перевод строки - Enter (14.12, команда пакета в терминале; вставка
+        // буфера обмена переводов строк не несёт).
+        if ch == '\n' {
+            tap(KeyCode::Enter, false);
+            continue;
+        }
         let ch = if capital && index == 0 { ch.to_uppercase().next().unwrap_or(ch) } else { ch };
         let found = keymap::code_for(ch, current).map(|key| (key, current)).or_else(|| {
             let other = current.other();
@@ -4977,6 +5143,9 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
                     Some(window) => {
                         if window.app.is_terminal() && window.term_select_start(x, y) {
                             SELECTING.store(true, Ordering::Relaxed);
+                            SELECT_EDGE.store(false, Ordering::Relaxed);
+                            SELECT_SCROLLED.store(false, Ordering::Relaxed);
+                            *SELECT_POINT.lock() = (x, y);
                         }
                         window.handle_click(x, y);
                         request = window.took_request();
@@ -5271,6 +5440,30 @@ fn paste_clipboard() {
         return;
     }
     kprintln!("  terminal    : pasted {} chars", text.chars().count());
+    queue_typing(text);
+}
+
+/// Набрать `text` в видимую вкладку терминала нажатиями (вставка; 14.12 -
+/// и команда консольной программы пакета, [`run_in_terminal`]: там `\n` -
+/// это Enter).
+pub(crate) fn queue_typing(text: &str) {
+    // Знак без клавиши ни в одной раскладке набрать нечем: о нём говорится,
+    // а не теряется молча.
+    let layout = keymap::layout();
+    let mut skipped = 0usize;
+    let chars: alloc::collections::VecDeque<char> = text
+        .chars()
+        .filter(|&ch| {
+            let typed = ch == '\n' || keymap::code_for(ch, layout).is_some() || keymap::code_for(ch, layout.other()).is_some();
+            if !typed {
+                skipped += 1;
+            }
+            typed
+        })
+        .collect();
+    if skipped > 0 {
+        kprintln!("  terminal    : paste skips {skipped} chars without a key");
+    }
     // Ctrl и Shift от Ctrl+Shift+V ещё зажаты: без отпускания вставленные
     // буквы приехали бы сочетаниями — «r» открывала поиск по истории, «t» —
     // новую вкладку (72b: выделение стенда захватило другие слова).
@@ -5280,7 +5473,58 @@ fn paste_clipboard() {
             input::post(key, false);
         }
     }
-    type_text(text, false);
+    let mut paste = PASTE.lock();
+    if paste.len() + chars.len() > PASTE_LIMIT {
+        return;
+    }
+    paste.extend(chars);
+}
+
+/// Подать в очередь ввода следующую порцию вставки (14.12). `room` — сколько
+/// событий ещё помещается у получателя (очередь ввода, очередь вкладки,
+/// терминал программы). `true` — что-то подано.
+///
+/// Зовёт первая вкладка оболочки, когда очередь ввода опустела
+/// (`shell::next_key`): раскладка к этому мигу та, что оставила прошлая
+/// порция, — Alt+Shift из очереди уже разобраны.
+pub fn feed_paste(room: usize) -> bool {
+    // Худший знак — восемь событий (Alt+Shift туда и Shift), и четыре в
+    // запасе на возврат раскладки после порции.
+    if room < 12 {
+        return false;
+    }
+    let portion: String = {
+        let mut paste = PASTE.lock();
+        if paste.is_empty() {
+            return false;
+        }
+        let count = ((room - 4) / 8).min(paste.len());
+        paste.drain(..count).collect()
+    };
+    type_text(&portion, false);
+    if !paste_pending() {
+        kprintln!("  terminal    : paste typed");
+    }
+    true
+}
+
+/// Ждёт ли вставка набора.
+#[must_use]
+pub fn paste_pending() -> bool {
+    !PASTE.lock().is_empty()
+}
+
+/// Бросить недонабранную вставку (строка редактора полна).
+pub fn cancel_paste() {
+    let left = {
+        let mut paste = PASTE.lock();
+        let left = paste.len();
+        paste.clear();
+        left
+    };
+    if left > 0 {
+        kprintln!("  terminal    : paste stopped, {left} chars left");
+    }
 }
 
 /// Чем эта клавиша приедет в окно программы, и приедет ли вообще.
@@ -5490,6 +5734,9 @@ fn route(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Option<K
 /// чем кончилось.
 fn change_mode(desktop: &mut Compositor, (width, height): (u32, u32), status: &Status) {
     let outcome = switch_mode(desktop, width, height, status);
+    if outcome.is_ok() {
+        reset_screen_cost();
+    }
     if let Err(why) = &outcome {
         kprintln!("  display     : {width}x{height} not set now: {why}");
     }
@@ -6328,6 +6575,7 @@ fn run_choice(desktop: &mut Compositor, choice: panel::Choice) {
         // место, где программа запускается не со всеми правами, и оно же —
         // единственный способ, которым человек запускает поставленную
         // программу.
+        panel::Choice::Command(line, _) if is_terminal_command(&line) => run_in_terminal(desktop, &line),
         panel::Choice::Command(line, rights) => {
             let mut names = [0u8; 32];
             kprintln!("  desktop     : '{line}' may use {}", rights.write_names(&mut names));
@@ -6493,6 +6741,16 @@ fn open_icon(desktop: &mut Compositor, index: usize) {
                 (None, _) => choose_program(desktop, &path),
             }
         }
+        // Файл, который ничем не открывается (14.12, Роман, п.22): «Как
+        // открыть этот файл?» со всеми программами, как Windows, а не
+        // «Файлы» на его папке.
+        Some(icons::Kind::File) => {
+            let Some(path) = desktop.icon_path(index) else {
+                return;
+            };
+            kprintln!("  desktop     : no program opens '{path}', asking");
+            choose_program(desktop, &path);
+        }
         // Файл или каталог со стола. До 47c здесь поднималось окно ядра и ему
         // говорили `reveal`; теперь путь уезжает **аргументом** программе.
         // Разбор на слова делает сама задача, кавычек он не знает — имя с
@@ -6520,12 +6778,48 @@ fn file_handlers(path: &str) -> alloc::vec::Vec<(String, String)> {
     openwith::handlers(path, false).into_iter().map(|handler| (handler.caption, handler.command)).collect()
 }
 
+/// Консольная программа пакета (`terminal=yes` в манифесте, 14.12): строка
+/// запуска - чья-то из «Пуска» с этим признаком.
+fn is_terminal_command(line: &str) -> bool {
+    let line = line.trim();
+    panel::list_packages().iter().any(|launcher| launcher.terminal && launcher.start.trim() == line)
+}
+
+/// Команда, которую наберут в следующей открытой вкладке терминала (14.12).
+static TERMINAL_RUN: SpinLock<Option<String>> = SpinLock::new(None);
+
+/// Запустить консольную программу в терминале (14.12, Роман: из «Пуска» она
+/// «ничего не показывала» - вывод уходил в журнал). Окно терминала есть -
+/// новая вкладка, нет - окно; команда набирается там нажатиями, как человеком,
+/// и после выхода программы вкладка остаётся с приглашением и её выводом.
+fn run_in_terminal(desktop: &mut Compositor, line: &str) {
+    // `run`: путь программой оболочка не запускает («unknown command»).
+    let typed = alloc::format!("run {}\n", line.trim());
+    match desktop.front_terminal() {
+        Some(app) => {
+            launch(desktop, app);
+            *TERMINAL_RUN.lock() = Some(typed);
+            request_new_tab(Some(app));
+            kprintln!("  desktop     : '{}' runs in a new terminal tab", line.trim());
+        }
+        None => {
+            launch(desktop, App::Terminal);
+            queue_typing(&typed);
+            kprintln!("  desktop     : '{}' runs in the terminal", line.trim());
+        }
+    }
+}
+
 /// Запустить программу третьего кольца по готовой командной строке.
 ///
 /// Ждать её нельзя — этот код работает внутри разбора события ввода, — поэтому
 /// «получилось» здесь означает «задача заведена», а не «окно появилось». Окно
 /// программа откроет сама, и сама же о нём скажет.
 fn start(desktop: &mut Compositor, command: &str) {
+    if is_terminal_command(command) {
+        run_in_terminal(desktop, command);
+        return;
+    }
     match crate::user::spawn(command, crate::user::session::credentials()) {
         Ok(id) => {
             kprintln!("  desktop     : started '{command}' as {id}");

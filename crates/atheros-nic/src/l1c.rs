@@ -68,6 +68,10 @@ pub const GPHY_CTRL_GATE_25M_EN: u32 = 1 << 5;
 pub const GPHY_CTRL_PHY_IDDQ: u32 = 1 << 7;
 pub const GPHY_CTRL_HIB_EN: u32 = 1 << 10;
 pub const GPHY_CTRL_HIB_PULSE: u32 = 1 << 11;
+/// `GPHY_CTRL_GIGA_DIS`: the PHY does not do 1000BASE-T. Linux leaves it as
+/// it finds it; a BIOS or a Windows driver that went to sleep with Wake-on-LAN
+/// (link at 10/100 to save power) may leave it set (14.12).
+pub const GPHY_CTRL_GIGA_DIS: u32 = 1 << 9;
 pub const GPHY_CTRL_SEL_ANA_RST: u32 = 1 << 12;
 pub const GPHY_CTRL_PHY_PLL_ON: u32 = 1 << 13;
 pub const GPHY_CTRL_PWDOWN_HW: u32 = 1 << 14;
@@ -259,7 +263,11 @@ pub const MII_BMSR: u8 = 0x01;
 pub const MII_PHYSID1: u8 = 0x02;
 pub const MII_PHYSID2: u8 = 0x03;
 pub const MII_ADVERTISE: u8 = 0x04;
+/// Link partner's 10/100 abilities.
+pub const MII_LPA: u8 = 0x05;
 pub const MII_CTRL1000: u8 = 0x09;
+/// Link partner's 1000BASE-T abilities (bits 11/10: 1000 full/half).
+pub const MII_STAT1000: u8 = 0x0A;
 /// PHY specific status: the resolved speed and duplex.
 pub const MII_GIGA_PSSR: u8 = 0x11;
 pub const MII_IER: u8 = 0x12;
@@ -389,13 +397,16 @@ pub const fn phy_reset_ops(chip: Chip) -> &'static [PhyOp] {
 }
 
 /// `GPHY_CTRL` for the PHY reset: the value written first (reset held),
-/// then the same with `EXT_RESET` set releases it.
+/// then the same with `EXT_RESET` set releases it. On a gigabit chip
+/// `GIGA_DIS` is cleared too (14.12, beyond Linux: a gigabit card must not
+/// keep a 10/100-only PHY that someone before us asked for).
 #[must_use]
-pub const fn gphy_reset(current: u32) -> u32 {
-    (current & !(GPHY_CTRL_EXT_RESET | GPHY_CTRL_PHY_IDDQ | GPHY_CTRL_GATE_25M_EN | GPHY_CTRL_PWDOWN_HW | GPHY_CTRL_CLS))
-        | GPHY_CTRL_SEL_ANA_RST
-        | GPHY_CTRL_HIB_EN
-        | GPHY_CTRL_HIB_PULSE
+pub const fn gphy_reset(current: u32, chip: Chip) -> u32 {
+    let mut clear = GPHY_CTRL_EXT_RESET | GPHY_CTRL_PHY_IDDQ | GPHY_CTRL_GATE_25M_EN | GPHY_CTRL_PWDOWN_HW | GPHY_CTRL_CLS;
+    if chip.gigabit() {
+        clear |= GPHY_CTRL_GIGA_DIS;
+    }
+    (current & !clear) | GPHY_CTRL_SEL_ANA_RST | GPHY_CTRL_HIB_EN | GPHY_CTRL_HIB_PULSE
 }
 
 /// `MII_ADVERTISE` and `MII_CTRL1000` for auto-negotiation of everything
@@ -419,6 +430,64 @@ pub const fn link_from_pssr(pssr: u16) -> Option<(u16, bool)> {
         _ => return None,
     };
     Some((speed, pssr & 0x2000 != 0))
+}
+
+/// The PHY registers that tell why a link came up at the speed it did.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PhyLinkRegs {
+    pub bmcr: u16,
+    pub advertise: u16,
+    pub ctrl1000: u16,
+    pub lpa: u16,
+    pub stat1000: u16,
+    pub pssr: u16,
+}
+
+/// Why a gigabit chip's link is (or is not) at 1000 Mbit/s.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpeedWhy {
+    /// 1000 Mbit/s, or a fast-Ethernet chip: nothing to explain.
+    Expected,
+    /// Our `MII_CTRL1000` lost the 1000BASE-T bits (written while the PHY
+    /// hibernated, or reset by someone): advertise again and restart.
+    NotAdvertised,
+    /// The partner does not offer 1000BASE-T (a 100M switch port, or it
+    /// sees only two pairs).
+    PartnerSlow,
+    /// Both offer 1000BASE-T, the PHY settled lower: a downshift after
+    /// failed gigabit training (two-pair or damaged cable, bad contact).
+    Downshift,
+}
+
+impl SpeedWhy {
+    #[must_use]
+    pub const fn words(self) -> &'static str {
+        match self {
+            Self::Expected => "as negotiated",
+            Self::NotAdvertised => "we did not advertise 1000BASE-T (MII_CTRL1000 lost its bits)",
+            Self::PartnerSlow => "the partner does not offer 1000BASE-T (100M port, or a cable with two pairs)",
+            Self::Downshift => "both sides offer 1000BASE-T, the PHY settled lower (downshift: cable with two pairs, damaged or badly seated)",
+        }
+    }
+}
+
+/// `MII_CTRL1000` 1000BASE-T full/half advertised.
+const CTRL1000_1000: u16 = 0x0300;
+/// `MII_STAT1000`: the partner advertises 1000BASE-T full/half.
+const STAT1000_LP_1000: u16 = 0x0C00;
+
+/// Explain the speed a link came up at.
+#[must_use]
+pub const fn speed_why(chip: Chip, speed: u16, regs: &PhyLinkRegs) -> SpeedWhy {
+    if !chip.gigabit() || speed >= 1000 {
+        SpeedWhy::Expected
+    } else if regs.ctrl1000 & CTRL1000_1000 == 0 {
+        SpeedWhy::NotAdvertised
+    } else if regs.stat1000 & STAT1000_LP_1000 == 0 {
+        SpeedWhy::PartnerSlow
+    } else {
+        SpeedWhy::Downshift
+    }
 }
 
 /// After a link change (`atl1c_post_phy_linkchg`): debug-port writes.
@@ -819,9 +888,23 @@ mod tests {
     fn gphy_reset_value() {
         // From a powered-down PHY with LED mode and PLL-on: those cleared,
         // analog reset + hibernation on, reset still held.
-        let v = gphy_reset(GPHY_CTRL_PWDOWN_HW | GPHY_CTRL_PHY_IDDQ | GPHY_CTRL_CLS | GPHY_CTRL_EXT_RESET | (1 << 9));
-        assert_eq!(v, GPHY_CTRL_SEL_ANA_RST | GPHY_CTRL_HIB_EN | GPHY_CTRL_HIB_PULSE | (1 << 9));
+        let v = gphy_reset(GPHY_CTRL_PWDOWN_HW | GPHY_CTRL_PHY_IDDQ | GPHY_CTRL_CLS | GPHY_CTRL_EXT_RESET | (1 << 18), Chip::L1d2);
+        assert_eq!(v, GPHY_CTRL_SEL_ANA_RST | GPHY_CTRL_HIB_EN | GPHY_CTRL_HIB_PULSE | (1 << 18));
         assert_eq!(v & GPHY_CTRL_EXT_RESET, 0);
+        // 14.12: a gigabit chip loses GIGA_DIS, a fast-Ethernet one keeps it.
+        assert_eq!(gphy_reset(GPHY_CTRL_GIGA_DIS, Chip::L1d2) & GPHY_CTRL_GIGA_DIS, 0);
+        assert_eq!(gphy_reset(GPHY_CTRL_GIGA_DIS, Chip::L1c) & GPHY_CTRL_GIGA_DIS, 0);
+        assert_ne!(gphy_reset(GPHY_CTRL_GIGA_DIS, Chip::L2cB2) & GPHY_CTRL_GIGA_DIS, 0);
+    }
+
+    #[test]
+    fn why_not_gigabit() {
+        let ours = PhyLinkRegs { ctrl1000: 0x0300, advertise: 0x0DE0, ..PhyLinkRegs::default() };
+        assert_eq!(speed_why(Chip::L1d2, 1000, &ours), SpeedWhy::Expected);
+        assert_eq!(speed_why(Chip::L2cB2, 100, &ours), SpeedWhy::Expected);
+        assert_eq!(speed_why(Chip::L1d2, 100, &PhyLinkRegs { ctrl1000: 0, ..ours }), SpeedWhy::NotAdvertised);
+        assert_eq!(speed_why(Chip::L1d2, 100, &ours), SpeedWhy::PartnerSlow);
+        assert_eq!(speed_why(Chip::L1d2, 100, &PhyLinkRegs { stat1000: 0x3C00, ..ours }), SpeedWhy::Downshift);
     }
 
     #[test]

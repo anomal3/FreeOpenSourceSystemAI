@@ -55,6 +55,10 @@ const ESP_SLACK: u64 = 32 * 1024 * 1024;
 /// состояния и то немногое, что система допишет туда сама.
 const ROOT_SLACK: u64 = 16 * 1024 * 1024;
 
+/// Запас на разделе состояния сверх пакетов: метаданные btrfs, `/etc`,
+/// первые файлы человека.
+const STATE_SLACK: u64 = 256 * 1024 * 1024;
+
 /// Метка корневого тома.
 const ROOT_LABEL: &str = "FreeOS";
 
@@ -120,7 +124,26 @@ impl Plan {
     /// невозможным, и выяснилось бы это в момент, когда обновляться уже
     /// понадобилось.
     pub fn for_disk(disk: &Disk, payload: &Payload, keep: &[bool]) -> Result<Self, Error> {
-        let plan = Self::layout_for(disk, payload.esp_bytes())?;
+        // Слот держит только систему (14.12): пакеты `.fpk` едут на раздел
+        // состояния (`/media` там, см. `write_state`), иначе они раздували бы
+        // слот, а после первого обновления всё равно пропадали бы.
+        let system: u64 = payload.system_sizes().sum::<u64>() + ROOT_SLACK;
+        let packages: u64 = payload.package_sizes(keep).sum();
+        let plan = Self::layout_for(disk, payload.esp_bytes(), system)?;
+        logln!(
+            "[install] system (one slot's content) {} MiB, packages {} MiB, slot {} MiB x 2, state {} MiB",
+            system >> 20,
+            packages >> 20,
+            plan.root_bytes >> 20,
+            plan.state_bytes >> 20
+        );
+        // Пакеты на состоянии: их место плюс запас под метаданные и первые
+        // файлы человека.
+        let state_need = packages + packages / 16 + STATE_SLACK;
+        if state_need > plan.state_bytes {
+            logln!("[install] packages do not fit the state partition: need {state_need} bytes, have {}", plan.state_bytes);
+            return Err(Error::NoRoom { need: state_need, have: plan.state_bytes });
+        }
         let Some(root) = plan.layout.root else { return Ok(plan) };
         // Корень проверяется здесь, при перечислении дисков (27.11): раньше
         // переполнение выяснялось посреди копирования пакетов, и установщик
@@ -131,7 +154,7 @@ impl Plan {
         let geometry = ext2::Geometry::plan_on(root.first_lba, root.sectors(), sector)
             .map_err(|_| Error::TooSmall)?;
         let have = geometry.data_bytes();
-        let need = payload.root_sizes(keep).map(|len| geometry.file_bytes(len)).sum::<u64>() + ROOT_SLACK;
+        let need = payload.system_sizes().map(|len| geometry.file_bytes(len)).sum::<u64>() + ROOT_SLACK;
         logln!(
             "[install] root room on {} {}: need {} MiB, have {} MiB",
             disk.bus,
@@ -146,7 +169,7 @@ impl Plan {
         Ok(plan)
     }
 
-    fn layout_for(disk: &Disk, payload: u64) -> Result<Self, Error> {
+    fn layout_for(disk: &Disk, payload: u64, system: u64) -> Result<Self, Error> {
         let sectors = disk.sectors;
         let sector = disk.block_size as usize;
         let usable = disk.bytes();
@@ -158,7 +181,17 @@ impl Plan {
         let needed = payload * 2 + ESP_SLACK;
         let esp_bytes = wanted.max(needed);
 
-        let layout = gpt::plan(sectors, sector, esp_bytes, gpt::Scheme::Slots)?;
+        // Слоты - фиксированного размера от системы (`gpt::slot_bytes`, 14.12),
+        // состояние - всё остальное.
+        let Some(slot_bytes) = gpt::slot_bytes(usable, esp_bytes, system) else {
+            logln!(
+                "[install] the disk is too small: two system slots of {} MiB and 40% for the data do not fit {} MiB",
+                (system * gpt::SLOT_TIGHT_TIMES + gpt::SLOT_TIGHT_HEADROOM) >> 20,
+                usable >> 20
+            );
+            return Err(Error::TooSmall);
+        };
+        let layout = gpt::plan(sectors, sector, esp_bytes, gpt::Scheme::Slots { slot_bytes })?;
         let esp_bytes = layout.esp.bytes(sector);
         if esp_bytes < needed {
             logln!(
@@ -486,50 +519,12 @@ pub fn run(
     }
     logln!("[install] root: {programs} program(s) in /bin");
 
-    // Образцовые пакеты — в `/media`, на корне. Читаются они только на чтение,
-    // и место им именно здесь: пакет — это часть комплекта, с которым система
-    // приехала, а не состояние машины.
+    // `/media` на корне - пустая точка монтирования (14.12): пакеты `.fpk`
+    // лежат на разделе состояния (`write_state`), ядро показывает их под
+    // `/media` вместе с тем, что лежит в этом каталоге слота. Слот держит
+    // только систему: пакеты раздували бы его на гигабайты, а после первого
+    // обновления (образ корня их не несёт) всё равно пропадали бы.
     fs.create_dir_path(&mut dev, "media", 0o755, 0, 0)?;
-    let mut packages = 0usize;
-    for index in 0..payload.items.len() {
-        let (what, name, size) = {
-            let item = &payload.items[index];
-            (item.what, item.target, item.size)
-        };
-        if what != payload::What::Package {
-            continue;
-        }
-        if !kept(settings, index) {
-            logln!("[install] package /media/{name} not chosen, skipped");
-            continue;
-        }
-        activity::set(Phase::Copy, name);
-        progress(5, Step::Copy(what), copied);
-        logln!("[install] copying package -> /media/{name} ({size} bytes)");
-        // Кусками по 8 МиБ (12.11): пакет целиком в память установщика не
-        // помещается (Proton — полтора гигабайта при 512 МиБ машины).
-        let file = fs.write_file_path(&mut dev, &format!("media/{name}"), &[], 0o644, 0, 0)?;
-        let mut failed = None;
-        payload
-            .read_chunks(index, 8 << 20, |offset, chunk| {
-                if let Err(err) = fs.write_at(&mut dev, file, offset, chunk) {
-                    failed = Some(err);
-                    return Err(payload::Error::NoVolume);
-                }
-                // The screen follows big packages chunk by chunk: Proton is
-                // a minute and a half of one file.
-                progress(5, Step::Copy(what), copied + offset + chunk.len() as u64);
-                Ok(())
-            })
-            .or_else(|err| if failed.is_some() { Ok(()) } else { Err(err) })
-            .map_err(Error::Payload)?;
-        if let Some(err) = failed {
-            return Err(err.into());
-        }
-        copied += size;
-        packages += 1;
-    }
-    logln!("[install] root: {packages} package(s) in /media");
 
     fs.flush_everywhere(&mut dev)?;
     fs.mark_clean(&mut dev)?;
@@ -539,7 +534,7 @@ pub fn run(
     // сюда, а не в корень.
     if let Some(state) = plan.layout.state {
         activity::set(Phase::Config, "");
-        write_state(&mut dev, state, settings, &mut progress)?;
+        write_state(&mut dev, state, payload, settings, &mut copied, &mut progress)?;
     } else {
         logln!("[install] no state partition: /etc and /home stay on the root volume");
     }
@@ -589,7 +584,9 @@ const INITRD_A: &str = "initrd-a.img";
 fn write_state(
     dev: &mut UefiDisk,
     range: gpt::Range,
+    payload: &mut Payload,
     settings: &Settings,
+    copied: &mut u64,
     progress: &mut impl FnMut(u32, Step, u64),
 ) -> Result<(), Error> {
     progress(5, Step::Config, u64::MAX);
@@ -695,7 +692,65 @@ fn write_state(
 
     logln!("[install] state: /etc/system.cfg, /home (no account: the first start asks for it), /opt");
 
+    // Образцовые пакеты (14.12: на состоянии, не в слоте). Каталог `/media`
+    // на этом томе ядро накладывает на `/media` корня (`fs::mount_union_at`),
+    // так что пути `/media/<пакет>.fpk` у `pkg`, `drvd` и первой настройки
+    // прежние.
+    fs.create_dir_path(dev, "media", 0o755, 0, 0)?;
+    let mut packages = 0usize;
+    for index in 0..payload.items.len() {
+        let (what, name, size) = {
+            let item = &payload.items[index];
+            (item.what, item.target, item.size)
+        };
+        if what != payload::What::Package {
+            continue;
+        }
+        if !kept(settings, index) {
+            logln!("[install] package /media/{name} not chosen, skipped");
+            continue;
+        }
+        activity::set(Phase::Copy, name);
+        progress(5, Step::Copy(what), *copied);
+        logln!("[install] copying package -> /media/{name} ({size} bytes) on the state partition");
+        // Кусками по 8 МиБ (12.11): пакет целиком в память установщика не
+        // помещается (Proton - полтора гигабайта при 512 МиБ машины).
+        let path = format!("media/{name}");
+        let file = fs.create_file(dev, &path)?;
+        let base = *copied;
+        let mut failed = None;
+        payload
+            .read_chunks(index, 8 << 20, |offset, chunk| {
+                if let Err(err) = fs.write_at(dev, file, offset, chunk) {
+                    failed = Some(err);
+                    return Err(payload::Error::NoVolume);
+                }
+                // The screen follows big packages chunk by chunk: Proton is
+                // a minute and a half of one file.
+                progress(5, Step::Copy(what), base + offset + chunk.len() as u64);
+                Ok(())
+            })
+            .or_else(|err| if failed.is_some() { Ok(()) } else { Err(err) })
+            .map_err(Error::Payload)?;
+        if let Some(err) = failed {
+            return Err(err);
+        }
+        // btrfs: фиксировать после каждого пакета, чтобы изменения дерева не
+        // копились в памяти установщика на гигабайты данных.
+        fs.checkpoint(dev)?;
+        *copied += size;
+        packages += 1;
+    }
+    logln!("[install] state: {packages} package(s) in /media");
+
     fs.finish(dev)
+}
+
+/// Файл на разделе состояния, открытый под запись кусками.
+#[derive(Clone, Copy)]
+enum FileRef {
+    Ext2(u32),
+    Btrfs(u64),
 }
 
 /// Раздел состояния, который заполняет установщик: ext2 или btrfs.
@@ -736,6 +791,47 @@ impl StateFs {
                 let attrs = btrfs::Attributes { mode, uid, gid, time: *time };
                 writer.write_file_path(dev, path, data, &attrs).map_err(state_error)?;
             }
+        }
+        Ok(())
+    }
+
+    /// Пустой файл с правами `0644` у root - под запись кусками.
+    fn create_file(&mut self, dev: &mut UefiDisk, path: &str) -> Result<FileRef, Error> {
+        match self {
+            StateFs::Ext2(fs) => Ok(FileRef::Ext2(fs.write_file_path(dev, path, &[], 0o644, 0, 0)?)),
+            StateFs::Btrfs(writer, time) => {
+                let attrs = btrfs::Attributes { mode: 0o644, uid: 0, gid: 0, time: *time };
+                Ok(FileRef::Btrfs(writer.write_file_path(dev, path, &[], &attrs).map_err(state_error)?))
+            }
+        }
+    }
+
+    fn write_at(&mut self, dev: &mut UefiDisk, file: FileRef, offset: u64, data: &[u8]) -> Result<(), Error> {
+        match (self, file) {
+            (StateFs::Ext2(fs), FileRef::Ext2(file)) => {
+                fs.write_at(dev, file, offset, data)?;
+            }
+            (StateFs::Btrfs(writer, time), FileRef::Btrfs(number)) => {
+                let mut done = 0usize;
+                while done < data.len() {
+                    let wrote = writer
+                        .write_at(dev, number, offset + done as u64, &data[done..], *time)
+                        .map_err(state_error)?;
+                    if wrote == 0 {
+                        return Err(Error::Disk);
+                    }
+                    done += wrote;
+                }
+            }
+            _ => return Err(Error::Disk),
+        }
+        Ok(())
+    }
+
+    /// btrfs - фиксация без сброса кэша; ext2 пишет сразу.
+    fn checkpoint(&mut self, dev: &mut UefiDisk) -> Result<(), Error> {
+        if let StateFs::Btrfs(writer, _) = self {
+            writer.commit(dev).map_err(state_error)?;
         }
         Ok(())
     }

@@ -2271,6 +2271,8 @@ pub(super) struct Launcher {
     pub(super) rights: fpk::Rights,
     /// Значок на рабочем столе (`desktop=yes`, фаза 71i).
     pub(super) desktop: bool,
+    /// Консольная программа (`terminal=yes`, 14.12): запускается в терминале.
+    pub(super) terminal: bool,
     /// Картинка значка по имени (`icon=`): `network`, `terminal`, `folder`…
     pub(super) icon: String,
     /// Какие файлы программа открывает (`opens=txt,log`): она появляется в
@@ -2326,6 +2328,7 @@ pub(super) fn list_packages() -> Vec<Launcher> {
             start: String::from(start),
             rights,
             desktop: sysconf::value(text, "desktop") == Some("yes"),
+            terminal: sysconf::value(text, "terminal") == Some("yes"),
             icon: String::from(sysconf::value(text, "icon").unwrap_or("package")),
             opens: String::from(sysconf::value(text, "opens").unwrap_or("")),
         });
@@ -2341,6 +2344,7 @@ pub(super) fn list_packages() -> Vec<Launcher> {
                 start: String::from(start),
                 rights,
                 desktop: false,
+                terminal: sysconf::value(text, "terminal") == Some("yes"),
                 icon: String::from(sysconf::value(text, "icon").unwrap_or("package")),
                 opens: String::new(),
             });
@@ -2493,6 +2497,7 @@ pub(super) fn windows_launchers(packages: &[Launcher]) -> Vec<Launcher> {
                 start: proton_line(&shortcut.args()),
                 rights,
                 desktop: false,
+                terminal: false,
                 icon: if shortcut.icon.is_empty() { String::from("windows-apps") } else { shortcut.icon },
                 opens: String::new(),
                 caption: shortcut.caption,

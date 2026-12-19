@@ -30,6 +30,7 @@
 //!    машина, которую видит человек.
 
 mod aim;
+mod chain;
 mod datavol;
 mod keys;
 mod monitor;
@@ -66,6 +67,11 @@ pub use scenarios::{Scenario, Step, Target};
 /// десяти секунд хватает с огромным запасом. Если их не хватило — QEMU не
 /// запустился, и стенд обязан показать его stderr, а не молча ждать.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Pause before the kill of an installed-disk scenario (18.12): the kernel's
+/// writeback task commits the state partition every 5 s (`fs::writeback_task`),
+/// plus the commit itself.
+const INSTALLED_SETTLE: Duration = Duration::from_secs(7);
 
 /// Пауза между нажатиями клавиш по умолчанию.
 ///
@@ -122,6 +128,39 @@ pub struct TestOptions {
     pub windowed: bool,
     /// Сколько прогонов вести одновременно. Ноль — выбрать по числу ядер.
     pub jobs: usize,
+    /// Only part K of N of the plan, K from 1 (`--shard K/N`, CI).
+    pub shard: Option<(usize, usize)>,
+    /// Scenarios left out of the run (`--skip`).
+    pub skip: Vec<String>,
+    /// TSV of the results (`--results`).
+    pub results: Option<PathBuf>,
+    /// Seconds per scenario for balancing `--shard` (`--durations`).
+    pub durations: Option<PathBuf>,
+    /// Print the plan and exit (`--dry-run`).
+    pub dry_run: bool,
+    /// Build what the plan needs and exit (`--build-only`).
+    pub build_only: bool,
+    /// The groups file of the installed-disk chain (`--chain-groups`, CI):
+    /// with `--shard` the plan goes without the chain piece of the base, with
+    /// `--segment` only the base or one segment of it (`chain`).
+    pub chain_groups: Option<PathBuf>,
+    /// `--segment base|K/N` (needs `chain_groups`).
+    pub segment: Option<Segment>,
+}
+
+pub use chain::{Segment, parse_segment};
+
+/// `K/N` of `--shard`: 1 <= K <= N.
+pub fn parse_shard(text: &str) -> Result<(usize, usize)> {
+    let (k, n) = text
+        .split_once('/')
+        .with_context(|| format!("--shard {text}: expected K/N, e.g. 3/16"))?;
+    let k: usize = k.trim().parse().with_context(|| format!("--shard {text}: K is not a number"))?;
+    let n: usize = n.trim().parse().with_context(|| format!("--shard {text}: N is not a number"))?;
+    if n == 0 || k == 0 || k > n {
+        bail!("--shard {text}: need 1 <= K <= N");
+    }
+    Ok((k, n))
 }
 
 /// Результат одного сценария.
@@ -134,12 +173,18 @@ struct Outcome {
     arch: Arch,
     release: bool,
     error: Option<String>,
+    /// Not run (17.12): the install that writes the shared disk failed earlier
+    /// in the chain, `error` says which. Reported as `SKIP`, not as a failure:
+    /// one broken install used to show up as a hundred and thirty failures
+    /// «на образе … нет GPT» (cloud run 50069621773).
+    skipped: bool,
     log: PathBuf,
     shots: Vec<PathBuf>,
     elapsed: Duration,
 }
 
 /// Один прогон: сценарий на конкретной машине с конкретным профилем.
+#[derive(Clone)]
 struct Run {
     order: usize,
     scenario: &'static Scenario,
@@ -207,6 +252,8 @@ pub fn default_jobs() -> usize {
 /// Scenarios that install the `nodejs` package from `/media`: a run with any
 /// of them puts it on the medium (`FOSSAI_WITH_NODE=1`).
 const NODE_SCENARIOS: [&str; 2] = ["bluegent", "ai-agents"];
+/// Installer ISO with the P52 fake stride (`FOSSAI_GOP_TEST`), 17.12.
+const GOP_FAKE: &str = "iso-installer-gop-fake";
 
 pub fn run(opts: &TestOptions) -> Result<()> {
     let selected: Vec<&'static Scenario> = match &opts.only {
@@ -218,11 +265,34 @@ pub fn run(opts: &TestOptions) -> Result<()> {
             .collect(),
         // Rider отложен (`crate::rider::enabled`): его сценарии — только
         // по имени или с `FOSSAI_WITH_RIDER=1`.
+        // `iso-installer-gop-fake` (17.12) needs an ISO built with
+        // FOSSAI_GOP_TEST: only by name or with the switch set.
         None => scenarios::ALL
             .iter()
             .filter(|s| crate::rider::enabled() || !crate::rider::SCENARIOS.contains(&s.name))
+            .filter(|s| s.name != GOP_FAKE || std::env::var_os("FOSSAI_GOP_TEST").is_some())
             .collect(),
     };
+    // The fake-stride ISO (P52 reproduction) is built only for a run of that
+    // scenario alone: every other ISO scenario would get the broken picture.
+    if selected.iter().any(|s| s.name == GOP_FAKE) && std::env::var_os("FOSSAI_GOP_TEST").is_none() {
+        if selected.len() > 1 {
+            bail!("{GOP_FAKE}: ISO с FOSSAI_GOP_TEST собирается только для него - запустите его отдельно");
+        }
+        say!("стенд: {GOP_FAKE} - FOSSAI_GOP_TEST=linear+stride2 для этого прогона");
+        // SAFETY: no other threads exist yet.
+        unsafe { std::env::set_var("FOSSAI_GOP_TEST", "linear+stride2") };
+    }
+    // `--skip` (CI): scenarios whose packages this machine does not have.
+    // Before the FOSSAI_WITH_* switches below, so that a skipped Node.js
+    // scenario does not ask for the nodejs package.
+    if let Some(unknown) = opts.skip.iter().find(|name| !scenarios::ALL.iter().any(|s| s.name == name.trim())) {
+        say!("стенд: --skip {unknown}: no such scenario, ignored");
+    }
+    let selected: Vec<&'static Scenario> = selected
+        .into_iter()
+        .filter(|s| !opts.skip.iter().any(|name| name.trim() == s.name))
+        .collect();
     if selected.is_empty() {
         let names: Vec<&str> = scenarios::ALL.iter().map(|s| s.name).collect();
         bail!(
@@ -249,7 +319,68 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         unsafe { std::env::set_var("FOSSAI_WITH_NODE", "1") };
     }
 
-    let plan = schedule(&selected, opts)?;
+    let mut plan = schedule(&selected, opts)?;
+    let seconds = match &opts.durations {
+        Some(path) => read_durations(path)?,
+        None => std::collections::HashMap::new(),
+    };
+    // The chain piece of the base cut out (18.12, `chain`): the shards play
+    // the rest, `--segment` the base or one segment of it.
+    let mut segment_disk: Option<PathBuf> = None;
+    if let Some(path) = &opts.chain_groups {
+        let groups = chain::read(path)?;
+        let (rest, (base, tail, (arch, release))) = chain::take_piece(plan, &groups)?;
+        let count = match opts.segment {
+            Some(Segment::Part(_, n)) => n,
+            _ => 0,
+        };
+        let parts = if count > 0 { chain::segments(tail, &groups, &seconds, count) } else { Vec::new() };
+        if opts.dry_run || opts.segment.is_some() {
+            let names: Vec<&str> = base.iter().map(|run| run.scenario.name).collect();
+            say!("стенд: база цепочки ({}): {}", names.len(), names.join(" "));
+            for (index, (runs, cost)) in parts.iter().enumerate() {
+                let names: Vec<&str> = runs.iter().map(|run| run.scenario.name).collect();
+                say!("стенд: отрезок {}/{count}, около {cost} с ({}): {}", index + 1, names.len(), names.join(" "));
+            }
+        }
+        let what = "отрезок цепочки установленной системы";
+        plan = match opts.segment {
+            None => rest,
+            Some(Segment::Base) if base.is_empty() => Vec::new(),
+            Some(Segment::Base) => vec![Unit { arch, release, what: "база цепочки установленной системы", runs: base }],
+            Some(Segment::Part(k, _)) => {
+                let runs = parts.into_iter().nth(k - 1).map(|(runs, _)| runs).unwrap_or_default();
+                segment_disk = Some(paths::target_disk(arch, release));
+                if runs.is_empty() { Vec::new() } else { vec![Unit { arch, release, what, runs }] }
+            }
+        };
+    } else if opts.segment.is_some() {
+        bail!("--segment без --chain-groups: не из чего делить цепочку");
+    }
+    if let Some((k, n)) = opts.shard {
+        plan = shard(plan, k, n, opts.jobs, &seconds);
+        say!("стенд: shard {k}/{n}:");
+    }
+    if opts.shard.is_some() || opts.segment.is_some() || opts.dry_run {
+        for unit in &plan {
+            let names: Vec<&str> = unit.runs.iter().map(|run| run.scenario.name).collect();
+            say!("  {} / {} ({}): {}", unit.what, unit.arch, names.len(), names.join(" "));
+        }
+    }
+    if opts.dry_run {
+        return Ok(());
+    }
+    if opts.shard.is_some() || opts.segment.is_some() {
+        if plan.is_empty() {
+            say!("стенд: this shard / segment has nothing to run");
+            if let Some(path) = &opts.results {
+                // Through write_results: it makes build/test, which a fresh runner with
+                // nothing to run has not got (18.12, run 50292892190: shard 6 red).
+                write_results(path, &[])?;
+            }
+            return Ok(());
+        }
+    }
     let total: usize = plan.iter().map(|unit| unit.runs.len()).sum();
     if total == 0 {
         bail!(
@@ -267,10 +398,42 @@ pub fn run(opts: &TestOptions) -> Result<()> {
     // общих файлах (образ initrd, ключи, счётчик сборок) ещё и мешали бы друг
     // другу.
     let built = prebuild(&plan)?;
+    if opts.build_only {
+        say!("стенд: --build-only, nothing is run");
+        return Ok(());
+    }
     if jobs > 1 {
         prepare_shared_material(&plan)?;
     }
 
+    if let Some(path) = &opts.results {
+        // Lines are appended as scenarios finish (`append_result`).
+        let _ = std::fs::remove_file(path);
+    }
+    // A segment without the base disk (its base failed, CI got no artifact):
+    // every run is SKIP, as after a failed install in one chain.
+    if let Some(disk) = segment_disk.filter(|disk| !disk.is_file()) {
+        let why = format!("пропущен: нет диска базы цепочки ({})", disk.display());
+        let outcomes: Vec<Outcome> = plan
+            .iter()
+            .flat_map(|unit| &unit.runs)
+            .map(|run| Outcome {
+                order: run.order,
+                scenario: run.scenario.name,
+                arch: run.arch,
+                release: run.release,
+                error: Some(why.clone()),
+                skipped: true,
+                log: paths::test_dir().join("нет"),
+                shots: Vec::new(),
+                elapsed: Duration::ZERO,
+            })
+            .collect();
+        if let Some(path) = &opts.results {
+            write_results(path, &outcomes)?;
+        }
+        return report(&outcomes, Duration::ZERO, 1);
+    }
     let started = Instant::now();
     let outcomes = if jobs == 1 {
         let mut outcomes = Vec::with_capacity(total);
@@ -288,7 +451,180 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         run_parallel(plan, &built, opts, jobs)
     };
 
+    if let Some(path) = &opts.results {
+        write_results(path, &outcomes)?;
+    }
     report(&outcomes, started.elapsed(), jobs)
+}
+
+/// Part `k` of `n` of the plan (`--shard`, CI runners).
+///
+/// The same on every machine: it depends only on the plan, `jobs` and the
+/// durations. The installed-disk chain is cut **only** in front of a
+/// scenario that installs onto a blank disk of its own (`Target::Installer`,
+/// `Target::IsoInstaller`: `image::prepare_target(.., fresh)` in [`prepare_drives`]),
+/// so every piece starts exactly as it does in the whole chain and nothing
+/// is reinstalled for the shard's sake. The rest of the chain stays one
+/// piece: its scenarios hand the disk on (`persist` reads what `write` left,
+/// `sector4k` boots what `install4k` wrote), and the harness has no finer
+/// data about who needs whom.
+///
+/// The pieces then go, longest first, to the least loaded of `n * jobs`
+/// worker slots (a runner plays `jobs` units at once), cost = the sum of the
+/// scenarios' seconds from `durations` (`--durations`, a run's TSV; unknown -
+/// [`UNKNOWN_SECONDS`]). Two pieces of one configuration never share a
+/// runner: the installed disk is one file per configuration
+/// (`build/target-<arch>-<profile>.img`, QEMU's write lock refused the second
+/// one in run 49584756221), and so are the update server's ports (see
+/// [`HostPorts`]).
+fn shard(
+    plan: Vec<Unit>,
+    k: usize,
+    n: usize,
+    jobs: usize,
+    seconds: &std::collections::HashMap<String, u64>,
+) -> Vec<Unit> {
+    let mut units: Vec<Unit> = Vec::new();
+    for unit in plan {
+        let (arch, release, what) = (unit.arch, unit.release, unit.what);
+        let mut piece: Vec<Run> = Vec::new();
+        for run in unit.runs {
+            let blank_disk = matches!(run.scenario.target, Target::Installer | Target::IsoInstaller);
+            if blank_disk && !piece.is_empty() {
+                units.push(Unit { arch, release, what, runs: std::mem::take(&mut piece) });
+            }
+            piece.push(run);
+        }
+        if !piece.is_empty() {
+            units.push(Unit { arch, release, what, runs: piece });
+        }
+    }
+
+    let cost: Vec<u64> = units
+        .iter()
+        .map(|unit| {
+            unit.runs
+                .iter()
+                .map(|run| seconds.get(run.scenario.name).copied().unwrap_or(UNKNOWN_SECONDS))
+                .sum()
+        })
+        .collect();
+    // The configuration whose installed disk the unit holds, if any.
+    let disk: Vec<Option<(Arch, bool)>> = units
+        .iter()
+        .map(|unit| {
+            unit.runs
+                .iter()
+                .any(|run| run.scenario.target.shares_target_disk())
+                .then_some((unit.arch, unit.release))
+        })
+        .collect();
+
+    // Longest processing time first; stable, so ties keep the plan order.
+    let jobs = jobs.max(1);
+    let mut order: Vec<usize> = (0..units.len()).collect();
+    order.sort_by_key(|&index| std::cmp::Reverse(cost[index]));
+    let mut load = vec![0u64; n * jobs];
+    let mut disks: Vec<Vec<(Arch, bool)>> = vec![Vec::new(); n];
+    let mut owner = vec![0usize; units.len()];
+    for index in order {
+        let free = |slot: &usize| disk[index].is_none_or(|config| !disks[slot / jobs].contains(&config));
+        let pick = |only_free: bool| {
+            (0..n * jobs)
+                .filter(|slot| !only_free || free(slot))
+                .min_by_key(|&slot| (load[slot], slot))
+        };
+        let slot = pick(true).or_else(|| pick(false)).unwrap_or(0);
+        load[slot] += cost[index];
+        owner[index] = slot / jobs;
+        if let Some(config) = disk[index] {
+            disks[slot / jobs].push(config);
+        }
+    }
+    let mine: Vec<(Unit, u64)> = units
+        .into_iter()
+        .zip(owner.into_iter().zip(cost))
+        .filter(|(_, (s, _))| *s == k - 1)
+        .map(|(unit, (_, c))| (unit, c))
+        .collect();
+    let busiest = (0..jobs).map(|w| load[(k - 1) * jobs + w]).max().unwrap_or(0);
+    say!("стенд: shard {k}/{n}: about {busiest} s by the durations ({} unit(s))", mine.len());
+    mine.into_iter().map(|(unit, _)| unit).collect()
+}
+
+/// Seconds of a scenario without a line in `--durations`.
+const UNKNOWN_SECONDS: u64 = 60;
+
+/// `--durations`: `scenario<TAB>seconds` per line, or a `--results` TSV
+/// (status, scenario, arch, profile, seconds, ...); several lines of one
+/// scenario - the longest.
+fn read_durations(path: &Path) -> Result<std::collections::HashMap<String, u64>> {
+    let text = std::fs::read_to_string(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    let mut seconds = std::collections::HashMap::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.trim_start_matches('\u{feff}').split('\t').collect();
+        let (name, value) = match fields.as_slice() {
+            [name, value] => (*name, *value),
+            [_, name, _, _, value, ..] => (*name, *value),
+            _ => continue,
+        };
+        let Ok(value) = value.trim().parse::<u64>() else { continue };
+        let entry = seconds.entry(name.trim().to_string()).or_insert(0);
+        *entry = (*entry).max(value);
+    }
+    Ok(seconds)
+}
+
+/// `--results`: one TSV line per run.
+fn write_results(path: &Path, outcomes: &[Outcome]) -> Result<()> {
+    let text: String = outcomes.iter().map(result_line).collect();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    std::fs::write(path, text).with_context(|| format!("не удалось записать {}", path.display()))
+}
+
+/// One `--results` line.
+fn result_line(outcome: &Outcome) -> String {
+    let error = outcome
+        .error
+        .as_deref()
+        .and_then(|e| e.lines().find(|l| !l.trim().is_empty()))
+        .unwrap_or("")
+        .replace('\t', " ");
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+        if outcome.skipped {
+            "SKIP"
+        } else if outcome.error.is_some() {
+            "FAIL"
+        } else {
+            "ok"
+        },
+        outcome.scenario,
+        outcome.arch.name(),
+        paths::profile_dir_name(outcome.release),
+        outcome.elapsed.as_secs(),
+        outcome.log.display(),
+        error
+    )
+}
+
+/// `--results` as the run goes (17.12): a line per finished scenario, so a
+/// runner killed at its time limit still tells what passed (run 50092758211:
+/// 25 scenarios of the chain done, the TSV said only «шард не дошёл до
+/// итога»). The end of the run rewrites the file in plan order.
+fn append_result(opts: &TestOptions, outcome: &Outcome) {
+    use std::io::Write as _;
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let Some(path) = &opts.results else { return };
+    let _guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).ok();
+    }
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = file.write_all(result_line(outcome).as_bytes());
+    }
 }
 
 /// Разложить выбранные сценарии по пачкам.
@@ -534,10 +870,40 @@ fn play_unit(
         unit.runs.len()
     );
 
+    // The install whose failure left the shared disk unusable (17.12). The
+    // chain writes the disk with every installer (`install`, `iso-install`,
+    // `install4k` - each prepares a blank disk first), so a failed one leaves
+    // no GPT behind, and every scenario that reads the disk after it would
+    // fail with the same «нет GPT» or «on ahci #0 at LBA» timeout. Those are
+    // skipped until the next installer of the chain succeeds. A chain that
+    // starts without an installer (`-s installed`) uses the disk of an
+    // earlier run, as before.
+    let mut broken_install: Option<&'static str> = None;
+
     for run in &unit.runs {
         say!();
         say!("=== {} / {} / {profile} ===", run.scenario.name, run.arch);
         say!("{}", run.scenario.about);
+
+        let writes_disk = matches!(run.scenario.target, Target::Installer | Target::IsoInstaller);
+        if let (false, Some(install)) = (writes_disk, broken_install) {
+            say!("--- {} / {} / {profile}: пропущен: установка не прошла ({install})", run.scenario.name, run.arch);
+            outcomes.push(Outcome {
+                order: run.order,
+                scenario: run.scenario.name,
+                arch: run.arch,
+                release: run.release,
+                error: Some(format!("пропущен: установка не прошла ({install})")),
+                skipped: true,
+                log: paths::test_dir().join("нет"),
+                shots: Vec::new(),
+                elapsed: Duration::ZERO,
+            });
+            if let Some(last) = outcomes.last() {
+                append_result(opts, last);
+            }
+            continue;
+        }
 
         let Some(built) = built.get(&(run.arch, run.release)) else {
             // Случиться не может: набор собранного строится по тому же плану.
@@ -548,6 +914,7 @@ fn play_unit(
                 arch: run.arch,
                 release: run.release,
                 error: Some(String::from("для этой конфигурации ничего не собрано")),
+                skipped: false,
                 log: paths::test_dir().join("нет"),
                 shots: Vec::new(),
                 elapsed: Duration::ZERO,
@@ -568,6 +935,10 @@ fn play_unit(
             },
             render_duration(outcome.elapsed)
         );
+        if writes_disk {
+            broken_install = outcome.error.is_some().then_some(run.scenario.name);
+        }
+        append_result(opts, &outcome);
         outcomes.push(outcome);
     }
 }
@@ -585,9 +956,21 @@ fn report(outcomes: &[Outcome], wall: Duration, jobs: usize) -> Result<()> {
     say!();
     say!("--- итог ---");
     let mut failed = 0usize;
+    let mut skipped = 0usize;
     let mut work = Duration::ZERO;
     for outcome in outcomes {
         work += outcome.elapsed;
+        if outcome.skipped {
+            skipped += 1;
+            say!(
+                "пропуск {:<12} {:<8} {:<7}  {}",
+                outcome.scenario,
+                outcome.arch.name(),
+                paths::profile_dir_name(outcome.release),
+                outcome.error.as_deref().unwrap_or("")
+            );
+            continue;
+        }
         let mark = if outcome.error.is_some() { "ПРОВАЛ" } else { "ок    " };
         say!(
             "{mark}  {:<12} {:<8} {:<7} {:>10}  {}",
@@ -622,8 +1005,10 @@ fn report(outcomes: &[Outcome], wall: Duration, jobs: usize) -> Result<()> {
         say!("по часам {}", render_duration(wall));
     }
 
+    // A skipped scenario never leaves the run green: it is only there because
+    // an install of its chain failed, and that one is counted as failed.
     if failed > 0 {
-        bail!("сценариев провалено: {failed} из {}", outcomes.len());
+        bail!("сценариев провалено: {failed} из {} (пропущено: {skipped})", outcomes.len());
     }
     say!("все сценарии пройдены: {}", outcomes.len());
     Ok(())
@@ -649,6 +1034,9 @@ const ALONE: &[&str] = &["install4k"];
 /// Пропуск на прогон: обычные сценарии проходят вместе, одиночные — одни.
 static GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
+/// The ISO scenarios share one ISO file: one of them runs at a time (17.12).
+static ISO: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Прогнать один сценарий. Ошибка сценария не прерывает прогон — она попадает в
 /// итог: результат остальных проверок нужен ровно тогда, когда одна упала.
 fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -> Outcome {
@@ -670,6 +1058,17 @@ fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -
     } else {
         Box::new(GATE.read().unwrap_or_else(|poisoned| poisoned.into_inner()))
     };
+    // One ISO file per configuration (`build/ISO/FossAi_<version>_<arch>_<profile>.iso`),
+    // and the ISO scenarios of two workers met on it (cloud run 50081557159):
+    // `iso-installer-big` rebuilds it in place with BIGTEST (and
+    // `ISO_BIGTEST_MIB` is one static for every worker), `iso-usb` and
+    // `iso-install` attach it as a writable disk - QEMU «Failed to get shared
+    // "write" lock», the guest never shows «[choice] shown». One at a time.
+    let _iso = matches!(
+        run.scenario.target,
+        Target::Iso | Target::IsoUsb | Target::IsoFiles | Target::IsoInstaller | Target::IsoInstallerCd
+    )
+    .then(|| ISO.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
 
     let error = match execute(run.scenario, built, windowed, workers, &prefix, &log, &mut shots) {
         Ok(()) if run.scenario.name == "iso-installer-big" => verify_iso_payload(built).err().map(|err| format!("{err:#}")),
@@ -683,6 +1082,7 @@ fn run_scenario(run: &Run, built: &build::Built, windowed: bool, workers: u16) -
         arch: run.arch,
         release: run.release,
         error,
+        skipped: false,
         log,
         shots,
         elapsed: Duration::ZERO,
@@ -702,7 +1102,14 @@ fn verify_iso_payload(built: &build::Built) -> Result<()> {
     ];
     for (name, data) in want {
         let expected = image::payload_hash(&data);
-        let Some(got) = crate::statefs::read_root_file(&disk, &format!("media/{name}"))? else {
+        // On the state partition since 14.12 (the kernel lays it over the
+        // slot's /media); the root slot is the older layout.
+        let path = format!("media/{name}");
+        let got = match crate::statefs::read_file(&disk, &path)? {
+            Some(got) => Some(got),
+            None => crate::statefs::read_root_file(&disk, &path)?,
+        };
+        let Some(got) = got else {
             bail!("на целевом диске нет /media/{name}");
         };
         let have = image::payload_hash(&got);
@@ -712,6 +1119,60 @@ fn verify_iso_payload(built: &build::Built) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Under `-accel kvm` (CI) offer the guest `KVM_FEATURE_PV_TLB_FLUSH` (17.12):
+/// QEMU leaves it off even with `-cpu max` (CI run 50058454276: `kvm : PV TLB
+/// flush not offered (features 0x100007b)`), while clouds usually give it.
+/// Without it a TLB shootdown waits for vCPUs the host took off its cores
+/// (`tlblat`, `schedq`: 4 host cores, 4..16 vCPUs). The model stays what the
+/// scenario chose (`qemu64`, the x86 default, when it chose none).
+fn kvm_pv_tlb_flush(extra: &mut Vec<String>, arch: Arch) {
+    const FLAG: &str = "kvm-pv-tlb-flush=on";
+    let kvm = extra.windows(2).any(|w| w[0] == "-accel" && w[1].split(',').next() == Some("kvm"))
+        || extra.iter().any(|a| a == "-enable-kvm");
+    if !kvm || !matches!(arch, Arch::X86_64) {
+        return;
+    }
+    let mut found = false;
+    for i in 1..extra.len() {
+        if extra[i - 1] == "-cpu" {
+            found = true;
+            if !extra[i].contains("kvm-pv-tlb-flush") {
+                extra[i] = format!("{},{FLAG}", extra[i]);
+            }
+        }
+    }
+    if !found {
+        extra.push("-cpu".to_string());
+        extra.push(format!("qemu64,{FLAG}"));
+    }
+}
+
+/// `base=YYYY-MM-DDTHH:MM:SS` for `-rtc`: the present UTC moved `shift`
+/// seconds east - a firmware clock kept in local time of that zone.
+fn rtc_base_utc_plus(shift: i64) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+        + shift;
+    let (days, secs) = (now.div_euclid(86_400), now.rem_euclid(86_400));
+    // Days since 1970-01-01 to a civil date (H. Hinnant's algorithm).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!(
+        "base={year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}",
+        secs / 3600,
+        secs / 60 % 60,
+        secs % 60
+    )
 }
 
 fn execute(
@@ -813,7 +1274,7 @@ fn execute(
     let _host_repo = if scenario.host_repo {
         let root = paths::test_repo_dir(arch, built.release);
         Some((
-            start_host_repo(root.clone(), ports.repo)?,
+            start_host_repo(root.clone(), ports.repo, scenario.name == "update-resume")?,
             start_host_tls_repo(root.clone(), ports.tls, tlskeys::trusted()?)?,
             start_host_tls_repo(root, ports.stranger, tlskeys::stranger()?)?,
         ))
@@ -880,6 +1341,14 @@ fn execute(
         (None, String::new())
     };
     extra.extend(scenario.extra.iter().map(|s| {
+        // `-rtc base=localtime` (clock-rtc) meant "the firmware clock runs
+        // ahead of UTC" on Roman's PC (UTC+4). A GitHub runner lives in UTC:
+        // the clock was right, NTP had nothing to move back, and the
+        // scenario waited for `clock jump` in vain (run 49572124681). The
+        // same UTC+4 everywhere, as an explicit start time (17.12).
+        if *s == "base=localtime" {
+            return rtc_base_utc_plus(4 * 3600);
+        }
         s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{ventoy}", &ventoy_arg).replace("{air}", &air_arg)
     }));
     // Лишние аргументы QEMU для всех сценариев разом, например `-accel whpx`:
@@ -889,6 +1358,7 @@ fn execute(
     if let Ok(more) = std::env::var("FREEOS_QEMU_EXTRA") {
         extra.extend(more.split_whitespace().map(str::to_string));
     }
+    kvm_pv_tlb_flush(&mut extra, arch);
 
     // Память машины. Пустая строка сценария означает «оставить умолчание», а не
     // «нисколько», поэтому здесь развилка, а не подстановка пустого аргумента.
@@ -944,6 +1414,16 @@ fn execute(
         // RAM-диск того же захода: тот, что загрузчик UEFI положил бы на ESP.
         direct_initrd: match scenario.target {
             Target::DeviceTree => built.initrd().map(Path::to_path_buf),
+            _ => None,
+        },
+        // FREEOS_QEMU_INSTALL_DRIVE (CI, 15.12): extra `-drive` options for
+        // the installer scenarios, e.g. `throttling.bps-write=3000000`. Under
+        // KVM the copy is over in seconds and the progress window with its
+        // slideshow is gone before the steps that page through it.
+        drive_extra: match scenario.target {
+            Target::Installer | Target::IsoInstaller => {
+                std::env::var("FREEOS_QEMU_INSTALL_DRIVE").ok().filter(|more| !more.is_empty())
+            }
             _ => None,
         },
         ..RunOptions::default()
@@ -1002,6 +1482,16 @@ fn execute(
         (Err(_), Ok(None)) => Some(freeze_report(&mut hmp)),
         _ => None,
     };
+
+    // The installed disk goes on to the next scenario (18.12). The state
+    // partition (btrfs) commits what programs did once in 5 s, and the kill
+    // below is a power cut: the last seconds of the scenario were lost - in
+    // cloud run 50254064790 `wayland-classic` ended with `ui look modern` and
+    // `settings` after it booted into the classic Start menu. One turn of the
+    // kernel's writeback task, then the kill.
+    if matches!(scenario.target, Target::Installed) && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(INSTALLED_SETTLE);
+    }
 
     // Обычно гость машину не выключает: `arch::halt()` — это остановка
     // процессора, а не снятие питания, и процесс приходится снимать. С фазы 27
@@ -1080,7 +1570,20 @@ fn play(
     // дождался строки корня за 90 с — ядро в это время исправно печатало список
     // файлов initrd, просто вдвое медленнее обычного.
     let slow = std::env::var("FREEOS_TEST_PATIENCE").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(1).max(1);
-    let patience = |ms: u64| Duration::from_millis(ms * u64::from(workers.max(1)) * slow);
+    // FREEOS_TEST_STEP_CAP_S (CI, 17.12): no single wait longer than this.
+    // The long waits are written for a slow PC (40 min for `pkg install
+    // proton`, x2 workers = 80 min); under KVM a step that needs more than
+    // the cap has hung, and three of them ate the 5 hours of the chain's
+    // runner (run 50092758211: wayland-wine-monitors, proton-mouse, chromium).
+    let cap = std::env::var("FREEOS_TEST_STEP_CAP_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|s| *s > 0)
+        .map(Duration::from_secs);
+    let patience = move |ms: u64| {
+        let wait = Duration::from_millis(ms * u64::from(workers.max(1)) * slow);
+        cap.map_or(wait, |cap| wait.min(cap))
+    };
 
     let mut captured: Option<String> = None;
     let mut captured2: Option<String> = None;
@@ -1833,7 +2336,16 @@ fn play(
                     if colors < 64 {
                         bail!("шаг {index}: в окне клиента {colors} цвет(ов) — стол не пришёл");
                     }
-                    if !run.same_as.is_empty() {
+                    // 14.12: `=NAME` — tile by tile: at most 3 tiles (caret,
+                    // clock, pointer) may differ.
+                    if let Some(name) = run.same_as.strip_prefix('=') {
+                        let guest = paths::shot_png(&paths::test_dir().join(format!("{prefix}-{name}.ppm")));
+                        let stale = rdpclient::stale_tiles(png, &guest)?;
+                        say!("             плиток 64x64, отличных от экрана гостя '{name}': {} {:?}", stale.len(), &stale[..stale.len().min(16)]);
+                        if stale.len() > 3 {
+                            bail!("шаг {index}: у клиента остались устаревшие плитки: {} шт.", stale.len());
+                        }
+                    } else if !run.same_as.is_empty() {
                         let guest = paths::shot_png(&paths::test_dir().join(format!("{prefix}-{}.ppm", run.same_as)));
                         let (same, total) = rdpclient::compare(png, &guest)?;
                         say!("             совпало {same} из {total} точек со снимком гостя '{}'", run.same_as);
@@ -2031,7 +2543,12 @@ fn play(
 
 /// Файл звука гостя для прогона с этим префиксом (фаза 67e).
 fn sound_file(prefix: &str) -> PathBuf {
-    paths::test_dir().join(format!("{prefix}-sound.wav"))
+    // QEMU's wav backend does not create the directory: on a fresh CI runner
+    // (a chain segment's first scenario, 18.12) `build/test` did not exist
+    // yet, the guest's sound card never answered and csound/sdl/chda failed.
+    let dir = paths::test_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    dir.join(format!("{prefix}-sound.wav"))
 }
 
 /// Назвать вслух снимок, который делался неприлично долго.
@@ -2652,18 +3169,11 @@ fn start_host_tls(root: PathBuf, port: u16, material: tlskeys::Material, tls12: 
             let target = fields.next().unwrap_or("/");
             let body = if method == "GET" { file_for(&root, target) } else { None };
 
-            let response = match &body {
-                Some(data) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-                    data.len()
-                ),
-                None => String::from(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-            };
+            // `Range` as on the plain server (14.12): a mirror that resumes.
+            let (response, part) = repo_answer(body.as_deref(), range_start(&request));
             let mut answer = response.into_bytes();
             if let Some(data) = body {
-                answer.extend_from_slice(&data);
+                answer.extend_from_slice(&data[part]);
             }
             let mut sent = 0usize;
             let mut failed = false;
@@ -2727,10 +3237,13 @@ fn bind_with_patience(port: u16, what: &str) -> Result<std::net::TcpListener> {
 /// ответ по букве RFC 9112 — со строкой состояния, `Content-Length` и
 /// `Connection: close`, — и отвечает `404` на то, чего нет: отказ гость обязан
 /// понимать так же уверенно, как успех.
-fn start_host_repo(root: PathBuf, port: u16) -> Result<HostServer> {
+fn start_host_repo(root: PathBuf, port: u16, stall_once: bool) -> Result<HostServer> {
+    use std::sync::atomic::{AtomicBool, Ordering};
     // Порт может ещё держаться в `TIME_WAIT` после прошлого прогона — ждём и
     // повторяем, а не падаем.
     let listener = bind_with_patience(port, "сервер обновлений")?;
+    // Оборвать образ один раз (14.12, сценарий `update-resume`).
+    let stall_once = AtomicBool::new(stall_once);
     let server = serve(listener, move |stream| {
         use std::io::{BufRead, BufReader, Write};
 
@@ -2758,14 +3271,15 @@ fn start_host_repo(root: PathBuf, port: u16) -> Result<HostServer> {
             if reader.read_line(&mut request).is_err() {
                 return;
             }
-            // Остаток заголовка вычитывается и выбрасывается: тела у GET нет, а
-            // непрочитанные байты в сокете мешают закрытию.
+            // Остаток заголовка вычитывается: тела у GET нет, а непрочитанные
+            // байты в сокете мешают закрытию. Из него нужен только `Range`.
+            let mut head = String::new();
             loop {
                 let mut line = String::new();
                 match reader.read_line(&mut line) {
                     Ok(0) => break,
                     Ok(_) if line == "\r\n" || line == "\n" => break,
-                    Ok(_) => {}
+                    Ok(_) => head.push_str(&line),
                     Err(_) => break,
                 }
             }
@@ -2774,21 +3288,41 @@ fn start_host_repo(root: PathBuf, port: u16) -> Result<HostServer> {
             let method = fields.next().unwrap_or("");
             let target = fields.next().unwrap_or("/");
             let body = if method == "GET" { file_for(&root, target) } else { None };
+            let start = range_start(&head);
 
-            let response = match &body {
-                Some(data) => format!(
-                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
-                    data.len()
-                ),
-                None => String::from(
-                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                ),
-            };
+            // `update-resume` (14.12): the image is cut off once in the middle
+            // as on the real server - half the body, then silence longer than
+            // the guest's 30 s body timeout, then the connection is closed.
+            if let Some(data) = body.as_deref() {
+                if start.is_none() && target.ends_with(".fpk") && data.len() > 1 << 20 && stall_once.swap(false, Ordering::Relaxed) {
+                    let (response, _) = repo_answer(Some(data), None);
+                    let half = data.len() / 2;
+                    say!("стенд: сервер обновлений отдаёт {target} до {half} байт и замолкает (update-resume)");
+                    if stream.write_all(response.as_bytes()).is_ok() && stream.write_all(&data[..half]).is_ok() {
+                        stream.flush().ok();
+                        // Not a fixed pause: the half sits in socket buffers
+                        // and the guest reads it for a while yet. Silence until
+                        // the guest gives up on its own (its body timeout) and
+                        // closes - at most two minutes.
+                        use std::io::Read;
+                        stream.set_read_timeout(Some(Duration::from_secs(120))).ok();
+                        let mut scratch = [0u8; 256];
+                        while matches!(stream.read(&mut scratch), Ok(got) if got > 0) {}
+                    }
+                    stream.shutdown(std::net::Shutdown::Both).ok();
+                    return;
+                }
+            }
+            if let Some(start) = start {
+                say!("стенд: сервер обновлений: {target} с байта {start} (Range)");
+            }
+
+            let (response, part) = repo_answer(body.as_deref(), start);
             if stream.write_all(response.as_bytes()).is_err() {
                 return;
             }
             if let Some(data) = body {
-                if stream.write_all(&data).is_err() {
+                if stream.write_all(&data[part]).is_err() {
                     return;
                 }
             }
@@ -2824,6 +3358,49 @@ fn file_for(root: &std::path::Path, target: &str) -> Option<Vec<u8>> {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+/// `Range: bytes=N-` в голове запроса (14.12, докачка `sysupdate`): с какого
+/// байта гость просит файл. Другие формы диапазона гость не шлёт.
+fn range_start(head: &str) -> Option<u64> {
+    head.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        if !name.trim().eq_ignore_ascii_case("range") {
+            return None;
+        }
+        value.trim().strip_prefix("bytes=")?.strip_suffix('-')?.parse().ok()
+    })
+}
+
+/// Голова ответа репозитория и какой кусок файла за ней отдать: `200` целиком,
+/// `206` с `Content-Range` по `Range` (как у GitHub и nginx), `416` за концом
+/// файла, `404` без файла.
+fn repo_answer(body: Option<&[u8]>, start: Option<u64>) -> (String, std::ops::Range<usize>) {
+    let Some(data) = body else {
+        return (String::from("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"), 0..0);
+    };
+    let len = data.len();
+    match start {
+        None => (
+            format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n"),
+            0..len,
+        ),
+        Some(start) if (start as usize) < len => {
+            let start = start as usize;
+            (
+                format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{len}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n",
+                    len - start,
+                    len - 1
+                ),
+                start..len,
+            )
+        }
+        Some(_) => (
+            format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{len}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            0..0,
+        ),
+    }
 }
 
 /// Ответ гостя, разобранный ровно настолько, насколько нужно проверке.
@@ -3678,7 +4255,16 @@ fn press_middle(qmp: Option<&mut qmp::Qmp>, hmp: &mut monitor::Monitor, down: bo
 /// `linuxweb` 350 МБ, `llama` 55 МБ…), и корень в треть четырёх гигабайт
 /// (≈1,2 ГБ) кончился на программе в 600 КБ (`rstd`, `install`: «the
 /// filesystem has no free blocks left»).
-const TARGET_DISK_MIB: u64 = 6144;
+///
+/// Шестнадцать — с 17.12: с 14.12 пакеты лежат на разделе состояния (на
+/// шести гигабайтах ≈2,4 ГБ), а полный комплект носителя CI (test-deps:
+/// Proton 1,3 ГБ, OBS, TMNF, VLC, Node) — 4,6 ГБ. Установщик честно гасил
+/// «Далее» на странице компонентов («packages do not fit the state
+/// partition»), и `install`, `iso-install`, `iso-installer-cd`,
+/// `iso-installer-big`, `install4k` не дожидались «[setup] shown ready»
+/// (облачный прогон 50069621773). На ПК тяжёлых пакетов не было — 1,1 ГБ
+/// помещался.
+const TARGET_DISK_MIB: u64 = 16384;
 
 /// Размер целевого диска: [`TARGET_DISK_MIB`] или `FOSSAI_TARGET_MIB` из
 /// окружения. Нужно Rider (`crate::rider`): 4,5 ГБ в `/opt` не помещаются в
@@ -3918,6 +4504,12 @@ fn prepare_drives(
     arch: Arch,
     ports: HostPorts,
 ) -> Result<Vec<Drive>> {
+    // BIGTEST only for `iso-installer-big` (set below); every other ISO built
+    // after it in this process is the plain one again (17.12). Only the ISO
+    // targets touch it: they run under `ISO`, one at a time.
+    if matches!(scenario.target, Target::Iso | Target::IsoUsb | Target::IsoFiles | Target::IsoInstaller) {
+        image::ISO_BIGTEST_MIB.store(0, std::sync::atomic::Ordering::Relaxed);
+    }
     let drives = match scenario.target {
         Target::Live => {
             let esp = qemu::prepare_esp(built, true)?;
@@ -3952,6 +4544,13 @@ fn prepare_drives(
         // The same file as a disk: `usb-storage` (see `qemu::command`), the way
         // a stick written with dd looks to the firmware.
         Target::IsoUsb => vec![Drive::Image(image::build_iso(built, image::Kind::Release)?)],
+        // 14.12 (bug 15): the ISO tree as files on a FAT32 stick (Rufus, ISO mode).
+        Target::IsoFiles => {
+            let iso = image::build_iso(built, image::Kind::Release)?;
+            let stick = paths::test_dir().join(format!("{}-rufus.img", scenario.name));
+            stick::build_rufus(&stick, &iso, scenario.name != "iso-rufus-nosys")?;
+            vec![Drive::Image(stick)]
+        }
         // Index 0 of several drives is virtio-blk whatever the bus (`attach_disk`).
         Target::IsoInstaller => vec![
             Drive::Image(image::build_iso(built, image::Kind::Release)?),
@@ -3989,6 +4588,29 @@ fn prepare_drives(
             if !forgotten.is_empty() {
                 forget_on_state(&disk, forgotten)?;
             }
+            // driver-net (18.12): `drvd` must find the `edu` driver nowhere
+            // but in the repository. Since 14.12 the installer puts packages
+            // on the state partition, which the kernel lays over `/media` of
+            // any slot - so the old way (an update to a repository image
+            // without `/media` earlier in the chain) no longer hid it, and a
+            // CI segment has no such update anyway. The harness takes the file
+            // away; driver-edu and driver-hotplug, which want it there, put
+            // it back.
+            match scenario.name {
+                "driver-net" => {
+                    let removed = crate::package::hide_media_file(&disk, "edu-1.0.fpk")?;
+                    if removed > 0 {
+                        say!("стенд: у гостя убран /media/edu-1.0.fpk (копий: {removed})");
+                    }
+                }
+                "driver-edu" | "driver-hotplug" => {
+                    let edu = crate::package::edu_driver(arch, built.release)?;
+                    if crate::package::restore_media_file(&disk, "edu-1.0.fpk", &edu)? {
+                        say!("стенд: гостю возвращён /media/edu-1.0.fpk");
+                    }
+                }
+                _ => {}
+            }
             // Файлы, которые сценарию нужны от root (03.12): оболочка стенда —
             // uid 1000, и в `/etc` она не пишет.
             let placed = scenarios::placed_on_state(scenario.name);
@@ -4000,6 +4622,21 @@ fn prepare_drives(
                     }
                 }
                 fs.finish()?;
+            }
+            // linux-args-links, shell-flags (14.12): Node.js and its ssh from
+            // `build/pkg` on the state partition - the bench disk is installed
+            // without FOSSAI_WITH_NODE, and these need no new image.
+            if matches!(scenario.name, "linux-args-links" | "shell-flags") {
+                let path = paths::build_dir().join("pkg").join(crate::nodejs::PACKAGE_FILE);
+                if path.is_file() {
+                    let bytes = std::fs::read(&path).with_context(|| format!("{}: не читается", path.display()))?;
+                    let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                    let target = format!("var/tmp/{}", crate::nodejs::PACKAGE_FILE);
+                    if fs.write_file_path(&target, &bytes, 0o644, 0, 0)?.is_some() {
+                        say!("стенд: гостю положен /{target} ({} байт)", bytes.len());
+                    }
+                    fs.finish()?;
+                }
             }
             // sdk-cs (10.12): пакет, собранный `cargo fossai pack` в
             // `build/sdk-test/demo-cs`, кладётся в `/media` диска, как его положил бы
@@ -4017,6 +4654,34 @@ fn prepare_drives(
                 let bytes = std::fs::read(&path).with_context(|| format!("sdk-dotnet: нет пакета {}: dotnet new fossai-winforms -n SdkDemo, dotnet build -c Release в build/sdk-test", path.display()))?;
                 crate::package::place_media_file(&disk, "sdkdemo.fpk", &bytes)?;
             }
+            // fpk-update (14.12): the console template `FpkCon` packed as three
+            // versions (1.0.0 with `assets/old.txt`, 1.1.0 with `assets/new.txt`,
+            // 0.9.0) and `SdkDemo`, both by a fresh `cargo-fossai`
+            // (`dotnet build -c Release -p:FossAiPacker=...`).
+            // `/media` of the state partition covers the slot's since 14.12
+            // (`mount_state_media`): the files go to both.
+            if scenario.name == "fpk-update" {
+                let dir = paths::build_dir().join("sdk-test");
+                let mut files = Vec::new();
+                for file in ["fpkcon-1.0.0.fpk", "fpkcon-1.1.0.fpk", "fpkcon-0.9.0.fpk"] {
+                    let bytes = std::fs::read(dir.join(file)).with_context(|| format!("fpk-update: нет пакета build/sdk-test/{file}: шаблон fossai-console FpkCon, собранный свежим cargo-fossai"))?;
+                    files.push((file, bytes));
+                }
+                let bytes = std::fs::read(dir.join("SdkDemo/bin/Release/SdkDemo.fpk")).context("fpk-update: нет пакета SdkDemo")?;
+                files.push(("sdkdemo.fpk", bytes));
+                for (file, bytes) in &files {
+                    crate::package::place_media_file(&disk, file, bytes)?;
+                }
+                let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                if fs.lookup_path("media")?.is_some() {
+                    for (file, bytes) in &files {
+                        let path = format!("media/{file}");
+                        fs.remove_path(&path)?;
+                        fs.write_file_path(&path, bytes, 0o644, 0, 0)?;
+                    }
+                }
+                fs.finish()?;
+            }
             // ldhost-* (11.12, 13.12): the Linux driver host `ldhost-net` and
             // its firmware on the medium. The installer puts them into `/media`
             // too (samples); placed here as well so that a disk installed by
@@ -4028,11 +4693,30 @@ fn prepare_drives(
                 }
                 // ldhost-wifi-hwsim: the air card needs no firmware - the host
                 // without `requires` (drvd installs a package by its path).
-                let firmware = if scenario.name == "ldhost-wifi-hwsim" { None } else { crate::ldnetfw::package_if_possible()? };
+                let hwsim = scenario.name == "ldhost-wifi-hwsim";
+                let firmware = if hwsim { None } else { crate::ldnetfw::package_if_possible()? };
                 if let Some(bytes) = &firmware {
                     crate::package::place_media_file(&disk, &crate::ldnetfw::file_name(), bytes)?;
                 }
-                let bytes = crate::package::ldhost_net(arch, built.release, firmware.is_some())?;
+                // The host with cfg80211/mac80211/mac80211_hwsim for the air
+                // card (18.12): built here, not by `FOSSAI_LDHOST_WIFI=hwsim`
+                // for the whole run - the cloud run 50254064790 had the wired
+                // host only ("the air card came, but there is no
+                // mac80211_hwsim radio"), and a hwsim host for every
+                // scenario would put a hwsim radio next to their wired cards.
+                // The others build what the environment says, as before.
+                let bytes = if hwsim {
+                    let bytes = crate::ldhost_c::with_wifi(Some("hwsim"), || {
+                        crate::build::build_ldhost(arch, built.release)?;
+                        crate::package::ldhost_net(arch, built.release, false)
+                    })?;
+                    // The binary of the run back to what the environment
+                    // says (a relink: the archive of that variant is built).
+                    crate::ldhost_c::with_wifi_env(|| crate::build::build_ldhost(arch, built.release))?;
+                    bytes
+                } else {
+                    crate::package::ldhost_net(arch, built.release, firmware.is_some())?
+                };
                 crate::package::place_media_file(&disk, crate::package::LDHOST_NET_FILE, &bytes)?;
             }
             // Обновление кладётся в образ **до** запуска — так же, как человек

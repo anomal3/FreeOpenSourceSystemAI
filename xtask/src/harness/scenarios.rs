@@ -21,6 +21,13 @@ use super::aim::{self, Aim};
 /// — нет.
 pub const PROMPT: &str = "\x1b]133;B\x07";
 
+/// 328 знаков для `terminal-paste-long` (14.12): ':' '|' и заглавные.
+macro_rules! long_paste {
+    () => {
+        "Seg01:AbC|xY-Seg02:AbC|xY-Seg03:AbC|xY-Seg04:AbC|xY-Seg05:AbC|xY-Seg06:AbC|xY-Seg07:AbC|xY-Seg08:AbC|xY-Seg09:AbC|xY-Seg10:AbC|xY-Seg11:AbC|xY-Seg12:AbC|xY-Seg13:AbC|xY-Seg14:AbC|xY-Seg15:AbC|xY-Seg16:AbC|xY-Seg17:AbC|xY-Seg18:AbC|xY-Seg19:AbC|xY-Seg20:AbC|xY-Seg21:AbC|xY-Seg22:AbC|xY-Seg23:AbC|xY-Seg24:AbC|xY-Seg25:AbC|xY-END"
+    };
+}
+
 /// Сколько программ в `/bin` есть при любой сборке: все Rust-программы
 /// (`USER_PROGRAMS`, без скрытого `init`) и программы на C, которым хватает
 /// libc (без чужих библиотек `thirdparty`). Нижняя граница для сценария
@@ -57,6 +64,12 @@ pub enum Target {
     /// Тот же живой ISO, записанный на флешку «как есть» (DD): подключён USB-диском
     /// (`-device usb-storage`), прошивка читает гибридную GPT с разделом ESP.
     IsoUsb,
+    /// The ISO written **as files** onto a FAT32 stick, like Rufus in its
+    /// default "ISO image" mode (14.12, the Sony VAIO): MBR, FAT32, the ISO
+    /// 9660 tree copied; no ISO 9660 volume anywhere. `iso-rufus` has the
+    /// tree (without packages); `iso-rufus-nosys` lacks the kernel and the
+    /// initrd and asks the loader for 1024x768 (`stick::build_rufus`).
+    IsoFiles,
     /// ISO установщика записан на флешку «как есть» (подключён диском virtio с
     /// сектором 512, как `Target::IsoUsb`) и рядом чистый диск, на который он ставит.
     IsoInstaller,
@@ -97,7 +110,7 @@ pub enum Target {
 impl Target {
     pub const fn needs_installer(self) -> bool {
         // The single release ISO (07.12) carries the installer in every ISO scenario.
-        matches!(self, Target::Installer | Target::Iso | Target::IsoUsb | Target::IsoInstaller | Target::IsoInstallerCd)
+        matches!(self, Target::Installer | Target::Iso | Target::IsoUsb | Target::IsoFiles | Target::IsoInstaller | Target::IsoInstallerCd)
     }
 
     /// Работает ли сценарий с тем самым диском, на который ставил установщик.
@@ -125,6 +138,7 @@ impl Target {
             Target::Installed => "диск после установки",
             Target::Iso => "загрузочный ISO в приводе",
             Target::IsoUsb => "гибридный ISO на USB-диске",
+            Target::IsoFiles => "ISO, записанный файлами на флешку FAT32 (Rufus, режим ISO)",
             Target::IsoInstaller => "ISO установщика как диск (DD) и чистый диск",
             Target::IsoInstallerCd => "ISO установщика в приводе",
             Target::LiveAndDisk => "каталог хоста плюс диск после установки",
@@ -1009,6 +1023,8 @@ fn ldhost_wifi_leftovers() -> &'static [&'static str] {
 #[must_use]
 pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
     match name {
+        // 14.12: the script is placed anew every run.
+        "linux-args-links" => &["var/tmp/fx-linux.js"],
         "driver-edu" | "driver-net" | "driver-hotplug" | "pkg" => &[
             "opt/edu/bin/edudrv",
             "opt/edu/bin",
@@ -1072,6 +1088,8 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
 #[must_use]
 pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
+        // 14.12: the Node script of `linux-args-links` (bugs 28-30).
+        "linux-args-links" => &[("var/tmp/fx-linux.js", FX_LINUX_JS)],
         // GitHub Releases — первым: сценарий проверяет запасной канал. Дальше
         // — серверы эталона образа, чтобы сценарии дальше по цепочке находили
         // свои (файл остаётся на диске).
@@ -1079,12 +1097,146 @@ pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
             "etc/update.cfg",
             "# Written by the harness (driver-github): GitHub Releases first.\n\
              server=https://github.com/anomal3/FreeOpenSourceSystemAI/releases/latest/download/\n\
-             server=https://game.blueboxproduction.ru/freeos/\n\
-             server=http://game.blueboxproduction.ru/freeos/\n",
+             server=https://update.fossai.blueboxproduction.ru/freeos/\n\
+             server=http://update.fossai.blueboxproduction.ru/freeos/\n",
         )],
         _ => &[],
     }
 }
+
+/// Node script of `linux-args-links` (14.12), placed as /var/tmp/fx-linux.js.
+const FX_LINUX_JS: &str = r##"// linux-args-links (14.12): bugs 28-30 of docs/roadmap/2026-12-14.md.
+const cp = require('child_process');
+const fs = require('fs');
+const net = require('net');
+const os = require('os');
+const path = require('path');
+let failed = 0;
+const check = (ok, what) => {
+  console.log('fx: ' + (ok ? 'ok ' : 'FAILED ') + what);
+  if (!ok) failed++;
+};
+const echoed = (n) => {
+  const r = cp.spawnSync('/bin/echo', ['x'.repeat(n)]);
+  return r.error ? r.error.code : r.stdout.length;
+};
+// 28: execve arguments longer than PATH_MAX.
+for (const n of [4094, 4095, 4096, 4097, 20000, 40000]) {
+  const got = echoed(n);
+  check(got === n + 1, 'argv ' + n + ' -> ' + got);
+}
+{
+  const r = cp.spawnSync('/bin/sh', ['-c', 'echo ${#BIG}'], { env: Object.assign({}, process.env, { BIG: 'y'.repeat(30000) }) });
+  const got = r.error ? r.error.code : String(r.stdout).trim() || 'status ' + r.status + ' ' + String(r.stderr).trim();
+  check(got === '30000', 'env 30000 -> ' + got);
+}
+for (const n of [130000, 140000]) {
+  const got = echoed(n);
+  check(got === 'E2BIG', 'argv ' + n + ' -> ' + got);
+}
+check(echoed(10) === 11, 'argv after E2BIG -> ' + echoed(10));
+// 29: umask.
+const dir = fs.mkdtempSync(path.join(os.homedir(), 'fx-'));
+const old = process.umask(0o077);
+fs.writeFileSync(path.join(dir, 'key'), 'secret', { mode: 0o644 });
+const keyMode = fs.statSync(path.join(dir, 'key')).mode & 0o777;
+check(keyMode === 0o600, 'umask 077 + open 0644 -> ' + keyMode.toString(8));
+fs.mkdirSync(path.join(dir, 'd'), 0o777);
+const dirMode = fs.statSync(path.join(dir, 'd')).mode & 0o777;
+check(dirMode === 0o700, 'umask 077 + mkdir 0777 -> ' + dirMode.toString(8));
+{
+  const r = cp.spawnSync('/bin/sh', ['-c', 'umask']);
+  const got = String(r.stdout).trim();
+  check(got === '0077', 'a child inherits the umask -> ' + got);
+}
+check(process.umask(old) === 0o077, 'umask answers the old mask');
+// 30: hard links.
+const a = path.join(dir, 'a');
+const b = path.join(dir, 'b');
+fs.writeFileSync(a, 'one');
+let linked = true;
+try {
+  fs.linkSync(a, b);
+} catch (e) {
+  linked = false;
+  check(false, 'link -> ' + e.code);
+}
+if (linked) {
+  check(fs.readFileSync(b, 'utf8') === 'one', 'link: the second name reads the file');
+  fs.appendFileSync(b, 'two');
+  check(fs.readFileSync(a, 'utf8') === 'onetwo', 'link: one file under both names');
+  try {
+    fs.linkSync(a, b);
+    check(false, 'link onto a taken name succeeded');
+  } catch (e) {
+    check(e.code === 'EEXIST', 'link onto a taken name -> ' + e.code);
+  }
+  try {
+    fs.linkSync(path.join(dir, 'd'), path.join(dir, 'dl'));
+    check(false, 'link of a directory succeeded');
+  } catch (e) {
+    check(e.code === 'EPERM', 'link of a directory -> ' + e.code);
+  }
+  fs.unlinkSync(a);
+  check(fs.readFileSync(b, 'utf8') === 'onetwo', 'link: unlink of one name keeps the other');
+  fs.unlinkSync(b);
+  check(!fs.existsSync(b), 'link: the last name is gone');
+}
+// ssh-keygen: the key is 0600 (umask 077 + open 0644 inside), and
+// `ssh-keygen -R` updates known_hosts through link(known_hosts, .old).
+const key = path.join(dir, 'id_fx');
+{
+  const r = cp.spawnSync('ssh-keygen', ['-q', '-t', 'ed25519', '-N', '', '-f', key, '-C', 'fx'], { encoding: 'utf8' });
+  check(r.status === 0, 'ssh-keygen -> ' + (r.error ? r.error.code : r.status + ' ' + String(r.stderr).trim()));
+  const mode = fs.existsSync(key) ? (fs.statSync(key).mode & 0o777).toString(8) : 'none';
+  check(mode === '600', 'ssh-keygen private key mode -> ' + mode);
+}
+const kh = path.join(dir, 'known_hosts');
+if (fs.existsSync(key + '.pub')) {
+  const pub = fs.readFileSync(key + '.pub', 'utf8').trim().split(' ').slice(0, 2).join(' ');
+  fs.writeFileSync(kh, 'fx.example ' + pub + '\nother.example ' + pub + '\n');
+  const r = cp.spawnSync('ssh-keygen', ['-R', 'fx.example', '-f', kh], { encoding: 'utf8' });
+  const text = fs.readFileSync(kh, 'utf8');
+  const ok = r.status === 0 && fs.existsSync(kh + '.old') && !text.includes('fx.example') && text.includes('other.example');
+  check(ok, 'known_hosts updated through link (' + (r.error ? r.error.code : r.status) + ' ' + String(r.stderr).trim().split('\n').join(' | ') + ')');
+}
+// A listening socket answers under a linked name (ssh ControlMaster).
+const s1 = path.join(dir, 'sock.tmp');
+const s2 = path.join(dir, 'sock');
+const finish = () => {
+  fs.rmSync(dir, { recursive: true, force: true });
+  console.log('fx: done, ' + failed + ' failed');
+};
+const server = net.createServer((c) => c.end('hello'));
+server.on('error', (e) => {
+  check(false, 'socket listen -> ' + e.code);
+  finish();
+});
+server.listen(s1, () => {
+  try {
+    fs.linkSync(s1, s2);
+    fs.unlinkSync(s1);
+  } catch (e) {
+    check(false, 'socket link -> ' + e.code);
+    server.close();
+    finish();
+    return;
+  }
+  let data = '';
+  const c = net.connect(s2);
+  c.on('data', (d) => (data += d));
+  c.on('end', () => {
+    check(data === 'hello', 'socket answers under the linked name');
+    server.close();
+    finish();
+  });
+  c.on('error', (e) => {
+    check(false, 'socket connect -> ' + e.code);
+    server.close();
+    finish();
+  });
+});
+"##;
 
 /// Шаги сценариев о нескольких процессорах — общие для GICv2 и GICv3.
 ///
@@ -1166,17 +1318,21 @@ const LAG_STEPS: &[Step] = &[
             Step::Await("% of its ticks", 15_000),
             // Перетаскивание: тридцать коротких отчётов, как от руки, а не один
             // прыжок. Счётчики обнуляются перед жестом и читаются после.
+            // Влево-вниз на (-120, +30) (17.12): терминал 900x560 из 190,56 после
+            // (+240, +120) стоял в 430,176 и его уголок (1330,736) был за краем
+            // 1280x720 - шаг Grip ниже падал и в облаке, и на ПК. Из 70,86 уголок
+            // 970,646 и после растягивания на (+120, +20) остаётся над панелью.
             Step::Aim(Aim::Title("Terminal")),
             Step::Line("ui reset"),
             Step::Await("ui       frame counters reset", 15_000),
             Step::Press,
             Step::Await("desktop     : drag 'Terminal'", 15_000),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
-            Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4), Step::Move(8, 4),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
+            Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1), Step::Move(-4, 1),
             Step::Release,
             Step::Await("desktop     : moved 'Terminal' to ", 15_000),
             Step::Line("ui"),
@@ -2471,7 +2627,7 @@ const AI_AGENTS_STEPS: &[Step] = &[
     Step::Line("power never"),
     Step::Await("screen off: never", 15_000),
     Step::Line("pkg install nodejs"),
-    Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
+    Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
     Step::Absent("pkg: no package 'nodejs'"),
     Step::Wait(5_000),
     // Node itself, npm (a bash script over npm-cli.js), the Debian programs.
@@ -2747,7 +2903,10 @@ macro_rules! install_steps {
     Step::Await("[setup] slide 2/7", 15_000),
     Step::Wait(1_000),
     Step::Shot("12-progress-slide2"),
-    Step::Await("[setup] slide 3/7", 40_000),
+    // By the arrow, not the 18 s timer (14.12): the packages go to the
+    // btrfs state partition now and the copy is over before the timer.
+    Step::Key("right"),
+    Step::Await("[setup] slide 3/7", 15_000),
     Step::Wait(1_000),
     Step::Shot("13-progress-slide3"),
     // The rest of the cards by the arrow (screenshots 2, 3, 5, 6; icons 1, 4, 7).
@@ -3359,6 +3518,71 @@ pub const ALL: &[Scenario] = &[
             // The devices found at boot are not taken for replugged ones by
             // the first rescan (CSC left set by the reset write under QEMU).
             Step::Absent("was replugged, freeing slot"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "usb-retry",
+        about: "Повторы подъёма USB как у Linux (14.12, ThinkPad P52: приёмник 0406:2814 «command 11 failed: USB transaction error (4)»): `usb fault N` проваливает N попыток адресации; две неудачи - устройство поднимается третьей попыткой с адресом в два шага (BSR=1, GET_DESCRIPTOR на адресе 0, Evaluate Context, BSR=0); четыре неудачи - одна карточка «Устройство USB не опознано» (кнопка «Сохранить отчёт») после всей последовательности, а таймер повтора поднимает устройство на тихой шине; подробности отказов в `usb` и `dmesg usb`; `bugreport usb` без сети сохраняет подписанный .fbr на стол. Образ диска: в Live нет записываемого /var.",
+        target: Target::Image,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            // The desktop takes the bus counter at its first frame.
+            Step::Wait(3_000),
+            Step::Line("usb fault 2"),
+            Step::Await("  usb      the next 2 xHCI addressing attempt(s) will fail (test)", 10_000),
+            Step::Plug("usb-kbd,bus=xhci.0,id=kbd2"),
+            Step::Await("attempt 1/4 failed while addressing the device: command 11 failed: USB transaction error (4)", 20_000),
+            Step::Await("attempt 2/4 failed while addressing the device", 20_000),
+            Step::Await("two-step addressing (BSR=1)", 20_000),
+            Step::Await("BSR=1 step read", 20_000),
+            // The bus event is recorded inside the bring-up, the summary
+            // line after it.
+            Step::Await("arrived xhci keyboard", 20_000),
+            Step::Await("came up on attempt 3 of 4", 20_000),
+            // Four failures: one bus event and one card after the whole
+            // sequence, then the retry timer on a quiet bus.
+            Step::Line("usb fault 4"),
+            Step::Await("  usb      the next 4 xHCI addressing attempt(s) will fail (test)", 10_000),
+            Step::Plug("usb-mouse,bus=xhci.0,id=mouse2"),
+            Step::Await("attempt 4/4 failed while addressing the device", 30_000),
+            Step::Await("(try 1, next in 4000 ms)", 10_000),
+            Step::Await("failed xhci failed 0000:0000 root port", 10_000),
+            Step::Await("desktop     : notification 'Устройство USB не опознано'", 15_000),
+            Step::Wait(800),
+            Step::Shot("usb-retry-failed"),
+            Step::Await("arrived xhci mouse", 30_000),
+            Step::Line("usb"),
+            Step::Await("  failure  [", 15_000),
+            Step::Line("dmesg usb 20"),
+            Step::Await("usb-failures: ", 15_000),
+            Step::Await("usb-failure : [", 15_000),
+            // The report of the card's button, without a network: a signed
+            // file on the Desktop.
+            Step::Line("run /bin/bugreport usb"),
+            Step::Await("bugreport: USB report file /root/Desktop/FossAi-usb-report-", 90_000),
+            Step::Await("bugreport: USB report saved: /root/Desktop/FossAi-usb-report-", 30_000),
+            Step::Line("run /bin/bugreport fbr-check /root/Desktop"),
+            Step::Await("bugreport: file ok, magic FBR1", 15_000),
+            Step::Absent("fields MISSING"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -4067,22 +4291,26 @@ pub const ALL: &[Scenario] = &[
             Step::Await("files: progress pause at", 15_000),
             Step::Wait(2_500),
             Step::Shot("09-copy-details"),
-            Step::Aim(Aim::ProgramSpot("Files", "files: progress pause")),
+            Step::Aim(Aim::ProgramSpot("Copying", "files: progress pause")),
             Step::Click,
             Step::Await("files: copying paused", 15_000),
             Step::Wait(1_200),
             Step::Shot("10-copy-paused"),
             Step::Click,
             Step::Await("files: copying resumed", 15_000),
-            Step::Aim(Aim::ProgramSpot("Files", "files: progress toggle")),
+            Step::Aim(Aim::ProgramSpot("Copying", "files: progress toggle")),
             Step::Click,
             Step::Await("files: progress window folded", 15_000),
             Step::Wait(1_000),
             Step::Shot("11-copy-folded"),
-            Step::Aim(Aim::ProgramSpot("Files", "files: progress toggle")),
+            Step::Aim(Aim::ProgramSpot("Copying", "files: progress toggle")),
             Step::Click,
             Step::Await("files: progress window details shown", 15_000),
             Step::Await("files: pasted 1 item(s) into /root/f29/big", 120_000),
+            // 14.12: the copy window closed itself - back to «Файлы».
+            Step::Aim(Aim::Title("Files")),
+            Step::Click,
+            Step::Wait(500),
             Step::Key("alt-f4"),
             Step::Await("files: closing on request", 15_000),
             // ── Task Manager: a column wider by its border ─────────────────
@@ -4230,6 +4458,37 @@ pub const ALL: &[Scenario] = &[
             Step::Line("ui open settings remote"),
             Step::Wait(3_000),
             Step::Shot("03-settings-remote"),
+            // 14.12: a long Russian text both ways (47 KiB of UTF-16 - many
+            // channel chunks; line ends CRLF on the wire, LF in FossAi). The
+            // serial console cannot type Russian, so the text comes from the
+            // client, «Блокнот» pastes it, copies it again, and the client
+            // reads it back.
+            Step::Line("run -b /bin/notepad /tmp/long.txt"),
+            Step::Await("notepad: new file /tmp/long.txt", 30_000),
+            Step::Wait(1_500),
+            Step::Line("echo rdp: clipboard client"),
+            Step::Rdp(RdpRun {
+                user: "test",
+                password: "Passw0rd",
+                actions: "sleep 10\nclip-set-long 300 Привет из клиента, проверка буфера обмена: ёжик в тумане, CRLF и длинный текст.\nsleep 5\nkey ctrl+v\nsleep 3\nkey ctrl+a\nkey ctrl+c\nsleep 5\nclip-bytes\nsleep 2\n",
+                // 300 lines of 138 bytes and LF: FreeRDP gives the X clipboard
+                // LF again.
+                expect: &["gdi_init_ex", "CLIPBYTES=41700 CLIPHEAD=[Привет из клиента, проверка буфера обмена: ёжик в тумане, CRLF и длинный текст.]"],
+                absent: &["LOGON_FAILURE", "CLIPBYTES=0 "],
+                shot: "",
+                same_as: "",
+                timeout_ms: 120_000,
+                size: (1280, 720),
+                args: &[],
+                guest_shot: (0, ""),
+                guest_input: &[],
+            }),
+            Step::Expect("rdpd: clipboard: 24000 char(s) from the client"),
+            Step::Expect("notepad: copied 24000 char(s)"),
+            Step::Expect("rdpd: clipboard: 24000 char(s) to the client"),
+            Step::Line("clip"),
+            Step::Await("clip text: Привет из клиента, проверка буфера обмена: ёжик в тумане, CRLF и длинный текст.|Привет", 15_000),
+            Step::Expect("(24000 chars)"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -4752,6 +5011,67 @@ pub const ALL: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "rdp-restack",
+        about: "Устаревшие плитки у клиента RDP (14.12, «лоскуты» в mstsc после переключения окон): rdpd показывает сам монитор гостя (follow=0), FreeRDP 3 (/gfx, RemoteFX Progressive) переключает окна Alt+Tab, двигает их Win+стрелками и мышью, закрывает Alt+F4; когда всё стоит, снимок клиента сверяется с экраном гостя по плиткам 64x64 (не больше 3 отличных: каретка, часы, указатель; со старым rdpd - 6 плиток старого терминала поверх «Параметров»). Раньше rdpd считал отправленным весь захваченный кадр, а урон приходил к следующему кадру.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 3389,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        // Several processors, as on real machines: the desktop draws while
+        // `rdpd` asks for the damage and grabs.
+        extra: &["-smp", "4"],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("rdpd: started", 30_000),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            Step::Line("echo test:1001:1001:0750:/tmp:fnv1a64-64:0000000000001234:403a413ab4857b55 > /etc/passwd"),
+            Step::Wait(800),
+            Step::Line("echo enabled=1 > /etc/rdp.cfg"),
+            Step::Wait(500),
+            Step::Line("echo lock=0 >> /etc/rdp.cfg"),
+            Step::Wait(500),
+            Step::Line("echo follow=0 >> /etc/rdp.cfg"),
+            Step::AwaitAny("rdpd: listening on port 3389", 30_000),
+            Step::Line("run -b /bin/notepad /tmp/a.txt"),
+            Step::Wait(2_000),
+            Step::Line("ui open settings remote"),
+            Step::Wait(2_000),
+            Step::Line("run -b /bin/notepad /tmp/b.txt"),
+            Step::Wait(2_000),
+            Step::Line("echo rdp: next client"),
+            Step::Rdp(RdpRun {
+                user: "test",
+                password: "Passw0rd",
+                actions: "sleep 8\nkey alt+Tab\nsleep 1\nkey super+Left\nsleep 0.2\nkey super+Left\nsleep 0.2\nkey super+Left\nsleep 0.2\nkey super+Down\nsleep 0.2\nkey super+Down\nsleep 1\nkey alt+Tab\nsleep 0.5\nkey super+Right\nsleep 0.2\nkey super+Right\nsleep 0.2\nkey super+Right\nsleep 0.2\nkey super+Up\nsleep 1\ndrag 640 100 300 400\nsleep 1\nkey alt+Tab\nsleep 0.3\nkey alt+Tab\nsleep 0.3\nkey alt+F4\nsleep 1\nkey alt+Tab\nsleep 0.5\ndrag 400 200 900 250\nsleep 1\nkey alt+Tab\nsleep 0.5\ndrag 500 137 700 300\ndrag 700 300 300 200\ndrag 300 200 600 420\nkey alt+Tab\nsleep 0.3\nkey alt+Tab\nsleep 4\nkey shift\nsleep 4\nshot end\nkey shift\nsleep 4\nkey shift\nsleep 3\n",
+                expect: &["gdi_init_ex"],
+                absent: &["LOGON_FAILURE"],
+                shot: "end",
+                same_as: "=guest-end",
+                timeout_ms: 150_000,
+                size: (1280, 720),
+                args: &["/gfx"],
+                guest_shot: (34_000, "guest-end"),
+                guest_input: &[],
+            }),
+            Step::Await("rdpd: stats session", 40_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
         name: "rdpc-self",
         about: "RDP-клиент «Подключение к удалённому рабочему столу» (03.12): /bin/mstsc к нашему /bin/rdpd в той же машине (127.0.0.1) — окно подключения, параметры, учётные данные, вопрос о сертификате с «Больше не спрашивать», вход по TLS (пароль в Client Info), картинка стола в окне сеанса, закрытие Alt+F4; второй вход из .rdp-файла — NLA (CredSSP/NTLMv2: SPNEGO, затем NTLM без обёртки, как у rdpd), сертификат уже запомнен. 13.12: клиент берёт графический конвейер (drdynvc, GFX 10.7, RemoteFX Progressive), картинка в окне сеанса совпадает с экраном гостя (Mirror).",
         target: Target::Live,
@@ -4941,7 +5261,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("mstsc: connected ", 60_000),
             Step::Await("mstsc: GFX: the server confirmed capabilities", 30_000),
             Step::Await("mstsc: frame update 1:", 30_000),
-            Step::Await("mstsc spot close at ", 30_000),
+            // The bar's spots are printed when the session window opens, often
+            // before the first frame (and glued to an rdpd line, CI 17.12).
+            Step::AwaitAny("mstsc spot close at ", 30_000),
             Step::Wait(3_000),
             Step::Shot("rdpc-b3-bar"),
             // The signal button: the quality panel.
@@ -5120,6 +5442,58 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(2_000),
             Step::Key("alt-f4"),
             Step::Await("mstsc: session closed", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "rdpc-windows",
+        about: "RDP-клиент против настоящего Windows (14.12, чёрный экран с графическим конвейером): гость ходит на RDP хоста по его адресу в локальной сети (192.168.88.14:3389 - ПК Романа; нужен разрешённый удалённый рабочий стол без обязательной NLA) с /sec:tls без учётных данных - Windows показывает свой экран входа через MS-RDPEGFX (ZGFX, RemoteFX Progressive, ClearCodec, planar); /gfxdump:12 пишет первые сообщения канала в журнал (base64) - из них тесты. Ничего не вводится, вход не выполняется.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 3389,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            Step::Line("run -b /bin/mstsc /v:192.168.88.14:3389 /sec:tls /w:1024 /h:768 /gfxdump:12"),
+            Step::Await("mstsc: window 'Подключение к удалённому столу' opened", 30_000),
+            Step::Wait(1_000),
+            // No user, no password: the logon screen of Windows itself.
+            Step::Key("ret"),
+            Step::Await("mstsc: TCP connected to 192.168.88.14:3389", 30_000),
+            Step::Await("mstsc: certificate of", 60_000),
+            Step::Wait(1_500),
+            Step::Key("ret"),
+            Step::Await("mstsc: connected ", 60_000),
+            // 14.12: the pipeline comes up at once (before the fix Windows
+            // never confirmed the capabilities: the chunk flag
+            // SHOW_PROTOCOL put 8 bytes of garbage before every drdynvc
+            // message), the logon screen is drawn with progressive tiles and
+            // ClearCodec.
+            Step::Await("mstsc: GFX: the server confirmed capabilities 10.7", 15_000),
+            Step::Await("mstsc: GFX: surface 0 mapped to the desktop", 15_000),
+            Step::Await("codec clear(0x8)", 30_000),
+            Step::Wait(4_000),
+            Step::Shot("rdpc-w1-logon"),
+            Step::Absent("mstsc: graphics pipeline failed"),
+            Step::Absent("GFX: bulk data does not decompress"),
+            // Windows ends the session at its logon screen by itself (error
+            // info 0xc) about 30 s after the connection; nothing to close.
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -5415,10 +5789,25 @@ pub const ALL: &[Scenario] = &[
             Step::Await("desktop     : settings opened on WifiProps", 15_000),
             Step::Wait(1_500),
             Step::Shot("04-wifi-properties"),
+            // «Сетевые подключения» (14.12): the card that did not start is a
+            // tile next to the cable, with the reason.
+            Step::Line("netcfg list"),
+            Step::Await("adapter wifi-pending", 15_000),
+            Step::Line("run -b /bin/ncpa"),
+            Step::Await("ncpa: window 'Network Connections' opened", 30_000),
+            Step::Await("ncpa: adapter 'Ethernet' e1000 enabled=1", 15_000),
+            Step::Await("ncpa: adapter 'Беспроводная сеть' iwlwifi kind=wireless role=wifi-pending state='Wi-Fi не запустился: no ALIVE in 2 s (bench)'", 15_000),
+            Step::Await("ncpa: items 2", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("05-ncpa-pending"),
             Step::Line("wifi retry"),
             Step::Await("wifi        : bench card: start again asked", 15_000),
             Step::Line("wifi"),
             Step::Await("(iwlwifi) - запускается", 15_000),
+            // ncpa redraws on its own and may print the new state before the
+            // shell's `wifi` answer (CI 17.12) - anywhere in the output; before
+            // `wifi retry` its state was only «не запустился».
+            Step::AwaitAny("state='Wi-Fi запускается…'", 15_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -5761,7 +6150,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("fetch: 576044 bytes in", 120_000),
             Step::Wait(1_000),
             // TLS by name: DNS, SNI, the Let's Encrypt chain.
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers.sig -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers.sig -"),
             Step::Await(" bytes in ", 120_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("e1000e"),
@@ -5829,7 +6218,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("fetch: 576044 bytes in", 120_000),
             Step::Wait(1_000),
             // TLS by name: DNS, SNI, the Let's Encrypt chain.
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers.sig -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers.sig -"),
             Step::Await(" bytes in ", 120_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("igb"),
@@ -5960,6 +6349,98 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_000),
             Step::Line("ping 10.0.2.2 1"),
             Step::Await("reply from 10.0.2.2, seq 1", 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "ncpa-adapters",
+        about: "«Сетевые подключения» со всеми адаптерами (14.12, ноутбук владельца: AR8151 по кабелю + AR9285 Wi-Fi, в окне был один Ethernet): e1000 и Wi-Fi на виртуальном эфире - две плитки, «Элементов: 2»; Wi-Fi не подключён - «Нет подключения», Enter - «Параметры › Wi-Fi»; «хлебные крошки» щёлкаются: «Сеть и Интернет» - «Параметры › Сеть», «Панель управления» - «Администрирование»; Wi-Fi подключён при кабеле - «ждёт»; кабель выдернут - Wi-Fi главный, e1000 - плитка «Сетевой кабель не подключен».",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: true,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &["-netdev", "{air}", "-device", "virtio-net-pci,netdev=wifiair,mac=02:57:41:00:00:01"],
+        steps: &[
+            Step::Await("wifi        : hwsim (FossAi Virtual Wi-Fi Adapter)", BOOT),
+            Step::Await("network     : e1000, hardware address", BOOT),
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::AwaitAny("wifi        : scan done", 60_000),
+            Step::Line("netcfg list"),
+            Step::Await("adapter wifi", 15_000),
+            Step::Await("device FossAi Virtual Wi-Fi Adapter", 15_000),
+            Step::Line("run -b /bin/ncpa"),
+            Step::Await("ncpa: window 'Network Connections' opened", 30_000),
+            Step::Await("ncpa: adapter 'Ethernet' e1000 enabled=1 ipv4=dhcp address=10.0.2.15 media=up", 15_000),
+            Step::Await("ncpa: adapter 'Беспроводная сеть' hwsim kind=wireless role=wifi state='Нет подключения'", 15_000),
+            Step::Await("ncpa: items 2", 15_000),
+            Step::Await("ncpa: crumb 1 'Сеть и Интернет' link at ", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("01-two-adapters"),
+            // The Wi-Fi tile (second): selected by the arrow, Enter - its page.
+            Step::Aim(aim::Aim::Program("Network Connections", 140, 128)),
+            Step::Click,
+            Step::Wait(500),
+            Step::Key("down"),
+            Step::Wait(500),
+            Step::Shot("02-wifi-selected"),
+            Step::Key("ret"),
+            // The desktop says it first, then ncpa gets the answer.
+            Step::Await("desktop     : settings opened on Wifi", 15_000),
+            Step::Await("ncpa: ui open settings wifi: ok", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("03-settings-wifi"),
+            // The breadcrumb: «Сеть и Интернет», then «Панель управления».
+            // «Параметры» cover the window: closed first.
+            Step::Key("alt-f4"),
+            Step::Await("desktop     : closed 'Settings'", 15_000),
+            Step::Wait(800),
+            Step::Aim(aim::Aim::ProgramSpot("Network Connections", "ncpa: crumb 1")),
+            Step::Click,
+            Step::Await("ncpa: breadcrumb 'Сеть и Интернет'", 15_000),
+            Step::Await("desktop     : settings opened on Network", 15_000),
+            Step::Await("ncpa: ui open settings network: ok", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("04-crumb-network"),
+            Step::Key("alt-f4"),
+            Step::Await("desktop     : closed 'Settings'", 15_000),
+            Step::Wait(800),
+            Step::Aim(aim::Aim::ProgramSpot("Network Connections", "ncpa: crumb 0")),
+            Step::Click,
+            Step::Await("ncpa: breadcrumb 'Панель управления'", 15_000),
+            Step::Await("ncpa: started /bin/admin as", 15_000),
+            Step::Await("admin: window 'Administration' opened", 30_000),
+            Step::Wait(1_500),
+            Step::Shot("05-crumb-control"),
+            // Wi-Fi joins while the cable is in: it waits.
+            Step::Line("wifi connect FossAiTest fossai-test-1"),
+            Step::Await("wifi        : connected to 'FossAiTest'", 60_000),
+            Step::Await("network     : e1000 stays (cable first)", 15_000),
+            Step::Await("ncpa: adapter 'Беспроводная сеть' hwsim kind=wireless role=wifi state='FossAiTest · ждёт: работает сетевой кабель'", 15_000),
+            // The cable out: Wi-Fi carries the traffic, e1000 is a tile aside.
+            Step::Hmp("set_link net0 off"),
+            Step::Await("network     : switching from e1000 to hwsim", 15_000),
+            Step::Await("ncpa: adapter 'Ethernet' e1000 kind=wired role=standby state='Сетевой кабель не подключен'", 15_000),
+            Step::Await("ncpa: items 2", 15_000),
+            Step::Await("dhcp: lease 192.168.77.10/24", 60_000),
+            Step::Aim(aim::Aim::Title("Network Connections")),
+            Step::Click,
+            Step::Wait(1_500),
+            Step::Shot("06-wifi-main"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -6409,6 +6890,68 @@ pub const ALL: &[Scenario] = &[
             Step::Await("swiped away", 15_000),
             Step::Wait(2000),
             Step::Shot("13-card-closed"),
+        ],
+    },
+    Scenario {
+        name: "terminal-paste-long",
+        about: "14.12 (P52: вставка Ctrl+V в терминал обрывалась на ~58-м знаке): 335 знаков с ':' '|' '\"' и заглавными вставляются целиком - в первую вкладку и во вторую (очередь вкладки); вставка подаётся порциями из очереди ввода. Выделение мышью, утянутое выше текста, само прокручивает вид вверх.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::Line(concat!("clip set echo \"", long_paste!(), "\"")),
+            Step::Await("clip: text set (335 chars)", 15_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Key("ctrl-v"),
+            Step::Await("terminal    : pasted 335 chars", 15_000),
+            Step::Await("terminal    : paste typed", 30_000),
+            Step::Wait(500),
+            Step::Shot("01-pasted"),
+            Step::Key("ret"),
+            Step::Await(concat!("  \"", long_paste!(), "\""), 15_000),
+            Step::Await(PROMPT, 15_000),
+            // Вторая вкладка: клавиши идут через её очередь.
+            Step::Key("ctrl-shift-t"),
+            Step::Await("terminal    : tab 2 opened", 15_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Key("ctrl-v"),
+            Step::Await("terminal    : pasted 335 chars", 15_000),
+            Step::Await("terminal    : paste typed", 30_000),
+            Step::Key("ret"),
+            Step::Await(concat!("  \"", long_paste!(), "\""), 15_000),
+            Step::Await(PROMPT, 15_000),
+            // Выделение за верх текста: вид едет вверх сам.
+            Step::Line("dmesg"),
+            Step::Await(PROMPT, 30_000),
+            Step::Aim(Aim::Title("Terminal")),
+            Step::Move(-120, 120),
+            Step::Press,
+            Step::Move(0, -60),
+            Step::Move(0, -60),
+            Step::Move(0, -60),
+            Step::Await("terminal    : selection scrolls the view up", 15_000),
+            Step::Wait(500),
+            Step::Release,
+            Step::Await("terminal    : view ", 15_000),
+            Step::Await("terminal    : selected ", 15_000),
+            Step::Shot("02-select-scrolled"),
         ],
     },
     Scenario {
@@ -10188,6 +10731,12 @@ pub const ALL: &[Scenario] = &[
             // Перетаскивание абсолютным указателем: окно обязано ехать за
             // точкой, хотя приращений устройство не сообщает вовсе — их считает
             // ядро, по разнице положений курсора.
+            //
+            // Пауза дольше двойного щелчка (700 мс), как в сценарии `mouse`:
+            // щелчок выше и нажатие в той же точке сразу за ним - двойной
+            // щелчок по заголовку, окно разворачивалось вместо перетаскивания
+            // (17.12, прогон CI 49572124681).
+            Step::Wait(1_000),
             Step::Press,
             Step::Await("desktop     : drag 'System'", 15_000),
             Step::Move(-160, 120),
@@ -11478,7 +12027,9 @@ pub const ALL: &[Scenario] = &[
             // Время пришло из сети и сошлось с часами хоста — а не просто
             // «что-то напечатано».
             Step::Clock("ntp         : ", 10, 90_000),
-            Step::Expect("UTC; moved by +"),
+            // Clock returns on the number; the rest of that line may still be
+            // on its way over the serial port (CI 17.12) - wait for it.
+            Step::AwaitAny("UTC; moved by +", 15_000),
             // И система живёт по нему: `date` берёт уже новое основание.
             Step::Wait(2_000),
             Step::Line("date"),
@@ -11738,7 +12289,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, BOOT),
             Step::AwaitAny("usb-storage : exFAT volume 'Ventoy' (MBR, LBA 2048) mounted", 120_000),
             Step::AwaitAny("Fedora-Workstation-Live-x86_64.iso: 'FEDORA WORKSTATION LIVE', not a FossAi medium", 60_000),
-            Step::AwaitAny("FossAi_0.9.1_x86_64_release.iso: FossAi medium 'FOSSAI RELEASE 1'", 60_000),
+            Step::AwaitAny("FossAi_0.9.1_x86_64_release.iso: FossAi medium 'FOSSAI RELEASE 0'", 60_000),
             Step::AwaitAny("in the file /usb/OS/FossAi_test_x86_64_release.iso (", 60_000),
             Step::AwaitAny("mounted read-only at /iso-usb", 60_000),
             Step::AwaitAny("live pkg    : installing /iso-usb/FREEOS/PKG/", 120_000),
@@ -12378,59 +12929,6 @@ pub const ALL: &[Scenario] = &[
         ),
     },
     Scenario {
-        name: "iso-installed-pkgs",
-        about: "Stage 4 release check (chain `iso-installer-cd,iso-installed-pkgs` with the release FOSSAI_WITH_* flags): the system installed from the real Installer ISO boots, the session is roman, the first-start installation (`ui oobe packages`) runs and /opt holds Debian, Proton, OBS, VLC, Chromium and Node.js, and there is no Trackmania.",
-        target: Target::Installed,
-        usb_only: false,
-        tablet: false,
-        ohci: false,
-        ehci: false,
-        disk_bus: DiskBus::Virtio,
-        network: false,
-        e1000: false,
-        guest_port: 0,
-        host_echo: false,
-        host_repo: false,
-        host_site: false,
-        arches: &[Arch::X86_64],
-        reboots: false,
-        updates: false,
-        big_file: false,
-        ssh_key: false,
-        memory: "",
-        extra: &[],
-        steps: &[
-            Step::Await("root        : ext2 at LBA", BOOT),
-            Step::Await(PROMPT, 90_000),
-            Step::Wait(15_000),
-            Step::Shot("iso-installed-desktop"),
-            Step::Line("whoami"),
-            Step::Await("roman", 15_000),
-            // The bench marks the installer programs installed (oobe nopackages):
-            // install them as the first start does, pkg install NAME from /media.
-            Step::Line("pkg install proton"),
-            Step::Await("pkg: installed proton 11", 900_000),
-            Step::Line("pkg install obs"),
-            Step::Await("pkg: installed obs 30", 600_000),
-            Step::Line("pkg install vlc"),
-            Step::Await("pkg: installed vlc 3.0", 600_000),
-            Step::Line("pkg install nodejs"),
-            Step::Await("pkg: installed nodejs 24", 600_000),
-            Step::Line("pkg install chromium"),
-            Step::Await("pkg: installed chromium 150", 600_000),
-            Step::Line("ls /opt"),
-            Step::Await("proton", 15_000),
-            Step::Expect("obs"),
-            Step::Expect("vlc"),
-            Step::Expect("chromium"),
-            Step::Expect("nodejs"),
-            Step::Expect("debian"),
-            Step::Absent("tmnf"),
-            Step::Absent("panicked at"),
-            Step::Absent("KERNEL PANIC"),
-        ],
-    },
-    Scenario {
         name: "installed",
         about: "Установленная система находит свой диск, монтирует ext2, читает /etc и проверяет права.",
         target: Target::Installed,
@@ -12751,6 +13249,59 @@ pub const ALL: &[Scenario] = &[
         ],
     },
     Scenario {
+        name: "iso-installed-pkgs",
+        about: "Stage 4 release check (chain `iso-installer-cd,iso-installed-pkgs` with the release FOSSAI_WITH_* flags): the system installed from the real Installer ISO boots, the session is roman, the first-start installation (`ui oobe packages`) runs and /opt holds Debian, Proton, OBS, VLC, Chromium and Node.js, and there is no Trackmania.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::Wait(15_000),
+            Step::Shot("iso-installed-desktop"),
+            Step::Line("whoami"),
+            Step::Await("roman", 15_000),
+            // The bench marks the installer programs installed (oobe nopackages):
+            // install them as the first start does, pkg install NAME from /media.
+            Step::Line("pkg install proton"),
+            Step::Await("pkg: installed proton 11", 900_000),
+            Step::Line("pkg install obs"),
+            Step::Await("pkg: installed obs 30", 600_000),
+            Step::Line("pkg install vlc"),
+            Step::Await("pkg: installed vlc 3.0", 600_000),
+            Step::Line("pkg install nodejs"),
+            Step::Await("pkg: installed nodejs 24", 600_000),
+            Step::Line("pkg install chromium"),
+            Step::Await("pkg: installed chromium 150", 600_000),
+            Step::Line("ls /opt"),
+            Step::Await("proton", 15_000),
+            Step::Expect("obs"),
+            Step::Expect("vlc"),
+            Step::Expect("chromium"),
+            Step::Expect("nodejs"),
+            Step::Expect("debian"),
+            Step::Absent("tmnf"),
+            Step::Absent("panicked at"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
         name: "uac",
         about: "Сеть у не-root (04.12): кабель выдернут и вставлен - адрес запрашивается сам; «Диагностика» «Сетевых подключений» спрашивает подтверждение на затемнённом экране (неверный пароль, верный, Esc). После `install`.",
         target: Target::Installed,
@@ -12799,6 +13350,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await("uac         : shown, password asked", 60_000),
             Step::Key("esc"),
             Step::Await("uac         : cancelled", 15_000),
+            // `ui oobe skip` above wrote /etc/oobe.cfg done=1; the chain after
+            // `install` (the next one is `oobe`) expects the setup pending.
+            Step::Line("ui oobe reset"),
+            Step::Await("oobe        : reset (setup pending again)", 15_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -13190,6 +13745,11 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             // Набор — когда службы встали: см. `mono-drawing`.
             Step::AwaitAny("init: 'drvd' finished", 60_000),
+            // The boot chime first, then the mark (17.12): under KVM the chime
+            // played over the 440 Hz of csdl and `Tone` heard 496 Hz, 1787 ms
+            // loud for a 1500 ms tone (run 49572124681).
+            Step::AwaitAny("syssound    : played boot", 60_000),
+            Step::SoundMark,
             Step::Line("run /bin/csdl 440 1500"),
             Step::Await("csdl: shown 320x200, renderer software", 60_000),
             Step::Await("csdl: played 1500 ms of 440 Hz", 60_000),
@@ -13363,6 +13923,95 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(1_000),
             Step::Line("run /bin/pkg remove sdkdemo"),
             Step::Await("pkg: removed sdkdemo, ", 30_000),
+            Step::Absent("user        : killed by"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "fpk-update",
+        about: "14.12 (строка 32): пакет `.fpk` той же программы ставится поверх - обновление (та же версия - переустановка, новее - замена с уборкой файлов прежней, старше - отказ без `--downgrade`, `--notify` - «обновлён до»); `cd /opt/x && dotnet X.dll` - от текущего каталога; `.dll` двойным щелчком (`files --open`) - `/bin/dotnet`, машинная `.dll` - понятный отказ; консольная программа из «Пуска» - в терминале; оконная программа SDK - значок на столе.",
+        // Пакеты собирает стенд из шаблонов SDK (`build/sdk-test/FpkCon`,
+        // `SdkDemo`, свежим `cargo-fossai`) и кладёт в `/media`.
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("run /bin/pkg remove fpkcon"),
+            Step::Line("run /bin/pkg remove sdkdemo"),
+            Step::Wait(2_000),
+            // Установка, та же версия ещё раз, новее, старше.
+            Step::Line("run /bin/pkg install /media/fpkcon-1.0.0.fpk"),
+            Step::Await("pkg: installed fpkcon 1.0.0, ", 60_000),
+            Step::Line("run /bin/pkg install /media/fpkcon-1.0.0.fpk"),
+            Step::Await("pkg: updated fpkcon 1.0.0 -> 1.0.0, ", 60_000),
+            Step::Line("run /bin/pkg install /media/fpkcon-1.1.0.fpk"),
+            Step::Await("pkg: fpkcon: 1 file(s) of the previous version removed", 60_000),
+            Step::Await("pkg: updated fpkcon 1.0.0 -> 1.1.0, ", 60_000),
+            Step::Line("run /bin/pkg verify fpkcon"),
+            Step::Await("fpkcon: 4 file(s) intact, 0 changed or missing", 30_000),
+            Step::Line("run /bin/pkg install /media/fpkcon-0.9.0.fpk"),
+            Step::Await("pkg: fpkcon 1.1.0 is installed and 0.9.0 is older; refusing", 30_000),
+            Step::Line("run /bin/pkg install --notify /media/fpkcon-1.1.0.fpk"),
+            Step::Await("pkg: told '«fpkcon» 1.1.0 переустановлен'", 60_000),
+            Step::Line("run /bin/pkg list"),
+            Step::Await("  fpkcon  1.1.0", 15_000),
+            Step::Await(PROMPT, 15_000),
+            // Относительный путь - от каталога вкладки.
+            Step::Line("cd /opt/fpkcon"),
+            Step::Line("dotnet FpkCon.dll one two"),
+            Step::Await("dotnet: library FossAi.Sdk: ", 60_000),
+            Step::Await("Hello from FpkCon!", 60_000),
+            Step::Await("Arguments: one two", 30_000),
+            Step::Await("dotnet: FpkCon.dll: Main returned 0", 60_000),
+            Step::Line("cd /"),
+            // Двойной щелчок по `.dll`: связь `.dll` -> `/bin/dotnet`.
+            Step::Line("run /bin/files --open /usr/share/dotnet/samples/hello.dll"),
+            Step::Await("started '/bin/dotnet /usr/share/dotnet/samples/hello.dll'", 30_000),
+            Step::Await("dotnet: hello.dll: Main returned 0", 60_000),
+            Step::Line("echo not a dotnet assembly > /tmp/native.dll"),
+            Step::Line("run /bin/files --open /tmp/native.dll"),
+            Step::Await("dotnet: error: /tmp/native.dll is not a .NET assembly", 30_000),
+            // Консольная программа из «Пуска» - в терминале.
+            Step::Wait(1_000),
+            Step::Key("f1"),
+            Step::Await("desktop     : menu opened", 15_000),
+            Step::Type("fpkcon"),
+            Step::Await("desktop     : menu search 'fpkcon'", 15_000),
+            Step::Wait(800),
+            Step::Key("ret"),
+            Step::Await("desktop     : '/bin/dotnet /opt/fpkcon/FpkCon.dll' runs in ", 15_000),
+            Step::Await("dotnet: FpkCon.dll: Main returned 0", 60_000),
+            Step::Wait(2_000),
+            Step::Shot("fpk-console-terminal"),
+            // Оконная программа SDK - значок на столе.
+            Step::Line("run /bin/pkg install /media/sdkdemo.fpk"),
+            Step::Await("pkg: installed sdkdemo ", 60_000),
+            Step::Await("desktop     : package icon 'SdkDemo' (sdkdemo)", 30_000),
+            Step::Wait(1_500),
+            Step::Shot("fpk-desktop-icon"),
+            Step::Line("run /bin/pkg remove sdkdemo"),
+            Step::Await("pkg: removed sdkdemo, ", 30_000),
+            Step::Line("run /bin/pkg remove fpkcon"),
+            Step::Await("pkg: removed fpkcon, ", 30_000),
             Step::Absent("user        : killed by"),
             Step::Absent("KERNEL PANIC"),
         ],
@@ -13790,7 +14439,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("PRETTY_NAME=\"Debian GNU/Linux 12 (bookworm)\"", 60_000),
             Step::Await("/opt/debian/bin/cat: exited with code 0", 30_000),
             Step::Line("run /opt/debian/bin/uname -a"),
-            Step::Await("Linux fossai 6.1.0-fossai", 60_000),
+            // The host name is the one chosen at first-run setup (`roman-pc`
+            // after OOBE), not `fossai`: the kernel part only (18.12).
+            Step::Await("6.1.0-fossai #1 FossAi x86_64", 60_000),
             Step::Await("/opt/debian/bin/uname: exited with code 0", 30_000),
             // Каталог корня Debian — как `/` у программы Linux.
             Step::Line("run /opt/debian/bin/ls /"),
@@ -13950,6 +14601,84 @@ pub const ALL: &[Scenario] = &[
             // killed before it left a registry entry without /opt/debian).
             Step::Await("pkg: synced to disk", 60_000),
             Step::Absent("netcheck: FAILED"),
+            Step::Absent("user        : killed by"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "pkg-remove-reset",
+        about: "18.12 (CI 50159771223): `pkg remove` на разделе состояния btrfs переживает выдернутый шнур сразу после «synced to disk» - после сброса нет ни записи реестра, ни файлов пакета, и пакет ставится заново; остатки неудавшегося удаления (файлы без пакета) установка заменяет.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: true,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            // Installed or not (the chain may have left it either way): after
+            // this it is installed.
+            Step::Line("run /bin/pkg install /media/debian-12.fpk"),
+            Step::Await("/bin/pkg: exited with code", 300_000),
+            // A program of the package ran (its files are in the page cache),
+            // as in linux-net before its remove.
+            Step::Line("run /opt/debian/bin/echo before remove"),
+            Step::Await("/opt/debian/bin/echo: exited with code 0", 60_000),
+            // As in linux-net: the install is long done (the writeback task
+            // had its rounds) when the remove comes.
+            Step::Wait(8_000),
+            Step::Line("run /bin/pkg remove debian"),
+            Step::Await("pkg: removed debian, 216 file(s), 0 failure(s)", 180_000),
+            Step::Await("pkg: synced to disk", 60_000),
+            Step::Line("stat /opt/debian/bin/bash"),
+            Step::Await("/opt/debian/bin/bash: no such file or directory", 15_000),
+            // The plug, right after "synced to disk" - what the CI harness does
+            // when a scenario ends.
+            Step::Reset,
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("stat /var/lib/pkg/debian.pkg"),
+            Step::Await("/var/lib/pkg/debian.pkg: no such file or directory", 15_000),
+            Step::Line("stat /opt/debian/bin/bash"),
+            Step::Await("/opt/debian/bin/bash: no such file or directory", 15_000),
+            Step::Line("stat /opt/debian/usr/lib/os-release"),
+            Step::Await("/opt/debian/usr/lib/os-release: no such file or directory", 15_000),
+            Step::Line("run /bin/pkg install /media/debian-12.fpk"),
+            Step::Await("pkg: installed debian 12, 216 file(s)", 300_000),
+            Step::Line("run /opt/debian/bin/echo after reinstall"),
+            Step::Await("/opt/debian/bin/echo: exited with code 0", 60_000),
+            // Leftovers of a remove that did not stick: files of no package
+            // under /opt/debian. Installing over them replaces them.
+            Step::Line("run /bin/pkg remove debian"),
+            Step::Await("pkg: synced to disk", 180_000),
+            Step::Line("mkdir -p /opt/debian/bin"),
+            Step::Wait(500),
+            Step::Line("echo leftover > /opt/debian/bin/bash"),
+            Step::Await("wrote ", 15_000),
+            Step::Line("run /bin/pkg install /media/debian-12.fpk"),
+            Step::Await("pkg: debian: 1 leftover file(s) of no package replaced", 300_000),
+            Step::Await("pkg: installed debian 12, 216 file(s)", 60_000),
+            Step::Line("run /opt/debian/bin/bash --version"),
+            Step::Await("GNU bash, version 5.2.15", 60_000),
+            Step::Await("/opt/debian/bin/bash: exited with code 0", 30_000),
+            Step::Absent("cannot write /opt/debian"),
+            Step::Absent("btrfs       : commit FAILED"),
             Step::Absent("user        : killed by"),
             Step::Absent("KERNEL PANIC"),
         ],
@@ -14149,7 +14878,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("/bin/pkg: exited with code", 180_000),
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             // The install image may already hold Debian (obs, 23.11): left as found.
-            Step::AwaitOneOf(&["pkg: installed debian 12, ", "debian is already installed"], 300_000),
+            Step::AwaitOneOf(&["pkg: installed debian 12, ", "pkg: updated debian ", "debian is already installed"], 300_000),
             // Узел DRM на SoftGpu — для проверки dma-buf без копии (D4).
             Step::Line("nvk soft on"),
             Step::Await("nvk: /dev/dri/renderD128 present", 30_000),
@@ -14559,9 +15288,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("/bin/pkg: exited with code", 180_000),
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             Step::Await("pkg: installed debian 12, ", 300_000),
-            // The desktop rereads the packages right after the install and
-            // prints over the line being typed: let it settle first.
-            Step::AwaitAny("desktop     : packages changed", 30_000),
+            // The desktop may reread the packages right after the install and
+            // print over the line being typed: let it settle first. Not
+            // «packages changed» itself (18.12, cloud run 50254064790): the
+            // signature is names + sizes of the registry, polled once a
+            // second, and under KVM remove + install of the same debian fall
+            // between two polls - nothing changed, nothing printed.
             Step::Wait(3_000),
             Step::Line("snip prtscr"),
             Step::Await("snip        : prtscr 1280x720 at 0,0 -> clipboard", 30_000),
@@ -14715,7 +15447,7 @@ pub const ALL: &[Scenario] = &[
             // `install` only copies the package to /media: install it here
             // (already installed after `proton` - pkg says so).
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -14764,7 +15496,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --debug=fixme-all,+cursor /opt/proton/share/fossai/d3dprobe.exe mouse 600"),
             Step::Await("d3dprobe: start, mouse", 1_800_000),
@@ -14958,7 +15690,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("pkg install proton"),
             // В цепочке установленной системы пакет мог поставить сценарий,
             // прошедший раньше (wayland-wine-monitors идёт перед proton).
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             // Первый запуск создаёт префикс (`wineboot`) — долго.
@@ -15005,7 +15737,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             // EGL Mesa из пакета OBS сам по себе (журнал - для разбора).
@@ -15110,7 +15842,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             // A render node without NVIDIA: the kernel can make dma-bufs.
             Step::Line("nvk soft on"),
@@ -15188,7 +15920,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("run -b fossai-obs --cpu --collection FossAi-2-monitors"),
             Step::AwaitAny("fossai-obs: OpenGL on the CPU as asked", 120_000),
@@ -15280,7 +16012,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("run -b fossai-obs --cpu --collection FossAi"),
             Step::AwaitAny("fossai-obs: OpenGL on the CPU as asked", 120_000),
@@ -15339,7 +16071,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             Step::Await("pkg: installed debian 12, ", 300_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("nvk soft on"),
             Step::AwaitAny("nvgpu: drm backend soft", 30_000),
@@ -15437,7 +16169,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
             Step::Await("pkg: installed debian 12, ", 300_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             Step::Line("nvk soft on"),
             Step::AwaitAny("nvgpu: drm backend soft", 30_000),
@@ -15532,7 +16264,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install obs"),
-            Step::AwaitOneOf(&["pkg: installed obs 30, ", "is already installed"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed obs 30, ", "pkg: updated obs ", "is already installed"], 1_800_000),
             Step::Wait(10_000),
             // The bars as a file too (for players on another PC).
             Step::Line("run /bin/screenrec --bars /home/roman/bars.bmp 1280 800"),
@@ -15676,7 +16408,7 @@ pub const ALL: &[Scenario] = &[
             // No package on the medium (the image built without nodejs) ends
             // the scenario at once instead of after the whole timeout (13.12:
             // 90 minutes of waiting for a `pkg` that had answered in a second).
-            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs ", "is already installed", "pkg: no package 'nodejs'"], 1_800_000),
             Step::Absent("pkg: no package 'nodejs'"),
             Step::Wait(5_000),
             Step::Line("node --version"),
@@ -15706,6 +16438,129 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("bluegent-03-bash-c"),
             Step::Line("bluegent --version"),
             Step::AwaitOneOf(BLUEGENT_VERSION, 300_000),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 30_000),
+        ],
+    },
+    // 14.12, bugs 28-31 of docs/roadmap/2026-12-14.md: the Linux layer
+    // (long execve arguments, umask, hard links) and the shell (flags of
+    // rm/mkdir/ls, "" and ~ in program arguments).
+    Scenario {
+        name: "linux-args-links",
+        about: "Слой Linux (14.12, ошибки 28-30): `execve` с аргументом 4094…40000 байт (Node `spawnSync('/bin/echo')` получает n+1 байт), длинная переменная окружения, 130000/140000 - E2BIG без падения; `umask(077)` + `open(0644)` -> 0600, `mkdir` под umask, наследование umask ребёнком; `link()`: второе имя, EEXIST, каталог - EPERM, файл живёт до последнего имени, сокет отвечает по второму имени; ssh-keygen создаёт ключ 0600, `ssh-keygen -R` обновляет known_hosts (link в known_hosts.old). Сценарий - /var/tmp/fx-linux.js (кладёт стенд).",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4G",
+        extra: &["-cpu", "max", "-smp", "2"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("pkg install debian"),
+            Step::AwaitOneOf(&["pkg: installed debian 12", "pkg: updated debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
+            Step::Absent("pkg: no package 'debian'"),
+            // The package the bench put on the state partition (no image with
+            // FOSSAI_WITH_NODE is needed).
+            Step::Line("pkg install /var/tmp/nodejs-24.fpk"),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs 24", "is already installed", "pkg: cannot"], 1_800_000),
+            Step::Wait(3_000),
+            Step::Line("node /var/tmp/fx-linux.js"),
+            Step::Await("fx: done,", 1_200_000),
+            Step::Expect("fx: ok argv 4096 -> 4097"),
+            Step::Expect("fx: ok argv 40000 -> 40001"),
+            Step::Expect("fx: ok argv 140000 -> E2BIG"),
+            Step::Expect("fx: ok umask 077 + open 0644 -> 600"),
+            Step::Expect("fx: ok link: unlink of one name keeps the other"),
+            Step::Expect("fx: ok known_hosts updated through link"),
+            Step::Expect("fx: done, 0 failed"),
+            Step::Absent("fx: FAILED"),
+            Step::Absent("KERNEL PANIC"),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 30_000),
+        ],
+    },
+    Scenario {
+        name: "shell-flags",
+        about: "Оболочка (14.12, ошибка 31): `mkdir -p`, `rm -f` (нет файла - тихо), `rm -r`, `ls -l` (rw-------), пустой аргумент `\"\"` доходит до программы (`bash -c` считает 3), `~` в аргументах программы раскрывается; `ssh-keygen -t ed25519 -N \"\" -f ~/…` как набирает человек - ключ 0600.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4G",
+        extra: &["-cpu", "max", "-smp", "2"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("pkg install debian"),
+            Step::AwaitOneOf(&["pkg: installed debian 12", "pkg: updated debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
+            Step::Line("pkg install /var/tmp/nodejs-24.fpk"),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs 24", "is already installed", "pkg: cannot"], 1_800_000),
+            Step::Wait(2_000),
+            // A clean slate: `-f` of a missing name says nothing.
+            Step::Line("rm -rf ~/fxs"),
+            Step::Wait(1_000),
+            Step::Line("mkdir -p ~/fxs/a/b/c"),
+            Step::Await("created /", 15_000),
+            Step::Line("ls -l ~/fxs/a/b"),
+            Step::Await("drwxr-xr-x", 15_000),
+            Step::Line("echo hi > ~/fxs/a/f.txt"),
+            Step::Wait(1_000),
+            Step::Line("rm -f ~/fxs/nothing-here ~/fxs/a/f.txt"),
+            Step::Await("removed /", 15_000),
+            Step::Absent("/fxs/nothing-here: "),
+            Step::Absent("/-f"),
+            // An empty argument reaches the program: a, "" and b.
+            Step::Line("bash -c \"echo fx-argc=$#\" x a \"\" b"),
+            Step::Await("fx-argc=3", 60_000),
+            // `~` of a program argument is the home.
+            Step::Line("bash -c \"echo fx-tilde=$1\" x ~/fxs"),
+            Step::Await("fx-tilde=/", 60_000),
+            Step::Absent("fx-tilde=~"),
+            // What the person typed (15.12 report).
+            Step::Line("ssh-keygen -t ed25519 -N \"\" -f ~/fxs/id_fx -C fx"),
+            Step::Await("Your identification has been saved in /", 120_000),
+            Step::Absent("Too many arguments"),
+            Step::Wait(1_000),
+            Step::Line("ls -l ~/fxs/id_fx"),
+            Step::Await("-rw-------", 15_000),
+            Step::Line("rm -r ~/fxs"),
+            Step::Await("removed /", 30_000),
+            Step::Line("ls ~/fxs"),
+            Step::Await("no such file or directory", 15_000),
+            Step::Absent("KERNEL PANIC"),
             Step::Line("exit"),
             Step::Await("finishing the session", 30_000),
         ],
@@ -15763,7 +16618,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install vlc"),
-            Step::AwaitOneOf(&["pkg: installed vlc 3.0, ", "is already installed", "pkg: no package 'vlc'"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed vlc 3.0, ", "pkg: updated vlc ", "is already installed", "pkg: no package 'vlc'"], 1_800_000),
             Step::Absent("pkg: no package 'vlc'"),
             // `setup=` of the package: the plugins cache (vlc-cache-gen).
             Step::AwaitOneOf(&["fossai-vlc: plugins cache ", "fossai-vlc: no plugins cache", "is already installed"], 600_000),
@@ -15878,7 +16733,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
             // Already there after proton-mouse & co. on the shared disk (28.11).
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             // Уведомление «установлен» съедало набор следующей строки.
             Step::Wait(10_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton --run=es2gears_wayland"),
@@ -15962,7 +16817,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::AwaitAny("exFAT volume 'Z7S' (GPT, LBA 2048) mounted read-write at /usb", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             // A prefix left by an earlier run on the shared installed disk
             // would skip "registry restored (0 files)" (the exFAT disk is new
@@ -16442,7 +17297,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "proton-net",
-        about: "Proton уже установлен (цепочка `install,proton-net` с FOSSAI_WITH_PROTON=1): сеть программы Windows (22.11, hw-log15: Universe of Tanks «сервер не отвечает») - netprobe.exe: DNS и HTTPS настоящего API Uot через WinHTTP/schannel (корни Mozilla из /etc/ssl/certs/ca-certificates.crt), имя машины из /etc/hosts без DNS, TCP к стенду; строки linux-net о соединениях и DNS в журнале.",
+        about: "Proton уже установлен (цепочка `install,proton-net` с FOSSAI_WITH_PROTON=1): сеть программы Windows (22.11, hw-log15: Universe of Tanks «сервер не отвечает») - netprobe.exe: DNS и HTTPS настоящего сайта (pynop.online, Let's Encrypt; до 18.12 - API Uot, его сервер больше не отдаёт свой сертификат) через WinHTTP/schannel (корни Mozilla из /etc/ssl/certs/ca-certificates.crt), имя машины из /etc/hosts без DNS, TCP к стенду; строки linux-net о соединениях и DNS в журнале.",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -16469,19 +17324,23 @@ pub const ALL: &[Scenario] = &[
             // Пакет с установочного носителя (как в `proton`); уже стоит -
             // `pkg` так и скажет.
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
-            // Настоящий API игры (QEMU user-net выходит в интернет хоста):
-            // DNS через 10.0.2.3, цепочка Let's Encrypt до ISRG Root X1.
-            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe name site.blueboxproduction.ru"),
+            // Настоящий сайт в интернете (QEMU user-net выходит в интернет
+            // хоста): DNS через 10.0.2.3, цепочка Let's Encrypt до ISRG Root X1.
+            // 18.12: был API Uot site.blueboxproduction.ru, но 62.113.100.6
+            // теперь отдаёт сертификат stream.saf-radio.ru (WinHTTP 12157 в
+            // облаке, curl - «no alternative certificate subject name») - взят
+            // pynop.online/health (Let's Encrypt YR1 -> Root YR -> ISRG Root X1).
+            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe name pynop.online"),
             Step::Await("netprobe: done, all 1 as expected", 900_000),
             Step::Wait(5_000),
-            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe get https://site.blueboxproduction.ru/health"),
+            Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/netprobe.exe get https://pynop.online/health"),
             Step::Await("/health -> HTTP 200", 120_000),
             Step::Await("netprobe: done, all 1 as expected", 120_000),
-            Step::AwaitAny("dns A site.blueboxproduction.ru: rcode 0", 10_000),
+            Step::AwaitAny("dns A pynop.online: rcode 0", 10_000),
             Step::AwaitAny(":443 connected in", 10_000),
             Step::Wait(5_000),
             // Стенд: имя машины и TCP. HTTPS к стенду (rustls, корень из
@@ -16498,7 +17357,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "proton-tmnf",
-        about: "Proton уже установлен (после `proton-gl`): настоящая игра (12.11, шаг 8) - Trackmania Nations Forever (DirectX 9, 32 бита) ставится своим установщиком в префикс WoW64 и запускается через DXVK на lavapipe.",
+        about: "Proton уже установлен (после `proton-gl`): настоящая игра (12.11, шаг 8) - Trackmania Nations Forever (DirectX 9, 32 бита) ставится своим установщиком в префикс WoW64 и запускается так, как её запускает `tmnf` без видеокарты: Direct3D 9 через wined3d на llvmpipe (с 18.11; DXVK на lavapipe - только `--dxvk`).",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -16536,7 +17395,12 @@ pub const ALL: &[Scenario] = &[
             Step::Await("tmnf: prefix ready", 3_600_000),
             Step::Await("tmnf: installed", 3_600_000),
             Step::Await("tmnf: starting TmForever.exe", 60_000),
-            Step::Await("info:  Game: TmForever.exe", 900_000),
+            // 18.12 (cloud runs 50237448549, 50254064790): without a render
+            // node `tmnf` picks wined3d since 18.11 ("tmnf: renderer wined3d
+            // (no /dev/dri/renderD128 ...)"), and "info:  Game: TmForever.exe"
+            // is a DXVK line - it never came, the game was meanwhile at its
+            // network check. Wait for the game's first window instead.
+            Step::Await("desktop     : opened 'TmForever Network check'", 900_000),
             Step::Wait(240_000),
             Step::Painted("tmnf"),
             Step::Wait(120_000),
@@ -16633,7 +17497,7 @@ pub const ALL: &[Scenario] = &[
             // The medium's package if the install left Proton out (22.11, hw-log15
             // round: `install` without it gave "/opt/debian/bin/bash: no such file").
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -16668,7 +17532,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "proton-tmnf-run",
-        about: "Trackmania уже установлена (после `proton-tmnf`): запуск без установки, Enter закрывает проверку сети - дальше меню игры (Direct3D 9 через DXVK на lavapipe).",
+        about: "Trackmania уже установлена (после `proton-tmnf`): запуск без установки, Enter закрывает проверку сети - дальше меню игры (Direct3D 9 через wined3d на llvmpipe, как `tmnf` выбирает без видеокарты).",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -16699,8 +17563,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("screen off: never", 15_000),
             Step::Line("run -b /opt/debian/bin/bash /opt/tmnf/bin/tmnf"),
             Step::Await("tmnf: starting TmForever.exe", 120_000),
-            Step::Await("info:  Game: TmForever.exe", 900_000),
-            Step::Await("desktop     : opened 'TmForever Network check'", 600_000),
+            // No "info:  Game: TmForever.exe" (a DXVK line): without a render
+            // node the game runs on wined3d, see `proton-tmnf` (18.12).
+            Step::Await("desktop     : opened 'TmForever Network check'", 900_000),
             Step::Wait(10_000),
             Step::Painted("tmnf-network"),
             // Первый запуск только настраивает сеть и выходит (и по Ok, и по
@@ -16748,6 +17613,12 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
+            // The boot chime (C E G C', 523..1047 Hz) is in the WAV too: under
+            // KVM `Tone` heard 466 / 476 Hz, 4318 ms loud for the 4 s tone
+            // (cloud runs 50254064790, 50237448549) - the 440 Hz is looked
+            // for only after the chime, as in `sdl` (17.12).
+            Step::AwaitAny("syssound    : played boot", 60_000),
+            Step::SoundMark,
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /opt/proton/share/fossai/d3dprobe.exe tone 440 4"),
             Step::Await("d3dprobe: start, tone", 900_000),
             Step::Await("waveOut opened", 120_000),
@@ -16953,7 +17824,7 @@ pub const ALL: &[Scenario] = &[
             // `install` only copies the package to /media: install it here
             // (already installed after `proton` - pkg says so).
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("gamepad fake"),
             Step::Await("gamepad     : pad 0 connected: FossAi test pad", 15_000),
@@ -17189,7 +18060,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -17201,7 +18072,11 @@ pub const ALL: &[Scenario] = &[
             // Inno Setup: /VERYSILENT - no wizard; the [Run] entry (Updater) is
             // `skipifsilent`, so nothing starts after the install.
             Step::Line("run -b /opt/debian/bin/bash /opt/proton/bin/fossai-proton /home/roman/Downloads/RuporSetup.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /TASKS=desktopicon"),
-            Step::AwaitAny("1 on the desktop, 0 uninstall", 1_800_000),
+            // The installer's end, not "1 on the desktop, 0 uninstall" (18.12):
+            // after `winapps-real` that line was already in the output (its
+            // FossDemo shortcut), the wait passed at once and `winapps` ran
+            // while RuporSetup was still installing (cloud run 50254064790).
+            Step::AwaitAny("launch      : 'RuporSetup' ended", 1_800_000),
             Step::Wait(5_000),
             Step::Line("winapps"),
             Step::Await("winapps: 'Rupor.exe' /home/roman/.proton/drive_c/users/steamuser/Desktop/Rupor.exe.lnk -> /home/roman/.proton/drive_c/users/steamuser/AppData/Local/Rupor/Updater.exe [desktop]", 30_000),
@@ -17261,7 +18136,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -17346,7 +18221,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::AwaitAny("exFAT volume 'Z7S' (GPT, LBA 2048) mounted read-write at /usb", 60_000),
             Step::Line("pkg install proton"),
-            Step::AwaitOneOf(&["pkg: installed proton 11, ", "is already installed"], 2_400_000),
+            Step::AwaitOneOf(&["pkg: installed proton 11, ", "pkg: updated proton ", "is already installed"], 2_400_000),
             Step::Wait(10_000),
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
@@ -17489,7 +18364,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("power never"),
             Step::Await("screen off: never", 15_000),
             Step::Line("pkg install rupor"),
-            Step::AwaitOneOf(&["pkg: installed rupor 1.9.50, ", "is already installed", "pkg: no package 'rupor'"], 1_800_000),
+            Step::AwaitOneOf(&["pkg: installed rupor 1.9.50, ", "pkg: updated rupor ", "is already installed", "pkg: no package 'rupor'"], 1_800_000),
             Step::Absent("pkg: no package 'rupor'"),
             Step::Wait(10_000),
             Step::Line("run -b rupor"),
@@ -17835,8 +18710,11 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(60_000),
             Step::Move(1, 0),
             Step::Shot("chromium-restored"),
-            // Quit (restored pages may be a second window): Ctrl+Shift+Q.
-            Step::Key("ctrl-shift-q"),
+            // Quit: Alt+F4 of the desktop closes the window (the restored pages
+            // are tabs of it). Chromium 150 ignores Ctrl+Shift+Q (18.12: no
+            // exit and no "hold to quit" bubble, twice pressed too - cloud
+            // runs 50237448549, 50254064790 and the PC alike).
+            Step::Key("alt-f4"),
             Step::Await("/opt/debian/bin/bash: exited with code 0", 120_000),
             // The crash after "Restore" (hw-log20): `wl_pointer.leave` with
             // the destroyed bubble surface - a protocol error for libwayland.
@@ -19294,8 +20172,13 @@ pub const ALL: &[Scenario] = &[
             Step::Key("left"),
             Step::Key("ret"),
             Step::Await("ending the program that does not respond", 15_000),
-            Step::Await("process(es): #", 15_000),
-            Step::Await("(2 process(es)), it did not respond", 15_000),
+            // The job number is the Wayland client's (`client #22 connected`,
+            // `ending job #22 of #22: 2 process(es): ...`).
+            Step::Capture("ending job #", 15_000),
+            // Anywhere (CI 17.12): these lines come in any order with
+            // "wayland : client #N gone", and AwaitAny moves the cursor past
+            // what it found - the last step looks for its own line anywhere.
+            Step::AwaitAny("(2 process(es)), it did not respond", 15_000),
             // Оба процесса уходят, потоки — вместе с ними: ожидания futex и
             // futex_waitv без срока видят снятие.
             // Порядок трёх строк — как успеют процессоры (20.11: с ожиданием
@@ -19303,7 +20186,7 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("(Linux) finished with code -13", 15_000),
             Step::AwaitAny("(Linux process) finished with code -13", 15_000),
             Step::AwaitAny("hangprobe: killed by request", 15_000),
-            Step::Await("wayland     : client #", 15_000),
+            Step::AwaitAny("wayland     : client #{} gone", 15_000),
             Step::Line("tasks"),
             Step::Wait(2_000),
             Step::Absent("hangprobe: FAILED"),
@@ -21568,7 +22451,13 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("sshd: accounts come from", 60_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
             Step::Wait(2_000),
-            Step::Line("mem"),
+            // `mem drop` (18.12), и здесь, и в конце: кэш страниц файлов
+            // (`mm::pagecache`, с 24.10) держит прочитанные страницы и после
+            // `munmap` - до четверти памяти, отдаёт их по требованию. В «занято»
+            // он входит, и сравнение без сброса ловило его, а не утечку:
+            // облако 50254064790 - 15445 -> 21906 кадров при кэше 318 -> 6779
+            // страниц (ровно +6461); локально сценарий не проходил с 29.11.
+            Step::Line("mem drop"),
             Step::Capture("  frames   ", 15_000),
 
             Step::Line("run /bin/filemap /media/big.dat"),
@@ -21621,7 +22510,7 @@ pub const ALL: &[Scenario] = &[
             // на вытеснении, то есть путь возврата здесь исполняется сорок семь
             // тысяч раз — потеряй он по странице на тысячу вызовов, разница
             // была бы видна невооружённым глазом.
-            Step::Line("mem"),
+            Step::Line("mem drop"),
             Step::Await("  frames   {} of", 30_000),
 
             Step::Line("exit"),
@@ -21670,6 +22559,12 @@ pub const ALL: &[Scenario] = &[
             // без предупреждения — это и есть пропавшее питание.
             Step::Line("echo before-the-crash > /home/roman/crash.txt"),
             Step::Await("wrote 17 bytes", 15_000),
+            // Обещание тома состояния (btrfs) - «внезапное выключение теряет
+            // до пяти секунд»: фиксация служебной задачей раз в 5 с
+            // (`fs::writeback_task`). Сброс сразу после записи проверял бы
+            // больше обещанного, и под KVM файл пропадал (облако 18.12,
+            // 50254064790). Ждём один оборот задачи - потом сброс.
+            Step::Wait(7_000),
             Step::Reset,
             // Вторая загрузка обязана сказать, что том закрыт не был. Строка
             // печатается при монтировании и до всякой оболочки. У btrfs
@@ -21703,6 +22598,81 @@ pub const ALL: &[Scenario] = &[
             Step::Exits(30_000),
             Step::Absent("KERNEL PANIC"),
             Step::Absent("the machine refused to go down"),
+        ],
+    },
+    Scenario {
+        name: "btrfs-powercut",
+        about: "Обрыв питания посреди фиксации btrfs (18.12, CI 50325562008: `wine` не запускался после того, как стенд выключил зависшую машину): файл, которого никто не писал, после сброса байт в байт тот же, а файл, который заменяли (`.new` + `rename`, как `pkg`), целиком старого или нового поколения; три сброса в разные мгновения круга.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[],
+        reboots: true,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 30_000),
+            // Файл, которого после `sync` никто не трогает, - как `wine` после `pkg install`.
+            Step::Line("run /bin/pwrcut keep /home/roman/keep.bin 24"),
+            Step::Await("pwrcut: kept /home/roman/keep.bin, 24 MiB", 180_000),
+            // Круг `churn`: 48 МиБ в `.new`, `sync`, `rename`, `sync` - почти всё время
+            // машина пишет данные или фиксирует. Сброс - через 0,3 с после начала круга
+            // (запись данных), потом 1,3 и 2,6 с (фиксация, `rename`).
+            Step::Line("run /bin/pwrcut churn /home/roman/churn.bin 48"),
+            Step::Await("pwrcut: round 2", 300_000),
+            Step::Wait(300),
+            Step::Reset,
+            Step::AwaitOneOf(&["state       : volume was NOT unmounted cleanly", "state       : btrfs at LBA"], BOOT),
+            Step::Await(PROMPT, 60_000),
+            Step::Line("run /bin/pwrcut check /home/roman/keep.bin 24 0"),
+            Step::Await("pwrcut: /home/roman/keep.bin is generation 0, 24 MiB intact", 120_000),
+            Step::Line("run /bin/pwrcut check /home/roman/churn.bin 48"),
+            Step::Await("pwrcut: /home/roman/churn.bin is generation ", 120_000),
+            Step::Line("run /bin/pwrcut churn /home/roman/churn.bin 48"),
+            Step::Await("pwrcut: round 2", 300_000),
+            Step::Wait(1_300),
+            Step::Reset,
+            Step::AwaitOneOf(&["state       : volume was NOT unmounted cleanly", "state       : btrfs at LBA"], BOOT),
+            Step::Await(PROMPT, 60_000),
+            Step::Line("run /bin/pwrcut check /home/roman/keep.bin 24 0"),
+            Step::Await("pwrcut: /home/roman/keep.bin is generation 0, 24 MiB intact", 120_000),
+            Step::Line("run /bin/pwrcut check /home/roman/churn.bin 48"),
+            Step::Await("pwrcut: /home/roman/churn.bin is generation ", 120_000),
+            Step::Line("run /bin/pwrcut churn /home/roman/churn.bin 48"),
+            Step::Await("pwrcut: round 3", 300_000),
+            Step::Wait(2_600),
+            Step::Reset,
+            Step::AwaitOneOf(&["state       : volume was NOT unmounted cleanly", "state       : btrfs at LBA"], BOOT),
+            Step::Await(PROMPT, 60_000),
+            Step::Line("run /bin/pwrcut check /home/roman/keep.bin 24 0"),
+            Step::Await("pwrcut: /home/roman/keep.bin is generation 0, 24 MiB intact", 120_000),
+            Step::Line("run /bin/pwrcut check /home/roman/churn.bin 48"),
+            Step::Await("pwrcut: /home/roman/churn.bin is generation ", 120_000),
+            // Убрать за собой: за сценарием в отрезке цепочки идут другие. `exit`
+            // фиксирует том сразу (18.12, `shell::task`).
+            Step::Line("rm -f /home/roman/churn.bin.new"),
+            Step::Line("rm /home/roman/churn.bin"),
+            Step::Await("removed /home/roman/churn.bin", 15_000),
+            Step::Line("rm /home/roman/keep.bin"),
+            Step::Await("removed /home/roman/keep.bin", 15_000),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 15_000),
+            Step::Absent("pwrcut: FAILED"),
+            Step::Absent("btrfs       : commit FAILED"),
+            Step::Absent("KERNEL PANIC"),
         ],
     },
     Scenario {
@@ -23551,6 +24521,66 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // Роман, 14.12 (0.9.1251 на железе): 231 МБ со своего сервера вставали на
+    // 10-22 % («сервер замолчал»), и каждый повтор начинался с нуля. Сервер
+    // стенда здесь один раз отдаёт половину образа и замолкает дольше срока
+    // гостя (30 с) - загрузка обязана продолжиться запросом `Range` с того же
+    // байта, а не с начала, и сойтись с SHA-256 подписанного индекса.
+    Scenario {
+        name: "update-resume",
+        about: "Докачка обновления (14.12): сервер обрывает образ на середине и молчит, sysupdate get пишет в журнал, где и почему прервалось, и продолжает с того же байта (Range, 206) - файл сходится с подписанным индексом.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        // Репозиторий на хосте и `/etc/update.cfg` гостя - как у `update-net`;
+        // обычный HTTP-сервер стенда знает этот сценарий по имени
+        // (`start_host_repo`, обрыв один раз).
+        host_repo: true,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::Wait(2_000),
+            Step::Line("sysupdate get"),
+            Step::Await("подпись индекса верна", 90_000),
+            Step::Await("sysupdate: скачивание", 120_000),
+            // Обрыв на середине: сервер замолчал, недокачанное осталось.
+            Step::Await("sysupdate: загрузка прервалась на ", 600_000),
+            Step::Await("сервер замолчал", 15_000),
+            // Повтор - с того же места и с того же зеркала (оно двигалось).
+            Step::Await("sysupdate: повтор через 1 с: докачка с ", 15_000),
+            Step::Await("http://10.0.2.2:{repo}/", 15_000),
+            Step::Await("скачано и проверено: FossAi 0.11", 2_400_000),
+            // Ни разу с нуля и без порчи.
+            Step::Absent("не умеет докачку"),
+            Step::Absent("недокачанная часть оказалась испорчена"),
+            Step::Absent("не сходится с SHA-256"),
+            Step::Await("tty         : foreground released", 120_000),
+            // Готовый файл на месте, части и записки больше нет.
+            Step::Line("ls /var/cache/updates"),
+            Step::Await("system.fpk", 15_000),
+            Step::Absent("system.fpk.part"),
+            Step::Absent("system.fpk.want"),
+            Step::Shot("update-resume"),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 15_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
     // Роман (03.12, 0.9.1155 -> 0.9.1160 на железе): «О системе» — только
     // «0.9», «Проверить обновления» отсылало в терминал, `sysupdate apply`
     // вешал экран. Теперь путь как у Windows Update — целиком в «Параметрах»,
@@ -23757,7 +24787,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "update-domain",
-        about: "Настоящий сервер обновлений по имени (29.11): эталонный update.cfg ведёт на https://game.blueboxproduction.ru/freeos/, сертификат Let's Encrypt проверяется по ca.pem образа, подписанный каталог драйверов и пакет edu скачиваются и сходятся с /os-keys. Нужен интернет на хосте.",
+        about: "Настоящие серверы обновлений (29.11, 14.12, 18.12): эталонный update.cfg - сначала GitHub Releases, запасной https://update.fossai.blueboxproduction.ru/freeos/, сертификат Let's Encrypt проверяется по ca.pem образа, подписанный каталог драйверов и пакет edu скачиваются и сходятся с /os-keys. Нужен интернет на хосте.",
         target: Target::Live,
         usb_only: false,
         tablet: false,
@@ -23785,16 +24815,17 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(2_000),
             // TLS by name with a public certificate: DNS through QEMU's
             // resolver, SNI, the Let's Encrypt chain up to ISRG Root X1/X2.
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers.sig -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers.sig -"),
             Step::Await(" bytes in ", 120_000),
             Step::Wait(1_000),
-            // The order of the defaults: the name over HTTPS, then over HTTP,
-            // then GitHub. The index may be absent (nothing published yet) or
-            // signed (after a release): either is an answer from our server.
+            // The order of the defaults (14.12): GitHub Releases first, then
+            // our mirror (update.fossai.*, 18.12) over HTTPS and HTTP as the spare. The
+            // index may be absent (nothing published yet) or signed (after a
+            // release): either is an answer.
             Step::Line("sysupdate check"),
-            Step::Await("репозиторий https://game.blueboxproduction.ru/freeos/", 30_000),
-            Step::Await("репозиторий http://game.blueboxproduction.ru/freeos/", 30_000),
             Step::Await("репозиторий https://github.com/", 30_000),
+            Step::Await("репозиторий https://update.fossai.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("репозиторий http://update.fossai.blueboxproduction.ru/freeos/", 30_000),
             Step::AwaitOneOf(
                 &["index: сервер отказал в запросе (404)", "подпись индекса верна"],
                 120_000,
@@ -23805,13 +24836,13 @@ pub const ALL: &[Scenario] = &[
             // booted from the initrd has no writable /var (`driver-net` checks
             // the download on an installed one).
             Step::Line("sysupdate driver 1234:11e8"),
-            Step::Await("репозиторий https://game.blueboxproduction.ru/freeos/", 30_000),
+            Step::Await("репозиторий https://update.fossai.blueboxproduction.ru/freeos/", 30_000),
             Step::Await("подпись каталога драйверов верна", 120_000),
             Step::Await("каталог предлагает edu", 30_000),
             Step::Await("tty         : foreground released", 300_000),
             // A second TLS session by name (RSA-PSS each time, 30.11): the
             // catalogue itself (`-`: counted, not kept).
-            Step::Line("run /bin/fetch https://game.blueboxproduction.ru/freeos/drivers -"),
+            Step::Line("run /bin/fetch https://update.fossai.blueboxproduction.ru/freeos/drivers -"),
             Step::Await(" bytes in ", 60_000),
             Step::Await("/bin/fetch: exited with code 0", 30_000),
             Step::Shot("update-domain"),
@@ -24424,7 +25455,9 @@ pub const ALL: &[Scenario] = &[
             // свой отдаёт годный каталог. Значит, драйвер приезжает и по
             // запасному каналу.
             Step::Line("sysupdate driver 1234:11e8 /x/"),
-            Step::Await("the driver catalogue signature does not match any key this system trusts", 90_000),
+            // sysupdate prints this in Russian (sysupdate.rs, like the index
+            // line of update-net); the English one is never printed (CI 18.12).
+            Step::Await("подпись каталога драйверов не совпадает ни с одним доверенным ключом", 90_000),
             Step::Await("the chain leads to nobody this system trusts", 120_000),
             Step::Await("sysupdate: скачано и проверено: edu 1.0 → /var/cache/drivers/driver.fpk", 300_000),
             Step::Await("tty         : foreground released", 120_000),
@@ -24644,6 +25677,9 @@ pub const ALL: &[Scenario] = &[
             // Which firmware a P52 would look for, and where from (here: nowhere).
             Step::Line("iwlwifi find 9000-pu-b0-jf-b0"),
             Step::Await("iwlwifi-9000-pu-b0-jf-b0-46.ucode is not on this system", 15_000),
+            // 14.12: `nic` asks atl1c first, then the Intel cards; neither runs here.
+            Step::Line("nic"),
+            Step::Await("intel-nic : no e1000e/igb card running", 15_000),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -24798,7 +25834,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "settings",
-        about: "Настройки, заданные в окне, переживают перезагрузку: пояс, тема и постоянный адрес.",
+        about: "Настройки, заданные в окне, переживают перезагрузку: пояс и тема (постоянный адрес с 13.12 - в «Сетевых подключениях», сценарий settings-ipv4).",
         // Установленная система, и по существу: `/etc` живёт на разделе
         // состояния, а у системы с носителя корень — образ initrd в FAT, и
         // писать в него нельзя. Проверять «настройка запомнилась» там, где
@@ -24858,7 +25894,10 @@ pub const ALL: &[Scenario] = &[
             // даёт -5; и тридцать минут — смещение, посчитанное целыми часами,
             // ошибётся на полчаса. Девятый пояс ниже края окна: страница
             // обязана прокрутиться к нему сама.
-            Step::Repeat("down", 8),
+            // С 24.11 (f82cfeef) над поясами - два пункта «Аппаратные часы»
+            // (местное время / UTC): девятый пояс - одиннадцатый пункт, десять
+            // вниз. Восемь попадали на UTC+03:00 (облако 18.12, 50274178664).
+            Step::Repeat("down", 10),
             Step::Key("ret"),
             Step::Await("timezone    : UTC+05:30 set from Settings", 15_000),
             Step::Wait(1_000),
@@ -24866,75 +25905,24 @@ pub const ALL: &[Scenario] = &[
 
             // ── Тема ─────────────────────────────────────────────────────────
             //
-            // «Персонализация» — пятый раздел: из десятого пять вверх. В ней
-            // вторая строка — «Цвета», а в «Цветах» светлая тема — второй пункт.
+            // С 24.11 (8a0196cb) <Персонализация> - одна страница, как в
+            // Windows 11: сверху шесть плиток тем, под ними разделы. Пятый
+            // раздел: из десятого пять вверх; Enter - на первую плитку, вторая -
+            // <FossAi светлая> (светлая тема).
             Step::Key("left"),
             Step::Repeat("up", 5),
             Step::Key("ret"),
             Step::Key("down"),
             Step::Key("ret"),
-            Step::Await("settings    : opened 'Цвета'", 15_000),
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Await("settings    : theme light saved", 15_000),
+            Step::Await("settings    : theme 'FossAi светлая' (fossai, light, ", 15_000),
             Step::Wait(3_000),
             Step::Shot("03-light"),
 
-            // ── Постоянный адрес ─────────────────────────────────────────────
-            // «Сеть» — четвёртый раздел, сразу над «Персонализацией».
-            //
-            // Тот же адрес, что дал DHCP, и это осознанно: пользовательская сеть
-            // QEMU пробрасывает порт на свой постоянный адрес гостя. Проверяется
-            // не «адрес другой», а «адрес пришёл из файла, а не от DHCP».
-            Step::Key("left"),
-            Step::Key("up"),
-            Step::Key("ret"),
-            Step::Wait(1_500),
-            Step::Shot("04-network"),
-            // Второй пункт — «Постоянный адрес»: он же заполняет поля тем, что
-            // у машины сейчас, и ставит ввод в первое из них.
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Wait(1_000),
-            Step::Shot("05-network-fields"),
-            Step::Repeat("backspace", 20),
-            Step::Type("10.0.2.15/24"),
-            Step::Key("ret"),
-            // Шлюз — четвёртый пункт раздела, а курсор стоит на втором.
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Repeat("backspace", 20),
-            Step::Type("10.0.2.2"),
-            Step::Key("ret"),
-            Step::Wait(1_000),
-            Step::Shot("06-network-typed"),
-            // И «Применить» — кнопка внизу окна; между полем шлюза и ней —
-            // строка «Настройка параметров адаптера» (25.11).
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : address 10.0.2.15/24 static, saved", 20_000),
-            Step::Wait(1_000),
-            Step::Shot("07-network-applied"),
-
-            // ── Хранилище и учётные записи ───────────────────────────────────
-            //
-            // «Хранилище» — третья строка «Системы» (второй раздел, два вверх
-            // от «Сети»). Проверка томов делает настоящую работу и печатает её
-            // итог в журнал. «Учётные записи» — девятый раздел.
-            Step::Key("left"),
-            Step::Repeat("up", 2),
-            Step::Key("ret"),
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : opened 'Хранилище'", 15_000),
-            Step::Key("ret"),
-            Step::Await("settings    : fsck ", 60_000),
-            Step::Wait(1_500),
-            Step::Shot("08-disks"),
-            Step::Key("left"),
-            Step::Repeat("down", 7),
-            Step::Wait(1_500),
-            Step::Shot("09-users"),
+            // Постоянный адрес из этого окна больше не ставится: с 13.12 в
+            // <Параметрах › Сеть> только <Назначение IP › Изменить> - оно
+            // открывает <Сетевые подключения> (`/bin/ncpa`); их проверяет
+            // `settings-ipv4`. Хранилище, учётные записи, питание и поиск этого
+            // окна - сценарии `settings-scrollbar`, `personalize`, `admin`.
 
             // Окно закрывается **до** команды оболочке: ввод достаётся активному
             // окну, и строка, приехавшая по серийной линии, ушла бы в него и
@@ -24952,20 +25940,6 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny("desktop     : theme light from /etc/desktop.cfg", 60_000),
             // Адрес — из файла, и в строке прямо сказано откуда.
             // 25.11: per adapter, from the settings store.
-            Step::AwaitAny("network     : 10.0.2.15/24 static (settings store)", 60_000),
-            // И главное доказательство того, что адрес не от DHCP: служба
-            // увидела постоянный адрес и отступилась. Без этой строки всё
-            // предыдущее объяснялось бы совпадением.
-            Step::AwaitAny("dhcp: the address is set by hand or the adapter is off, standing by", 60_000),
-
-            // Машина по этому адресу достижима с хоста — обычным клиентом TCP,
-            // ничего не знающим ни о нашем стеке, ни о том, откуда взялся адрес.
-            Step::Line("run -b /bin/echod"),
-            Step::AwaitAny("echod: listening on port 2000", 30_000),
-            Step::TcpEcho("reachable at the address from the file", 20_000),
-
-            // Местное время сдвинуто на пять с половиной часов, и это видно
-            // самой системе — не тем окном, которое пояс задавало.
             Step::Line("date"),
             Step::Await("UTC+05:30", 15_000),
 
@@ -24984,104 +25958,24 @@ pub const ALL: &[Scenario] = &[
             // есть настройки правит только тот, кто вправе, и правит их окно, за
             // которым стоит ядро. Заодно уборка проходит по обратному пути,
             // который иначе остался бы непроверенным: «вернуть DHCP».
+            // Назад к тому, что было до сценария (18.12): цепочка CI идёт по
+            // этому диску дальше. Пояс - UTC+03:00 (его ставит первая
+            // настройка), тема - первая плитка.
             Step::Key("f1"),
             Step::Await("desktop     : menu opened", 15_000),
             Step::Key("down"),
             Step::Key("ret"),
             Step::Await("desktop     : opened 'Settings'", 15_000),
-
-            // «Персонализация» → «Цвета»: тёмная тема — первый пункт.
-            Step::Repeat("down", 4),
-            Step::Key("ret"),
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Key("ret"),
-            Step::Await("settings    : theme dark saved", 15_000),
-            // За двумя темами — пять акцентов: второй — фиолетовый.
-            Step::Repeat("down", 3),
-            Step::Key("ret"),
-            Step::Await("settings    : accent violet saved", 15_000),
-            Step::Await("desktop     : theme dark, accent violet, wallpaper fossai", 15_000),
-            // Обои — своя страница, «Фон». Backspace — назад в
-            // «Персонализацию», на строку «Цвета»; строкой выше — «Фон».
-            // Первые обои — картинка FossAi (72a); за ней пять картинок
-            // галереи, «Обзор…» и пять способов расположения (22.11), затем
-            // градиенты: «Ночь», «Океан» — тринадцатый пункт от первого.
-            Step::Key("backspace"),
-            Step::Await("settings    : back to 'Персонализация'", 15_000),
-            Step::Key("up"),
-            Step::Key("ret"),
-            Step::Repeat("down", 13),
-            Step::Key("ret"),
-            Step::Await("settings    : wallpaper ocean saved", 15_000),
-            // Заголовок окна — внизу «Цветов», за темами и акцентами: девятый
-            // пункт от первого — крупный.
-            Step::Key("backspace"),
-            Step::Key("down"),
-            Step::Key("ret"),
             Step::Repeat("down", 9),
             Step::Key("ret"),
-            Step::Await("settings    : title bar 40 saved", 15_000),
-            Step::Await("desktop     : title bar 40 px", 15_000),
-            Step::Wait(1_500),
-            Step::Shot("06-personalized"),
-            // Заголовок — обратно к обычному: на его высоту рассчитаны прицелы
-            // стенда в остальных сценариях цепочки.
-            Step::Key("up"),
-            Step::Key("ret"),
-            Step::Await("settings    : title bar 32 saved", 15_000),
-
-            // «Время и язык» (десятый раздел, из пятого пять вниз): седьмой
-            // пояс сверху — UTC+03:00, тот, что записал установщик.
-            Step::Key("left"),
-            Step::Repeat("down", 5),
-            Step::Key("ret"),
-            Step::Repeat("down", 6),
+            Step::Repeat("down", 8),
             Step::Key("ret"),
             Step::Await("timezone    : UTC+03:00 set from Settings", 15_000),
-
-            // «Сеть» (четвёртый): первый пункт — обратно к DHCP.
             Step::Key("left"),
-            Step::Repeat("up", 6),
+            Step::Repeat("up", 5),
             Step::Key("ret"),
             Step::Key("ret"),
-            Step::Await("settings    : address back to DHCP", 15_000),
-
-            // ── Питание ──────────────────────────────────────────────────────
-            //
-            // «Система» → «Питание». Срок задаётся окном и записывается на
-            // диск. Список: 1, 5, 10, 30 минут, «Никогда»; десять минут не
-            // совпадают ни с умолчанием, ни с нулём.
-            Step::Key("left"),
-            Step::Repeat("up", 2),
-            Step::Key("ret"),
-            Step::Key("down"),
-            Step::Key("ret"),
-            Step::Await("settings    : opened 'Питание'", 15_000),
-            Step::Wait(2_000),
-            Step::Shot("07-power"),
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : screen off after 600 s saved", 15_000),
-            // «Никогда» — последний срок: следующие сценарии цепочки не
-            // потемнеют посреди работы.
-            Step::Repeat("down", 2),
-            Step::Key("ret"),
-            Step::Await("settings    : screen off never saved", 15_000),
-
-            // ── Поиск (фаза 69b) ─────────────────────────────────────────────
-            //
-            // Набранные буквы уходят в «Найти параметр»; первый результат на
-            // «usb» — «USB-устройства», Enter открывает его.
-            Step::Key("left"),
-            Step::Type("usb"),
-            Step::Await("settings    : search 'usb'", 15_000),
-            Step::Wait(1_500),
-            Step::Shot("08-search"),
-            Step::Key("ret"),
-            Step::Key("ret"),
-            Step::Await("settings    : opened 'USB-устройства'", 15_000),
-
+            Step::Await("settings    : theme '", 15_000),
             Step::Key("alt-f4"),
             Step::Await("desktop     : closed 'Settings'", 15_000),
             Step::Wait(2_000),
@@ -25801,7 +26695,11 @@ pub const ALL: &[Scenario] = &[
             // ли», и на машине, где рядом работают ещё три эмулятора, ответ
             // «четыре минуты» — не «повисло».
             Step::Await("[install] finished", 480_000),
-            Step::Expect("[install] state: /etc/passwd"),
+            // No account from the installer since 06.12 (the first start
+            // creates it), as in `install`: the state partition carries
+            // install.cfg, not passwd (17.12: KVM in CI got this far first).
+            Step::Expect("[install] state: /etc/install.cfg written"),
+            Step::Absent("[install] state: /etc/passwd"),
             Step::Wait(1_000),
             Step::Shot("03-done-4k"),
         ],
@@ -25842,13 +26740,17 @@ pub const ALL: &[Scenario] = &[
             // Файл, записанный установщиком, читается: значит и суперблок, и
             // таблицы inode найдены по верным адресам, а не по формуле,
             // делённой на 512.
-            Step::Await("account     : /etc/passwd", 30_000),
+            //
+            // 17.12: `install4k` makes no account (06.12, the first start
+            // does), so there is no /etc/passwd and no /home/roman: the
+            // session is root's, the file goes straight into /home.
+            Step::Await("session     : root, no account file to read", 30_000),
             Step::Await(PROMPT, 30_000),
             Step::Line("cat /etc/system.cfg"),
             Step::Await("language=", 15_000),
-            Step::Line("echo written-on-4kn > /home/roman/sector4k.txt"),
+            Step::Line("echo written-on-4kn > /home/sector4k.txt"),
             Step::Await("wrote 15 bytes", 15_000),
-            Step::Line("cat /home/roman/sector4k.txt"),
+            Step::Line("cat /home/sector4k.txt"),
             Step::Await("written-on-4kn", 15_000),
             Step::Line("exit"),
             Step::Await("finishing the session", 15_000),
@@ -27417,7 +28319,13 @@ pub const ALL: &[Scenario] = &[
             // Датаграммы действительно ходили — это счётчик стека, а не слова
             // службы о себе.
             Step::AtLeast("  udp      ", 2, 15_000),
-            Step::Await("sockets  0 open", 15_000),
+            // 17.12: not "0 open" any more - the kernel's `lan` (24.11) keeps
+            // three for good and the SNTP query after a lease may be in
+            // flight; `ip` lists each socket with its port, and port 68 is
+            // nobody's.
+            Step::Await("  sockets  ", 15_000),
+            Step::Await("socket   udp 137 task #", 15_000),
+            Step::Absent("socket   udp 68 task"),
             Step::Absent("port 68 is taken"),
 
             Step::Line("exit"),
@@ -28081,7 +28989,10 @@ pub const ALL: &[Scenario] = &[
             // «Параметры папок»: Alt+V — меню «Вид», последний пункт.
             Step::Key("alt-v"),
             Step::Await("files: view menu opened", 15_000),
-            Step::Repeat("down", 5),
+            // С 29.11 в меню восемь видов, затем «системные», «скрытые» и
+            // «Параметры папок…» - одиннадцатый; вниз дальше последнего не
+            // уходит (17.12: пять нажатий выбирали вид, а не параметры).
+            Step::Repeat("down", 10),
             Step::Key("ret"),
             Step::Await("files: folder options opened", 15_000),
             Step::Wait(1_000),
@@ -28560,6 +29471,126 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // Roman 14.12 (ROADMAP 14.12 row 26): a file dragged onto the terminal
+    // fell through to the desktop.
+    Scenario {
+        name: "term-dnd",
+        about: "14.12 (строка 26): файл, брошенный мышью на окно терминала, вставляет в строку ввода свой полный путь (как во всех ОС): значок стола и строка «Файлов»; путь с пробелом - в кавычках, несколько файлов - через пробел; Enter с `cat <путь>` читает файл, «Файлы» ничего не копируют.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::Line("mkdir /root/Desktop"),
+            Step::Line("echo dropped-icon-ok > /root/Desktop/report.txt"),
+            Step::Line("mkdir /root/docs"),
+            Step::Line("echo b > /root/docs/my file.txt"),
+            Step::Line("echo dropped-files-ok > /root/docs/plain.txt"),
+            Step::Wait(1_000),
+            // The terminal aside: the desktop icons stay uncovered.
+            Step::Aim(Aim::Title("Terminal")),
+            Step::Press,
+            Step::Await("desktop     : drag 'Terminal'", 15_000),
+            Step::Move(60, 0), Step::Move(60, 0), Step::Move(60, 0), Step::Move(60, 0), Step::Move(60, 0),
+            Step::Release,
+            Step::Await("desktop     : moved 'Terminal' to ", 15_000),
+            Step::Wait(800),
+            Step::Type("cat "),
+            Step::Wait(500),
+            // A desktop icon onto the terminal: its path is typed, the icon
+            // stays in its cell.
+            Step::Aim(Aim::IconFromEnd(0)),
+            Step::Press,
+            Step::Move(10, 10),
+            Step::Move(30, 40),
+            Step::Await("desktop     : drag ghost of 1 icon(s)", 15_000),
+            Step::Aim(Aim::Middle("Terminal")),
+            Step::Wait(800),
+            Step::Shot("01-icon-over-terminal"),
+            Step::Release,
+            Step::Await("desktop     : 1 icon(s) dropped on the terminal", 15_000),
+            Step::Await("terminal    : dropped 1 path(s): /root/Desktop/report.txt", 15_000),
+            Step::Await("terminal    : paste typed", 15_000),
+            Step::Wait(800),
+            Step::Shot("02-icon-path-typed"),
+            Step::Key("ret"),
+            Step::Await("dropped-icon-ok", 15_000),
+            Step::Await(PROMPT, 15_000),
+            // Files: one row, then two (one with a space). The window of
+            // Files (140..1140) covers the middle of the terminal: dropped
+            // on its visible right part.
+            Step::Line("run -b /bin/files /root/docs"),
+            Step::Await("window      : 'Files' at", 30_000),
+            Step::Await("files: /root/docs has 2 entries", 15_000),
+            Step::Wait(1_500),
+            Step::Aim(Aim::FilesRow(1)),
+            Step::Click,
+            Step::Wait(700),
+            Step::Press,
+            Step::Move(0, 8),
+            Step::Move(0, 10),
+            Step::Await("files: dragging 1 item(s)", 15_000),
+            Step::Move(40, 30),
+            Step::Await("desktop     : drag ghost of 1 item(s) from a program", 15_000),
+            Step::Aim(Aim::Point(1210, 400)),
+            Step::Wait(800),
+            Step::Shot("03-files-over-terminal"),
+            Step::Release,
+            Step::Await("desktop     : drag released over the terminal at", 15_000),
+            Step::Await("terminal    : dropped 1 path(s): /root/docs/plain.txt", 15_000),
+            Step::Await("files: 1 path(s) typed into the terminal", 15_000),
+            Step::Await("terminal    : paste typed", 15_000),
+            Step::Wait(800),
+            Step::Key("home"),
+            Step::Type("cat "),
+            Step::Wait(500),
+            Step::Shot("04-files-path-typed"),
+            Step::Key("ret"),
+            Step::Await("dropped-files-ok", 15_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Absent("files: pasted"),
+            // Two rows, one name with a space: quoted, space-separated.
+            Step::Aim(Aim::FilesRow(0)),
+            Step::Click,
+            Step::Aim(Aim::FilesRow(1)),
+            Step::ClickWith("shift"),
+            Step::Await("files: 2 item(s) marked", 15_000),
+            Step::Wait(700),
+            Step::Aim(Aim::FilesRow(0)),
+            Step::Press,
+            Step::Move(0, 8),
+            Step::Move(0, 10),
+            Step::Await("files: dragging 2 item(s)", 15_000),
+            Step::Move(40, 30),
+            Step::Await("desktop     : drag ghost of 2 item(s) from a program", 15_000),
+            Step::Aim(Aim::Point(1210, 400)),
+            Step::Wait(800),
+            Step::Release,
+            Step::Await("terminal    : dropped 2 path(s): \"/root/docs/my file.txt\" /root/docs/plain.txt", 15_000),
+            Step::Await("files: 2 path(s) typed into the terminal", 15_000),
+            Step::Await("terminal    : paste typed", 15_000),
+            Step::Wait(800),
+            Step::Shot("05-two-paths-typed"),
+            Step::Absent("files: pasted"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
     Scenario {
         name: "files-cancel",
         about: "09.12 (Roman, железо): «Файлы» пишут большой файл на диск и копирование отменено — весь экран вставал. Теперь: копирование на том btrfs `/data`, «Отмена» (недописанный файл стирается), и стол отвечает — «Пуск» открывается и закрывается, окно «Файлов» цело.",
@@ -28600,15 +29631,17 @@ pub const ALL: &[Scenario] = &[
             Step::Key("ctrl-c"),
             Step::Await("files: copied 1 item(s)", 15_000),
             Step::Key("ctrl-v"),
-            Step::Await("files: copying 1 item(s)", 15_000),
+            // 14.12: копирование идёт своей задачей в окне «Копирование».
+            Step::Await("files: copying 1 item(s) into /data/cx in its own window", 15_000),
+            Step::Await("window      : 'Copying' at", 30_000),
             Step::Await("files: progress cancel at", 15_000),
             Step::Wait(2_500),
             Step::Shot("01-copying"),
-            Step::Aim(Aim::ProgramSpot("Files", "files: progress cancel")),
+            Step::Aim(Aim::ProgramSpot("Copying", "files: progress cancel")),
             Step::Click,
             Step::Await("files: copying cancelled", 15_000),
             // Недописанная копия стёрта: в папке снова одна запись.
-            Step::Await("files: /data/cx has 1 entries", 15_000),
+            Step::Await("files: folder changed, 1 item(s) in /data/cx", 15_000),
             Step::Wait(1_000),
             Step::Shot("02-cancelled"),
             // Стол отвечает: «Пуск» открывается и закрывается.
@@ -28994,8 +30027,9 @@ pub const ALL: &[Scenario] = &[
             Step::Key("6"),
             Step::Await("taskmgr: tab services", 15_000),
             // Шесть: logger, dhcp, sshd, `drvd` (веха «драйверы», Д3),
-            // `autostart` (автозагрузка, фаза П3) и `rdpd` (RDP, 29.11).
-            Step::Await("taskmgr: services: 6 described, ", 15_000),
+            // `autostart` (автозагрузка, фаза П3), `rdpd` (RDP, 29.11) и
+            // седьмая - `bugreport` (отчёты об ошибках, 29.11, a1888a48).
+            Step::Await("taskmgr: services: 7 described, ", 15_000),
             Step::Wait(800),
             Step::Shot("06-services"),
             Step::Key("alt-f4"),
@@ -29334,7 +30368,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("host churn: 12 rounds", 30_000),
             Step::Await(PROMPT, 30_000),
             Step::Line("run /bin/pkg install /media/debian-12.fpk"),
-            Step::AwaitOneOf(&["pkg: installed debian 12, ", "is already installed"], 300_000),
+            Step::AwaitOneOf(&["pkg: installed debian 12, ", "pkg: updated debian ", "is already installed"], 300_000),
             Step::Await(PROMPT, 30_000),
             Step::Wait(5_000),
             // Копии и удаления деревьев - тысячи правок на фиксацию, листья
@@ -29897,6 +30931,336 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // 14.12 (Роман, 0.9.1251, п.19): файл из сетевой папки, брошенный на
+    // стол, вешал «Файлы» и стол. Тот же тестовый Samba, что у `smb`.
+    Scenario {
+        name: "files-smb-drag",
+        about: "14.12 (п.19): файл с общей папки SMB перетаскивается из «Файлов» на рабочий стол — копирование идёт в отдельном окне «Копирование» с отменой, «Файлы» и стол отвечают всё это время («Пуск» открывается, окно «Файлов» переходит в другую папку), копия появляется на столе. Нужен тестовый Samba на хосте 127.0.0.1:4450 (см. `smb`).",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 90_000),
+            Step::Line("run -b /bin/netlogon /net/10.0.2.2:4450/PUBLIC"),
+            Step::Await("window      : 'Network credentials' at", 60_000),
+            Step::Wait(1_500),
+            Step::Type("fossai"),
+            Step::Key("tab"),
+            Step::Type("test-pass-123"),
+            Step::Key("ret"),
+            Step::Await("netlogon: credentials for 10.0.2.2:4450 accepted", 60_000),
+            Step::Wait(1_500),
+            Step::Line("mkdir /tmp"),
+            Step::Line("mkdir /root/Desktop"),
+            Step::Line("cp /bin/7zz /net/10.0.2.2:4450/PUBLIC/smb-big.bin"),
+            Step::Await(PROMPT, 120_000),
+            // Шаг копирования 16 КиБ: окно копирования живёт долго.
+            Step::Line("echo 1 > /tmp/.files-slow-copy"),
+            Step::Wait(1_000),
+            Step::Aim(Aim::Minimize("Terminal")),
+            Step::Click,
+            Step::Await("desktop     : minimized 'Terminal'", 15_000),
+            Step::Line("run -b /bin/files /net/10.0.2.2:4450/PUBLIC"),
+            Step::Await("window      : 'Files' at", 30_000),
+            Step::Await("files: network folder /net/10.0.2.2:4450/PUBLIC read in", 60_000),
+            Step::Wait(2_000),
+            Step::Shot("01-share"),
+            Step::Aim(Aim::FilesRow(0)),
+            Step::Click,
+            Step::Wait(700),
+            Step::Aim(Aim::FilesRow(0)),
+            Step::Press,
+            Step::Move(0, 8),
+            Step::Move(0, 10),
+            Step::Await("files: dragging 1 item(s)", 15_000),
+            Step::Aim(Aim::Point(1180, 320)),
+            Step::Aim(Aim::Point(1210, 380)),
+            Step::Wait(800),
+            Step::Release,
+            Step::Await("files: dropped 1 item(s) on the desktop into /root/Desktop (copy)", 15_000),
+            Step::Await("files: copying 1 item(s) into /root/Desktop in its own window", 30_000),
+            Step::Await("window      : 'Copying' at", 30_000),
+            Step::Await("files: progress cancel at", 60_000),
+            Step::Wait(2_000),
+            Step::Shot("02-copy-window"),
+            // «Пауза» - копирование стоит, пока проверяется остальное.
+            Step::Aim(Aim::ProgramSpot("Copying", "files: progress pause")),
+            Step::Click,
+            Step::Await("files: copying paused", 15_000),
+            // Стол отвечает, пока идёт копирование.
+            Step::Aim(Aim::MenuButton),
+            Step::Click,
+            Step::Await("desktop     : menu opened", 15_000),
+            Step::Wait(800),
+            Step::Shot("03-start-while-copying"),
+            Step::Key("esc"),
+            Step::Await("desktop     : menu closed", 15_000),
+            // «Файлы» отвечают: переход в другую папку (окно копирования
+            // стоит над серединой «Файлов» - щелчок по их заголовку).
+            Step::Aim(Aim::Title("Files")),
+            Step::Click,
+            Step::Await("desktop     : focus 'Files", 15_000),
+            Step::Key("ctrl-l"),
+            Step::Await("files: address editing", 15_000),
+            Step::Type("/root"),
+            Step::Key("ret"),
+            Step::Await("files: address -> '/root'", 15_000),
+            // Отмена в окне копирования (оно под «Файлами» - их свернуть):
+            // недописанный файл стёрт.
+            Step::Aim(Aim::Minimize("Files")),
+            Step::Click,
+            Step::Await("desktop     : minimized 'Files", 15_000),
+            Step::Wait(800),
+            Step::Aim(Aim::ProgramSpot("Copying", "files: progress cancel")),
+            Step::Click,
+            Step::Await("files: copying cancelled", 30_000),
+            // Недописанный файл стёрт: на столе снова только системные значки.
+            Step::Await("desktop     : desktop folder changed, icons 4, 0 from /root/Desktop", 30_000),
+            // Ещё раз до конца - копия на столе (свёрнутые «Файлы» не мешают).
+            Step::Line("rm /tmp/.files-slow-copy"),
+            Step::Line("run -b /bin/files /net/10.0.2.2:4450/PUBLIC"),
+            Step::Await("files: network folder /net/10.0.2.2:4450/PUBLIC read in", 60_000),
+            Step::Wait(2_000),
+            Step::Aim(Aim::FilesRow(0)),
+            Step::Click,
+            Step::Wait(700),
+            Step::Aim(Aim::FilesRow(0)),
+            Step::Press,
+            Step::Move(0, 8),
+            Step::Move(0, 10),
+            Step::Await("files: dragging 1 item(s)", 15_000),
+            Step::Aim(Aim::Point(1180, 320)),
+            Step::Aim(Aim::Point(1210, 380)),
+            Step::Wait(800),
+            Step::Release,
+            Step::Await("files: pasted 1 item(s) into /root/Desktop", 120_000),
+            Step::Await("desktop     : desktop folder changed, icons", 30_000),
+            Step::Wait(1_500),
+            Step::Shot("04-copied"),
+            Step::Line("rm /net/10.0.2.2:4450/PUBLIC/smb-big.bin"),
+            Step::Await(PROMPT, 30_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // 14.12 (Роман, 0.9.1251, п.20-22): двойной щелчок по .docx/.pdf/.xlsx
+    // ничего не делал, неизвестный тип открывался пустым просмотром, .fpk не
+    // ставился. Образцы - `xtask/testdata/open-types` (по SFTP).
+    Scenario {
+        name: "files-open-types",
+        about: "14.12 (п.20-22): двойной щелчок в «Файлах» открывает .docx в WordCraft, .pdf в PdfCraft, .csv и .xlsx в GridCraft (с содержимым на снимках), в том числе файл с пробелами и кириллицей в имени; неизвестный тип - окно «Открыть с помощью», а не пустой просмотр; .fpk - установка пакета с уведомлением; на столе неизвестный тип - «Как открыть этот файл?»; `files --open` - та же программа.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 22,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: true,
+        memory: "4096M",
+        extra: &["-cpu", "max", "-smp", "4"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::AwaitAny(PROMPT, 90_000),
+            Step::AwaitAny("sshd: listening on port 22", 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("run /bin/pkg remove wordcraft"),
+            Step::Line("run /bin/pkg remove pdfcraft"),
+            Step::Line("run /bin/pkg remove gridcraft"),
+            Step::Line("run /bin/pkg remove hello"),
+            Step::Wait(3_000),
+            Step::Line("pkg install wordcraft"),
+            Step::Await("pkg: installed wordcraft ", 600_000),
+            Step::Line("pkg install pdfcraft"),
+            Step::Await("pkg: installed pdfcraft ", 600_000),
+            Step::Line("pkg install gridcraft"),
+            Step::Await("pkg: installed gridcraft ", 600_000),
+            Step::Line("mkdir /home/roman/docs"),
+            Step::Line("mkdir /home/roman/Desktop"),
+            Step::Await(PROMPT, 15_000),
+            Step::Sftp(SftpRun {
+                transfer: Transfer::ScpPut("sample.docx", "/home/roman/docs/a.docx"),
+                stage: &[("sample.docx", Source::Repo("xtask/testdata/open-types/sample.docx"))],
+                fresh: &[],
+                compare: None,
+                measure: None,
+                expect: &[],
+                absent: &[],
+                timeout_ms: 120_000,
+            }),
+            Step::Sftp(SftpRun {
+                transfer: Transfer::ScpPut("sample.pdf", "/home/roman/docs/b.pdf"),
+                stage: &[("sample.pdf", Source::Repo("xtask/testdata/open-types/sample.pdf"))],
+                fresh: &[],
+                compare: None,
+                measure: None,
+                expect: &[],
+                absent: &[],
+                timeout_ms: 120_000,
+            }),
+            Step::Sftp(SftpRun {
+                transfer: Transfer::ScpPut("sample.xlsx", "/home/roman/docs/d.xlsx"),
+                stage: &[("sample.xlsx", Source::Repo("xtask/testdata/open-types/sample.xlsx"))],
+                fresh: &[],
+                compare: None,
+                measure: None,
+                expect: &[],
+                absent: &[],
+                timeout_ms: 120_000,
+            }),
+            Step::Line("echo FossAi,1412 > /home/roman/docs/c.csv"),
+            Step::Line("echo not a known type > /home/roman/docs/e.qqq"),
+            // Кириллицу линия стенда не набирает: файл с пробелами и
+            // кириллицей в имени и пакет `hello` сборки едут по SFTP.
+            Step::Sftp(SftpRun {
+                transfer: Transfer::ScpPut("sample.docx", "/home/roman/docs/Сбор нагрузок — Дом №7 350 м2.docx"),
+                stage: &[("sample.docx", Source::Repo("xtask/testdata/open-types/sample.docx"))],
+                fresh: &[],
+                compare: None,
+                measure: None,
+                expect: &[],
+                absent: &[],
+                timeout_ms: 120_000,
+            }),
+            Step::Sftp(SftpRun {
+                transfer: Transfer::ScpPut("hello.fpk", "/home/roman/docs/f.fpk"),
+                stage: &[("hello.fpk", Source::Repo("build/pkg/hello-1.0.fpk"))],
+                fresh: &[],
+                compare: None,
+                measure: None,
+                expect: &[],
+                absent: &[],
+                timeout_ms: 120_000,
+            }),
+            Step::Line("echo not a known type > /home/roman/Desktop/zz.qqq"),
+            Step::Line("ls /home/roman/docs"),
+            Step::Await("f.fpk", 15_000),
+            Step::Await(PROMPT, 15_000),
+            // `files --open` (двойной щелчок без окна: стол, Chromium).
+            Step::Line("run /bin/files --open /home/roman/docs/b.pdf"),
+            Step::Await("files: --open '/home/roman/docs/b.pdf': started '/opt/pdfcraft/bin/pdfcraft /home/roman/docs/b.pdf'", 30_000),
+            // Документ открыт - его имя в заголовке окна.
+            Step::Await("window is now called 'b.pdf", 120_000),
+            Step::Await("eframe: frame 3 ", 300_000),
+            Step::Wait(8_000),
+            Step::Shot("01-open-pdf"),
+            Step::Key("alt-f4"),
+            Step::Wait(3_000),
+            Step::Aim(Aim::Minimize("Terminal")),
+            Step::Click,
+            Step::Await("desktop     : minimized 'Terminal'", 15_000),
+            Step::Line("run -b /bin/files /home/roman/docs"),
+            Step::Await("files: /home/roman/docs has 7 entries", 30_000),
+            Step::Wait(1_500),
+            Step::Aim(Aim::FilesRow(0)),
+            Step::DoubleClick,
+            Step::Await("files: started '/opt/wordcraft/bin/wordcraft /home/roman/docs/a.docx'", 30_000),
+            // Документ открыт - его имя в заголовке окна.
+            Step::Await("window is now called 'a - WordCraft'", 120_000),
+            Step::Await("eframe: frame 3 ", 300_000),
+            Step::Wait(8_000),
+            Step::Shot("02-docx"),
+            Step::Key("alt-f4"),
+            Step::Wait(3_000),
+            Step::Aim(Aim::FilesRow(1)),
+            Step::DoubleClick,
+            Step::Await("files: started '/opt/pdfcraft/bin/pdfcraft /home/roman/docs/b.pdf'", 30_000),
+            // Документ открыт - его имя в заголовке окна.
+            Step::Await("window is now called 'b.pdf", 120_000),
+            Step::Await("eframe: frame 3 ", 300_000),
+            Step::Wait(8_000),
+            Step::Shot("03-pdf"),
+            Step::Key("alt-f4"),
+            Step::Wait(3_000),
+            Step::Aim(Aim::FilesRow(2)),
+            Step::DoubleClick,
+            Step::Await("files: started '/opt/gridcraft/bin/gridcraft /home/roman/docs/c.csv'", 30_000),
+            // Документ открыт - его имя в заголовке окна.
+            Step::Await("window is now called 'c.csv", 120_000),
+            Step::Await("eframe: frame 3 ", 300_000),
+            Step::Wait(8_000),
+            Step::Shot("04-csv"),
+            Step::Key("alt-f4"),
+            Step::Wait(3_000),
+            Step::Aim(Aim::FilesRow(3)),
+            Step::DoubleClick,
+            Step::Await("files: started '/opt/gridcraft/bin/gridcraft /home/roman/docs/d.xlsx'", 30_000),
+            // Документ открыт - его имя в заголовке окна.
+            Step::Await("window is now called 'd.xlsx", 120_000),
+            Step::Await("eframe: frame 3 ", 300_000),
+            Step::Wait(8_000),
+            Step::Shot("05-xlsx"),
+            Step::Key("alt-f4"),
+            Step::Wait(3_000),
+            Step::Aim(Aim::FilesRow(6)),
+            Step::DoubleClick,
+            Step::Await("files: started '/opt/wordcraft/bin/wordcraft \"/home/roman/docs/Сбор нагрузок — Дом №7 350 м2.docx\"'", 30_000),
+            // Документ открыт - его имя в заголовке окна.
+            Step::Await("window is now called 'Сбор нагрузок", 120_000),
+            Step::Await("eframe: frame 3 ", 300_000),
+            Step::Wait(8_000),
+            Step::Shot("06-docx-cyrillic"),
+            Step::Key("alt-f4"),
+            Step::Wait(3_000),
+            // Неизвестный тип: «Открыть с помощью», не просмотр.
+            Step::Aim(Aim::FilesRow(4)),
+            Step::DoubleClick,
+            Step::Await("files: no program opens 'e.qqq': choose one", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("07-unknown-chooser"),
+            Step::Key("esc"),
+            Step::Wait(1_000),
+            // Пакет: установка, ответ - уведомлением.
+            Step::Aim(Aim::FilesRow(5)),
+            Step::DoubleClick,
+            Step::Await("files: started '/bin/pkg install --notify /home/roman/docs/f.fpk'", 15_000),
+            Step::Await("pkg: installed hello ", 120_000),
+            Step::Await("pkg: installed from f.fpk", 30_000),
+            Step::Wait(1_500),
+            Step::Shot("08-fpk-installed"),
+            // Стол: неизвестный тип - «Как открыть этот файл?».
+            Step::Aim(Aim::Close("Files")),
+            Step::Click,
+            Step::Await("files: closing on request", 15_000),
+            Step::Wait(1_000),
+            Step::Aim(Aim::IconFromEnd(0)),
+            Step::DoubleClick,
+            Step::Await("desktop     : no program opens '/home/roman/Desktop/zz.qqq', asking", 15_000),
+            Step::Await("for '/home/roman/Desktop/zz.qqq'", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("09-desktop-open-with"),
+            Step::Key("esc"),
+            Step::Absent("binary file,"),
+            Step::Absent("could not be read as a file"),
+            Step::Absent("user        : killed by"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
     // Последним в списке и намеренно: оставляет Chromium установленным, чтобы
     // после него можно было открыть систему руками (`cargo xtask run
     // --installed --net`) и сразу увидеть значок. Цепочке установленной
@@ -30170,6 +31534,90 @@ pub const ALL: &[Scenario] = &[
             // /etc/sshd.cfg and ends by itself.
             Step::AwaitAny("sshd: disabled by /etc/sshd.cfg (enabled=0)", 120_000),
             Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // --- 14.12, bug 15: the ISO written as files (Rufus, ISO mode) ---------
+    Scenario {
+        name: "iso-rufus",
+        about: "Bug 15 (14.12, Sony VAIO): the release ISO written as files onto a FAT32 stick, as Rufus does in its default ISO mode - no ISO 9660 volume anywhere. `Запустить без установки` -> the live loader takes \\FREEOS\\KERNEL.ELF and INITRD.IMG from the stick's FAT32 and the desktop comes up.",
+        target: Target::IsoFiles,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Usb,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[],
+        steps: &[
+            Step::AwaitAny("[choice] shown", BOOT),
+            Step::Wait(1_000),
+            Step::Key("ret"),
+            Step::AwaitAny("[choice] picked live", 15_000),
+            Step::Await("FossAi bootloader", BOOT),
+            Step::AwaitAny("taking \\FREEOS\\KERNEL.ELF from the boot volume (the ISO was written as files)", 60_000),
+            Step::AwaitAny("taking \\FREEOS\\INITRD.IMG from the boot volume (the ISO was written as files)", 120_000),
+            Step::Await(crate::version::KERNEL_BANNER, 120_000),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(4_000),
+            Step::Shot("iso-rufus-desktop"),
+            Step::Line("run /bin/hello"),
+            Step::Await("hello from userspace", 30_000),
+            Step::Absent("boot aborted"),
+            Step::Absent("panicked at"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    Scenario {
+        name: "iso-rufus-nosys",
+        about: "Bug 15 (14.12, Sony VAIO): a FAT32 stick with the ISO tree but without the kernel and the initrd; DISPLAY.CFG asks the live loader for 1024x768. The loader finds nothing, says how the stick was written (English and Russian), switches the mode and returns; the start window puts its mode back, does not panic in `Blt` and shows the advice about Rufus' DD mode.",
+        target: Target::IsoFiles,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Usb,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &[],
+        steps: &[
+            Step::AwaitAny("[choice] shown", BOOT),
+            Step::Wait(1_000),
+            Step::Key("ret"),
+            Step::AwaitAny("[choice] picked live", 15_000),
+            Step::Await("FossAi bootloader", BOOT),
+            Step::AwaitAny("[gop] 1024x768 requested by the system", 30_000),
+            Step::AwaitAny("no FOSSAI ISO 9660 volume among the block devices", 60_000),
+            Step::AwaitAny("The image seems to be written as files (Rufus in ISO mode?)", 30_000),
+            Step::AwaitAny("boot aborted", 30_000),
+            Step::AwaitAny("[choice] the live loader returned: ", 60_000),
+            Step::AwaitAny("after a started image; back to", 15_000),
+            // A cursor step: the second showing of the window, after the return.
+            Step::Await("[choice] shown", 60_000),
+            Step::Wait(1_500),
+            Step::Shot("iso-rufus-nosys-advice"),
+            Step::Absent("panicked at"),
+            Step::Absent("out of bounds"),
         ],
     },
 ];

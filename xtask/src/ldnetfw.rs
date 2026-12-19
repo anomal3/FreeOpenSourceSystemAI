@@ -118,6 +118,10 @@ pub fn fetch() -> Result<PathBuf> {
         if let Some(parent) = to.parent() {
             fs::create_dir_all(parent).with_context(|| format!("не удалось создать {}", parent.display()))?;
         }
+        if crate::linuxfw::from_local(name, &to) && good(&to, *size, sha) {
+            continue;
+        }
+        let _ = fs::remove_file(&to);
         let mirrors = [
             format!("https://gitlab.com/kernel-firmware/linux-firmware/-/raw/{tag}/{name}"),
             format!("https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/{name}?h={tag}"),
@@ -126,7 +130,9 @@ pub fn fetch() -> Result<PathBuf> {
         for url in &mirrors {
             say!("> curl {url}");
             let status = std::process::Command::new("curl")
-                .args(["-sSfL", "--retry", "3", "-o"])
+                .args(["-sSfL"])
+                .args(crate::linuxfw::CURL_RETRY)
+                .arg("-o")
                 .arg(&to)
                 .arg(url)
                 .status()

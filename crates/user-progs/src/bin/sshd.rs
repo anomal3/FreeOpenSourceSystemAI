@@ -327,8 +327,34 @@ fn announce_accounts() {
 fn live_key_bytes() -> usize {
     // SAFETY: буфер статический, программа однопоточная.
     let buffer = unsafe { &mut *(&raw mut FILE_BUFFER) };
-    user_progs::live_keys(buffer)
+    let len = user_progs::live_keys(buffer);
+    if len > 0 {
+        return len;
+    }
+    // Ventoy (14.12): загрузчик видит только образ ISO внутри флешки, а не её
+    // том exFAT, и `\FREEOS\authorized_keys` до него не доходит. Тогда ключи
+    // берутся с тома самой флешки, который ядро смонтировало в `/usb*`.
+    // Только для живой системы: на установленной (`passwd` есть) эти ключи
+    // ничего не значат — `live_user` проверяет это отдельно.
+    for path in LIVE_KEY_FILES {
+        if let Some(len) = read_file(path).filter(|&len| len > 0) {
+            return len;
+        }
+    }
+    0
 }
+
+/// Где ещё лежат ключи живой системы, если загрузчик их не передал.
+const LIVE_KEY_FILES: [&str; 8] = [
+    "/usb/FREEOS/authorized_keys",
+    "/usb1/FREEOS/authorized_keys",
+    "/usb2/FREEOS/authorized_keys",
+    "/usb3/FREEOS/authorized_keys",
+    "/usb/authorized_keys",
+    "/usb1/authorized_keys",
+    "/usb2/authorized_keys",
+    "/usb3/authorized_keys",
+];
 
 /// Живая система: учётных записей нет вовсе, а ключи с флешки — есть.
 ///

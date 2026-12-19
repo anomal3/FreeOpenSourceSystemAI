@@ -122,6 +122,10 @@ impl Drop for Open {
     }
 }
 
+/// Снятый с таблицы дескриптор ([`Table::take`]): закрывается, когда его
+/// отпускают.
+pub struct Taken(#[allow(dead_code)] Slot);
+
 /// Что лежит в месте таблицы.
 ///
 /// Файл или конец канала — и это единственное место, где они различаются.
@@ -1069,12 +1073,21 @@ impl Table {
 
     /// Закрыть дескриптор.
     pub fn close(&mut self, fd: usize) -> Result<(), FileError> {
+        self.take(fd).map(drop)
+    }
+
+    /// Снять дескриптор с таблицы, а сам файл отдать вызывающему (14.12):
+    /// последняя ссылка на файл общей папки закрывает его на сервере (SMB
+    /// CLOSE ждёт ответа до 30 с) — `SYS_CLOSE` отпускает его уже без замка
+    /// процесса, и тот, кто спрашивает процесс (стол, его потоки), не ждёт
+    /// сети.
+    pub fn take(&mut self, fd: usize) -> Result<Taken, FileError> {
         let taken = self.cell_mut(fd)?.take();
         self.set_cloexec(fd, false);
         match taken {
             Some(slot) => {
                 self.release_posix(&slot);
-                Ok(())
+                Ok(Taken(slot))
             }
             None => Err(FileError::BadFd),
         }

@@ -184,7 +184,13 @@ fn main() -> Status {
             if !splash::quiet() {
                 linger(ERROR_LINGER_SECONDS);
             }
-            Status::LOAD_ERROR
+            // No system on the medium at all (14.12): the start window shows
+            // the advice about the way the stick was written.
+            if volume::NO_SYSTEM.load(core::sync::atomic::Ordering::Relaxed) {
+                Status::NOT_FOUND
+            } else {
+                Status::LOAD_ERROR
+            }
         }
     }
 }

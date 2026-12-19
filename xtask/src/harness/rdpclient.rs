@@ -99,10 +99,26 @@ pub fn run(
     std::fs::create_dir_all(&out)?;
     std::fs::write(out.join("actions.txt"), actions.replace("\r\n", "\n"))?;
     let started = Instant::now();
-    let mut child = Command::new(&docker)
-        .args(["run", "--rm", "-v"])
+    let mut cmd = Command::new(&docker);
+    cmd.args(["run", "--rm"]);
+    // Docker Desktop (Windows) reaches the host's loopback as
+    // `host.docker.internal`; Docker on Linux (CI) has no such name, the
+    // container shares the host's network instead.
+    let host = if cfg!(windows) {
+        "host.docker.internal"
+    } else {
+        cmd.args(["--network", "host"]);
+        "127.0.0.1"
+    };
+    // Its own X display (18.12): in the host's network namespace the abstract
+    // X socket is shared by all containers, and two clients of parallel
+    // guests on `:1` took each other's display. The forwarded port is
+    // unique per guest, so it names the display.
+    cmd.args(["-e", &format!("FOSSAI_X_DISPLAY={}", 100 + u32::from(port) % 30_000)]);
+    let mut child = cmd
+        .arg("-v")
         .arg(format!("{}:/out", out.display()))
-        .args([image.as_str(), "host.docker.internal", &port.to_string(), user, password, &size.0.to_string(), &size.1.to_string()])
+        .args([image.as_str(), host, &port.to_string(), user, password, &size.0.to_string(), &size.1.to_string()])
         .args(args)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -188,6 +204,35 @@ pub fn mirror(shot: &Path, part: (i32, i32, u32, u32)) -> Result<(usize, usize)>
         }
     }
     Ok((same, pw as usize * ph as usize))
+}
+
+/// 14.12: 64×64 tiles where the client's shot differs from the guest's
+/// (more than 2 % of the points off by more than ±24 per channel): stale
+/// tiles left on the client. Answer: the tiles' corners.
+pub fn stale_tiles(client: &Path, guest: &Path) -> Result<Vec<(u32, u32)>> {
+    let (cw, ch, cn, cbuf) = load(client)?;
+    let (gw, gh, gn, gbuf) = load(guest)?;
+    let (w, h) = (gw.min(cw), gh.min(ch));
+    let mut stale = Vec::new();
+    for ty in (0..h).step_by(64) {
+        for tx in (0..w).step_by(64) {
+            let (tw, th) = (64.min(w - tx), 64.min(h - ty));
+            let mut off = 0;
+            for y in ty..ty + th {
+                for x in tx..tx + tw {
+                    let c = &cbuf[(y as usize * cw as usize + x as usize) * cn..][..3];
+                    let g = &gbuf[(y as usize * gw as usize + x as usize) * gn..][..3];
+                    if !c.iter().zip(g).all(|(a, b)| a.abs_diff(*b) <= 24) {
+                        off += 1;
+                    }
+                }
+            }
+            if off * 50 > tw * th {
+                stale.push((tx, ty));
+            }
+        }
+    }
+    Ok(stale)
 }
 
 /// Compare the client's shot (window at 0,0) with the guest's own shot over

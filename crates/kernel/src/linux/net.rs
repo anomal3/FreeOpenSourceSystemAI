@@ -140,7 +140,7 @@ impl InetSocket {
         let secs = u64::from_ne_bytes(value[..8].try_into().ok()?);
         let usecs = u64::from_ne_bytes(value[8..16].try_into().ok()?);
         let ms = secs.saturating_mul(1000).saturating_add(usecs.div_ceil(1000));
-        (ms != 0).then(|| crate::time::uptime_ms().saturating_add(ms))
+        (ms != 0).then(|| crate::time::deadline_ms(ms))
     }
 
     /// Прочитать с учётом `MSG_PEEK`: подсмотренное отдаётся первым.

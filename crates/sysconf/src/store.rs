@@ -266,6 +266,46 @@ pub const BUILTIN: &[(&str, &str)] = &[
     ("filetypes/.aac/default", VLC),
     ("filetypes/.wma/default", VLC),
     ("filetypes/.mka/default", VLC),
+    // Craft (packages `wordcraft`, `pdfcraft`, `gridcraft` in `/opt`, 14.12,
+    // Roman on 0.9.1251: a double click on .docx/.pdf/.xlsx did nothing):
+    // their manifests name no `opens=`, so the file types are known here;
+    // skipped while the package is not installed (`command_program`).
+    ("apps/wordcraft/caption", "WordCraft — Документы"),
+    ("apps/wordcraft/icon", "/opt/wordcraft/icon.fimg"),
+    ("filetypes/.docx/default", WORDCRAFT),
+    ("filetypes/.docx/openwith/wordcraft", WORDCRAFT),
+    ("filetypes/.doc/default", WORDCRAFT),
+    ("filetypes/.doc/openwith/wordcraft", WORDCRAFT),
+    ("filetypes/.odt/default", WORDCRAFT),
+    ("filetypes/.odt/openwith/wordcraft", WORDCRAFT),
+    ("filetypes/.rtf/default", WORDCRAFT),
+    ("filetypes/.rtf/openwith/wordcraft", WORDCRAFT),
+    ("apps/pdfcraft/caption", "PdfCraft — PDF"),
+    ("apps/pdfcraft/icon", "/opt/pdfcraft/icon.fimg"),
+    ("filetypes/.pdf/default", PDFCRAFT),
+    ("filetypes/.pdf/openwith/pdfcraft", PDFCRAFT),
+    ("apps/gridcraft/caption", "GridCraft — Таблицы"),
+    ("apps/gridcraft/icon", "/opt/gridcraft/icon.fimg"),
+    ("filetypes/.xlsx/default", GRIDCRAFT),
+    ("filetypes/.xlsx/openwith/gridcraft", GRIDCRAFT),
+    ("filetypes/.xls/default", GRIDCRAFT),
+    ("filetypes/.xls/openwith/gridcraft", GRIDCRAFT),
+    ("filetypes/.ods/default", GRIDCRAFT),
+    ("filetypes/.ods/openwith/gridcraft", GRIDCRAFT),
+    ("filetypes/.csv/default", GRIDCRAFT),
+    ("filetypes/.csv/openwith/gridcraft", GRIDCRAFT),
+    // A package (`.fpk`, 14.12): a double click installs it, as an `.msi`
+    // in Windows (`pkg install --notify`: the outcome as a notification; a
+    // system update is named as such and left to `sysupdate`).
+    ("apps/pkg/caption", "Установка пакета"),
+    ("apps/pkg/icon", "doc-archive"),
+    ("filetypes/.fpk/default", PKG_INSTALL),
+    ("filetypes/.fpk/openwith/pkg", PKG_INSTALL),
+    // A .NET assembly (`.dll`, 14.12): `/bin/dotnet` runs it.
+    ("apps/dotnet/caption", ".NET (FossAi)"),
+    ("apps/dotnet/icon", "doc-code"),
+    ("filetypes/.dll/default", DOTNET_RUN),
+    ("filetypes/.dll/openwith/dotnet", DOTNET_RUN),
     // Context-menu verbs (25.11, see [`verbs`]): «Расположение файла» on
     // files always; with Shift — «Копировать как путь» on files and
     // «Удалить содержимое папки» on folders.
@@ -419,6 +459,18 @@ pub const PHOTOS: &str = "/bin/photos";
 /// The video player of the system (VLC from Debian 13, package `vlc`,
 /// 24.11): a bash script, see [`command_program`].
 pub const VLC: &str = "/opt/debian/bin/bash /opt/vlc/bin/fossai-vlc";
+
+/// WordCraft, PdfCraft, GridCraft (Craft packages, 14.12).
+pub const WORDCRAFT: &str = "/opt/wordcraft/bin/wordcraft";
+pub const PDFCRAFT: &str = "/opt/pdfcraft/bin/pdfcraft";
+pub const GRIDCRAFT: &str = "/opt/gridcraft/bin/gridcraft";
+
+/// Installing a package file by a double click (14.12).
+pub const PKG_INSTALL: &str = "/bin/pkg install --notify";
+
+/// A .NET assembly (`.dll`) by a double click (14.12): the own runtime runs
+/// it; a library that is not .NET is refused by `dotnet` with a notification.
+pub const DOTNET_RUN: &str = "/bin/dotnet";
 
 /// The file a command line runs: its first word, and for a script handed to
 /// a shell (`/opt/debian/bin/bash /opt/vlc/bin/fossai-vlc`) the script — the

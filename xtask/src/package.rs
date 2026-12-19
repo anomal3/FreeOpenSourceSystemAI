@@ -1373,7 +1373,75 @@ pub fn place_media_file(disk_path: &Path, name: &str, data: &[u8]) -> Result<()>
     fs.flush_everywhere(&mut dev).map_err(|err| anyhow::anyhow!("не удалось сбросить корневой раздел: {err}"))?;
     fs.mark_clean(&mut dev).map_err(|err| anyhow::anyhow!("не удалось пометить том чистым: {err}"))?;
     dev.flush().map_err(|err| anyhow::anyhow!("не удалось сбросить образ: {err}"))?;
+    // `/media` of the state partition (18.12): the installer puts the
+    // packages there since 14.12 and the kernel lays it over the slot's
+    // `/media` - a file placed only in the slot was not what the guest saw
+    // (cloud run 50274178664: `ldhost-wifi-hwsim` got the installer's wired
+    // `ldhost-net` instead of the harness's hwsim one).
+    let mut state = crate::statefs::StateVolume::open(disk_path)?;
+    if state.lookup_path("media")?.is_some() {
+        state.remove_path(&target)?;
+        state.write_file_path(&target, data, 0o644, 0, 0)?;
+        say!("стенд: и на разделе состояния /{target}");
+    }
+    state.finish()?;
     Ok(())
+}
+
+/// Remove `/media/<name>` from an installed disk (18.12, `driver-net`): from
+/// `media` of the state partition (the installer puts packages there since
+/// 14.12, the kernel lays it over the slot's `/media`) and from `/media` of
+/// both slot roots. Answer: how many copies were removed.
+pub fn hide_media_file(disk_path: &Path, name: &str) -> Result<usize> {
+    use disk::BlockDevice as _;
+
+    let mut removed = 0;
+    let mut state = crate::statefs::StateVolume::open(disk_path)?;
+    if state.remove_path(&format!("media/{name}"))? {
+        removed += 1;
+    }
+    state.finish()?;
+
+    let mut dev = crate::diskfile::DiskFile::open(disk_path, 512)?;
+    let table = disk::gpt::read(&mut dev)
+        .map_err(|err| anyhow::anyhow!("на образе {} нет GPT: {err}", disk_path.display()))?;
+    let roots: Vec<u64> = table
+        .partitions
+        .iter()
+        .filter(|part| part.type_guid == disk::gpt::FREEOS_ROOT_TYPE || part.type_guid == disk::gpt::FREEOS_ROOT_B_TYPE)
+        .map(|part| part.first_lba)
+        .collect();
+    for lba in roots {
+        // A slot that was never written (B before the first update) has no
+        // file system: nothing to remove there.
+        let Ok(mut fs) = ext2::Editor::open(&mut dev, lba) else { continue };
+        let Some((dir, _)) = fs.lookup(&mut dev, ext2::ROOT_INODE, "media").map_err(|err| anyhow::anyhow!("{err}"))? else { continue };
+        if fs.lookup(&mut dev, dir, name).map_err(|err| anyhow::anyhow!("{err}"))?.is_none() {
+            continue;
+        }
+        fs.mark_dirty(&mut dev).map_err(|err| anyhow::anyhow!("не удалось пометить том используемым: {err}"))?;
+        fs.unlink(&mut dev, dir, name).map_err(|err| anyhow::anyhow!("не удалось убрать /media/{name}: {err}"))?;
+        fs.flush_everywhere(&mut dev).map_err(|err| anyhow::anyhow!("не удалось сбросить корневой раздел: {err}"))?;
+        fs.mark_clean(&mut dev).map_err(|err| anyhow::anyhow!("не удалось пометить том чистым: {err}"))?;
+        removed += 1;
+    }
+    dev.flush().map_err(|err| anyhow::anyhow!("не удалось сбросить образ: {err}"))?;
+    Ok(removed)
+}
+
+/// Put `/media/<name>` back on the state partition if neither it nor the
+/// root of slot A has the file (18.12: after `driver-net` took it away).
+/// `true` - written.
+pub fn restore_media_file(disk_path: &Path, name: &str, data: &[u8]) -> Result<bool> {
+    let path = format!("media/{name}");
+    if crate::statefs::read_file(disk_path, &path)?.is_some() || crate::statefs::read_root_file(disk_path, &path)?.is_some() {
+        return Ok(false);
+    }
+    let mut state = crate::statefs::StateVolume::open(disk_path)?;
+    state.create_dir_path("media", 0o755, 0, 0)?;
+    let written = state.write_file_path(&path, data, 0o644, 0, 0)?.is_some();
+    state.finish()?;
+    Ok(written)
 }
 
 /// Версия, которую несёт обновление в стенде.

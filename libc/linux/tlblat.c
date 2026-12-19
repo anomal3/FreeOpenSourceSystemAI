@@ -11,8 +11,9 @@
  *   B. the same while the three threads read 16 MiB from /dev/zero again and
  *      again (a long call that never sleeps) - average and worst munmap, and
  *      the average read.
- * Check: in B the worst munmap is well below one read (the flush does not
- * wait for the call to end). Also getrusage: the CPU time of the process and
+ * Check: in B at most 2 % of munmaps take half a read or longer (the flush
+ * does not wait for the call to end; 17.12 - was "the worst one", which a
+ * host preempting a vCPU breaks). Also getrusage: the CPU time of the process and
  * of a busy thread goes up (it used to be all zeros, and Wine/D2R spun on it).
  *
  * `tlblat: ok <what>` / `tlblat: FAILED <what>`; total `tlblat: N failed`.
@@ -182,8 +183,12 @@ void busy_main(void) {
     __atomic_sub_fetch(&alive, 1, __ATOMIC_ACQ_REL);
 }
 
-/* ROUNDS of map/touch/unmap one page: average and worst munmap, ns. */
-static void unmap_rounds(i64 *avg, i64 *worst) {
+/* Each munmap of phase B, ns - for the share of slow ones. */
+static i64 b_ns[ROUNDS];
+
+/* ROUNDS of map/touch/unmap one page: average and worst munmap, ns; each
+ * one into `each` when given. */
+static void unmap_rounds(i64 *avg, i64 *worst, i64 *each) {
     i64 sum = 0, top = 0;
     for (int i = 0; i < ROUNDS; i++) {
         volatile char *page = (volatile char *)sys6(SYS_mmap, 0, 4096, 3, 0x22, -1, 0);
@@ -195,6 +200,7 @@ static void unmap_rounds(i64 *avg, i64 *worst) {
         i64 t0 = ns();
         sys3(SYS_munmap, page, 4096, 0);
         i64 took = ns() - t0;
+        if (each) each[i] = took;
         sum += took;
         if (took > top) top = took;
         /* Let the busy threads get back into their calls. */
@@ -222,13 +228,13 @@ void start_c(u64 *sp) {
     check(load(&alive) == BUSY, "3 busy threads are up");
 
     i64 avg_a = 0, worst_a = 0, avg_b = 0, worst_b = 0;
-    unmap_rounds(&avg_a, &worst_a);
+    unmap_rounds(&avg_a, &worst_a, 0);
     number("tlblat: A spinning threads: munmap average ", avg_a / 1000, " us");
     number("tlblat: A spinning threads: munmap worst ", worst_a / 1000, " us");
 
     __atomic_store_n(&mode, 1, __ATOMIC_RELEASE);
     nap_ms(50);
-    unmap_rounds(&avg_b, &worst_b);
+    unmap_rounds(&avg_b, &worst_b, b_ns);
     __atomic_store_n(&mode, 2, __ATOMIC_RELEASE);
     for (int i = 0; i < 2000 && load(&alive) > 0; i++) nap_ms(5);
     check(load(&alive) == 0, "busy threads exit");
@@ -243,7 +249,17 @@ void start_c(u64 *sp) {
     } else if (read_avg < 2000000L) {
         check(1, "munmap vs long call: inconclusive, the read is shorter than 2 ms");
     } else {
-        check(worst_b < read_avg / 2, "munmap does not wait for a whole read on another cpu");
+        /* Not the single worst munmap (17.12): under KVM with more vCPUs
+         * than host cores the host takes a vCPU off its core for
+         * milliseconds now and then (CI: worst 6..36 ms against 4..12 ms
+         * reads even with the threads only spinning, phase A). A flush that
+         * really waited for the reads would make nearly every munmap slow. */
+        i64 slow = 0;
+        for (int i = 0; i < ROUNDS; i++) {
+            if (b_ns[i] >= read_avg / 2) slow++;
+        }
+        number("tlblat: B munmaps slower than half a read ", slow, "");
+        check(slow <= ROUNDS / 50, "munmap does not wait for a whole read on another cpu");
     }
 
     i64 after = cpu_us(0);

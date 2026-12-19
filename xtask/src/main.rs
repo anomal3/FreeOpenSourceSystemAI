@@ -31,6 +31,7 @@ mod icons;
 mod image;
 mod initrd;
 mod inspect;
+mod linuxfw;
 mod iwlfw;
 mod keys;
 mod ldhost_c;
@@ -493,6 +494,41 @@ struct TestArgs {
     /// неделимой цепочкой — они передают диск друг другу.
     #[arg(long, short = 'j')]
     jobs: Option<usize>,
+    /// Only part K of N of the plan (CI: `.github/workflows/scenarios.yml`),
+    /// K from 1. The installed-disk chain is cut into contiguous segments, each
+    /// one starting with the installer again; the split is the same on every
+    /// machine, so N runners with K = 1..N cover the plan once.
+    #[arg(long, value_name = "K/N")]
+    shard: Option<String>,
+    /// Scenarios to leave out (comma-separated), e.g. those needing packages
+    /// that are not built on this machine.
+    #[arg(long, value_delimiter = ',')]
+    skip: Vec<String>,
+    /// Also write the results as TSV (status, scenario, arch, profile,
+    /// seconds, log, first error line) to this file.
+    #[arg(long)]
+    results: Option<std::path::PathBuf>,
+    /// Seconds per scenario for balancing `--shard`: `scenario<TAB>seconds`
+    /// lines or a `--results` TSV (CI: `.github/ci/durations.tsv`).
+    #[arg(long)]
+    durations: Option<std::path::PathBuf>,
+    /// Groups file of the installed-disk chain (CI: `.github/ci/chain-groups.txt`,
+    /// `xtask/src/harness/chain.rs`): with `--shard` the chain piece after the
+    /// base installer is left out, with `--segment` only it is played.
+    #[arg(long)]
+    chain_groups: Option<std::path::PathBuf>,
+    /// `base` - the base of the chain (the disk the segments start from);
+    /// `K/N` - segment K of N of the rest, on the disk the base left.
+    #[arg(long, value_name = "base|K/N", requires = "chain_groups", conflicts_with = "shard")]
+    segment: Option<String>,
+    /// Print the plan (with `--shard`, the shard's part) and exit: nothing is
+    /// built or run.
+    #[arg(long)]
+    dry_run: bool,
+    /// Build what the plan needs (kernel, initrd, programs, installer) and
+    /// exit without running anything (CI build job).
+    #[arg(long, conflicts_with = "dry_run")]
+    build_only: bool,
 }
 
 #[derive(Args, Debug)]
@@ -966,6 +1002,14 @@ fn real_main() -> Result<()> {
                 only: args.scenario,
                 windowed: args.windowed,
                 jobs,
+                shard: args.shard.as_deref().map(harness::parse_shard).transpose()?,
+                skip: args.skip,
+                results: args.results,
+                durations: args.durations,
+                dry_run: args.dry_run,
+                build_only: args.build_only,
+                chain_groups: args.chain_groups,
+                segment: args.segment.as_deref().map(harness::parse_segment).transpose()?,
             })?;
         }
 

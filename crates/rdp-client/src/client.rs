@@ -69,6 +69,10 @@ pub struct Config {
     /// Offer the graphics pipeline (13.12; `false` — bitmap updates only,
     /// as before).
     pub gfx: bool,
+    /// Hand the first this many messages of the graphics pipeline (as they
+    /// came, before ZGFX) to the program as [`Event::GfxDump`] (14.12, for
+    /// turning a real server's traffic into tests).
+    pub gfx_dump: u32,
     /// Now as FILETIME (NTLM).
     pub filetime: u64,
 }
@@ -92,6 +96,7 @@ impl Default for Config {
             performance: 0x80,
             bias: -180,
             gfx: true,
+            gfx_dump: 0,
             filetime: 0,
         }
     }
@@ -148,6 +153,9 @@ pub enum Event {
     /// [`Event::Update`]s before this); `server_ms` — the server's time of
     /// day at its Start Frame.
     GfxFrame { server_ms: u32 },
+    /// A whole message of the graphics pipeline as the server sent it
+    /// (`index` from 0, see [`Config::gfx_dump`]).
+    GfxDump { index: u32, data: Vec<u8> },
     Closed(Closed),
 }
 
@@ -171,6 +179,9 @@ enum Stage {
 struct Channel {
     name: &'static str,
     id: u16,
+    /// CHANNEL_DEF options the client declared (14.12: SHOW_PROTOCOL decides
+    /// the chunk flag).
+    options: u32,
     /// Message being put together from chunks.
     pending: Vec<u8>,
 }
@@ -227,6 +238,22 @@ pub struct Client {
     gfx_channel: Option<u32>,
     gfx_parts: Reassembly,
     gfx: Option<Box<Gfx>>,
+    gfx_dumped: u32,
+    /// Kinds of server PDUs already logged once (14.12 diagnostics: what a
+    /// server sends when the picture stays black).
+    seen_kinds: Vec<u32>,
+}
+
+/// How the graphics pipeline fares (for the program's fallback).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GfxHealth {
+    /// The server confirmed capabilities.
+    pub confirmed: bool,
+    pub messages: u64,
+    pub frames: u64,
+    /// Pieces that put pixels onto surfaces.
+    pub drawn: u64,
+    pub errors: u64,
 }
 
 fn channel_defs(config: &Config) -> Vec<ChannelDef> {
@@ -294,6 +321,8 @@ impl Client {
             gfx_channel: None,
             gfx_parts: Reassembly::default(),
             gfx: None,
+            gfx_dumped: 0,
+            seen_kinds: Vec::new(),
         }
     }
 
@@ -342,6 +371,19 @@ impl Client {
     #[must_use]
     pub fn gfx_active(&self) -> bool {
         self.gfx.as_ref().is_some_and(|g| g.version.is_some())
+    }
+
+    /// How the graphics pipeline fares, from the moment its channel opened.
+    #[must_use]
+    pub fn gfx_health(&self) -> Option<GfxHealth> {
+        let g = self.gfx.as_ref()?;
+        Some(GfxHealth { confirmed: g.version.is_some(), messages: g.messages, frames: g.stats.frames, drawn: g.stats.drawn, errors: g.stats.errors })
+    }
+
+    /// Codec ids the server used so far, and the last decoding error.
+    #[must_use]
+    pub fn gfx_codecs(&self) -> Option<(String, String)> {
+        self.gfx.as_ref().map(|g| (g.codecs_seen(), g.last_error.clone()))
     }
 
     /// Statistics of the graphics pipeline, if it runs.
@@ -576,7 +618,7 @@ impl Client {
 
     fn mcs_connect(&mut self) {
         let defs = channel_defs(&self.config);
-        self.channels = defs.iter().map(|d| Channel { name: d.name, id: 0, pending: Vec::new() }).collect();
+        self.channels = defs.iter().map(|d| Channel { name: d.name, id: 0, options: d.options, pending: Vec::new() }).collect();
         let data = pdu::ClientData {
             width: self.config.width,
             height: self.config.height,
@@ -858,7 +900,16 @@ impl Client {
         self.events.push(Event::Connected { width: self.width, height: self.height, bpp: self.bpp });
     }
 
+    /// Log a kind of server PDU the first time it comes.
+    fn first_seen(&mut self, kind: u32, what: &str) {
+        if !self.seen_kinds.contains(&kind) {
+            self.seen_kinds.push(kind);
+            self.log(format!("first {what} from the server"));
+        }
+    }
+
     fn share_data(&mut self, kind: u8, data: &[u8]) {
+        self.first_seen(0x100 | u32::from(kind), &format!("share data PDU type {kind:#x} ({} bytes)", data.len()));
         match kind {
             pdu::PDUTYPE2_UPDATE => {
                 let mut r = Rd::new(data);
@@ -955,6 +1006,7 @@ impl Client {
     }
 
     fn fast_update(&mut self, code: u8, data: &[u8]) {
+        self.first_seen(0x200 | u32::from(code), &format!("fast-path update {code:#x} ({} bytes)", data.len()));
         match code {
             0x1 => self.bitmap_update(data),
             0x2 => self.palette(data),
@@ -1185,6 +1237,10 @@ impl Client {
 
     /// A whole message of the graphics pipeline.
     fn gfx_message(&mut self, data: &[u8]) {
+        if self.gfx_dumped < self.config.gfx_dump {
+            self.events.push(Event::GfxDump { index: self.gfx_dumped, data: data.to_vec() });
+            self.gfx_dumped += 1;
+        }
         let Some(mut g) = self.gfx.take() else { return };
         g.message(data);
         for line in g.logs.drain(..) {
@@ -1228,13 +1284,20 @@ impl Client {
     }
 
     fn send_virtual(&mut self, name: &str, data: &[u8]) {
-        let Some(id) = self.channels.iter().find(|c| c.name == name && c.id != 0).map(|c| c.id) else { return };
+        let Some((id, options)) = self.channels.iter().find(|c| c.name == name && c.id != 0).map(|c| (c.id, c.options)) else { return };
         let chunk = (self.caps.vc_chunk.max(64)) as usize;
         let total = data.len();
         let pieces: Vec<&[u8]> = if data.is_empty() { vec![&[][..]] } else { data.chunks(chunk).collect() };
         let last = pieces.len() - 1;
         for (i, piece) in pieces.iter().enumerate() {
-            let mut flags = 0x10u32; // CHANNEL_FLAG_SHOW_PROTOCOL
+            // 14.12: CHANNEL_FLAG_SHOW_PROTOCOL only on a channel declared
+            // with CHANNEL_OPTION_SHOW_PROTOCOL (cliprdr, as mstsc does).
+            // Windows hands the chunk header to the channel's endpoint when
+            // the flag is set: every message of drdynvc and rdpdr reached it
+            // with 8 bytes of garbage in front - the graphics pipeline never
+            // got the capabilities (black screen, disconnect after 60 s).
+            // xrdp and rdpd ignore the flag.
+            let mut flags = if options & 0x0020_0000 != 0 { 0x10u32 } else { 0 };
             if i == 0 {
                 flags |= 0x1;
             }

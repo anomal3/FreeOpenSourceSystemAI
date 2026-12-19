@@ -1,0 +1,49 @@
+# Scenarios that need packages built on the owner's PC over hours (or by
+# hand-run scripts), read by .github/workflows/scenarios.yml.
+#
+# One group per line, fields separated by " | ":
+#   group | files that must exist (comma-separated, from the repo root) | env switch or - | scenarios
+#
+# A group whose files are all present (e.g. unpacked from the `test-deps`
+# release, see .github/ci/README.md) runs, and its env switch (FOSSAI_WITH_*)
+# is set for the run; otherwise its scenarios are passed to `--skip`.
+debian   | build/toolchain/games/debian-12.fpk | - | linux-debian linux-net wayland wayland-classic wayland-flip wayland-clipboard snip-wayland wayland-multihead btrfs-churn
+node     | build/toolchain/games/debian-12.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_NODE | linux-args-links shell-flags ai-agents bluegent ai-bun
+chromium | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk | - | chromium chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop chromium-ready
+wine     | build/toolchain/games/debian-12.fpk,build/toolchain/games/wine-11.fpk | - | wine
+proton   | build/toolchain/games/debian-12.fpk,build/toolchain/games/proton-11.fpk | FOSSAI_WITH_PROTON | proton proton-mouse proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-perf proton-hw14 proton-hw21 proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run proton-rupor proton-prefix-fetch proton-close winapps-real wayland-wine-monitors
+tmnf     | build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk | FOSSAI_WITH_PROTON | proton-tmnf proton-tmnf-run proton-prefix
+obs      | build/toolchain/games/debian-12.fpk,build/toolchain/games/obs-30.fpk | FOSSAI_WITH_OBS | obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors
+vlc      | build/toolchain/games/debian-12.fpk,build/toolchain/games/vlc-3.0.fpk | FOSSAI_WITH_VLC | vlc
+rupor    | build/toolchain/games/debian-12.fpk,build/toolchain/games/rupor-1.9.50.fpk | FOSSAI_WITH_RUPOR | rupor-linux
+java     | build/toolchain/games/jbr-25.fpk | FOSSAI_WITH_RIDER | java rider vbox-show
+obsos    | build/linux/jsprobe-x86_64,build/linux/servo-browser-x86_64 | - | servo-js servo-deps servo-page servo-window obsos-sites obsos-github obsos-downloads obsos-web obsos-rupor obsos-storage obsos-webgl obsos-webrtc
+craft    | build/linux/gridcraft-x86_64,build/linux/wordcraft-x86_64,build/linux/pdfcraft-x86_64,build/linux/mailcraft-x86_64 | - | craft-gridcraft craft-wordcraft craft-pdfcraft craft-mailcraft files-open-types
+mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl | - | mono mono-net mono-installed mono-drawing mono-forms mono-popups
+# Need the owner's machine, never a runner: mstsc of Windows, his Windows PC
+# in the LAN, the xrdp container started by hand (.github/ci/never does not exist).
+owner    | .github/ci/never | - | rdp-mstsc rdpc-windows rdpc-xrdp smb files-smb-drag
+# proton-cef: Roman's CEF build of Rupor (a tar of F:\cef-test into
+# build/test/host-files/cef-test.tar) exists only on his PC - on a runner the
+# host site answers 404 (run 50254064790); the scenario is also known to fail
+# until the CEF thread stack overflow under Wine is fixed (ROADMAP).
+owner-cef | .github/ci/never | - | proton-cef
+# The real update servers sign with the release key (build/keys on the owner's
+# PC); a runner's image carries random keys and must refuse that index (17.12).
+# driver-github (18.12): the driver catalogue of GitHub Releases is signed by
+# the same release key - the runner's guest fetched it in 3 s and refused the
+# signature (runs 50237448549, 50254064790); network and TLS were fine.
+release  | .github/ci/never | - | update-domain driver-github
+# NetSurf is a removal candidate (docs/roadmap/2026-12-14.md, row 36): not built
+# in CI (not in PORTS of scenarios.yml), its scenarios are always skipped.
+netsurf  | .github/ci/never | - | netsurf mobile-netsurf
+# Packages made by the C# SDK and cargo-fossai on the PC (dotnet SDK + templates).
+sdk      | build/sdk-test/demo-cs/target/fossai/demo-cs-0.1.0.fpk,build/sdk-test/SdkDemo/bin/Release/SdkDemo.fpk,build/sdk-test/fpkcon-1.0.0.fpk | - | sdk-cs sdk-dotnet fpk-update
+all      | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk,build/toolchain/games/proton-11.fpk,build/toolchain/games/tmnf-2.11.fpk,build/toolchain/games/obs-30.fpk,build/toolchain/games/vlc-3.0.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_PROTON,FOSSAI_WITH_OBS,FOSSAI_WITH_VLC,FOSSAI_WITH_NODE | iso-installed-pkgs
+# Not the runner's fault - an unfinished feature (18.12): Wi-Fi through the
+# Linux driver host. The harness builds the hwsim host for the scenario itself
+# now (cfg80211/mac80211/mac80211_hwsim come up, the scan finds FossAiTest),
+# but association never worked since 13.12 (docs/roadmap/2026-12-13.md: "WPA2/
+# DHCP/ping not passed yet"): the AP answers auth three times, the replies do
+# not reach the station (run 50274178664, locally the same). ROADMAP, drivers.
+wip      | .github/ci/never | - | ldhost-wifi-hwsim

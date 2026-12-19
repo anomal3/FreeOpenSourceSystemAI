@@ -60,9 +60,15 @@ use super::{KeyCode, KeyEvent, Modifiers};
 
 /// Сколько байт помещается в строку.
 ///
-/// 256 — с запасом на команду с несколькими путями; при 80 столбцах экрана это
-/// больше трёх видимых строк.
-pub const MAX_LINE: usize = 256;
+/// 4096 (14.12: было 256) — вставленная команда `curl … | bash`, ключ API
+/// или длинный путь помещаются целиком. Буферы редактора — в куче: три по
+/// 4 КиБ на стеке задачи в 64 КиБ были бы заметной долей.
+pub const MAX_LINE: usize = 4096;
+
+/// Буфер на строку целиком, в куче.
+fn line_buffer() -> alloc::boxed::Box<[u8]> {
+    alloc::vec![0u8; MAX_LINE].into_boxed_slice()
+}
 
 /// Что произошло с редактором после обработки события.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -91,7 +97,7 @@ pub enum Edit {
 
 /// Накопитель строки с эхом.
 pub struct LineEditor {
-    buf: [u8; MAX_LINE],
+    buf: alloc::boxed::Box<[u8]>,
     len: usize,
     /// Курсор — байт в [`Self::buf`], всегда на границе символа.
     cursor: usize,
@@ -109,19 +115,19 @@ pub struct LineEditor {
     /// Режим замены (Insert).
     overwrite: bool,
     /// Вырезанное (Ctrl+K, Ctrl+U, Ctrl+W) — для Ctrl+Y.
-    kill: [u8; MAX_LINE],
+    kill: alloc::boxed::Box<[u8]>,
     kill_len: usize,
     /// Серая подсказка после строки (терминал T3, как Predictive IntelliSense
     /// в PowerShell): → или End в конце строки её принимают.
-    hint: [u8; MAX_LINE],
+    hint: alloc::boxed::Box<[u8]>,
     hint_len: usize,
 }
 
 impl LineEditor {
     #[must_use]
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
-            buf: [0; MAX_LINE],
+            buf: line_buffer(),
             len: 0,
             cursor: 0,
             echo: true,
@@ -130,16 +136,16 @@ impl LineEditor {
             at: 0,
             pending: false,
             overwrite: false,
-            kill: [0; MAX_LINE],
+            kill: line_buffer(),
             kill_len: 0,
-            hint: [0; MAX_LINE],
+            hint: line_buffer(),
             hint_len: 0,
         }
     }
 
     /// Редактор, не показывающий набранное.
     #[must_use]
-    pub const fn without_echo() -> Self {
+    pub fn without_echo() -> Self {
         let mut editor = Self::new();
         editor.echo = false;
         editor
@@ -211,9 +217,8 @@ impl LineEditor {
 
     /// Принять подсказку целиком (`word` — до конца её первого слова).
     fn accept_hint(&mut self, word: bool, out: &mut impl Write) -> Edit {
-        let mut text = [0u8; MAX_LINE];
+        let text = self.hint[..self.hint_len].to_vec();
         let mut len = self.hint_len;
-        text[..len].copy_from_slice(&self.hint[..len]);
         if word {
             let skip = text[..len].iter().take_while(|byte| !Self::is_word(**byte)).count();
             len = skip + text[skip..len].iter().take_while(|byte| Self::is_word(**byte)).count();
@@ -533,8 +538,7 @@ impl LineEditor {
         if self.kill_len == 0 {
             return Edit::Ignored;
         }
-        let mut text = [0u8; MAX_LINE];
-        text[..self.kill_len].copy_from_slice(&self.kill[..self.kill_len]);
+        let text = self.kill[..self.kill_len].to_vec();
         let text = core::str::from_utf8(&text[..self.kill_len]).unwrap_or("");
         if self.insert_str(text, out) { Edit::Inserted } else { Edit::Full }
     }
@@ -670,10 +674,8 @@ impl LineEditor {
         self.hint_len = 0;
         let start = self.offset(from);
         self.go(out, start);
-        let mut tail = [0u8; MAX_LINE];
-        let count = self.len - from;
-        tail[..count].copy_from_slice(&self.buf[from..self.len]);
-        let tail = core::str::from_utf8(&tail[..count]).unwrap_or("");
+        let tail = self.buf[from..self.len].to_vec();
+        let tail = core::str::from_utf8(&tail).unwrap_or("");
         self.put(out, tail);
         if old_end > self.at {
             let _ = out.write_str("\x1b[J");

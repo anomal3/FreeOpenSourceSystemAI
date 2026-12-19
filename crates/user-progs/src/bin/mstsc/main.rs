@@ -6,7 +6,12 @@
 //! mstsc файл.rdp                connect with a saved connection
 //! mstsc /edit файл.rdp          open it in the connection window
 //! mstsc /v:host[:port] [/f] [/w:1280 /h:720] [/u:user] [/gfx:0]
+//!       [/sec:tls|nla|auto] [/gfxdump[:N]]
 //! ```
+//!
+//! `/gfxdump` (14.12): the first N (8) messages of the graphics pipeline as
+//! the server sent them go to `/tmp/mstsc-gfx-NN.bin` (and the home folder)
+//! and, in base64, into the log — real servers' traffic for tests.
 //!
 //! The protocol is `rdp_client` (no I/O); here are the windows, the socket,
 //! the sound thread and what the person keeps: recent computers, remembered
@@ -25,6 +30,7 @@ mod session;
 use alloc::format;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 
 use mini_ui::draw;
 use mini_ui::paint::{self, Ctx};
@@ -46,6 +52,9 @@ pub enum Ended {
     /// It failed or was cut: back to the connection window with this text.
     Error(String),
 }
+
+/// `/gfxdump[:N]`: how many messages of the graphics pipeline to keep.
+pub static GFX_DUMP: AtomicU32 = AtomicU32::new(0);
 
 /// Registry keys (per user).
 const RECENT: &str = "apps/mstsc/recent";
@@ -108,11 +117,15 @@ pub fn last_settings() -> RdpFile {
     file
 }
 
-pub fn save_last(file: &RdpFile) {
+/// Keep the settings for the next time; `gfx_switch` — the graphics
+/// pipeline came from `/gfx:` (one comparison, not every next connection:
+/// the remembered choice of the check box stays).
+pub fn save_last(file: &RdpFile, gfx_switch: bool) {
     let mut copy = file.clone();
     copy.other.clear();
-    // `/gfx:0` is for one comparison, not for every next connection.
-    copy.gfx = true;
+    if gfx_switch {
+        copy.gfx = last_settings().gfx;
+    }
     copy.view_only = false;
     let text: String = copy.to_text().replace("\r\n", "|");
     let _ = user_progs::reg_set("user", LAST, text.trim_end_matches('|'));
@@ -241,7 +254,7 @@ fn take_heap() {
 }
 
 fn usage() -> ! {
-    println("usage: mstsc [file.rdp] [/edit file.rdp] [/v:host[:port]] [/u:user] [/f] [/w:width /h:height] [/gfx:0] [/viewonly]");
+    println("usage: mstsc [file.rdp] [/edit file.rdp] [/v:host[:port]] [/u:user] [/f] [/w:width /h:height] [/gfx:0] [/sec:tls|nla|auto] [/gfxdump[:N]] [/viewonly]");
     user_progs::exit(2)
 }
 
@@ -264,6 +277,9 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // 13.12: `/gfx:0` — bitmap updates instead of the graphics pipeline
     // (for comparison; `/gfx:1` — the pipeline, the default).
     let mut gfx: Option<bool> = None;
+    // 14.12: `/sec:tls` — TLS only (the logon screen of the remote computer,
+    // no NLA), `/sec:nla`, `/sec:auto`.
+    let mut sec: Option<String> = None;
     let mut view_only = false;
     for index in 1..args.len() {
         let Some(arg) = args.get(index) else { continue };
@@ -280,6 +296,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
             height = h.parse().ok();
         } else if let Some(g) = lower.strip_prefix("/gfx:") {
             gfx = Some(g != "0");
+        } else if let Some(v) = lower.strip_prefix("/sec:") {
+            sec = Some(v.to_string());
+        } else if lower == "/gfxdump" {
+            GFX_DUMP.store(8, Ordering::Relaxed);
+        } else if let Some(n) = lower.strip_prefix("/gfxdump:") {
+            GFX_DUMP.store(n.parse::<u32>().unwrap_or(8).min(200), Ordering::Relaxed);
         } else if lower == "/viewonly" {
             view_only = true;
         } else if lower == "/edit" {
@@ -328,6 +350,13 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     if let Some(gfx) = gfx {
         file.gfx = gfx;
     }
+    match sec.as_deref() {
+        Some("tls") => file.credssp = false,
+        Some("nla") => (file.credssp, file.authentication_level) = (true, 1),
+        Some("auto") => (file.credssp, file.authentication_level) = (true, 2),
+        Some(other) => println(&format!("mstsc: /sec:{other} unknown (tls, nla, auto)")),
+        None => {}
+    }
     file.view_only = view_only;
     if file.user.is_empty() && !file.address.is_empty() {
         file.user = remembered_user(&file.address).unwrap_or_default();
@@ -342,7 +371,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
             user_progs::exit(0);
         };
         file = chosen;
-        save_last(&file);
+        save_last(&file, gfx.is_some());
         remember_recent(&file.address);
         match session::run(&file, &password) {
             Ended::Closed => {

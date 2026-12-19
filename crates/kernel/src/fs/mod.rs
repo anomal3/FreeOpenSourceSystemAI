@@ -39,6 +39,7 @@ pub mod netfs;
 pub mod notify;
 pub mod orphan;
 pub mod ramvol;
+pub mod union;
 
 pub use btrfsfs::BtrfsFs;
 pub use exfatfs::ExfatFs;
@@ -124,6 +125,19 @@ pub fn mount_at(prefix: &'static str, fs: Arc<dyn FileSystem>) {
 /// никакого `data` нет и быть не должно — см. [`Mount`].
 pub fn mount_volume_at(prefix: &'static str, fs: Arc<dyn FileSystem>) {
     insert_mount(prefix, prefix, fs);
+}
+
+/// Наложить каталог `prefix` тома `upper` на тот же каталог того, кто его
+/// обслуживает сейчас (14.12, `/media`: пакеты на разделе состояния поверх
+/// `/media` слота) - см. [`union`]. Обслуживает не корень с полными путями -
+/// не накладывается (`false`).
+pub fn mount_union_at(prefix: &'static str, upper: Arc<dyn FileSystem>) -> bool {
+    let Some((lower, strip)) = for_path(prefix) else { return false };
+    if !strip.is_empty() {
+        return false;
+    }
+    mount_at(prefix, Arc::new(union::UnionFs::new(prefix, upper, lower)));
+    true
 }
 
 /// Снять ФС с префикса (фаза 68n: выдернутая флешка). Открытые на ней
@@ -494,6 +508,47 @@ pub fn rename_as(cred: Credentials, old: &str, new: &str) -> Option<VfsResult<()
     Some(renamed)
 }
 
+/// Лежат ли два пути на одном томе под одной точкой монтирования: только
+/// тогда возможна жёсткая ссылка (иначе `EXDEV`, 14.12).
+pub fn same_mount(a: &str, b: &str) -> bool {
+    match (for_path(a), for_path(b)) {
+        (Some((one, strip)), Some((other, strip_other))) => Arc::ptr_eq(&one, &other) && strip == strip_other,
+        _ => false,
+    }
+}
+
+/// Жёсткая ссылка `new` на файл `old` от имени `cred` (14.12, `link(2)`).
+///
+/// Право писать — у каталога нового имени; сам файл должен быть виден
+/// (поиск по пути до него). Разные точки монтирования —
+/// [`VfsError::Unsupported`] (вызывающий отличает это заранее через
+/// [`same_mount`] и отвечает `EXDEV`).
+pub fn link_as(cred: Credentials, old: &str, new: &str) -> Option<VfsResult<()>> {
+    let (new_parent, _) = match split_parent(new) {
+        Ok(pair) => pair,
+        Err(err) => return Some(Err(err)),
+    };
+    match resolve_as(cred, old, Access::NONE)? {
+        Ok(node) if node.metadata().kind == NodeKind::Directory => return Some(Err(VfsError::WrongKind)),
+        Ok(_) => {}
+        Err(err) => return Some(Err(err)),
+    }
+    if let Err(err) = resolve_as(cred, new_parent, Access::WRITE)? {
+        return Some(Err(err));
+    }
+    let (Some((source, strip)), Some((target, other))) = (for_path(old), for_path(new)) else {
+        return None;
+    };
+    if !Arc::ptr_eq(&source, &target) || strip != other {
+        return Some(Err(VfsError::Unsupported));
+    }
+    let linked = source.link(inside(strip, old), inside(strip, new));
+    if linked.is_ok() {
+        notify::emit(new, notify::CREATE);
+    }
+    Some(linked)
+}
+
 /// Перечислить каталог корневой ФС.
 ///
 /// Внешний `None` означает «ничего не смонтировано» — это не ошибка пути, и
@@ -594,6 +649,14 @@ pub fn writeback_all() {
 pub fn fsync_all() {
     for (_, fs) in distinct(true) {
         let _ = fs.fsync();
+    }
+}
+
+/// `sync` всей системы (18.12): [`FileSystem::flush_now`] всех томов - к
+/// возврату всё сделанное на носителе, тома остаются открытыми.
+pub fn flush_all() {
+    for (_, fs) in distinct(true) {
+        let _ = fs.flush_now();
     }
 }
 

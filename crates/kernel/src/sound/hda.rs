@@ -407,10 +407,15 @@ const READERS: usize = 8;
 
 static CAPTURE: crate::sync::Mutex<Option<Capture>> = crate::sync::Mutex::new(None);
 
-/// Есть ли звук.
+/// Контроллер подключён (17.12): флаг, а не [`HDA`] — тот занят, пока
+/// программа играет, а панель спрашивает о звуке на каждой перерисовке
+/// (см. `virtio::snd::PRESENT`).
+static PRESENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Есть ли звук. Не ждёт контроллер, занятый игрой.
 #[must_use]
 pub fn present() -> bool {
-    HDA.lock().is_some()
+    PRESENT.load(core::sync::atomic::Ordering::Acquire)
 }
 
 /// Есть ли вход (микрофон или линейный вход), с которого можно писать.
@@ -727,6 +732,7 @@ unsafe fn attach_one(device: &pci::Device) -> bool {
             );
             let capture = hda.make_capture();
             *HDA.lock() = Some(hda);
+            PRESENT.store(true, core::sync::atomic::Ordering::Release);
             *CAPTURE.lock() = capture;
             true
         }
