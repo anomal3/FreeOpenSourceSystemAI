@@ -147,3 +147,17 @@ c7d8ba27d0266db93d5177388b95a688d825ec7244e674a5fd2f2f10d74a0417  drivers/net/et
 9962d397431c71f73909ee8adeed4eb455f03b6a638f62638c771f696a2f5bfd  drivers/net/phy/Makefile
 0cb29edc739e7eff9323be96e7fc51f587ff9c767bbd3992d3f7ff9ba9117d79  drivers/net/phy/realtek.c
 ```
+
+## Wi-Fi: Atheros ath9k (20.12)
+
+Собираются только в Wi-Fi-хост (`MODULES.wifi`, `FOSSAI_LDHOST_WIFI=1`). Файлы - без изменений из `linux-6.12` (сверены с `build/linux-src` побайтно); из каталога взяты только собираемые `.c` и заголовки, которые они включают (без `debug*.c`, `trace.c`, AHB, USB `htc_*`/`hif_usb*`/`wmi*`, BT coex `mci.c`/`btcoex.c`/`ar9003_mci.c`/`ar9003_aic.c`).
+
+| Модуль | Каталог | Сборка | Проверено |
+|---|---|---|---|
+| `ath` | `drivers/net/wireless/ath` (`main.c regd.c hw.c key.c dfs_pattern_detector.c dfs_pri_detector.c`, заголовки, `Makefile`, `Kconfig`) | `ath-objs` (без `CONFIG_ATH_DEBUG`, `CONFIG_ATH_TRACEPOINTS`) | сборка |
+| `ath9k_hw` | `drivers/net/wireless/ath/ath9k` | `ath9k_hw-y` + `CONFIG_ATH9K_PCOEM` (`ar9003_rtt.c`) | сборка |
+| `ath9k_common` | `drivers/net/wireless/ath/ath9k` | `ath9k_common-y` | сборка |
+| `ath9k` | `drivers/net/wireless/ath/ath9k` | `ath9k-y` + `CONFIG_ATH9K_PCI` (`pci.c`) | сборка |
+| (заголовок) | `include/linux/ath9k_platform.h` | интерфейсный заголовок (его включают `init.c`, `hw.c`, `eeprom.c`) | - |
+
+Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_ATH_COMMON`, `CONFIG_ATH9K_HW`, `CONFIG_ATH9K_COMMON`, `CONFIG_ATH9K`, `CONFIG_ATH9K_PCI`, `CONFIG_ATH9K_PCOEM`; выключены DEBUGFS, AHB, BTCOEX_SUPPORT, CHANNEL_CONTEXT, RFKILL, DFS_CERTIFIED, WOW, DYNACK, HWRNG, TX99. Чего не хватило слою - `../compat/include/ldhost/wdrv.h`, `../compat/src/wdrv.c`.

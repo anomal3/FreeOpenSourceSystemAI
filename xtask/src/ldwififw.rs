@@ -1,0 +1,126 @@
+//! Firmware of the Wi-Fi cards whose drivers of Linux run in the driver host,
+//! other than Intel (20.12.2026): package `ldhost-wifi-firmware`.
+//!
+//! Intel's firmware is the package `wifi-iwlwifi` (`iwlfw.rs`, shared with the
+//! native driver). Here: what the other Wi-Fi modules of `linux/MODULES.wifi`
+//! name with `MODULE_FIRMWARE` - rtw88 (`rtw88/*`, `LICENCE.rtlwifi_firmware.txt`);
+//! a new driver adds its files and licence to [`FILES`] (ath9k needs none).
+//! Same tag of linux-firmware as the other packages
+//! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
+//! SHA-256; only files `WHENCE` marks redistributable.
+//!
+//! No program, no `drives`: `ldhost-wifi` requires it, and the host's
+//! `request_firmware` reads `/opt/ldhost-wifi-firmware/firmware/<name>`
+//! (`tools/ldhost/compat/src/mm.c`). Cache: `build/firmware/ldhost-wifi-<tag>/`.
+
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{Context, Result, bail};
+use fpk::Kind;
+use fpk::build::{Builder, Entry};
+
+use crate::paths;
+
+/// Package name; the host looks in `/opt/<name>/firmware`.
+pub const PACKAGE: &str = "ldhost-wifi-firmware";
+/// 8.3 name on the medium.
+pub const ESP_NAME: &str = "LDHWIFFW";
+
+/// The files: path in linux-firmware, size, SHA-256 (tag 20261124).
+pub const FILES: &[(&str, u64, &str)] = &[
+    ("LICENSES/LICENCE.rtlwifi_firmware.txt", 2115, "a61351665b4f264f6c631364f85b907d8f8f41f8b369533ef4021765f9f3b62e"),
+    ("rtw88/rtw8723d_fw.bin", 28884, "9c64e079815a333a3f7b731be7cc0be65206ebc883891659dc8ff5ed36a5e2f5"),
+    ("rtw88/rtw8821c_fw.bin", 139472, "2ef409bc418549fcf294061dd0cae1fc22fd9da79b60524950b25de18732f3f0"),
+    ("rtw88/rtw8822b_fw.bin", 161240, "a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418"),
+    ("rtw88/rtw8822c_fw.bin", 202600, "3deecb31210986d98cdbfb000391e08d602a6eee4ffc883969faa2b907ab03ba"),
+    ("rtw88/rtw8822c_wow_fw.bin", 145224, "6717fc6ff426a74571ac4f04cd9698fb2f356012c05c58aa64cf21ceb6b958a2"),
+];
+
+/// File name of the package (version = the linux-firmware tag).
+#[must_use]
+pub fn file_name() -> String {
+    format!("{PACKAGE}-{}.fpk", iwlwifi::ids::LINUX_FIRMWARE_TAG)
+}
+
+fn cache_dir() -> PathBuf {
+    paths::build_dir().join("firmware").join(format!("ldhost-wifi-{}", iwlwifi::ids::LINUX_FIRMWARE_TAG))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hasher = fpk::Hasher::new();
+    hasher.update(bytes);
+    hasher.finish().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn good(path: &std::path::Path, size: u64, sha: &str) -> bool {
+    fs::read(path).is_ok_and(|bytes| bytes.len() as u64 == size && sha256_hex(&bytes) == sha)
+}
+
+/// Bring every file into the cache and check it.
+pub fn fetch() -> Result<PathBuf> {
+    let dir = cache_dir();
+    let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
+    for (name, size, sha) in FILES {
+        let to = dir.join(name);
+        if good(&to, *size, sha) {
+            continue;
+        }
+        if let Some(parent) = to.parent() {
+            fs::create_dir_all(parent).with_context(|| format!("не удалось создать {}", parent.display()))?;
+        }
+        if crate::linuxfw::from_local(name, &to) && good(&to, *size, sha) {
+            continue;
+        }
+        let _ = fs::remove_file(&to);
+        let mirrors = [
+            format!("https://gitlab.com/kernel-firmware/linux-firmware/-/raw/{tag}/{name}"),
+            format!("https://git.kernel.org/pub/scm/linux/kernel/git/firmware/linux-firmware.git/plain/{name}?h={tag}"),
+        ];
+        let mut fetched = false;
+        for url in &mirrors {
+            say!("> curl {url}");
+            let status = std::process::Command::new("curl")
+                .args(["-sSfL"])
+                .args(crate::linuxfw::CURL_RETRY)
+                .arg("-o")
+                .arg(&to)
+                .arg(url)
+                .status()
+                .context("curl не запустился")?;
+            if status.success() && good(&to, *size, sha) {
+                fetched = true;
+                break;
+            }
+            let _ = fs::remove_file(&to);
+        }
+        if !fetched {
+            bail!("{name}: не скачалось или не сошлось с SHA-256 {sha} (linux-firmware {tag})");
+        }
+    }
+    Ok(dir)
+}
+
+/// Build the signed package from the cache.
+pub fn package() -> Result<Vec<u8>> {
+    let dir = fetch()?;
+    let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
+    let mut builder = Builder::new(Kind::Package, PACKAGE, tag);
+    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, ...)");
+    builder.field("caption", "Прошивки Wi-Fi (слой Linux)");
+    builder.field("about", "микропрограммы Wi-Fi-карт Realtek и других из linux-firmware для драйверов Linux в ldhost");
+    builder.field("source", &format!("linux-firmware {tag}"));
+    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware (redistributable, see share/licenses/)");
+    for (name, _, _) in FILES {
+        let data = fs::read(dir.join(name)).with_context(|| format!("не удалось прочитать {name}"))?;
+        let path = match name.strip_prefix("LICENSES/") {
+            Some(licence) => format!("share/licenses/{licence}"),
+            None => format!("firmware/{name}"),
+        };
+        builder.file(&Entry { path, mode: 0o644, uid: 0, gid: 0, data });
+    }
+    let mut bytes = builder.finish();
+    // Signed: firmware is code the card runs with access to all memory.
+    crate::keys::sign(&mut bytes, &crate::keys::release()?);
+    Ok(bytes)
+}

@@ -408,6 +408,8 @@ void ldh_devres_release_all(struct device *dev)
 static const char *const firmware_dirs[] = {
 	"/opt/ldhost-net-firmware/firmware/",
 	"/opt/ldhost-net/firmware/",
+	/* Firmware of the Wi-Fi drivers other than Intel (rtw88 ...; package ldhost-wifi-firmware, 20.12). */
+	"/opt/ldhost-wifi-firmware/firmware/",
 	"/opt/linux-firmware/firmware/",
 	/* Intel Wi-Fi firmware (package wifi-iwlwifi, also used by the native driver; 13.12). */
 	"/opt/wifi-iwlwifi/firmware/",

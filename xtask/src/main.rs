@@ -36,6 +36,7 @@ mod iwlfw;
 mod keys;
 mod ldhost_c;
 mod ldnetfw;
+mod ldwififw;
 mod package;
 mod paths;
 mod phone;

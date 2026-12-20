@@ -21,5 +21,6 @@
 #include <ldhost/crypto.h>
 #include <ldhost/wnet.h>
 #include <ldhost/netx.h>
+#include <ldhost/wdrv.h>
 
 #endif /* LDHOST_LINUX_H */

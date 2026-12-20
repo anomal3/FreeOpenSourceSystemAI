@@ -180,6 +180,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
     samples.push((LDHOST_NET_FILE, ldhost_net(arch, release, with_firmware)?));
     // The host with the Wi-Fi drivers of Linux (19.12): x86-64, when asked.
     if arch == Arch::X86_64 && ldhost_wifi_wanted() {
+        samples.push((Box::leak(crate::ldwififw::file_name().into_boxed_str()), crate::ldwififw::package()?));
         samples.push((LDHOST_WIFI_FILE, ldhost_wifi(arch, release)?));
     }
     if let Some(game) = freedoom(arch)? {
@@ -657,7 +658,7 @@ pub fn ldhost_wifi_wanted() -> bool {
 }
 
 /// The Linux driver host with cfg80211/mac80211 and the Wi-Fi drivers of Linux
-/// v6.12 (iwlwifi+iwlmvm, rtw88; `linux/MODULES.wifi`) as a driver package
+/// v6.12 (iwlwifi+iwlmvm, rtw88, ath9k; `linux/MODULES.wifi`) as a driver package
 /// (19.12). `drives` - the cards of `drivers/net/wireless` (hwsim has no PCI
 /// id); `drvd` starts it for a card the kernel has no driver of its own for
 /// (rtw88) or one `/etc/drivers.cfg` gives to the layer (`linux:8086:a370` -
@@ -691,13 +692,14 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
     let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
     let drives: Vec<String> = drives.iter().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
     let mut package = Builder::new(Kind::Package, LDHOST_WIFI, "1.0");
-    package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi, rtw88): they run in a program, outside the kernel (GPL-2.0-only)");
+    package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi, rtw88, ath9k): they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы Wi-Fi из Linux");
-    package.field("about", "Wi-Fi-карты Intel и Realtek драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
+    package.field("about", "Wi-Fi-карты Intel, Realtek и Atheros (ath9k) драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
     package.field("permissions", "devices");
     package.field("drives", &drives.join(" "));
     package.field("driver", "bin/ldhost");
     package.requires(crate::iwlfw::PACKAGE);
+    package.requires(crate::ldwififw::PACKAGE);
     package.file(&Entry { path: String::from("bin/ldhost"), mode: 0o755, uid: 0, gid: 0, data: host_bytes });
     package.file(&Entry { path: String::from("share/licenses/ldhost/LICENSE"), mode: 0o644, uid: 0, gid: 0, data: license });
     let mut bytes = package.finish();

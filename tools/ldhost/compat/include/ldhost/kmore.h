@@ -45,6 +45,14 @@
 #define CONFIG_RTW88_8723X 1
 #define CONFIG_RTW88_8723D 1
 #define CONFIG_RTW88_8723DE 1
+/* ath9k (20.12): PCI only, PCOEM (laptop chips); no debugfs, AHB, BT coex,
+ * channel contexts, rfkill, DFS. */
+#define CONFIG_ATH_COMMON 1
+#define CONFIG_ATH9K_HW 1
+#define CONFIG_ATH9K_COMMON 1
+#define CONFIG_ATH9K 1
+#define CONFIG_ATH9K_PCI 1
+#define CONFIG_ATH9K_PCOEM 1
 
 /* ---- RCU (types.h has the read side; the callbacks wait for the turn) --------- */
 
