@@ -645,6 +645,10 @@ int pci_alloc_irq_vectors(struct pci_dev *dev, unsigned int min_vecs, unsigned i
 #define PCI_EXT_CAP_ID_DSN 0x03
 #define PCI_EXT_CAP_ID_LTR 0x18
 #define PCI_EXT_CAP_ID_L1SS 0x1E
+#define PCI_L1SS_CAP 0x04
+#define PCI_L1SS_CTL1 0x08
+#define PCI_L1SS_CTL1_L1SS_MASK 0x0000000f
+#define PCI_L1SS_CTL2 0x0c
 #define PCI_ERR_UNCOR_STATUS 0x04
 #define PCI_ERR_COR_STATUS 0x10
 
@@ -660,6 +664,7 @@ int pci_alloc_irq_vectors(struct pci_dev *dev, unsigned int min_vecs, unsigned i
 #define PCI_VENDOR_ID_ATHEROS 0x168c
 #define PCI_VENDOR_ID_AZWAVE 0x1a3b
 #define PCI_VENDOR_ID_FOXCONN 0x105b
+#define PCI_VENDOR_ID_ASMEDIA 0x1b21
 #define PCI_VENDOR_ID_QMI 0x1a32
 #define PCI_VENDOR_ID_ATTANSIC 0x1969
 #define PCI_VENDOR_ID_MARVELL 0x11ab

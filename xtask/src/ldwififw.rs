@@ -3,7 +3,8 @@
 //!
 //! Intel's firmware is the package `wifi-iwlwifi` (`iwlfw.rs`, shared with the
 //! native driver). Here: what the other Wi-Fi modules of `linux/MODULES.wifi`
-//! name with `MODULE_FIRMWARE` - rtw88 (`rtw88/*`, `LICENCE.rtlwifi_firmware.txt`);
+//! name with `MODULE_FIRMWARE` - rtw88 (`rtw88/*`) and rtw89 (`rtw89/*`, 20.12),
+//! both under `LICENCE.rtlwifi_firmware.txt`;
 //! a new driver adds its files and licence to [`FILES`] (ath9k needs none).
 //! Same tag of linux-firmware as the other packages
 //! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
@@ -35,6 +36,15 @@ pub const FILES: &[(&str, u64, &str)] = &[
     ("rtw88/rtw8822b_fw.bin", 161240, "a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418"),
     ("rtw88/rtw8822c_fw.bin", 202600, "3deecb31210986d98cdbfb000391e08d602a6eee4ffc883969faa2b907ab03ba"),
     ("rtw88/rtw8822c_wow_fw.bin", 145224, "6717fc6ff426a74571ac4f04cd9698fb2f356012c05c58aa64cf21ceb6b958a2"),
+    // rtw89 (20.12): the file each chip of v6.12 asks first (`fw_format_max`
+    // down to 0: `<base>-N.bin` ... `<base>.bin`); the older formats are not
+    // taken - the driver falls back to them only when the newer is missing.
+    ("rtw89/rtw8851b_fw.bin", 1164440, "945c854d7cf69dd97bf1da0181b011787d9b3c5d59c47e8b9dbea4eb4eee170b"),
+    ("rtw89/rtw8852a_fw.bin", 1428272, "7eb1fe457f5a704b7a4f05a66c67cfa6af2f1142566b640c8e402445d04b0159"),
+    ("rtw89/rtw8852b_fw-1.bin", 1245944, "5b68415e3bfe72715d63a70703d4471b04b5475b8ff69cfdc8cdf48233cd5d3a"),
+    ("rtw89/rtw8852bt_fw.bin", 1078650, "74aa34f569c809f0ad5be5121f34feba21ebefd7e9c1ae1e38d90fa0f044a331"),
+    ("rtw89/rtw8852c_fw-1.bin", 2375560, "95e4226f7a4c2a506a5ea2bb8b6247842dd12fc312639750881c5bfdec7bbec5"),
+    ("rtw89/rtw8922a_fw-1.bin", 1583434, "4340bc322912f30f1793bb57a1747c23b15e40db2df628d6687d1ddf722f2828"),
 ];
 
 /// File name of the package (version = the linux-firmware tag).
@@ -106,9 +116,9 @@ pub fn package() -> Result<Vec<u8>> {
     let dir = fetch()?;
     let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
     let mut builder = Builder::new(Kind::Package, PACKAGE, tag);
-    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, ...)");
+    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, ...)");
     builder.field("caption", "Прошивки Wi-Fi (слой Linux)");
-    builder.field("about", "микропрограммы Wi-Fi-карт Realtek и других из linux-firmware для драйверов Linux в ldhost");
+    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89) и других из linux-firmware для драйверов Linux в ldhost");
     builder.field("source", &format!("linux-firmware {tag}"));
     builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware (redistributable, see share/licenses/)");
     for (name, _, _) in FILES {

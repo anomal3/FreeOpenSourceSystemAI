@@ -161,3 +161,20 @@ c7d8ba27d0266db93d5177388b95a688d825ec7244e674a5fd2f2f10d74a0417  drivers/net/et
 | (заголовок) | `include/linux/ath9k_platform.h` | интерфейсный заголовок (его включают `init.c`, `hw.c`, `eeprom.c`) | - |
 
 Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_ATH_COMMON`, `CONFIG_ATH9K_HW`, `CONFIG_ATH9K_COMMON`, `CONFIG_ATH9K`, `CONFIG_ATH9K_PCI`, `CONFIG_ATH9K_PCOEM`; выключены DEBUGFS, AHB, BTCOEX_SUPPORT, CHANNEL_CONTEXT, RFKILL, DFS_CERTIFIED, WOW, DYNACK, HWRNG, TX99. Чего не хватило слою - `../compat/include/ldhost/wdrv.h`, `../compat/src/wdrv.c`.
+
+## Wi-Fi: Realtek rtw89 (20.12)
+
+Собираются только в Wi-Fi-хост (`MODULES.wifi`, `FOSSAI_LDHOST_WIFI=1`). Каталог `drivers/net/wireless/realtek/rtw89` - без изменений из `linux-6.12` (сверен с `build/linux-src` побайтно, 90 файлов): все `.h`, `Makefile`, `Kconfig` и все `.c`, кроме `debug.c` (только с `CONFIG_RTW89_DEBUG`) и `wow.c` (только с `CONFIG_PM`); USB/SDIO в v6.12 у rtw89 нет.
+
+| Модуль | Сборка | Чипы (PCI id `10ec:`) | Проверено |
+|---|---|---|---|
+| `rtw89_core` | `rtw89_core-y` (`core.c mac80211.c mac.c mac_be.c phy.c phy_be.c fw.c cam.c efuse.c efuse_be.c regd.c sar.c coex.c ps.c chan.c ser.c acpi.c util.c`) | - | сборка |
+| `rtw89_pci` | `rtw89_pci-y` (`pci.c pci_be.c`) | - | сборка |
+| `rtw89_8851b`, `rtw89_8851be` | `-objs` | RTL8851BE (`b851`) | сборка |
+| `rtw89_8852a`, `rtw89_8852ae` | `-objs` | RTL8852AE (`8852`, `a85a`) | сборка |
+| `rtw89_8852b_common`, `rtw89_8852b`, `rtw89_8852be` | `-objs` | RTL8852BE (`b852`, `b85b`) | сборка |
+| `rtw89_8852bt`, `rtw89_8852bte` | `-objs` | RTL8852BE-VT (`b520`) | сборка |
+| `rtw89_8852c`, `rtw89_8852ce` | `-objs` | RTL8852CE (`c852`) | сборка |
+| `rtw89_8922a`, `rtw89_8922ae` | `-objs` | RTL8922AE (`8922`) | сборка |
+
+Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_RTW89_CORE`, `_PCI`, чипы `8851B(E) 8852A(E) 8852B_COMMON 8852B(E) 8852BT(E) 8852C(E) 8922A(E)`; выключены `RTW89_DEBUG`/`DEBUGMSG`/`DEBUGFS`, `PM` (WoWLAN). Чего не хватило слою - `../compat/include/ldhost/wdrv.h` (раздел rtw89), `../compat/include/ldhost/pci.h`. Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`).

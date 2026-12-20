@@ -53,6 +53,25 @@
 #define CONFIG_ATH9K 1
 #define CONFIG_ATH9K_PCI 1
 #define CONFIG_ATH9K_PCOEM 1
+/* rtw89 (20.12): Realtek 802.11ax/be PCIe - 8851BE, 8852AE, 8852BE, 8852BTE,
+ * 8852CE, 8922AE; no DEBUGMSG/DEBUGFS (no RTW89_DEBUG), no USB/SDIO; wow.c
+ * only with CONFIG_PM (the host has no system sleep). */
+#define CONFIG_RTW89 1
+#define CONFIG_RTW89_CORE 1
+#define CONFIG_RTW89_PCI 1
+#define CONFIG_RTW89_8851B 1
+#define CONFIG_RTW89_8851BE 1
+#define CONFIG_RTW89_8852A 1
+#define CONFIG_RTW89_8852AE 1
+#define CONFIG_RTW89_8852B_COMMON 1
+#define CONFIG_RTW89_8852B 1
+#define CONFIG_RTW89_8852BE 1
+#define CONFIG_RTW89_8852BT 1
+#define CONFIG_RTW89_8852BTE 1
+#define CONFIG_RTW89_8852C 1
+#define CONFIG_RTW89_8852CE 1
+#define CONFIG_RTW89_8922A 1
+#define CONFIG_RTW89_8922AE 1
 
 /* ---- RCU (types.h has the read side; the callbacks wait for the turn) --------- */
 

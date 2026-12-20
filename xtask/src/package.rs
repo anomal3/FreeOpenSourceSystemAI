@@ -658,10 +658,10 @@ pub fn ldhost_wifi_wanted() -> bool {
 }
 
 /// The Linux driver host with cfg80211/mac80211 and the Wi-Fi drivers of Linux
-/// v6.12 (iwlwifi+iwlmvm, rtw88, ath9k; `linux/MODULES.wifi`) as a driver package
+/// v6.12 (iwlwifi+iwlmvm, rtw88, ath9k, rtw89; `linux/MODULES.wifi`) as a driver package
 /// (19.12). `drives` - the cards of `drivers/net/wireless` (hwsim has no PCI
 /// id); `drvd` starts it for a card the kernel has no driver of its own for
-/// (rtw88) or one `/etc/drivers.cfg` gives to the layer (`linux:8086:a370` -
+/// (rtw88, rtw89) or one `/etc/drivers.cfg` gives to the layer (`linux:8086:a370` -
 /// Intel, whose native driver is the default). The Intel firmware is the
 /// package `wifi-iwlwifi` (`/opt/wifi-iwlwifi/firmware`, `compat/src/mm.c`).
 ///
@@ -692,9 +692,9 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
     let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
     let drives: Vec<String> = drives.iter().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
     let mut package = Builder::new(Kind::Package, LDHOST_WIFI, "1.0");
-    package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi, rtw88, ath9k): they run in a program, outside the kernel (GPL-2.0-only)");
+    package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi, rtw88, rtw89, ath9k): they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы Wi-Fi из Linux");
-    package.field("about", "Wi-Fi-карты Intel, Realtek и Atheros (ath9k) драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
+    package.field("about", "Wi-Fi-карты Intel, Realtek (rtw88, rtw89 - Wi-Fi 6/6E/7) и Atheros (ath9k) драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
     package.field("permissions", "devices");
     package.field("drives", &drives.join(" "));
     package.field("driver", "bin/ldhost");

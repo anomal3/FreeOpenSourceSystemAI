@@ -104,7 +104,10 @@ void kmem_cache_destroy(struct kmem_cache *c)
 /* ---- Fragments: slots in DMA memory ------------------------------------------- */
 
 #define SLOTS_PER_CHUNK 32
-#define MAX_CHUNKS 128
+/* A fragment bigger than a page takes an entry of its own (20.12): Realtek
+ * rtw88/rtw89 keep 256-512 receive buffers of ~11.5 KiB each, so 128 entries
+ * ran out long before the DMA budget (16 MiB) did. */
+#define MAX_CHUNKS 1024
 
 struct chunk {
 	u8 *base;
