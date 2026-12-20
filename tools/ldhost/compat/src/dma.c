@@ -74,14 +74,18 @@ struct bounce {
 	void *buffer;
 	size_t size;
 };
-#define MAX_BOUNCES 64
+/* mt76 (20.12) keeps a bounce mapping for each TX descriptor buffer (txwi,
+ * kzalloc'd and mapped once for its whole life), as many as frames in flight:
+ * 64 ran out under load. Lookups go only up to the highest slot ever used. */
+#define MAX_BOUNCES 1024
 static struct bounce bounces[MAX_BOUNCES];
+static int bounce_top;
 
 static struct bounce *bounce_of(dma_addr_t bus)
 {
 	int i;
 
-	for (i = 0; i < MAX_BOUNCES; i++)
+	for (i = 0; i < bounce_top; i++)
 		if (bounces[i].buffer && bus >= bounces[i].bus && bus < bounces[i].bus + bounces[i].size)
 			return &bounces[i];
 	return NULL;
@@ -105,6 +109,8 @@ dma_addr_t dma_map_single_attrs(struct device *dev, void *ptr, size_t size, enum
 		b->buffer = ldh_host_dma_alloc(size, SMP_CACHE_BYTES, &phys);
 		if (!b->buffer)
 			break;
+		if (i >= bounce_top)
+			bounce_top = i + 1;
 		b->bus = phys;
 		b->cpu = ptr;
 		b->size = size;

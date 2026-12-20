@@ -665,6 +665,8 @@ int pci_alloc_irq_vectors(struct pci_dev *dev, unsigned int min_vecs, unsigned i
 #define PCI_VENDOR_ID_AZWAVE 0x1a3b
 #define PCI_VENDOR_ID_FOXCONN 0x105b
 #define PCI_VENDOR_ID_ASMEDIA 0x1b21
+#define PCI_VENDOR_ID_MEDIATEK 0x14c3
+#define PCI_VENDOR_ID_ITTIM 0x0b48
 #define PCI_VENDOR_ID_QMI 0x1a32
 #define PCI_VENDOR_ID_ATTANSIC 0x1969
 #define PCI_VENDOR_ID_MARVELL 0x11ab

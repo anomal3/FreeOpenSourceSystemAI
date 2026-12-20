@@ -139,4 +139,131 @@ union acpi_object {
 static inline union acpi_object *acpi_evaluate_dsm(acpi_handle handle, const guid_t *guid, u64 rev, u64 func, union acpi_object *argv4)
 { return NULL; }
 
+/* ---- mt76 (20.12) ------------------------------------------------------------- */
+
+/* debugfs: the EEPROM blob mt76 keeps (nothing is shown, kmore.h). */
+struct debugfs_blob_wrapper { void *data; unsigned long size; };
+
+/* USB and SDIO: mt76.h has inline helpers of its USB bus and a union with the
+ * USB/SDIO state; the host drives no USB or SDIO function - "no device". */
+struct usb_device;
+struct usb_interface { struct device dev; };
+struct urb { int status; void *context; };
+struct sdio_func;
+#define to_usb_interface(d) container_of(d, struct usb_interface, dev)
+#define interface_to_usbdev(intf) ((struct usb_device *)NULL)
+#define usb_rcvbulkpipe(udev, ep) 0u
+#define usb_sndbulkpipe(udev, ep) 0u
+static inline int usb_bulk_msg(struct usb_device *udev, unsigned int pipe, void *data, int len, int *actual, int timeout)
+{ return -ENODEV; }
+
+/* kthread: one thread, so a kthread of a driver is a function the event loop
+ * calls (a work item of system_wq) every time it is woken. It must have the
+ * usual form "while (!kthread_should_stop()) { ...; schedule(); }": inside
+ * the thread, schedule() means "sleep", and kthread_should_stop() then says
+ * true, so the function returns; wake_up_process() calls it again. Parking
+ * only holds the calls back. Bodies: wdrv.c. */
+struct task_struct *ldh_kthread_create(int (*fn)(void *), void *data, const char *fmt, ...) __printf(3, 4);
+#define kthread_create(fn, data, fmt, ...) ldh_kthread_create(fn, data, fmt, ##__VA_ARGS__)
+#define kthread_run(fn, data, fmt, ...) ({ \
+	struct task_struct *__k = ldh_kthread_create(fn, data, fmt, ##__VA_ARGS__); \
+	if (!IS_ERR(__k)) \
+		wake_up_process(__k); \
+	__k; })
+int kthread_stop(struct task_struct *t);
+int kthread_park(struct task_struct *t);
+void kthread_unpark(struct task_struct *t);
+bool kthread_should_stop(void);
+#define kthread_should_park() false
+#define kthread_parkme() do { } while (0)
+#define sched_set_fifo_low(t) do { (void)(t); } while (0)
+#define sched_set_fifo(t) do { (void)(t); } while (0)
+
+/* page_pool: receive pages split into fragments (wdrv.c). The pages are pages
+ * of the layer - DMA memory, so the "DMA mapping" of the pool is the physical
+ * address and a sync is nothing; a fragment holds a reference on its page,
+ * and giving it back (page_pool_put_*, or the end of an sk_buff marked for
+ * recycling) drops it. No recycling ring: a free page goes back to the DMA
+ * memory of the host. No statistics (CONFIG_PAGE_POOL_STATS). */
+#define PP_FLAG_DMA_MAP BIT(0)
+#define PP_FLAG_DMA_SYNC_DEV BIT(1)
+#define PP_FLAG_SYSTEM_POOL BIT(2)
+#define PP_FLAG_ALLOW_UNREADABLE_NETMEM BIT(3)
+struct page_pool_params {
+	unsigned int order;
+	unsigned int pool_size;
+	int nid;
+	struct device *dev;
+	struct napi_struct *napi;
+	enum dma_data_direction dma_dir;
+	unsigned int max_len;
+	unsigned int offset;
+	unsigned int flags;
+	struct net_device *netdev;
+};
+struct page_pool {
+	struct page_pool_params p;
+	struct page *frag_page;	/* the page fragments are cut from now */
+	unsigned int frag_offset;
+};
+struct page_pool_stats { u64 unused; };
+struct page_pool *page_pool_create(const struct page_pool_params *params);
+void page_pool_destroy(struct page_pool *pool);
+struct page *page_pool_alloc_frag(struct page_pool *pool, unsigned int *offset, unsigned int size, gfp_t gfp);
+struct page *page_pool_alloc_pages(struct page_pool *pool, gfp_t gfp);
+#define page_pool_dev_alloc_frag(pool, offset, size) page_pool_alloc_frag(pool, offset, size, GFP_ATOMIC | __GFP_NOWARN)
+#define page_pool_dev_alloc_pages(pool) page_pool_alloc_pages(pool, GFP_ATOMIC | __GFP_NOWARN)
+#define page_pool_put_full_page(pool, page, direct) put_page(page)
+#define page_pool_put_page(pool, page, size, direct) put_page(page)
+#define page_pool_recycle_direct(pool, page) put_page(page)
+#define page_pool_get_dma_addr(page) ((dma_addr_t)ldh_page_to_phys(page))
+#define page_pool_dma_sync_for_cpu(pool, page, off, len) do { } while (0)
+#define page_pool_get_stats(pool, stats) false
+#define page_pool_ethtool_stats_get_count() 0
+#define page_pool_ethtool_stats_get_strings(data) ((u8 *)(data))
+#define page_pool_ethtool_stats_get(data, stats) ((u64 *)(data))
+
+/* MMIO copies in 32-bit words (the MCU mailbox of mt76). */
+static inline void __iowrite32_copy(void __iomem *to, const void *from, size_t count)
+{
+	u32 __iomem *dst = to;
+	const u32 *src = from;
+	size_t i;
+
+	for (i = 0; i < count; i++)
+		writel(src[i], dst + i);
+}
+static inline void __ioread32_copy(void *to, const void __iomem *from, size_t count)
+{
+	const u32 __iomem *src = from;
+	u32 *dst = to;
+	size_t i;
+
+	for (i = 0; i < count; i++)
+		dst[i] = readl(src + i);
+}
+
+/* jiffies.h: 32-bit stamps. */
+#define time_after32(a, b) ((s32)((u32)(b) - (u32)(a)) < 0)
+#define time_before32(b, a) time_after32(a, b)
+
+/* tracepoint.h: no tracepoints, nothing to export (a declaration so that
+ * the line stays valid C at file scope). */
+#define EXPORT_TRACEPOINT_SYMBOL_GPL(name) extern int ldh_no_tracepoint_##name
+#define EXPORT_TRACEPOINT_SYMBOL(name) extern int ldh_no_tracepoint_##name
+
+/* Device tree: the host has none (of_node is NULL) - no properties, no
+ * children. */
+struct property { char *name; int length; void *value; struct property *next; };
+#define of_prop_next_string(prop, cur) ((const char *)NULL)
+#define of_get_next_child(np, prev) ((struct device_node *)NULL)
+#define for_each_child_of_node(parent, child) for ((child) = NULL; (child); )
+#define for_each_available_child_of_node(parent, child) for ((child) = NULL; (child); )
+
+/* hwmon-sysfs.h: an attribute nobody reads (no hwmon, netx.h). */
+#define to_sensor_dev_attr(a) container_of(a, struct sensor_device_attribute, dev_attr)
+#define SENSOR_DEVICE_ATTR_RO(_name, _func, _index) \
+	struct sensor_device_attribute sensor_dev_attr_##_name = \
+		{ .dev_attr = { .attr = { .name = #_name, .mode = 0444 } }, .index = (_index) }
+
 #endif /* LDHOST_WDRV_H */

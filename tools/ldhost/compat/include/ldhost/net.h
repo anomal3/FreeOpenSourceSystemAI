@@ -326,7 +326,9 @@ void kfree_skb(struct sk_buff *skb);
 #define napi_consume_skb(skb, budget) kfree_skb(skb)
 #define kfree_skb_reason(skb, reason) kfree_skb(skb)
 #define kfree_skb_list(skb) do { struct sk_buff *__s = (skb); while (__s) { struct sk_buff *__n = __s->next; kfree_skb(__s); __s = __n; } } while (0)
-#define skb_mark_for_recycle(skb) do { } while (0)
+/* The head and fragments come from a page_pool and hold page references
+ * (wdrv.h, skbuff.c free_head; 20.12, mt76). */
+#define skb_mark_for_recycle(skb) ((skb)->pp_recycle = 1)
 #define skb_orphan(skb) do { } while (0)
 #define skb_tx_timestamp(skb) do { } while (0)
 #define skb_record_rx_queue(skb, q) do { (void)(q); } while (0)
@@ -789,6 +791,7 @@ struct ethtool_netdev_state { unsigned wol_enabled:1; unsigned module_fw_flash_i
 struct net_device {
 	char name[IFNAMSIZ];
 	unsigned long state;
+	u8 threaded;	/* NAPI in its own thread: asked, not done (one thread) */
 	struct list_head dev_list;
 	struct list_head napi_list;
 	netdev_features_t features;

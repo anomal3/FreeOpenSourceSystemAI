@@ -563,11 +563,17 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
     });
     if !fresh {
         let _ = std::fs::remove_file(&archive);
+        // The objects go through a response file (20.12): with mt76 in the
+        // Wi-Fi host the command line passed the 32 767 characters Windows
+        // allows. GNU quoting of llvm-ar: forward slashes, each in quotes.
+        let list = out.join("objects.rsp");
+        let names: String = jobs
+            .iter()
+            .map(|job| format!("\"{}\"\n", job.object.display().to_string().replace('\\', "/")))
+            .collect();
+        std::fs::write(&list, names).with_context(|| format!("не записать {}", list.display()))?;
         let mut cmd = Command::new(&ar);
-        cmd.arg("rcs").arg(&archive);
-        for job in &jobs {
-            cmd.arg(&job.object);
-        }
+        cmd.arg("rcs").arg(&archive).arg(format!("@{}", list.display()));
         crate::util::run(&mut cmd, "llvm-ar (ldhost)")?;
     }
     Ok(archive)

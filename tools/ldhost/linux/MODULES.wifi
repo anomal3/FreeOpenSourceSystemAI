@@ -60,3 +60,16 @@ rtw89_8852c drivers/net/wireless/realtek/rtw89
 rtw89_8852ce drivers/net/wireless/realtek/rtw89
 rtw89_8922a drivers/net/wireless/realtek/rtw89
 rtw89_8922ae drivers/net/wireless/realtek/rtw89
+# MediaTek 802.11ax/be PCIe (20.12): the shared mt76 core (its PCIe glue
+# pci.o; no USB/SDIO, no testmode), mt76-connac-lib, mt792x-lib (no ACPI SAR:
+# the host has no ACPI), and the chips MT7921/MT7920/MT7922 = AMD RZ608/RZ616
+# (mt7921-common + mt7921e) and MT7925, Wi-Fi 7 (mt7925-common + mt7925e).
+# Kbuild names with dashes are not C identifiers - the objects are listed.
+# Firmware: mediatek/* of linux-firmware, LICENCE.mediatek.
+mt76 drivers/net/wireless/mediatek/mt76 mmio.o util.o trace.o dma.o mac80211.o debugfs.o eeprom.o tx.o agg-rx.o mcu.o wed.o pci.o
+mt76_connac_lib drivers/net/wireless/mediatek/mt76 mt76_connac_mcu.o mt76_connac_mac.o mt76_connac3_mac.o
+mt792x_lib drivers/net/wireless/mediatek/mt76 mt792x_core.o mt792x_mac.o mt792x_trace.o mt792x_debugfs.o mt792x_dma.o
+mt7921_common drivers/net/wireless/mediatek/mt76/mt7921 mac.o mcu.o main.o init.o debugfs.o
+mt7921e drivers/net/wireless/mediatek/mt76/mt7921 pci.o pci_mac.o pci_mcu.o
+mt7925_common drivers/net/wireless/mediatek/mt76/mt7925 mac.o mcu.o main.o init.o debugfs.o
+mt7925e drivers/net/wireless/mediatek/mt76/mt7925 pci.o pci_mac.o pci_mcu.o

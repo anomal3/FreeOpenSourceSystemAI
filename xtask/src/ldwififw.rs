@@ -4,7 +4,8 @@
 //! Intel's firmware is the package `wifi-iwlwifi` (`iwlfw.rs`, shared with the
 //! native driver). Here: what the other Wi-Fi modules of `linux/MODULES.wifi`
 //! name with `MODULE_FIRMWARE` - rtw88 (`rtw88/*`) and rtw89 (`rtw89/*`, 20.12),
-//! both under `LICENCE.rtlwifi_firmware.txt`;
+//! both under `LICENCE.rtlwifi_firmware.txt`, and mt76 (`mediatek/*`, 20.12:
+//! mt7921e - MT7921/MT7920/MT7922, mt7925e - MT7925) under `LICENCE.mediatek`;
 //! a new driver adds its files and licence to [`FILES`] (ath9k needs none).
 //! Same tag of linux-firmware as the other packages
 //! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
@@ -45,6 +46,18 @@ pub const FILES: &[(&str, u64, &str)] = &[
     ("rtw89/rtw8852bt_fw.bin", 1078650, "74aa34f569c809f0ad5be5121f34feba21ebefd7e9c1ae1e38d90fa0f044a331"),
     ("rtw89/rtw8852c_fw-1.bin", 2375560, "95e4226f7a4c2a506a5ea2bb8b6247842dd12fc312639750881c5bfdec7bbec5"),
     ("rtw89/rtw8922a_fw-1.bin", 1583434, "4340bc322912f30f1793bb57a1747c23b15e40db2df628d6687d1ddf722f2828"),
+    // mt76 (20.12): the ROM patch and the RAM code (WM) of each chip of v6.12
+    // (`mt792x.h`: `MT79xx_ROM_PATCH`, `MT79xx_FIRMWARE_WM`, the same names as
+    // `MODULE_FIRMWARE`); MT7920 is an MT7961 with a strap bit (`_1a`).
+    ("LICENSES/LICENCE.mediatek", 561, "a90d3f66704d85889945fec5525ea77622549da83aced1aac99828383f8f1805"),
+    ("mediatek/WIFI_MT7961_patch_mcu_1_2_hdr.bin", 92192, "a276c06c2b772adb50b86639d33c82824ff4c21d617feb78caea74c040b873f6"),
+    ("mediatek/WIFI_RAM_CODE_MT7961_1.bin", 792036, "b94217a951518a9c14095765f367bc5dd7698f2dc033941d6f18fc2ebd6a2ab9"),
+    ("mediatek/WIFI_MT7961_patch_mcu_1a_2_hdr.bin", 100384, "a766c4e39815e554c80ce5b1596095ff283a60db93356679fecd6494f71cee23"),
+    ("mediatek/WIFI_RAM_CODE_MT7961_1a.bin", 802808, "3edec74ffe341b917e7fa4ddb2b68851411f2416555f10619a5900fa4b141e6c"),
+    ("mediatek/WIFI_MT7922_patch_mcu_1_1_hdr.bin", 137632, "5356256c3a361ce6a06165f67cb01b55aecaac0e2f8d2d9cbde6312c4cf1a91c"),
+    ("mediatek/WIFI_RAM_CODE_MT7922_1.bin", 1233748, "ae4dab06cc1849682e254fe97183ed093c51382baca9b3f8a00fd6809ab71884"),
+    ("mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin", 188192, "67ff85f1a39d1a100a51abd8e2a26edd2f198d7052514b6b8981948b231e5016"),
+    ("mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin", 1390712, "329c0e27f780550789e4eba47452731b1723f69f9e67f525d0e50bf3cd2978ac"),
 ];
 
 /// File name of the package (version = the linux-firmware tag).
@@ -116,11 +129,11 @@ pub fn package() -> Result<Vec<u8>> {
     let dir = fetch()?;
     let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
     let mut builder = Builder::new(Kind::Package, PACKAGE, tag);
-    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, ...)");
+    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, mt76, ...)");
     builder.field("caption", "Прошивки Wi-Fi (слой Linux)");
-    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89) и других из linux-firmware для драйверов Linux в ldhost");
+    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89), MediaTek (mt76) и других из linux-firmware для драйверов Linux в ldhost");
     builder.field("source", &format!("linux-firmware {tag}"));
-    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware (redistributable, see share/licenses/)");
+    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek (both redistributable, see share/licenses/)");
     for (name, _, _) in FILES {
         let data = fs::read(dir.join(name)).with_context(|| format!("не удалось прочитать {name}"))?;
         let path = match name.strip_prefix("LICENSES/") {

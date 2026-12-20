@@ -178,3 +178,17 @@ Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_ATH_COMMON`, 
 | `rtw89_8922a`, `rtw89_8922ae` | `-objs` | RTL8922AE (`8922`) | сборка |
 
 Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_RTW89_CORE`, `_PCI`, чипы `8851B(E) 8852A(E) 8852B_COMMON 8852B(E) 8852BT(E) 8852C(E) 8922A(E)`; выключены `RTW89_DEBUG`/`DEBUGMSG`/`DEBUGFS`, `PM` (WoWLAN). Чего не хватило слою - `../compat/include/ldhost/wdrv.h` (раздел rtw89), `../compat/include/ldhost/pci.h`. Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`).
+
+## Wi-Fi: MediaTek mt76 (20.12)
+
+Собираются только в Wi-Fi-хост (`MODULES.wifi`, `FOSSAI_LDHOST_WIFI=1`). Каталог `drivers/net/wireless/mediatek/mt76` - без изменений из `linux-6.12` (сверен с `build/linux-src` побайтно, 62 файла): в корне `Kconfig`, `Makefile`, заголовки ядра mt76/connac/mt792x и собираемые `.c`; `mt7921/` и `mt7925/` - `Kconfig`, `Makefile`, заголовки, общая часть и PCI. Не взяты: USB/SDIO (`usb*.c`, `sdio*.c`, `mt7921/sdio*.c`, `*/usb.c`), `testmode.c` (`CONFIG_NL80211_TESTMODE`), `mt792x_acpi_sar.c` (`CONFIG_ACPI`), остальные чипы (mt76x0/x2, mt7603, mt7615/mt7663, mt7915, mt7996). Плюс `include/linux/soc/mediatek/mtk_wed.h` (v6.12): без `CONFIG_NET_MEDIATEK_SOC_WED` - структура и заглушки.
+
+| Модуль | Сборка | Чипы (PCI id) | Проверено |
+|---|---|---|---|
+| `mt76` | `mt76-y` + `pci.o` (`mmio util trace dma mac80211 debugfs eeprom tx agg-rx mcu wed pci`) | - | сборка |
+| `mt76_connac_lib` | `mt76-connac-lib-y` (`mt76_connac_mcu mt76_connac_mac mt76_connac3_mac`) | - | сборка |
+| `mt792x_lib` | `mt792x-lib-y` (`mt792x_core mt792x_mac mt792x_trace mt792x_debugfs mt792x_dma`) | - | сборка |
+| `mt7921_common`, `mt7921e` | `mt7921-common-y`, `mt7921e-y` | MT7921 (`14c3:7961`, `14c3:0608` AMD RZ608), MT7920 (`14c3:7920`), MT7922 (`14c3:7922`, `0b48:7922`, `14c3:0616` AMD RZ616) | сборка |
+| `mt7925_common`, `mt7925e` | `mt7925-common-y`, `mt7925e-y` | MT7925 (`14c3:7925`, `14c3:0717`) | сборка |
+
+Имена Kbuild с дефисом не идентификаторы C - объекты перечислены в строках `MODULES.wifi`. Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_MT76_CORE`, `MT76_CONNAC_LIB`, `MT792x_LIB`, `MT7921_COMMON`, `MT7921E`, `MT7925_COMMON`, `MT7925E`; выключены LEDS, WED, TESTMODE, ACPI, HWMON. Чего не хватало слою - `../compat/include/ldhost/wdrv.h` (раздел mt76: kthread, page_pool, USB/SDIO и дерево устройств «нет»), `../compat/src/wdrv.c`, `../compat/include/ldhost/time.h` (`schedule()`, `wake_up_process()`). Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`, `mediatek/*`, `LICENCE.mediatek`).

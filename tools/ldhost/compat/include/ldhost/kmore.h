@@ -72,6 +72,16 @@
 #define CONFIG_RTW89_8852CE 1
 #define CONFIG_RTW89_8922A 1
 #define CONFIG_RTW89_8922AE 1
+/* mt76 (20.12): MediaTek MT7921/MT7920/MT7922 (mt7921e) and MT7925 (mt7925e)
+ * PCIe; no USB/SDIO, no testmode, no LEDs (MT76_LEDS), no WED (SoC offload of
+ * the routers), no ACPI SAR tables (no CONFIG_ACPI in the host). */
+#define CONFIG_MT76_CORE 1
+#define CONFIG_MT76_CONNAC_LIB 1
+#define CONFIG_MT792x_LIB 1
+#define CONFIG_MT7921_COMMON 1
+#define CONFIG_MT7921E 1
+#define CONFIG_MT7925_COMMON 1
+#define CONFIG_MT7925E 1
 
 /* ---- RCU (types.h has the read side; the callbacks wait for the turn) --------- */
 

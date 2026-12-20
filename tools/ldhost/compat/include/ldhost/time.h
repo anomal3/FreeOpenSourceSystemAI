@@ -129,8 +129,9 @@ static inline unsigned long msleep_interruptible(unsigned int m) { ldh_msleep(m)
 #define readw_poll_timeout(addr, val, cond, sleep_us, timeout_us) readx_poll_timeout(readw, addr, val, cond, sleep_us, timeout_us)
 #define readb_poll_timeout(addr, val, cond, sleep_us, timeout_us) readx_poll_timeout(readb, addr, val, cond, sleep_us, timeout_us)
 
-/* The scheduler: one task, the host. */
-struct task_struct { char comm[16]; int pid; };
+/* The scheduler: one task, the host; a kthread of a driver (wdrv.c) is a turn
+ * of the event loop with its own task_struct. */
+struct task_struct { char comm[16]; int pid; void *ldh_kthread; };
 extern struct task_struct *ldh_current;
 #define current ldh_current
 #define TASK_RUNNING 0
@@ -144,7 +145,11 @@ extern struct task_struct *ldh_current;
 static inline int cond_resched(void) { return 0; }
 #define need_resched() 0
 #define yield() ldh_msleep(0)
-#define schedule() ldh_run_events(1)
+/* Outside a kthread: one turn of the event loop; inside one: "sleep" - the
+ * thread function is to return (kthread_should_stop()) and is called again
+ * by wake_up_process() (wdrv.c). */
+void ldh_schedule(void);
+#define schedule() ldh_schedule()
 long ldh_schedule_timeout(long timeout);
 #define schedule_timeout(t) ldh_schedule_timeout(t)
 #define schedule_timeout_interruptible(t) ldh_schedule_timeout(t)
@@ -331,7 +336,8 @@ typedef struct wait_queue_entry wait_queue_entry_t;
 #define wake_up_all(w) wake_up(w)
 #define wake_up_interruptible(w) wake_up(w)
 #define wake_up_interruptible_all(w) wake_up(w)
-#define wake_up_process(t) 1
+int ldh_wake_up_process(struct task_struct *t);
+#define wake_up_process(t) ldh_wake_up_process(t)
 #define waitqueue_active(w) 0
 #define wait_event(wq, cond) do { while (!(cond)) ldh_run_events(1); } while (0)
 #define wait_event_timeout(wq, cond, timeout) ({ \

@@ -90,6 +90,16 @@ struct sk_buff *napi_alloc_skb(struct napi_struct *napi, unsigned int length)
 
 static void free_head(struct sk_buff *skb)
 {
+	/* A head from a page_pool (build_skb over a receive fragment, then
+	 * skb_mark_for_recycle, 20.12): it holds a reference on its page. */
+	if (skb->pp_recycle) {
+		struct page *page = virt_to_head_page(skb->head);
+
+		skb->pp_recycle = 0;
+		if (page)
+			put_page(page);
+		return;
+	}
 	if (skb->head_frag)
 		ldh_frag_free(skb->head);
 	else
