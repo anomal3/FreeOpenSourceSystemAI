@@ -203,3 +203,22 @@ Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_RTW89_CORE`, 
 | `ath10k_pci` | `ath10k_pci-y` (`pci.o`) | QCA988x (`168c:003c`, `0777:11ac` Ubiquiti), QCA6174/QCA6164 (`168c:003e`, `168c:0041`), QCA9377 (`168c:0042`), QCA99x0 (`168c:0040`), QCA9888 (`168c:0056`), QCA9984 (`168c:0046`), QCA9887 (`168c:0050`) | сборка |
 
 Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_ATH10K`, `CONFIG_ATH10K_CE`, `CONFIG_ATH10K_PCI`; выключены AHB, SDIO, USB, SNOC, DEBUG/DEBUGFS, TRACING, `NL80211_TESTMODE`, SPECTRAL, THERMAL, LEDS, `DEV_COREDUMP`, `PM` (WoWLAN). Чего не хватило слою - `../compat/include/ldhost/wdrv.h` (раздел ath10k), `../compat/src/wdrv.c` (`strlcat`). Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`, `ath10k/*`, `LICENSE.QualcommAtheros_ath10k`).
+
+## Wi-Fi: Realtek rtlwifi (21.12)
+
+Собираются только в Wi-Fi-хост (`MODULES.wifi`, `FOSSAI_LDHOST_WIFI=1`). Каталог `drivers/net/wireless/realtek/rtlwifi` - без изменений из `linux-6.12` (скопирован из `build/linux-src`, 244 файла): корень без `usb.c`/`usb.h`; `btcoexist` без `halbtc8822bwifionly.*` (Makefile его не собирает); `rtl8192c`, `rtl8192ce`, `rtl8192se`, `rtl8192d`, `rtl8192de`, `rtl8723com`, `rtl8723ae`, `rtl8723be`, `rtl8188ee`, `rtl8192ee`, `rtl8821ae` целиком. Не взяты USB-чипы `rtl8192cu`, `rtl8192du`.
+
+| Модуль | Сборка | Чипы (PCI id `10ec:`) | Проверено |
+|---|---|---|---|
+| `rtlwifi` | `rtlwifi-objs` (`base cam core debug efuse ps rc regd stats`) | - | сборка |
+| `rtl_pci` | `rtl_pci-objs` (`pci.o`) | - | сборка |
+| `btcoexist` | `btcoexist-objs` | - | сборка |
+| `rtl8192c_common`, `rtl8192ce` | объекты в строке, `-objs` | RTL8192CE/8188CE/8191CE (`8191 8178 8177 8176`) | сборка |
+| `rtl8192se` | `-objs` | RTL8192SE/8191SE (`8192 8171 8172 8173 8174`) | сборка |
+| `rtl8192d_common`, `rtl8192de` | объекты в строке, `-objs` | RTL8192DE (`8193 002b`) | сборка |
+| `rtl8723_common`, `rtl8723ae`, `rtl8723be` | объекты в строке, `-objs` | RTL8723AE (`8723`), RTL8723BE (`b723`) | сборка |
+| `rtl8188ee` | `-objs` | RTL8188EE (`8179`) | сборка |
+| `rtl8192ee` | `-objs` | RTL8192EE (`818b`) | сборка |
+| `rtl8821ae` | `-objs` | RTL8821AE (`8821`), RTL8812AE (`8812`) | сборка |
+
+Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_RTL_CARDS`, `RTLWIFI`, `RTLWIFI_PCI`, `RTLBTCOEXIST`, `RTL8192C_COMMON`, `RTL8192D_COMMON`, `RTL8723_COMMON`, `RTL8192CE`, `RTL8192SE`, `RTL8192DE`, `RTL8723AE`, `RTL8723BE`, `RTL8188EE`, `RTL8192EE`, `RTL8821AE`; выключены `RTLWIFI_DEBUG`, `RTLWIFI_USB`. Чего не хватило слою - `../compat/include/ldhost/wdrv.h` (раздел rtlwifi: `local_save_flags`, `abs_diff`). Строки стоят после rtw88: id, который объявят оба, достанется rtw88 (первый зарегистрированный драйвер). Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`, `rtlwifi/*`, `LICENCE.rtlwifi_firmware.txt`; `rtl8192eefw.bin` - ссылка WHENCE на `rtl8192eu_nic.bin`, список `LINKS`).

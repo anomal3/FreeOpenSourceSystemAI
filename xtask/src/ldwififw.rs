@@ -7,7 +7,9 @@
 //! both under `LICENCE.rtlwifi_firmware.txt`, and mt76 (`mediatek/*`, 20.12:
 //! mt7921e - MT7921/MT7920/MT7922, mt7925e - MT7925) under `LICENCE.mediatek`,
 //! ath10k (`ath10k/*`, 21.12: QCA6174 hw3.x, QCA9377, QCA988X) under
-//! `LICENSE.QualcommAtheros_ath10k`; a new driver adds its files and licence to [`FILES`] (ath9k needs none).
+//! `LICENSE.QualcommAtheros_ath10k`, rtlwifi (`rtlwifi/*`, 21.12: RTL8188EE,
+//! RTL8192CE/DE/EE/SE, RTL8723AE/BE, RTL8821AE/8812AE) under
+//! `LICENCE.rtlwifi_firmware.txt` (names WHENCE only links: [`LINKS`]); a new driver adds its files and licence to [`FILES`] (ath9k needs none).
 //! Same tag of linux-firmware as the other packages
 //! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
 //! SHA-256; only files `WHENCE` marks redistributable.
@@ -74,6 +76,32 @@ pub const FILES: &[(&str, u64, &str)] = &[
     ("ath10k/QCA988X/hw2.0/board.bin", 2116, "5b5b380333c2dd3b6ce67f30e2f7008f4020bf594970d3b464fd8d4a80fcd880"),
     ("ath10k/QCA988X/hw2.0/firmware-5.bin", 249044, "15867031c87f1d7408c1b25fb6419077a1b97de208f2aa58c3266b60e1f8daa2"),
     ("ath10k/QCA988X/hw2.0/notice_ath10k_firmware-5.txt", 15441, "98c0dc5559c1bf5934a29683fdc032e0df834c7197c38bcadd58aafb1a3ee443"),
+    // rtlwifi (21.12): every name v6.12 asks for (the chip's variant and its
+    // alternative alt_fw_name; RTL8821AE/8812AE also the WoWLAN image, asked
+    // for at start), licence LICENCE.rtlwifi_firmware.txt (above, rtw88).
+    ("rtlwifi/rtl8188efw.bin", 11216, "ca778610db58042c395141918b319c76df10a83dbd0aa9b3db6a9bb01c477cce"),
+    ("rtlwifi/rtl8192cfw.bin", 16192, "1f4fae583e47e28b208a955a55e187e07ec44a0efcf0e0d357a7462d1f135618"),
+    ("rtlwifi/rtl8192cfwU.bin", 14818, "2d6ad600581c5792d2de9c2bd31617563dbbe50f2ba709acf35ea36158586f01"),
+    ("rtlwifi/rtl8192cfwU_B.bin", 16332, "a5a32fcb5c9876b63472aafaab4b6ec37104f23c48becb52e0b57c7a326d755b"),
+    ("rtlwifi/rtl8192defw.bin", 31376, "618a5c9fbf96d60a9340abd740d75224ba47cd08dd4fbed05aae47a082155e78"),
+    ("rtlwifi/rtl8192eu_nic.bin", 32286, "b15bc955fba2fc3abc093affe62c9f7284a0b84d4f13f8ce55366488dc9aad8b"),
+    ("rtlwifi/rtl8192sefw.bin", 80208, "a24d1c61251321b94943f8bd65b4110658cc4c94e61e2e643946d6e5008e4c5b"),
+    ("rtlwifi/rtl8723fw.bin", 11662, "9b6d8f2546834b69abc675fe4450e5d92f6ecbeaa22619d9047b8e5f27909d4e"),
+    ("rtlwifi/rtl8723fw_B.bin", 22996, "a8d1b37e7585445f599de24f4b655b194857e2c836f450798be04f67b3898305"),
+    ("rtlwifi/rtl8723befw.bin", 30746, "1bfa6d0910e072ed26d793ccf27889ebd774851be95d2d2543fd8de7cf31b969"),
+    ("rtlwifi/rtl8723befw_36.bin", 31762, "adba42ade555a5e4383373b76706443f27bf0f006fbc296a640c7155192febf2"),
+    ("rtlwifi/rtl8812aefw.bin", 27516, "d40396544ee56c9dab43a458344b8936aa3d878c1582e96a62e9346bdfbdf50f"),
+    ("rtlwifi/rtl8812aefw_wowlan.bin", 21204, "5579eba1de0b9084ad1f8968480acdba1684893fc4332c0a9797465ffabc60ff"),
+    ("rtlwifi/rtl8821aefw.bin", 28984, "025c13f2e7f7526e1f932049bed2146467318f547ffa8481804ecfd911cda695"),
+    ("rtlwifi/rtl8821aefw_29.bin", 28348, "11e7ea00504fa2fa6f5216bb59403c4f2f20eec5b676c0add0695db3b0c4a335"),
+    ("rtlwifi/rtl8821aefw_wowlan.bin", 19858, "df6fe0f14f6c7755da351b8d02282dde1c190133c118a5ca9627b6fd87dfd5da"),
+];
+
+/// Names `WHENCE` makes links (`Link:`): the driver asks for the first, the
+/// package carries a copy of the second (a file of [`FILES`]) under it.
+pub const LINKS: &[(&str, &str)] = &[
+    // rtl8192ee asks for rtl8192eefw.bin: the same image as RTL8192EU's.
+    ("rtlwifi/rtl8192eefw.bin", "rtlwifi/rtl8192eu_nic.bin"),
 ];
 
 /// File name of the package (version = the linux-firmware tag).
@@ -145,9 +173,9 @@ pub fn package() -> Result<Vec<u8>> {
     let dir = fetch()?;
     let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
     let mut builder = Builder::new(Kind::Package, PACKAGE, tag);
-    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, mt76, ath10k, ...)");
+    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, rtlwifi, mt76, ath10k, ...)");
     builder.field("caption", "Прошивки Wi-Fi (слой Linux)");
-    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89), MediaTek (mt76), Qualcomm Atheros (ath10k) и других из linux-firmware для драйверов Linux в ldhost");
+    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89, rtlwifi), MediaTek (mt76), Qualcomm Atheros (ath10k) и других из linux-firmware для драйверов Linux в ldhost");
     builder.field("source", &format!("linux-firmware {tag}"));
     builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek AND LicenseRef-LICENSE.QualcommAtheros_ath10k (all redistributable, see share/licenses/)");
     for (name, _, _) in FILES {
@@ -157,6 +185,10 @@ pub fn package() -> Result<Vec<u8>> {
             None => format!("firmware/{name}"),
         };
         builder.file(&Entry { path, mode: 0o644, uid: 0, gid: 0, data });
+    }
+    for (name, target) in LINKS {
+        let data = fs::read(dir.join(target)).with_context(|| format!("{name} -> {target}"))?;
+        builder.file(&Entry { path: format!("firmware/{name}"), mode: 0o644, uid: 0, gid: 0, data });
     }
     let mut bytes = builder.finish();
     // Signed: firmware is code the card runs with access to all memory.

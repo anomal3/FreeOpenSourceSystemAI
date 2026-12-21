@@ -363,4 +363,18 @@ static inline acpi_status acpi_evaluate_object(acpi_handle h, acpi_string path, 
 struct dmi_header { u8 type; u8 length; u16 handle; } __packed;
 #define dmi_walk(decode, data) (-ENXIO)
 
+/* ---- rtlwifi (21.12) ---------------------------------------------------------- */
+
+/* irqflags.h: interrupts of the process are not masked (rtl8192ce's
+ * hw_init saves and restores the "flags" around its long power-on). */
+#define local_save_flags(f) do { (f) = 0; } while (0)
+
+/* math.h: |a - b| of two unsigned values without overflow (rtl8192d dm). */
+#ifndef abs_diff
+#define abs_diff(a, b) ({ \
+	typeof(a) __ad_a = (a); \
+	typeof(b) __ad_b = (b); \
+	__ad_a > __ad_b ? __ad_a - __ad_b : __ad_b - __ad_a; })
+#endif
+
 #endif /* LDHOST_WDRV_H */

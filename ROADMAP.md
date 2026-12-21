@@ -101,7 +101,7 @@
 
 Все записи по дням и индекс: [docs/roadmap/README.md](docs/roadmap/README.md). Свежие файлы:
 
-- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) в драйвер-хосте Linux, прошивки ath10k в `ldhost-wifi-firmware`
+- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`
 - [2026-12-20](docs/roadmap/2026-12-20.md): ath9k (Atheros 802.11n PCI) , rtw89 (Realtek Wi-Fi 6/6E/7 PCIe) и mt76 (MediaTek MT7921/MT7922/MT7925 PCIe) в драйвер-хосте Linux, пакет `ldhost-wifi`; пакет прошивок `ldhost-wifi-firmware` (rtw88, rtw89, mt76)
 - [2026-12-19](docs/roadmap/2026-12-19.md): запасной сервер обновлений - `update.fossai.blueboxproduction.ru` (GitHub первым), `game.*` - только баг-трекер
 - [2026-12-18](docs/roadmap/2026-12-18.md): `pkg remove` терялся при выключении (пропущенная фиксация btrfs в `sync`), остатки без пакета; btrfs при обрыве питания (тесты, `btrfs-powercut`), фиксация по концу сеанса (`persist`)

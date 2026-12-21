@@ -80,3 +80,25 @@ mt7925e drivers/net/wireless/mediatek/mt76/mt7925 pci.o pci_mac.o pci_mcu.o
 # linux-firmware, LICENCE.atheros_firmware). Needs the shared ath above.
 ath10k_core drivers/net/wireless/ath/ath10k CONFIG_ATH10K_CE
 ath10k_pci drivers/net/wireless/ath/ath10k
+# Realtek rtlwifi 802.11n/ac PCIe (21.12): the rtlwifi core (its rate control
+# rtl_rc, efuse, power save; debug.o without CONFIG_RTLWIFI_DEBUG - only the
+# print helpers), its PCIe bus rtl_pci (no rtl_usb), the BT-coexistence
+# module, the shared rtl8192c/rtl8192d/rtl8723 parts, and the chips RTL8192CE,
+# RTL8192SE, RTL8192DE, RTL8723AE, RTL8723BE, RTL8188EE, RTL8192EE,
+# RTL8821AE/RTL8812AE (firmware: rtlwifi/*.bin of linux-firmware,
+# LICENCE.rtlwifi_firmware). After rtw88: an id both claim goes to rtw88 (the
+# first registered driver whose table matches).
+rtlwifi drivers/net/wireless/realtek/rtlwifi
+rtl_pci drivers/net/wireless/realtek/rtlwifi
+btcoexist drivers/net/wireless/realtek/rtlwifi/btcoexist
+rtl8192c_common drivers/net/wireless/realtek/rtlwifi/rtl8192c main.o dm_common.o fw_common.o phy_common.o
+rtl8192ce drivers/net/wireless/realtek/rtlwifi/rtl8192ce
+rtl8192se drivers/net/wireless/realtek/rtlwifi/rtl8192se
+rtl8192d_common drivers/net/wireless/realtek/rtlwifi/rtl8192d dm_common.o fw_common.o hw_common.o main.o phy_common.o rf_common.o trx_common.o
+rtl8192de drivers/net/wireless/realtek/rtlwifi/rtl8192de
+rtl8723_common drivers/net/wireless/realtek/rtlwifi/rtl8723com main.o dm_common.o fw_common.o phy_common.o
+rtl8723ae drivers/net/wireless/realtek/rtlwifi/rtl8723ae
+rtl8723be drivers/net/wireless/realtek/rtlwifi/rtl8723be
+rtl8188ee drivers/net/wireless/realtek/rtlwifi/rtl8188ee
+rtl8192ee drivers/net/wireless/realtek/rtlwifi/rtl8192ee
+rtl8821ae drivers/net/wireless/realtek/rtlwifi/rtl8821ae
