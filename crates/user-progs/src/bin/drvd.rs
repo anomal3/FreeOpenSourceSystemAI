@@ -106,6 +106,21 @@
 //! `not-asked` (память отказов), `no-network`, `refused` (`pkg` отказал),
 //! `unreachable` (загрузка не удалась), `declined`, `searching`, `firmware`
 //! (поставлен пакет прошивки для встроенного драйвера).
+//!
+//! # Свежая установка без сети (21.12)
+//!
+//! Ноутбук друга (Sony VAIO, Broadcom BCM43142, Wi-Fi - единственная сеть):
+//! после установки диспетчер устройств долго писал <служба ещё не смотрела>.
+//! Проход при загрузке писал файл состояния один раз, в конце, а шёл долго:
+//! `pkg install` пакета с прошивками с `/media` и минута ожидания адреса на
+//! каждое устройство без драйвера (петля `lo` машины без карты - тоже
+//! <карта>). Теперь файл пишется до первого устройства (`queued`) и после
+//! каждого, сеть ждётся один раз за проход и только если есть настоящая
+//! карта (`waiting-network`), а каталог служба спрашивает, когда сеть придёт
+//! (`no-network`, `retry_offline`). Запись `drives` с подсистемой
+//! (`vvvv:dddd/ssss:ssss`, `fpk::Drive`) берёт только такую карту; запись без
+//! подсистемы не берёт карту, которой открытый драйвер не нужен вовсе
+//! (`devnames::support::closed_only`, BCM43142).
 
 #![no_std]
 #![no_main]
@@ -117,7 +132,7 @@ use alloc::string::{String, ToString};
 use alloc::vec;
 use alloc::vec::Vec;
 
-use fpk::{Header, Kind, Manifest, parse_drive};
+use fpk::{Drive, Header, Kind, Manifest, parse_drive};
 use osupdate::drivers::Catalogue;
 use user_abi::ERR_AGAIN;
 use user_progs::{
@@ -209,7 +224,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
 }
 
 fn usage() -> i64 {
-    println("usage: drvd [watch | status | scan | check | find vvvv:dddd | update vvvv:dddd | which vvvv:dddd | remove <package> | linux vvvv:dddd | native vvvv:dddd]");
+    println("usage: drvd [watch | status | scan | check | find vvvv:dddd | update vvvv:dddd | which vvvv:dddd[/ssss:ssss] | remove <package> | linux vvvv:dddd | native vvvv:dddd]");
     println("  without arguments: the boot pass of the service (run by init)");
     2
 }
@@ -230,15 +245,24 @@ fn service() -> i64 {
     // What the medium holds before the pass: a stick mounted while the pass
     // runs (the Live system) is new to the watcher, and it looks again.
     book.medium = user_progs::medium::signature();
-    let mut missing = 0u64;
-    for found in census() {
-        if !found.wants_package() {
-            continue;
-        }
-        missing += 1;
-        book.serve(&found.place, found.vendor, found.device, Why::Boot);
+    let wanted: Vec<OnBus> = census().into_iter().filter(OnBus::wants_package).collect();
+    // 21.12 (a Sony VAIO: <drvd has not looked at this device yet> long
+    // after the first sign-in): the status file before the first device and
+    // after each one - the pass waits for `pkg` and for the network, and the
+    // device manager had nothing to read until the pass ended.
+    for found in &wanted {
+        let at = book.entry(&found.place, found.vendor, found.device, found.subsystem);
+        book.set(at, State::Queued, "");
     }
-    if missing == 0 {
+    book.save();
+    if !wanted.is_empty() {
+        println(&format!("drvd: the boot pass looks at {} device(s) without a driver ({STATUS})", wanted.len()));
+    }
+    for found in &wanted {
+        book.serve(&found.place, found.vendor, found.device, found.subsystem, Why::Boot);
+        book.save();
+    }
+    if wanted.is_empty() {
         println("drvd: every device on the bus has a driver");
     }
     book.save();
@@ -287,6 +311,18 @@ fn watch() -> i64 {
     prepare_dirs();
     let mut book = Book::load();
     book.rescan();
+    // A boot pass that stopped half-way (21.12) left devices queued or
+    // waiting: the watcher looks at them itself.
+    for at in 0..book.entries.len() {
+        if matches!(book.entries[at].state, State::Queued | State::WaitingNetwork | State::Searching) {
+            let entry = &book.entries[at];
+            let (place, vendor, device, subsystem) = (entry.place.clone(), entry.vendor, entry.device, entry.subsystem);
+            book.serve(&place, vendor, device, subsystem, Why::Scan);
+        }
+    }
+    if book.dirty {
+        book.save();
+    }
     let mut generation = 1u32;
     let mut tick = 0u32;
     loop {
@@ -350,10 +386,15 @@ enum State {
     Searching,
     /// Firmware package installed for a built-in driver.
     Firmware,
+    /// The boot pass knows the device and has not looked at it yet (21.12).
+    Queued,
+    /// Nothing installed or on the medium; the pass waits for the address of
+    /// the network card to ask the catalogue (21.12).
+    WaitingNetwork,
 }
 
 impl State {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::Running,
         Self::Restarting,
         Self::Ended,
@@ -366,6 +407,8 @@ impl State {
         Self::Declined,
         Self::Searching,
         Self::Firmware,
+        Self::Queued,
+        Self::WaitingNetwork,
     ];
 
     const fn tag(self) -> &'static str {
@@ -382,6 +425,8 @@ impl State {
             Self::Declined => "declined",
             Self::Searching => "searching",
             Self::Firmware => "firmware",
+            Self::Queued => "queued",
+            Self::WaitingNetwork => "waiting-network",
         }
     }
 
@@ -407,6 +452,8 @@ struct Entry {
     /// Когда запускать снова (`Restarting`).
     retry_at: u64,
     seen: bool,
+    /// The subsystem of the card (census, 21.12): `drives` entries with one.
+    subsystem: Option<(u16, u16)>,
 }
 
 impl Entry {
@@ -443,6 +490,9 @@ struct Book {
     /// (`user_progs::medium::signature`, 13.12).
     medium: String,
     dirty: bool,
+    /// The boot pass has waited for the network once (21.12): the next
+    /// devices do not wait again.
+    boot_waited: bool,
 }
 
 impl Book {
@@ -473,6 +523,7 @@ impl Book {
                         stops: Vec::new(),
                         retry_at: 0,
                         seen: true,
+                        subsystem: fields.get(9).and_then(|text| parse_drive(text)),
                     });
                 }
                 Some("catalogue") if fields.len() >= 3 => {
@@ -495,7 +546,7 @@ impl Book {
         );
         for entry in &self.entries {
             text.push_str(&format!(
-                "device\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+                "device\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
                 entry.place,
                 entry.id(),
                 entry.state.tag(),
@@ -503,7 +554,10 @@ impl Book {
                 entry.package,
                 entry.version,
                 entry.driver,
-                entry.note.replace(['\t', '\n'], " ")
+                entry.note.replace(['\t', '\n'], " "),
+                // 21.12: the tenth field, read by `load` (the device manager
+                // takes the first nine).
+                entry.subsystem.map_or(String::from("-"), |(vendor, device)| hex_id(vendor, device))
             ));
         }
         for offer in &self.offers {
@@ -529,7 +583,7 @@ impl Book {
             .position(|entry| entry.place == place && entry.vendor == vendor && entry.device == device)
     }
 
-    fn entry(&mut self, place: &str, vendor: u16, device: u16) -> usize {
+    fn entry(&mut self, place: &str, vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> usize {
         if let Some(at) = self.find(place, vendor, device) {
             return at;
         }
@@ -546,6 +600,7 @@ impl Book {
             stops: Vec::new(),
             retry_at: 0,
             seen: true,
+            subsystem,
         });
         self.entries.len() - 1
     }
@@ -561,9 +616,12 @@ impl Book {
     }
 
     /// Найти драйвер устройству и запустить его.
-    fn serve(&mut self, place: &str, vendor: u16, device: u16, why: Why) {
+    fn serve(&mut self, place: &str, vendor: u16, device: u16, subsystem: Option<(u16, u16)>, why: Why) {
         let id = hex_id(vendor, device);
-        let at = self.entry(place, vendor, device);
+        let at = self.entry(place, vendor, device, subsystem);
+        if why != Why::Asked && devnames::support::closed_only(vendor, device, subsystem) {
+            println(&format!("drvd: {id}: no open driver runs this card (only the closed Broadcom wl)"));
+        }
         if why.on_its_own() && listed(DECLINED, &id).is_some() {
             println(&format!(
                 "drvd: {id}: the person removed its driver; not looking for another (Device Manager can)"
@@ -572,23 +630,27 @@ impl Book {
             return;
         }
         if why != Why::Update {
-            if let Some(found) = installed(vendor, device) {
+            if let Some(found) = installed(vendor, device, subsystem) {
                 self.start(at, found);
                 return;
             }
-            if let Some(found) = firmware_package(vendor, device) {
+            if let Some(found) = firmware_package(vendor, device, subsystem) {
                 self.firmware_ready(at, found);
                 return;
             }
-            if let Some(file) = on_media(vendor, device) {
+            if let Some(file) = on_media(vendor, device, subsystem) {
                 println(&format!("drvd: {id} is driven by {file}; installing it"));
+                // 21.12: `pkg` with the firmware a package requires takes a
+                // while on a slow disk; the device manager says what goes on.
+                self.set(at, State::Searching, &format!("installing {file}"));
+                self.save();
                 let code = wait(spawn(&format!("/bin/pkg install {file}")));
                 if code != 0 {
                     println(&format!("drvd: pkg refused the package ({code})"));
                     self.set(at, State::Refused, &format!("pkg refused {file} ({code})"));
                     return;
                 }
-                match (installed(vendor, device), firmware_package(vendor, device)) {
+                match (installed(vendor, device, subsystem), firmware_package(vendor, device, subsystem)) {
                     (Some(found), _) => self.start(at, found),
                     (None, Some(found)) => self.firmware_ready(at, found),
                     (None, None) => {
@@ -604,7 +666,7 @@ impl Book {
 
     /// Спросить репозиторий (Д4): скачать, поставить, запустить.
     fn from_repository(&mut self, at: usize, why: Why) {
-        let (vendor, device) = (self.entries[at].vendor, self.entries[at].device);
+        let (vendor, device, subsystem) = (self.entries[at].vendor, self.entries[at].device, self.entries[at].subsystem);
         let id = hex_id(vendor, device);
         if why.on_its_own() {
             if let Some(when) = listed(NEGATIVE, &id) {
@@ -623,7 +685,7 @@ impl Book {
         if why == Why::Update {
             // Новее ли то, что в каталоге, — по каталогу на диске; не знаем —
             // спросим сеть, и `pkg` не даст поставить то же самое второй раз.
-            if let (Some(have), Some(offer)) = (installed(vendor, device), catalogue_entry(vendor, device)) {
+            if let (Some(have), Some(offer)) = (installed(vendor, device, subsystem), catalogue_entry(vendor, device)) {
                 if !osupdate::newer(&offer.1, &have.version) {
                     println(&format!(
                         "drvd: {id}: {} {} is already the newest the catalogue knows",
@@ -633,8 +695,22 @@ impl Book {
                 }
             }
         }
-        let wait_ms = if why == Why::Boot { NETWORK_WAIT_MS } else { NETWORK_WAIT_LATER_MS };
-        if !network_ready(wait_ms) {
+        // 21.12: the boot pass waits for the address once, not a minute for
+        // every device without a driver; the watcher asks the catalogue for
+        // the rest when the network comes (`retry_offline`).
+        let wait_ms = match why {
+            Why::Boot if self.boot_waited => 0,
+            Why::Boot => NETWORK_WAIT_MS,
+            _ => NETWORK_WAIT_LATER_MS,
+        };
+        if why == Why::Boot {
+            self.boot_waited = true;
+        }
+        let ready = network_ready(wait_ms, || {
+            self.set(at, State::WaitingNetwork, "");
+            self.save();
+        });
+        if !ready {
             println(&format!(
                 "drvd: no driver for {id}, neither installed nor on the medium, and there is no network to ask"
             ));
@@ -670,7 +746,7 @@ impl Book {
         if why == Why::Update {
             // `pkg` не ставит пакет поверх поставленного: старый драйвер
             // останавливается и снимается, потом ставится новый.
-            if let Some(old) = installed(vendor, device) {
+            if let Some(old) = installed(vendor, device, subsystem) {
                 self.stop_driver(at);
                 let code = wait(spawn(&format!("/bin/pkg remove {}", old.package)));
                 if code != 0 {
@@ -688,7 +764,7 @@ impl Book {
             self.set(at, State::Refused, &format!("pkg refused the downloaded package ({code})"));
             return;
         }
-        match (installed(vendor, device), firmware_package(vendor, device)) {
+        match (installed(vendor, device, subsystem), firmware_package(vendor, device, subsystem)) {
             (Some(found), _) => self.start(at, found),
             (None, Some(found)) => self.firmware_ready(at, found),
             (None, None) => {
@@ -790,8 +866,8 @@ impl Book {
             if self.entries[at].state != State::Restarting || self.entries[at].retry_at > now {
                 continue;
             }
-            let (vendor, device) = (self.entries[at].vendor, self.entries[at].device);
-            match installed(vendor, device) {
+            let (vendor, device, subsystem) = (self.entries[at].vendor, self.entries[at].device, self.entries[at].subsystem);
+            match installed(vendor, device, subsystem) {
                 Some(found) => self.start(at, found),
                 None => self.set(at, State::Missing, "the package is gone"),
             }
@@ -829,7 +905,7 @@ impl Book {
                     found.place
                 ));
             }
-            self.serve(&found.place, found.vendor, found.device, Why::Plugged);
+            self.serve(&found.place, found.vendor, found.device, found.subsystem, Why::Plugged);
             if let Some(at) = self.find(&found.place, found.vendor, found.device) {
                 self.entries[at].seen = true;
             }
@@ -853,9 +929,9 @@ impl Book {
         }
         for at in 0..self.entries.len() {
             if self.entries[at].state == State::NoNetwork {
-                let (place, vendor, device) =
-                    (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device);
-                self.serve(&place, vendor, device, Why::Scan);
+                let (place, vendor, device, subsystem) =
+                    (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device, self.entries[at].subsystem);
+                self.serve(&place, vendor, device, subsystem, Why::Scan);
             }
         }
     }
@@ -877,10 +953,10 @@ impl Book {
             ) {
                 continue;
             }
-            let (place, vendor, device) = (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device);
-            let Some(file) = on_media(vendor, device) else { continue };
+            let (place, vendor, device, subsystem) = (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device, self.entries[at].subsystem);
+            let Some(file) = on_media(vendor, device, subsystem) else { continue };
             println(&format!("drvd: {}: the medium has changed, {file} drives it", hex_id(vendor, device)));
-            self.serve(&place, vendor, device, Why::Scan);
+            self.serve(&place, vendor, device, subsystem, Why::Scan);
         }
     }
 
@@ -917,9 +993,9 @@ impl Book {
                         self.entries[at].state,
                         State::Missing | State::NotAsked | State::NoNetwork | State::Refused | State::Unreachable
                     ) {
-                        let (place, vendor, device) =
-                            (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device);
-                        self.serve(&place, vendor, device, Why::Scan);
+                        let (place, vendor, device, subsystem) =
+                            (self.entries[at].place.clone(), self.entries[at].vendor, self.entries[at].device, self.entries[at].subsystem);
+                        self.serve(&place, vendor, device, subsystem, Why::Scan);
                     }
                 }
             }
@@ -928,7 +1004,7 @@ impl Book {
                     println(&format!("drvd: '{argument}' is not vendor:device"));
                     return;
                 };
-                let Some(place) = self.place_of(vendor, device) else {
+                let Some((place, subsystem)) = self.place_of(vendor, device) else {
                     println(&format!("drvd: there is no {argument} on the bus without a driver of the kernel"));
                     return;
                 };
@@ -943,10 +1019,10 @@ impl Book {
                         }
                         self.entries[at].stops.clear();
                     }
-                    self.serve(&place, vendor, device, Why::Asked);
+                    self.serve(&place, vendor, device, subsystem, Why::Asked);
                 } else {
                     println(&format!("drvd: asked to update the driver of {argument}"));
-                    self.serve(&place, vendor, device, Why::Update);
+                    self.serve(&place, vendor, device, subsystem, Why::Update);
                 }
             }
             "linux" | "native" => choose_driver(&argument, verb == "linux"),
@@ -965,7 +1041,7 @@ impl Book {
     }
 
     /// Где на шине стоит устройство без встроенного драйвера.
-    fn place_of(&self, vendor: u16, device: u16) -> Option<String> {
+    fn place_of(&self, vendor: u16, device: u16) -> Option<(String, Option<(u16, u16)>)> {
         census()
             .into_iter()
             .find(|found| {
@@ -974,7 +1050,7 @@ impl Book {
                     && (found.driver == "-" || found.driver == "a driver program" || found.state == "firmware")
                     && found.state != "not-needed"
             })
-            .map(|found| found.place)
+            .map(|found| (found.place, found.subsystem))
     }
 
     /// `ddk run` (21.12): install the developer package `/var/spool/ddk/<name>.fpk`
@@ -1002,16 +1078,16 @@ impl Book {
         };
         for id in &ids {
             let Some((vendor, device)) = parse_drive(id) else { continue };
-            let mut places: Vec<String> = self.entries.iter().filter(|e| e.vendor == vendor && e.device == device).map(|e| e.place.clone()).collect();
+            let mut places: Vec<(String, Option<(u16, u16)>)> = self.entries.iter().filter(|e| e.vendor == vendor && e.device == device).map(|e| (e.place.clone(), e.subsystem)).collect();
             if places.is_empty() {
-                places.extend(census().into_iter().filter(|f| f.vendor == vendor && f.device == device).map(|f| f.place));
+                places.extend(census().into_iter().filter(|f| f.vendor == vendor && f.device == device).map(|f| (f.place, f.subsystem)));
             }
             if places.is_empty() {
                 println(&format!("drvd: {name}: there is no {id} on the bus"));
                 continue;
             }
-            for place in places {
-                let at = self.entry(&place, vendor, device);
+            for (place, subsystem) in places {
+                let at = self.entry(&place, vendor, device, subsystem);
                 if self.entries[at].state == State::Running {
                     println(&format!("drvd: {id}: stopping {} for the developer package {name}", self.entries[at].program()));
                     self.stop_driver(at);
@@ -1019,7 +1095,7 @@ impl Book {
                     sleep_ms(500);
                 }
                 self.entries[at].stops.clear();
-                match installed(vendor, device).filter(|found| found.package == name) {
+                match installed(vendor, device, subsystem).filter(|found| found.package == name) {
                     Some(found) => self.start(at, found),
                     None => println(&format!("drvd: {name}: installed, but not chosen for {id}")),
                 }
@@ -1044,9 +1120,9 @@ impl Book {
         sleep_ms(500);
         for id in &ids {
             let Some((vendor, device)) = parse_drive(id) else { continue };
-            let places: Vec<String> = self.entries.iter().filter(|e| e.vendor == vendor && e.device == device).map(|e| e.place.clone()).collect();
-            for place in places {
-                self.serve(&place, vendor, device, Why::Asked);
+            let places: Vec<(String, Option<(u16, u16)>)> = self.entries.iter().filter(|e| e.vendor == vendor && e.device == device).map(|e| (e.place.clone(), e.subsystem)).collect();
+            for (place, subsystem) in places {
+                self.serve(&place, vendor, device, subsystem, Why::Asked);
             }
         }
     }
@@ -1164,7 +1240,7 @@ impl Book {
             let Ok(record) = catalogue.find(entry.vendor, entry.device, ARCH) else {
                 continue;
             };
-            let kind = match installed(entry.vendor, entry.device) {
+            let kind = match installed(entry.vendor, entry.device, entry.subsystem) {
                 Some(have) if !osupdate::newer(record.version, &have.version) => continue,
                 Some(_) => "update",
                 None => "install",
@@ -1227,20 +1303,25 @@ fn ask(verb: &str, argument: Option<&str>) -> i64 {
 /// installed (driver program or firmware), on the medium, in the catalogue kept
 /// on disk. 3 — none.
 fn which(id: &str) -> i64 {
-    let Some((vendor, device)) = parse_drive(id) else {
+    // 21.12: `vvvv:dddd/ssss:ssss` - the card with this subsystem.
+    let Some(drive) = Drive::parse(id) else {
         return usage();
     };
-    let id = hex_id(vendor, device);
+    let (vendor, device, subsystem) = (drive.vendor, drive.device, drive.subsystem);
+    let id = drive.to_string();
+    if devnames::support::closed_only(vendor, device, subsystem) {
+        println(&format!("drvd: {id}: no open driver runs this card (only the closed Broadcom wl)"));
+    }
     let mut any = false;
-    if let Some(found) = installed(vendor, device) {
+    if let Some(found) = installed(vendor, device, subsystem) {
         println(&format!("drvd: {id}: installed {} {} (driver /opt/{}/{})", found.package, found.version, found.package, found.driver));
         any = true;
     }
-    if let Some(found) = firmware_package(vendor, device) {
+    if let Some(found) = firmware_package(vendor, device, subsystem) {
         println(&format!("drvd: {id}: installed {} {} (firmware for the kernel driver)", found.package, found.version));
         any = true;
     }
-    if let Some(file) = on_media(vendor, device) {
+    if let Some(file) = on_media(vendor, device, subsystem) {
         println(&format!("drvd: {id}: on the medium {file}"));
         any = true;
     }
@@ -1284,6 +1365,8 @@ struct OnBus {
     device: u16,
     driver: String,
     state: String,
+    /// The ninth field (11.12); `None` - `-` (bridges, fakes without one).
+    subsystem: Option<(u16, u16)>,
 }
 
 impl OnBus {
@@ -1309,7 +1392,17 @@ fn census() -> Vec<OnBus> {
             let _class = fields.next()?;
             let driver = fields.next()?;
             let state = fields.next()?;
-            Some(OnBus { place: place.to_string(), vendor, device, driver: driver.to_string(), state: state.to_string() })
+            // Interrupt, origin, then the subsystem (21.12: `drives` entries
+            // with one).
+            let subsystem = fields.nth(2).and_then(parse_drive);
+            Some(OnBus {
+                place: place.to_string(),
+                vendor,
+                device,
+                driver: driver.to_string(),
+                state: state.to_string(),
+                subsystem,
+            })
         })
         .collect()
 }
@@ -1317,7 +1410,14 @@ fn census() -> Vec<OnBus> {
 /// Есть ли у сети адрес прямо сейчас.
 fn network_up() -> bool {
     let mut info = NetInfo::default();
-    netinfo(&mut info) >= 0 && info.present != 0 && usable(&info)
+    netinfo(&mut info) >= 0 && has_card(&info) && usable(&info)
+}
+
+/// A network card, not the loopback a machine without one has (21.12: the
+/// kernel answers `present` for `lo` too, with a zero MAC - and the boot pass
+/// waited a minute for its address on every device without a driver).
+fn has_card(info: &NetInfo) -> bool {
+    info.present != 0 && info.mac != [0u8; 6]
 }
 
 /// Годится ли адрес, чтобы спрашивать сеть: не петля (`lo` есть и у машины без
@@ -1328,14 +1428,18 @@ fn usable(info: &NetInfo) -> bool {
 
 /// Есть ли сеть, у которой можно что-то спросить; карта есть, а адреса ещё
 /// нет — подождать аренды не дольше `wait_ms`.
-fn network_ready(wait_ms: u64) -> bool {
+fn network_ready(wait_ms: u64, before_waiting: impl FnOnce()) -> bool {
     let mut info = NetInfo::default();
-    if netinfo(&mut info) < 0 || info.present == 0 {
+    if netinfo(&mut info) < 0 || !has_card(&info) {
         return false;
     }
     if usable(&info) {
         return true;
     }
+    if wait_ms == 0 {
+        return false;
+    }
+    before_waiting();
     println("drvd: waiting for the network to get an address");
     let deadline = uptime_ms() + wait_ms;
     while uptime_ms() < deadline {
@@ -1409,7 +1513,7 @@ fn registry_files() -> Vec<String> {
 /// 21.12: a developer package `ddk-*` (`ddk run`, the DDK) goes first while
 /// the driver developer mode is on (`/etc/ddk.cfg devmode=1`) and is never
 /// started when it is off.
-fn installed(vendor: u16, device: u16) -> Option<Found> {
+fn installed(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> Option<Found> {
     let mut files = registry_files();
     let developer = devmode_on();
     files.retain(|file| developer || !file.starts_with("ddk-"));
@@ -1417,7 +1521,7 @@ fn installed(vendor: u16, device: u16) -> Option<Found> {
     files.into_iter().find_map(|file| {
         let name = file.strip_suffix(".pkg")?.to_string();
         with_registry(&file, |manifest| {
-            if !manifest.drives().any(|drive| drive == Some((vendor, device))) {
+            if !user_progs::medium::serves(manifest, vendor, device, subsystem) {
                 return None;
             }
             let driver = manifest.field("driver")?;
@@ -1431,11 +1535,11 @@ fn installed(vendor: u16, device: u16) -> Option<Found> {
 }
 
 /// Installed firmware package (`firmware=`, no `driver=`) for the device.
-fn firmware_package(vendor: u16, device: u16) -> Option<Found> {
+fn firmware_package(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> Option<Found> {
     registry_files().into_iter().find_map(|file| {
         let name = file.strip_suffix(".pkg")?.to_string();
         with_registry(&file, |manifest| {
-            if !manifest.drives().any(|drive| drive == Some((vendor, device))) {
+            if !user_progs::medium::serves(manifest, vendor, device, subsystem) {
                 return None;
             }
             manifest.field("firmware")?;
@@ -1448,7 +1552,9 @@ fn firmware_package(vendor: u16, device: u16) -> Option<Found> {
 /// не драйвер (тогда служба его не трогает).
 fn package_drives(name: &str) -> Option<Vec<String>> {
     let ids: Vec<String> = with_registry(&format!("{name}.pkg"), |manifest| {
-        Some(manifest.drives().flatten().map(|(vendor, device)| hex_id(vendor, device)).collect())
+        let mut ids: Vec<String> = manifest.drives().flatten().map(|drive| hex_id(drive.vendor, drive.device)).collect();
+        ids.dedup();
+        Some(ids)
     })?;
     (!ids.is_empty()).then_some(ids)
 }
@@ -1464,10 +1570,10 @@ fn catalogue_entry(vendor: u16, device: u16) -> Option<(String, String)> {
 /// Пакет на носителе, который обслуживает устройство, - полный путь файла
 /// (`/media/ldhost-net-1.0.fpk`, в Live - `/iso-usb/FREEOS/PKG/LDHOSTNT.FPK`).
 /// Места и выбор из одинаковых - `user_progs::medium` (13.12).
-fn on_media(vendor: u16, device: u16) -> Option<String> {
+fn on_media(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> Option<String> {
     // SAFETY: см. `MANIFEST`.
     let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
-    user_progs::medium::driving(vendor, device, buffer).map(|package| package.path)
+    user_progs::medium::driving(vendor, device, subsystem, buffer).map(|package| package.path)
 }
 
 // ---------------------------------------------------------------------------
@@ -1491,7 +1597,8 @@ fn choose_driver(argument: &str, linux: bool) {
     let id = hex_id(vendor, device);
     // The package may still be on the medium (13.12: `ldhost-net` lies in
     // `/media` or on the Live medium until the card first needs it).
-    if linux && installed(vendor, device).is_none() && on_media(vendor, device).is_none() {
+    let subsystem = census().into_iter().find(|found| found.vendor == vendor && found.device == device).and_then(|found| found.subsystem);
+    if linux && installed(vendor, device, subsystem).is_none() && on_media(vendor, device, subsystem).is_none() {
         println(&format!(
             "drvd: no driver package for {id}, neither installed nor on the medium; the built-in driver stays"
         ));

@@ -255,18 +255,27 @@ fn driver_for(device: &pci::Device) -> (&'static str, &'static str) {
 /// no driver (03.12, the harness: `devices fake 17cb:1107` lets `drvd` pick
 /// the package of a card QEMU cannot emulate — only the choice of package
 /// is checked, nothing drives the fake).
-static FAKE: SpinLock<Vec<(u16, u16)>> = SpinLock::new(Vec::new());
+/// 21.12: with a subsystem (`devices fake 14e4:4365/105b:e071` - BCM43142 of
+/// a Sony VAIO, which a package naming `14e4:4365/14e4:4365` must not take).
+static FAKE: SpinLock<Vec<(u16, u16, Option<(u16, u16)>)>> = SpinLock::new(Vec::new());
 
 /// Add a fake device to the census (harness only, see [`FAKE`]).
-pub fn add_fake(vendor: u16, device: u16) {
+pub fn add_fake(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) {
     {
         let mut fake = FAKE.lock();
-        if fake.contains(&(vendor, device)) || fake.len() >= 4 {
+        if fake.iter().any(|(v, d, _)| (*v, *d) == (vendor, device)) || fake.len() >= 4 {
             return;
         }
-        fake.push((vendor, device));
+        fake.push((vendor, device, subsystem));
     }
-    crate::kprintln!("  devices     : fake device {vendor:04x}:{device:04x} added to the census (no driver, nothing behind it)");
+    match subsystem {
+        Some((sub_vendor, sub_device)) => crate::kprintln!(
+            "  devices     : fake device {vendor:04x}:{device:04x} (subsystem {sub_vendor:04x}:{sub_device:04x}) added to the census (no driver, nothing behind it)"
+        ),
+        None => crate::kprintln!(
+            "  devices     : fake device {vendor:04x}:{device:04x} added to the census (no driver, nothing behind it)"
+        ),
+    }
     changed();
 }
 
@@ -274,8 +283,9 @@ pub fn add_fake(vendor: u16, device: u16) {
 /// `user_abi::SYS_DEVICES`.
 pub fn report() -> String {
     let mut out = String::new();
-    for (index, (vendor, device)) in FAKE.lock().iter().enumerate() {
-        let _ = writeln!(out, "pci\t0000:ff:1f.{index}\t{vendor:04x}:{device:04x}\tnetwork controller\t-\tnone\tno interrupt\t-\t-\t02:80:00");
+    for (index, (vendor, device, subsystem)) in FAKE.lock().iter().enumerate() {
+        let subsystem = subsystem.map_or(String::from("-"), |(v, d)| alloc::format!("{v:04x}:{d:04x}"));
+        let _ = writeln!(out, "pci\t0000:ff:1f.{index}\t{vendor:04x}:{device:04x}\tnetwork controller\t-\tnone\tno interrupt\t-\t{subsystem}\t02:80:00");
     }
 
     // Системные устройства (фаза 69d): процессоры, память, прошивка, кадровый

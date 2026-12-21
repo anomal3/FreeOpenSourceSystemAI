@@ -4649,7 +4649,7 @@ fn prepare_drives(
                         say!("стенд: у гостя убран /media/edu-1.0.fpk (копий: {removed})");
                     }
                 }
-                "driver-edu" | "driver-hotplug" => {
+                "driver-edu" | "driver-hotplug" | "drvd-firstboot-nonet" => {
                     let edu = crate::package::edu_driver(arch, built.release)?;
                     if crate::package::restore_media_file(&disk, "edu-1.0.fpk", &edu)? {
                         say!("стенд: гостю возвращён /media/edu-1.0.fpk");
@@ -4657,7 +4657,13 @@ fn prepare_drives(
                 }
                 _ => {}
             }
-            // Файлы, которые сценарию нужны от root (03.12): оболочка стенда —
+            // drvd-firstboot-nonet (21.12): a package naming only cards with a
+            // subsystem, as ldhost-wifi names brcmfmac's BCM4365.
+            if scenario.name == "drvd-firstboot-nonet" {
+                let bytes = crate::package::subsys_probe();
+                crate::package::place_media_file(&disk, crate::package::SUBSYS_PROBE_FILE, &bytes)?;
+            }
+            // Файлы, которые сценарию нужны от root (03.12): оболочка стенда -
             // uid 1000, и в `/etc` она не пишет.
             let placed = scenarios::placed_on_state(scenario.name);
             if !placed.is_empty() {

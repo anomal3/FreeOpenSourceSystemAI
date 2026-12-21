@@ -1025,6 +1025,17 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
     match name {
         // 14.12: the script is placed anew every run.
         "linux-args-links" => &["var/tmp/fx-linux.js"],
+        // 21.12: the first boot after the installation - nothing of drvd's
+        // memory, no edu installed.
+        "drvd-firstboot-nonet" => &[
+            "opt/edu/bin/edudrv",
+            "opt/edu/bin",
+            "opt/edu",
+            "var/lib/pkg/edu.pkg",
+            "var/lib/drvd/declined",
+            "var/lib/drvd/negative",
+            "var/lib/drvd/status",
+        ],
         "driver-edu" | "driver-net" | "driver-hotplug" | "pkg" => &[
             "opt/edu/bin/edudrv",
             "opt/edu/bin",
@@ -25914,6 +25925,114 @@ pub const ALL: &[Scenario] = &[
             Step::Await("devmgr: closing on request", 15_000),
             Step::Line("exit"),
             Step::Await("finishing the session", 15_000),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Ноутбук друга (21.12, Sony VAIO, Broadcom BCM43142 `14e4:4365`
+    // подсистема `105b:e071`, Wi-Fi - единственная сеть): после установки
+    // диспетчер устройств писал <служба drvd ещё не смотрела это устройство>
+    // и <каталог ещё не проверялся>. Первая загрузка без памяти drvd
+    // (`forgotten_on_state`), без сетевой карты (`-net none`; ядро всё равно
+    // отвечает `present` за петлю), с картой `edu` (драйвер на `/media`) и
+    // `pci-testdev` (драйвера нет нигде).
+    Scenario {
+        name: "drvd-firstboot-nonet",
+        about: "Первая загрузка без сети (21.12, ноутбук с BCM43142): проход drvd пишет /var/lib/drvd/status до первого устройства и после каждого, не ждёт адреса у петли, ставит edu с /media без сети, pci-testdev - no-network; диспетчер устройств показывает, что служба смотрела, «каталог - когда появится сеть», «Найти драйвер» без сети отвечает словами; подставленный BCM43142 14e4:4365/105b:e071 не берёт пакет с drives 14e4:4365/14e4:4365 (BCM4365 brcmfmac), диспетчер пишет «открытого драйвера нет; Broadcom wl - скоро».",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &["-device", "edu,dma_mask=0xffffffffffffffff", "-device", "pci-testdev"],
+        steps: &[
+            // The status file before the first device.
+            Step::AwaitAny("drvd: the boot pass looks at 2 device(s) without a driver (/var/lib/drvd/status)", BOOT),
+            // The driver from /media without a network.
+            Step::AwaitAny("drvd: 1234:11e8 is driven by /media/edu-1.0.fpk; installing it", BOOT),
+            Step::AwaitAny("drvd: started /opt/edu/bin/edudrv for 1234:11e8", BOOT),
+            // No minute of waiting for the loopback's address.
+            Step::AwaitAny(
+                "drvd: no driver for 1b36:0005, neither installed nor on the medium, and there is no network to ask",
+                BOOT,
+            ),
+            Step::AwaitAny("init: 'drvd' finished", BOOT),
+            Step::AwaitAny("drvd: watching for new devices and for drivers that stop", BOOT),
+            Step::AwaitAny(PROMPT, BOOT),
+            Step::Line("drvd status"),
+            Step::Await("1234:11e8 running", 15_000),
+            Step::Await("1b36:0005 no-network", 15_000),
+            Step::Wait(1_000),
+            // The device manager: the service has looked, the catalogue waits.
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("window      : 'Device Manager' at", 30_000),
+            Step::Wait(1_500),
+            Step::Key("slash"),
+            Step::Type("0005"),
+            Step::Key("ret"),
+            Step::Await("devmgr: selected pci ", 15_000),
+            Step::Key("tab"),
+            Step::Await(
+                "devmgr: driver of 1b36:0005: - none, no package (drvd no-network), catalogue waits for the network",
+                15_000,
+            ),
+            Step::Wait(1_500),
+            Step::Shot("drvd-nonet-testdev"),
+            // <Найти драйвер> without a network: words, and drvd answers at once.
+            Step::Aim(Aim::ProgramSpot("Device Manager", "devmgr: button find")),
+            Step::Click,
+            Step::Await("devmgr: asked drvd to find a driver for 1b36:0005", 15_000),
+            Step::Await("devmgr: no network: drvd looks at the installed packages and the medium", 15_000),
+            Step::Await("drvd: asked to find a driver for 1b36:0005", 15_000),
+            Step::Await(
+                "drvd: no driver for 1b36:0005, neither installed nor on the medium, and there is no network to ask",
+                30_000,
+            ),
+            Step::Wait(1_500),
+            Step::Shot("drvd-nonet-find"),
+            // BCM43142 of the VAIO: the id of BCM4365, another subsystem.
+            Step::Line("devices fake 14e4:4365/105b:e071"),
+            Step::Await("fake device 14e4:4365 (subsystem 105b:e071) added to the census", 15_000),
+            Step::Await("drvd: 14e4:4365 appeared at ", 30_000),
+            Step::Await("drvd: 14e4:4365: no open driver runs this card (only the closed Broadcom wl)", 30_000),
+            Step::Await(
+                "drvd: no driver for 14e4:4365, neither installed nor on the medium, and there is no network to ask",
+                60_000,
+            ),
+            Step::Line("drvd which 14e4:4365/105b:e071"),
+            Step::Await("drvd: 14e4:4365/105b:e071: no package for it here", 30_000),
+            Step::Line("drvd which 14e4:4365/14e4:4365"),
+            Step::Await("drvd: 14e4:4365/14e4:4365: on the medium /media/subsys-probe-1.0.fpk", 30_000),
+            Step::Key("esc"),
+            Step::Key("slash"),
+            Step::Type("4365"),
+            Step::Key("ret"),
+            Step::Await(
+                "devmgr: driver of 14e4:4365: - none, no package (drvd no-network), no open driver, catalogue waits for the network",
+                30_000,
+            ),
+            Step::Wait(1_500),
+            Step::Shot("drvd-nonet-bcm43142"),
+            Step::Aim(Aim::Close("Device Manager")),
+            Step::Click,
+            Step::Await("devmgr: closing on request", 15_000),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 15_000),
+            Step::Absent("drvd: waiting for the network to get an address"),
+            Step::Absent("drvd: 14e4:4365 is driven by"),
+            Step::Absent("drvd: pkg refused"),
             Step::Absent("KERNEL PANIC"),
         ],
     },

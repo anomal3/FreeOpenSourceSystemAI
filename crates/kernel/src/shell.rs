@@ -1256,15 +1256,31 @@ fn run_builtin(line: &str) -> bool {
                 sprintln!("  {line}");
             }
         }
-        // `devices fake vvvv:dddd` (03.12, harness): a driverless device in
-        // the census for `drvd`, nothing behind it.
-        "devices" => match argument.strip_prefix("fake ").map(str::trim).and_then(|id| id.split_once(':')) {
-            Some((vendor, device)) => match (u16::from_str_radix(vendor, 16), u16::from_str_radix(device, 16)) {
-                (Ok(vendor), Ok(device)) => crate::devices::add_fake(vendor, device),
-                _ => sprintln!("  devices fake vvvv:dddd (hex)"),
-            },
-            None => sprintln!("  devices fake vvvv:dddd - a driverless device in the census (for the harness)"),
-        },
+        // `devices fake vvvv:dddd[/ssss:ssss]` (03.12, harness; the subsystem
+        // since 21.12): a driverless device in the census for `drvd`, nothing
+        // behind it.
+        "devices" => {
+            let pair = |text: &str| {
+                let (vendor, device) = text.split_once(':')?;
+                Some((u16::from_str_radix(vendor, 16).ok()?, u16::from_str_radix(device, 16).ok()?))
+            };
+            match argument.strip_prefix("fake ").map(str::trim) {
+                Some(text) => {
+                    let (id, subsystem) = match text.split_once('/') {
+                        Some((id, subsystem)) => (id, Some(pair(subsystem))),
+                        None => (text, None),
+                    };
+                    match (pair(id), subsystem) {
+                        (Some((vendor, device)), None) => crate::devices::add_fake(vendor, device, None),
+                        (Some((vendor, device)), Some(Some(subsystem))) => {
+                            crate::devices::add_fake(vendor, device, Some(subsystem));
+                        }
+                        _ => sprintln!("  devices fake vvvv:dddd[/ssss:ssss] (hex)"),
+                    }
+                }
+                None => sprintln!("  devices fake vvvv:dddd[/ssss:ssss] - a driverless device in the census (for the harness)"),
+            }
+        }
         // Intel Wi-Fi (03.12): status, scan.
         "iwlwifi" => {
             for line in crate::net::iwlwifi::shell(argument) {

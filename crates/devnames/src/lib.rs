@@ -10,7 +10,9 @@
 //!   звук по HDMI/DP" without a table row);
 //! * [`origin`] - which drivers are native, which are ports of Linux ones;
 //! * [`input`] - PS/2 touchpad identification and the ACPI scan for I2C-HID;
-//! * [`choice`] - built-in driver or the Linux one (`/etc/drivers.cfg`, 13.12).
+//! * [`choice`] - built-in driver or the Linux one (`/etc/drivers.cfg`, 13.12);
+//! * [`support`] - cards no open driver runs, or whose open Linux driver is
+//!   not in FossAi yet (21.12: Broadcom BCM43142 and the like).
 //!
 //! No allocation: everything is `&'static str` and [`core::fmt`], so the same
 //! code runs in the kernel, in programs and in the host tests. The tracker
@@ -23,6 +25,7 @@ pub mod choice;
 pub mod input;
 pub mod names;
 pub mod origin;
+pub mod support;
 
 pub use origin::{is_linux, origin_of};
 

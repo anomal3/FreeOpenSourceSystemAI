@@ -112,7 +112,7 @@ const HIDDEN: [(&str, &[&str]); 2] = [("debian", &["debian-12.fpk"]), ("craftupd
 
 /// Small packages every system gets: sample packages and the edu driver
 /// (`drvd` looks for drivers in `/media`).
-const ALWAYS: [&str; 11] = [
+const ALWAYS: [&str; 13] = [
     "hello-1.0.fpk",
     "extra-1.0.fpk",
     "orphan-1.0.fpk",
@@ -129,6 +129,13 @@ const ALWAYS: [&str; 11] = [
     // (13.12): for a network card without a native driver.
     "ldhost-net-1.0.fpk",
     "ldhost-net-firmware-20261124.fpk",
+    // The host with the Wi-Fi drivers of Linux and their firmware (19.12,
+    // 20.12; named here 21.12 - before, they were copied only because no
+    // component named them): Wi-Fi is often the only network of a laptop,
+    // and `drvd` installs them from `/media` for a card they drive, without
+    // a network.
+    "ldhost-wifi-1.0.fpk",
+    "ldhost-wifi-firmware-20261124.fpk",
 ];
 
 /// Index of the component with this id.

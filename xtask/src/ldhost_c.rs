@@ -388,12 +388,23 @@ fn out_dir(arch: Arch, release: bool) -> PathBuf {
 }
 
 /// One module's PCI ids: `(module, directory under tools/ldhost/linux, ids)`;
-/// an id is `(vendor, device)` (`PCI_ANY_ID` entries - class matches - are
-/// left out: `drives` names cards).
+/// an id is `vendor:device` (`PCI_ANY_ID` entries - class matches - are left
+/// out: `drives` names cards), with the subsystem when the table names both
+/// subvendor and subdevice (21.12, `PCI_DEVICE_SUB`: brcmfmac takes
+/// `14e4:4365` only as `14e4:4365/14e4:4365` - the same id with another
+/// subsystem is BCM43142, which it does not run). An id the module also names
+/// without a subsystem is kept once, without it.
 pub struct ModuleIds {
     pub module: String,
     pub dir: String,
-    pub ids: Vec<(u16, u16)>,
+    pub ids: Vec<fpk::Drive>,
+}
+
+/// Drop the entries with a subsystem whose id is also there without one (any
+/// subsystem covers them); order kept.
+pub fn plain_wins(ids: &mut Vec<fpk::Drive>) {
+    let plain: Vec<(u16, u16)> = ids.iter().filter(|id| id.subsystem.is_none()).map(fpk::Drive::id).collect();
+    ids.retain(|id| id.subsystem.is_none() || !plain.contains(&id.id()));
 }
 
 /// The PCI ids of every module, read from its objects of the last build
@@ -416,19 +427,24 @@ pub fn pci_ids(arch: Arch, release: bool) -> Result<Vec<ModuleIds>> {
                 for entry in table.chunks_exact(ENTRY) {
                     let word = |at: usize| u32::from_le_bytes([entry[at], entry[at + 1], entry[at + 2], entry[at + 3]]);
                     let (vendor, device, class) = (word(0), word(4), word(16));
+                    let (subvendor, subdevice) = (word(8), word(12));
                     if vendor == 0 && device == 0 && class == 0 {
                         break;
                     }
                     if vendor > 0xFFFF || device > 0xFFFF {
                         continue;
                     }
-                    let id = (vendor as u16, device as u16);
+                    // `PCI_ANY_ID` in either half: any subsystem.
+                    let subsystem =
+                        (subvendor <= 0xFFFF && subdevice <= 0xFFFF).then_some((subvendor as u16, subdevice as u16));
+                    let id = fpk::Drive { vendor: vendor as u16, device: device as u16, subsystem };
                     if !ids.contains(&id) {
                         ids.push(id);
                     }
                 }
             }
         }
+        plain_wins(&mut ids);
         let dir = module.dir.strip_prefix(&linux).unwrap_or(&module.dir).to_string_lossy().replace('\\', "/");
         all.push(ModuleIds { module: module.name, dir, ids });
     }

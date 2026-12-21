@@ -601,8 +601,9 @@ fn wired_net(dir: &str) -> bool {
 }
 
 /// The `vendor:device` pairs the wired drivers of the host claim, in the
-/// order of their modules, without repeats (`ldhost_c::pci_ids`).
-pub fn ldhost_net_drives(arch: Arch, release: bool) -> Result<Vec<(u16, u16)>> {
+/// order of their modules, without repeats (`ldhost_c::pci_ids`; with the
+/// subsystem where the table names it, 21.12).
+pub fn ldhost_net_drives(arch: Arch, release: bool) -> Result<Vec<fpk::Drive>> {
     let mut drives = Vec::new();
     for module in crate::ldhost_c::pci_ids(arch, release)? {
         if !wired_net(&module.dir) {
@@ -614,6 +615,7 @@ pub fn ldhost_net_drives(arch: Arch, release: bool) -> Result<Vec<(u16, u16)>> {
             }
         }
     }
+    crate::ldhost_c::plain_wins(&mut drives);
     Ok(drives)
 }
 
@@ -639,7 +641,7 @@ pub fn ldhost_net(arch: Arch, release: bool, with_firmware: bool) -> Result<Vec<
     if drives.is_empty() {
         bail!("драйвер-хост: ни один модуль из tools/ldhost/linux/MODULES не назвал карт (pci_device_id)");
     }
-    let drives: Vec<String> = drives.iter().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
+    let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
     let mut package = Builder::new(Kind::Package, LDHOST_NET, "1.0");
     package.field("summary", "The Linux driver host with wired network drivers of Linux v6.12 (e1000, e1000e, igb, igc, r8169, tg3, ...): they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы сетевых карт из Linux");
@@ -694,6 +696,7 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
                 }
             }
         }
+        crate::ldhost_c::plain_wins(&mut drives);
         Ok((bytes, drives))
     })?;
     // The binary of the run back to what the environment says (a relink).
@@ -703,7 +706,9 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
     }
     let license_path = paths::workspace_root().join("tools/ldhost/LICENSE");
     let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
-    let drives: Vec<String> = drives.iter().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
+    // 21.12: `14e4:4365/14e4:4365`, `14e4:4355/14e4:4355` (brcmfmac's
+    // `BRCMF_PCIE_DEVICE_SUB`) - not BCM43142 `14e4:4365` of other boards.
+    let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
     let mut package = Builder::new(Kind::Package, LDHOST_WIFI, "1.0");
     package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi with iwlmvm and iwldvm, rtw88, rtw89, rtlwifi, ath9k, ath10k, mt7921e, mt7925e, brcmfmac): they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы Wi-Fi из Linux");
@@ -718,6 +723,21 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
     let mut bytes = package.finish();
     crate::keys::sign(&mut bytes, &crate::keys::release()?);
     Ok(bytes)
+}
+
+/// The file of [`subsys_probe`] in `/media`.
+pub const SUBSYS_PROBE_FILE: &str = "subsys-probe-1.0.fpk";
+
+/// A package for the scenario `drvd-firstboot-nonet` (21.12): it names only
+/// cards with a subsystem, as `ldhost-wifi` names brcmfmac's BCM4365 and
+/// BCM4355 - `drvd which` must find it for `14e4:4365/14e4:4365` and not for
+/// BCM43142 `14e4:4365/105b:e071`. Never installed: unsigned, no files.
+pub fn subsys_probe() -> Vec<u8> {
+    let mut package = Builder::new(Kind::Package, "subsys-probe", "1.0");
+    package.field("summary", "The harness: drives only cards with a given subsystem (never installed)");
+    package.field("drives", "14e4:4365/14e4:4365 14e4:4355/14e4:4355");
+    package.field("driver", "bin/none");
+    package.finish()
 }
 
 /// Пакеты-драйверы, которые уезжают в каталог драйверов репозитория (Д4).

@@ -176,9 +176,25 @@ pub fn find(name: &str, buffer: &mut [u8]) -> Option<Package> {
     }
 }
 
+/// Does the field `drives` of a package name the card `vendor:device` with the
+/// subsystem `subsystem` (21.12): an entry with a subsystem only that card
+/// (`fpk::Drive`); an entry without one any card of the id - except an id no
+/// open driver runs with this subsystem (`devnames::support::closed_only`:
+/// packages of 0.9.1292 name `14e4:4365` without the subsystem, and BCM43142
+/// is not the BCM4365 of brcmfmac). One rule for `drvd` and the device
+/// manager.
+#[must_use]
+pub fn serves(manifest: &Manifest<'_>, vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> bool {
+    let closed = devnames::support::closed_only(vendor, device, subsystem);
+    manifest
+        .drives()
+        .flatten()
+        .any(|drive| drive.matches(vendor, device, subsystem) && (drive.subsystem.is_some() || !closed))
+}
+
 /// The package on the medium that drives the PCI/USB device `vendor:device`
-/// (its `drives` field names it): the newest of a name; of several names -
-/// the first found.
-pub fn driving(vendor: u16, device: u16, buffer: &mut [u8]) -> Option<Package> {
-    packages(buffer, |_, manifest| manifest.drives().any(|drive| drive == Some((vendor, device)))).into_iter().next()
+/// with the subsystem `subsystem` (its `drives` field names it, [`serves`]):
+/// the newest of a name; of several names - the first found.
+pub fn driving(vendor: u16, device: u16, subsystem: Option<(u16, u16)>, buffer: &mut [u8]) -> Option<Package> {
+    packages(buffer, |_, manifest| serves(manifest, vendor, device, subsystem)).into_iter().next()
 }

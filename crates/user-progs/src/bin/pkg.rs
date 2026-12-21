@@ -419,11 +419,21 @@ fn install_file(path: &str) -> i64 {
     }
     for drive in manifest.drives() {
         match drive {
-            Some((vendor, device)) => {
-                Line::new().str("pkg: ").str(name).str(" drives ").hex4(vendor).str(":").hex4(device).end();
+            Some(drive) => {
+                let mut line = Line::new();
+                line.str("pkg: ").str(name).str(" drives ").hex4(drive.vendor).str(":").hex4(drive.device);
+                // 21.12: only the card with this subsystem.
+                if let Some((vendor, device)) = drive.subsystem {
+                    line.str("/").hex4(vendor).str(":").hex4(device);
+                }
+                line.end();
             }
             None => {
-                Line::new().str("pkg: ").str(name).str(" names a device it drives in a form other than vendor:device").end();
+                Line::new()
+                    .str("pkg: ")
+                    .str(name)
+                    .str(" names a device it drives in a form other than vendor:device[/subvendor:subdevice]")
+                    .end();
                 close(fd);
                 return 1;
             }

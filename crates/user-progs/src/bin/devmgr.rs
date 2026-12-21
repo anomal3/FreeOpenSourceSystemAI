@@ -71,8 +71,8 @@ use user_progs::app::{self, App, Spec};
 use core::cell::RefCell;
 
 use user_progs::{
-    Dirent, SysInfo, WIN_KEY_DOWN, WIN_KEY_END, WIN_KEY_HOME, WIN_KEY_LEFT, WIN_KEY_PAGE_DOWN, WIN_KEY_PAGE_UP,
-    WIN_KEY_RIGHT, WIN_KEY_UP, close, create, devices, kernel_command, open, println, read, readdir, spawn,
+    Dirent, NetInfo, SysInfo, WIN_KEY_DOWN, WIN_KEY_END, WIN_KEY_HOME, WIN_KEY_LEFT, WIN_KEY_PAGE_DOWN, WIN_KEY_PAGE_UP,
+    WIN_KEY_RIGHT, WIN_KEY_UP, close, create, devices, kernel_command, netinfo, open, println, read, readdir, spawn,
 };
 
 const SPEC: Spec = Spec {
@@ -610,7 +610,8 @@ struct DriverPackage {
     name: String,
     version: String,
     program: String,
-    drives: Vec<String>,
+    /// `drives` of the manifest (21.12: with subsystems, `fpk::Drive`).
+    drives: Vec<fpk::Drive>,
     /// Пакет несёт программу-драйвер, а не только прошивку.
     has_program: bool,
 }
@@ -623,6 +624,9 @@ struct DrvView {
     catalogue_time: u64,
     /// `/etc/drivers.cfg` (13.12): карты, отданные драйверу Linux.
     choice: String,
+    /// The machine has a network with an address (21.12): without one the
+    /// catalogue waits, and the page says so.
+    online: bool,
 }
 
 impl DrvView {
@@ -634,8 +638,17 @@ impl DrvView {
         self.offers.iter().find(|offer| offer.id == id)
     }
 
-    fn package(&self, id: &str) -> Option<&DriverPackage> {
-        self.packages.iter().find(|package| package.drives.iter().any(|drive| drive == id))
+    /// The installed package that drives the device (21.12: by the subsystem
+    /// too - the rule of `user_progs::medium::serves`, which `drvd` follows).
+    fn package(&self, device: &Device) -> Option<&DriverPackage> {
+        let (vendor, model, subsystem) = pci_triple(device)?;
+        let closed = devnames::support::closed_only(vendor, model, subsystem);
+        self.packages.iter().find(|package| {
+            package
+                .drives
+                .iter()
+                .any(|drive| drive.matches(vendor, model, subsystem) && (drive.subsystem.is_some() || !closed))
+        })
     }
 }
 
@@ -681,6 +694,7 @@ fn read_drv_view() -> DrvView {
         }
     }
     view.packages = driver_packages();
+    view.online = network_usable();
     view.choice =
         read_bytes(devnames::choice::PATH, 16 * 1024).and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
     view
@@ -725,8 +739,7 @@ fn driver_packages() -> Vec<DriverPackage> {
         let Ok(manifest) = fpk::Manifest::parse(&header, &bytes) else {
             continue;
         };
-        let drives: Vec<String> =
-            manifest.drives().flatten().map(|(vendor, device)| format!("{vendor:04x}:{device:04x}")).collect();
+        let drives: Vec<fpk::Drive> = manifest.drives().flatten().collect();
         if drives.is_empty() {
             continue;
         }
@@ -760,7 +773,36 @@ fn ask_drvd(verb: &str, argument: &str) -> bool {
     false
 }
 
-/// Что служба делает с устройством — словами.
+/// `vendor`, `device` and the subsystem of a device (21.12).
+fn pci_triple(device: &Device) -> Option<(u16, u16, Option<(u16, u16)>)> {
+    let (vendor, model) = devnames::parse_id(&device.id)?;
+    Some((vendor, model, device.subsystem.as_deref().and_then(devnames::parse_id)))
+}
+
+/// Why a PCI card has no driver, if `devnames::support` knows (21.12:
+/// BCM43142 - no open driver, Broadcom wl only).
+fn device_note(device: &Device) -> Option<&'static str> {
+    if device.bus != Bus::Pci {
+        return None;
+    }
+    let (vendor, model, subsystem) = pci_triple(device)?;
+    devnames::support::note(vendor, model, subsystem)
+}
+
+/// A network with an address, as `drvd` counts it (21.12): a card, not the
+/// loopback of a machine without one, and a gateway.
+fn network_usable() -> bool {
+    let mut info = NetInfo::default();
+    netinfo(&mut info) >= 0
+        && info.present != 0
+        && info.mac != [0u8; 6]
+        && info.address != 0
+        && info.gateway != 0
+        && info.address >> 24 != 127
+        && info.address & 0xFF != 127
+}
+
+/// Что служба делает с устройством - словами.
 fn served_text(state: &str) -> &'static str {
     match state {
         "running" => "Драйвер работает; служба перезапустит его, если он упадёт",
@@ -769,7 +811,10 @@ fn served_text(state: &str) -> &'static str {
         "failed" => "Драйвер падал раз за разом — служба его больше не запускает",
         "missing" => "Драйвера нет ни в системе, ни на носителе, ни в каталоге",
         "not-asked" => "Каталог недавно ответил «нет» — служба спросит снова через сутки",
-        "no-network" => "Драйвера нет в системе, а сети, чтобы спросить каталог, нет",
+        "no-network" => "Драйвера нет ни в системе, ни на носителе; каталог драйверов служба спросит, когда появится сеть",
+        // 21.12: the boot pass writes its file before the first device.
+        "queued" => "Служба посмотрит это устройство в проходе при загрузке - он ещё идёт",
+        "waiting-network" => "Драйвера нет ни в системе, ни на носителе; служба ждёт адреса сети, чтобы спросить каталог",
         "refused" => "Установщик отверг пакет драйвера",
         "unreachable" => "Каталог драйверов не ответил",
         "declined" => "Вы удалили драйвер — служба не ищет его сама",
@@ -1240,7 +1285,7 @@ impl Manager {
     }
 
     fn source_of(&self, device: &Device) -> String {
-        match self.drv.package(&device.id) {
+        match self.drv.package(device) {
             Some(package) if device.driver.as_deref() == Some(PROGRAM_DRIVER) => {
                 format!("Пакет {} {}", package.name, package.version)
             }
@@ -1251,12 +1296,16 @@ impl Manager {
     fn driver_facts(&self, device: &Device) -> Vec<(&'static str, String)> {
         if Self::package_side(device) {
             let mut facts = Vec::new();
-            match self.drv.package(&device.id) {
+            match self.drv.package(device) {
                 Some(package) => {
                     facts.push(("Драйвер", format!("Пакет {} {}", package.name, package.version)));
                     facts.push(("Программа", package.program.clone()));
                 }
                 None => facts.push(("Драйвер", String::from("Нет"))),
+            }
+            // 21.12: BCM43142 and the like - why there is none.
+            if let Some(why) = device_note(device) {
+                facts.push(("Почему", why.to_string()));
             }
             let served = self.drv.served(device);
             facts.push(("Служба drvd", served_text(served.map_or("", |served| served.state.as_str())).to_string()));
@@ -1266,6 +1315,9 @@ impl Manager {
             let catalogue = match self.drv.offer(&device.id) {
                 Some(offer) if offer.kind == "update" => format!("Есть новее: {} {}", offer.package, offer.version),
                 Some(offer) => format!("Есть драйвер: {} {}", offer.package, offer.version),
+                None if self.drv.catalogue_time == 0 && !self.drv.online => {
+                    String::from("Сети нет: каталог драйверов служба проверит, когда она появится")
+                }
                 None if self.drv.catalogue_time == 0 => String::from("Каталог драйверов ещё не проверялся"),
                 None => String::from("Нового для устройства в каталоге нет"),
             };
@@ -1319,7 +1371,7 @@ impl Manager {
             out.extend(switch);
             return out;
         }
-        let package = self.drv.package(&device.id).is_some();
+        let package = self.drv.package(device).is_some();
         if device.driver.as_deref() == Some(PROGRAM_DRIVER) {
             let newer = self.drv.offer(&device.id).is_some_and(|offer| offer.kind == "update");
             out.push((Act::Update, "Обновить драйвер", if newer { Weight::Primary } else { Weight::Normal }));
@@ -1344,11 +1396,12 @@ impl Manager {
             return None;
         }
         let (vendor, model) = devnames::parse_id(&device.id)?;
+        let subsystem = device.subsystem.as_deref().and_then(devnames::parse_id);
         let packaged = self
             .drv
             .packages
             .iter()
-            .any(|package| package.has_program && package.drives.iter().any(|drive| *drive == device.id));
+            .any(|package| package.has_program && package.drives.iter().any(|drive| drive.matches(vendor, model, subsystem)));
         if !packaged {
             return None;
         }
@@ -1362,7 +1415,7 @@ impl Manager {
     fn action_rects(&self, ctx: Ctx, plan: &Plan, device: &Device) -> Vec<(Act, Rect, &'static str, Weight)> {
         let area = tab_area(ctx, plan);
         let step = line_h(ctx, Role::Body) + ctx.px(10) as i32;
-        let y = area.y + self.driver_facts(device).len() as i32 * step + ctx.px(6) as i32;
+        let y = area.y + facts_rows(ctx, area, &self.driver_facts(device)) as i32 * step + ctx.px(6) as i32;
         let h = ctx.px(34);
         let mut x = area.x;
         let mut out = Vec::new();
@@ -1411,14 +1464,23 @@ impl Manager {
         };
         let package = self
             .drv
-            .package(&device.id)
+            .package(device)
             .map_or(String::from("no package"), |package| format!("package {} {}", package.name, package.version));
         let state = self.drv.served(device).map_or("-", |served| served.state.as_str());
         let line = format!(
-            "devmgr: driver of {}: {} {}, {package} (drvd {state})",
+            "devmgr: driver of {}: {} {}, {package} (drvd {state}){}{}",
             device.id,
             device.driver.as_deref().unwrap_or("-"),
-            device.state.tag()
+            device.state.tag(),
+            // 21.12, for the harness: what the page says besides.
+            match pci_triple(device) {
+                Some((vendor, model, subsystem)) if devnames::support::closed_only(vendor, model, subsystem) => {
+                    ", no open driver"
+                }
+                _ if device_note(device).is_some() => ", open driver not ported",
+                _ => "",
+            },
+            if self.drv.catalogue_time == 0 && !self.drv.online { ", catalogue waits for the network" } else { "" }
         );
         if line != self.told_driver {
             println(&line);
@@ -1433,13 +1495,28 @@ impl Manager {
         };
         let id = device.id.clone();
         let name = display_name(device);
+        let why = device_note(device);
+        let online = self.drv.online;
         let (what, place) = (device.what.clone(), device.place.clone());
         let refused = String::from("Служба drvd не принимает просьбы — она запущена?");
         match act {
             Act::Find => {
                 self.notice = Some(if ask_drvd("find", &id) {
                     println(&format!("devmgr: asked drvd to find a driver for {id}"));
-                    format!("Служба drvd ищет драйвер для {id}: установленные пакеты, носитель, каталог в сети")
+                    // 21.12: without a network the person should not wait for
+                    // the catalogue; and BCM43142 has no open driver at all.
+                    let look = if online {
+                        format!("Служба drvd ищет драйвер для {id}: установленные пакеты, носитель, каталог в сети")
+                    } else {
+                        println("devmgr: no network: drvd looks at the installed packages and the medium, the catalogue waits for the network");
+                        format!(
+                            "Сети нет: служба drvd ищет драйвер для {id} в установленных пакетах и на носителе, а каталог в сети спросит, когда сеть появится"
+                        )
+                    };
+                    match why {
+                        Some(why) => format!("{why}. {look}"),
+                        None => look,
+                    }
                 } else {
                     refused
                 });
@@ -1453,7 +1530,7 @@ impl Manager {
                 });
             }
             Act::Remove => {
-                let Some(package) = self.drv.package(&id).map(|package| package.name.clone()) else {
+                let Some(package) = self.drv.package(device).map(|package| package.name.clone()) else {
                     return;
                 };
                 if self.remove_armed != Some(self.selected) {
@@ -2027,7 +2104,7 @@ fn banner(ctx: Ctx, s: &mut Surface, area: Rect, text: &str, tone: Tone) -> i32 
 /// Пары «подпись — значение» в две колонки.
 fn facts_table(ctx: Ctx, s: &mut Surface, area: Rect, y: i32, facts: &[(&str, String)]) -> i32 {
     let p = ctx.palette;
-    let label_w = (area.w * 2 / 5).min(ctx.px(230));
+    let label_w = facts_label_w(ctx, area);
     let step = line_h(ctx, Role::Body) + ctx.px(10) as i32;
     let mut y = y;
     for (label, value) in facts {
@@ -2035,10 +2112,56 @@ fn facts_table(ctx: Ctx, s: &mut Surface, area: Rect, y: i32, facts: &[(&str, St
             break;
         }
         paint::text_clipped(ctx, s, Role::Body, area.x, y, label_w, label, p.ink3);
-        paint::text_clipped(ctx, s, Role::Body, area.x + label_w as i32, y, area.w.saturating_sub(label_w), value, p.ink);
-        y += step;
+        // 21.12: a long value (why BCM43142 has no driver, what drvd does)
+        // goes on to the next lines instead of ending in an ellipsis.
+        for line in wrap_value(ctx, value, area.w.saturating_sub(label_w)) {
+            if y + step > area.bottom() {
+                break;
+            }
+            paint::text_clipped(ctx, s, Role::Body, area.x + label_w as i32, y, area.w.saturating_sub(label_w), &line, p.ink);
+            y += step;
+        }
     }
     y
+}
+
+fn facts_label_w(ctx: Ctx, area: Rect) -> u32 {
+    (area.w * 2 / 5).min(ctx.px(230))
+}
+
+/// How many lines [`facts_table`] takes for `facts` (the buttons go below).
+fn facts_rows(ctx: Ctx, area: Rect, facts: &[(&str, String)]) -> usize {
+    let width = area.w.saturating_sub(facts_label_w(ctx, area));
+    facts.iter().map(|(_, value)| wrap_value(ctx, value, width).len()).sum()
+}
+
+/// A value of the table in lines no wider than `width`, by words; at most
+/// four lines (the last one is clipped).
+fn wrap_value(ctx: Ctx, text: &str, width: u32) -> Vec<String> {
+    let face = ctx.face(Role::Body);
+    if width == 0 || face.width(text) <= width {
+        return vec![text.to_string()];
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut line = String::new();
+    for word in text.split(' ') {
+        let candidate = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+        if !line.is_empty() && face.width(&candidate) > width {
+            lines.push(core::mem::take(&mut line));
+            line = word.to_string();
+        } else {
+            line = candidate;
+        }
+    }
+    if !line.is_empty() {
+        lines.push(line);
+    }
+    if lines.len() > 4 {
+        let rest = lines[3..].join(" ");
+        lines.truncate(3);
+        lines.push(rest);
+    }
+    lines
 }
 
 /// Строки журнала ядра: время, тег цветом акцента, текст. Последняя видна.

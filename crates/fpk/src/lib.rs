@@ -372,6 +372,59 @@ pub fn parse_drive(text: &str) -> Option<(u16, u16)> {
     Some((u16::from_str_radix(vendor, 16).ok()?, u16::from_str_radix(device, 16).ok()?))
 }
 
+/// One entry of the field `drives` (21.12): `vvvv:dddd` - every card with this
+/// id, or `vvvv:dddd/ssss:ssss` - only the card whose subsystem (vendor and
+/// device of the board, PCI config `0x2C`) is this one, as a Linux table says
+/// with `PCI_DEVICE_SUB`. `14e4:4365` is BCM4365, which brcmfmac runs, only
+/// with the subsystem `14e4:4365`; with another one (Sony VAIO, `105b:e071`)
+/// the same id is BCM43142, which no open driver runs.
+///
+/// An entry with a subsystem is not `vendor:device` for [`parse_drive`]: `pkg`
+/// and `drvd` older than 21.12 refuse or skip it, never take it for every card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Drive {
+    pub vendor: u16,
+    pub device: u16,
+    /// `None` - any subsystem.
+    pub subsystem: Option<(u16, u16)>,
+}
+
+impl Drive {
+    /// `vvvv:dddd` or `vvvv:dddd/ssss:ssss`.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let (id, subsystem) = match text.split_once('/') {
+            Some((id, subsystem)) => (id, Some(parse_drive(subsystem)?)),
+            None => (text, None),
+        };
+        let (vendor, device) = parse_drive(id)?;
+        Some(Self { vendor, device, subsystem })
+    }
+
+    /// `vendor:device` without the subsystem.
+    #[must_use]
+    pub const fn id(&self) -> (u16, u16) {
+        (self.vendor, self.device)
+    }
+
+    /// Does the entry name this card. An entry with a subsystem never names a
+    /// card whose subsystem is unknown (`None`).
+    #[must_use]
+    pub fn matches(&self, vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> bool {
+        self.vendor == vendor && self.device == device && self.subsystem.map_or(true, |wanted| subsystem == Some(wanted))
+    }
+}
+
+impl core::fmt::Display for Drive {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "{:04x}:{:04x}", self.vendor, self.device)?;
+        if let Some((vendor, device)) = self.subsystem {
+            write!(f, "/{vendor:04x}:{device:04x}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Заголовок контейнера — всё, что нужно знать до чтения манифеста.
 #[derive(Debug, Clone, Copy)]
 pub struct Header {
@@ -628,11 +681,13 @@ impl<'a> Manifest<'a> {
     /// молча оставила бы пакет без сети, и разбираться с этим пришлось бы по
     /// поведению, а не по отказу установки.
     /// Устройства, которые обслуживает пакет-драйвер: поле `drives`, пары
-    /// `vendor:device` шестнадцатеричными числами через пробел (`1234:11e8`).
-    /// `None` в итераторе — запись, которую разобрать нельзя: установщик
+    /// `vendor:device` шестнадцатеричными числами через пробел (`1234:11e8`),
+    /// с 21.12 и `vendor:device/subvendor:subdevice` - только карта с этой
+    /// подсистемой ([`Drive`]).
+    /// `None` в итераторе - запись, которую разобрать нельзя: установщик
     /// обязан отвергнуть такой пакет, а не молча пропустить запись.
-    pub fn drives(&self) -> impl Iterator<Item = Option<(u16, u16)>> + 'a {
-        self.field("drives").unwrap_or("").split_whitespace().map(parse_drive)
+    pub fn drives(&self) -> impl Iterator<Item = Option<Drive>> + 'a {
+        self.field("drives").unwrap_or("").split_whitespace().map(Drive::parse)
     }
 
     pub fn rights(&self) -> Result<Rights, Error> {
@@ -870,6 +925,23 @@ fn read_u64(bytes: &[u8], at: usize) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_drive_with_a_subsystem_names_only_that_card() {
+        let any = super::Drive::parse("1234:11e8").unwrap();
+        assert!(any.matches(0x1234, 0x11e8, None));
+        assert!(any.matches(0x1234, 0x11e8, Some((0x1af4, 0x1100))));
+        let sub = super::Drive::parse("14e4:4365/14e4:4365").unwrap();
+        assert_eq!(sub.subsystem, Some((0x14e4, 0x4365)));
+        assert!(sub.matches(0x14e4, 0x4365, Some((0x14e4, 0x4365))));
+        // BCM43142 of a Sony VAIO: the same id, another subsystem.
+        assert!(!sub.matches(0x14e4, 0x4365, Some((0x105b, 0xe071))));
+        assert!(!sub.matches(0x14e4, 0x4365, None));
+        assert_eq!(super::Drive::parse("14e4:4365/14e4"), None);
+        assert_eq!(super::Drive::parse("14e4:4365/"), None);
+        // The old parser does not take it for every card.
+        assert_eq!(super::parse_drive("14e4:4365/14e4:4365"), None);
+    }
+
     use super::*;
 
     /// Сумма сверяется с известным значением, а не сама с собой: своя
