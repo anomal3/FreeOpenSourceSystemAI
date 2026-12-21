@@ -112,7 +112,16 @@ pub fn build_dir() -> PathBuf {
 /// Внутри `build/`, то есть в .gitignore. Журнал прогона — не артефакт проекта,
 /// а свидетельство одного запуска; хранить их в истории значит хранить мегабайты
 /// снимков, которые перестают что-либо значить на следующем коммите.
+///
+/// `FOSSAI_TEST_DIR` (21.12) - свой каталог вместо общего `build/test`:
+/// агенты на одном ПК гоняют сценарии одновременно, и снимки с журналами
+/// одних имён в общем каталоге обрезали бы друг друга. Относительный путь -
+/// от корня проекта.
 pub fn test_dir() -> PathBuf {
+    if let Some(own) = std::env::var_os("FOSSAI_TEST_DIR").filter(|value| !value.is_empty()) {
+        let own = PathBuf::from(own);
+        return if own.is_absolute() { own } else { workspace_root().join(own) };
+    }
     build_dir().join("test")
 }
 
