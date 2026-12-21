@@ -77,11 +77,11 @@ struct Record {
     size: u64,
     sha256: [u8; 32],
     unpacked: u64,
+    /// Компоненты, которые ставятся раньше (`needs=`; 21.12: `ddk-rust` -> `ddk`).
+    needs: &'static str,
 }
 
 /// Имя и версия пакета из его манифеста (как их потом прочитает `pkg`).
-    /// Компоненты, которые ставятся раньше (`needs=`; 21.12: `ddk-rust` -> `ddk`).
-    needs: &'static str,
 fn name_version(bytes: &[u8]) -> Result<(String, String)> {
     let header = fpk::Header::parse(bytes).map_err(|err| anyhow::anyhow!("пакет не разбирается: {err:?}"))?;
     let start = header.manifest_offset() as usize;
@@ -149,10 +149,10 @@ fn record(id: &str, title: &str, arch: Arch, bytes: &[u8], data: Option<Vec<u8>>
         size: body.len() as u64,
         sha256: osupdate::index::build::hash(&body),
         unpacked,
+        needs: "",
     })
 }
 
-        needs: "",
 /// Записать `components` и `components.sig`.
 fn write_catalogue(records: &[Record], dir: &Path) -> Result<()> {
     let offers: Vec<components::build::Offer<'_>> = records
@@ -203,6 +203,9 @@ pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
         let bytes = fs::read(&ddk).with_context(|| format!("не удалось прочитать {}", ddk.display()))?;
         let data = packed(crate::ddk::PACKAGE, &ddk, &bytes)?;
         records.push(record(crate::ddk::PACKAGE, DDK_TITLE, arch, &bytes, Some(data), dir)?);
+        // 21.12, DDK stage 2: Rust for drivers (rustc, cargo, fossai-driver),
+        // after the DDK (`needs=ddk`).
+        records.push(ddk_rust_record(arch, &crate::ddk_rust::build(arch)?, dir)?);
         // 21.12: the non-free Broadcom wl - only our open part; its closed
         // part the machine fetches from Broadcom itself (`crate::broadcom_wl`).
         let wl = crate::broadcom_wl::package(arch, true)?;
@@ -211,18 +214,7 @@ pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
     }
     write_catalogue(&records, dir)
 }
-        // 21.12, DDK stage 2: Rust for drivers (rustc, cargo, fossai-driver),
-        // after the DDK (`needs=ddk`).
-        records.push(ddk_rust_record(arch, &crate::ddk_rust::build(arch)?, dir)?);
 
-/// Имя DDK в каталоге (для человека).
-const DDK_TITLE: &str = "Набор для драйверов (DDK)";
-
-/// Пробный компонент стенда: `demo` 1.0, около 3 МиБ (половина — текст,
-/// половина — плохо сжимаемое), чтобы файл `fzc` был больше мегабайта и
-/// сервер стенда мог оборвать его на середине.
-fn demo_package() -> Vec<u8> {
-    let mut text = Vec::with_capacity(3 << 19);
 /// Запись `ddk-rust` (нужен `ddk`).
 fn ddk_rust_record(arch: Arch, path: &Path, dir: &Path) -> Result<Record> {
     let bytes = fs::read(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
@@ -232,6 +224,14 @@ fn ddk_rust_record(arch: Arch, path: &Path, dir: &Path) -> Result<Record> {
     Ok(record)
 }
 
+/// Имя DDK в каталоге (для человека).
+const DDK_TITLE: &str = "Набор для драйверов (DDK)";
+
+/// Пробный компонент стенда: `demo` 1.0, около 3 МиБ (половина — текст,
+/// половина — плохо сжимаемое), чтобы файл `fzc` был больше мегабайта и
+/// сервер стенда мог оборвать его на середине.
+fn demo_package() -> Vec<u8> {
+    let mut text = Vec::with_capacity(3 << 19);
     let mut n = 0u32;
     while text.len() < 3 << 19 {
         text.extend_from_slice(format!("FossAi network component test line {n}\n").as_bytes());
@@ -266,12 +266,12 @@ pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>, ddk_rust: Option<
         let data = packed(crate::ddk::PACKAGE, ddk, &bytes)?;
         records.push(record(crate::ddk::PACKAGE, DDK_TITLE, arch, &bytes, Some(data), dir)?);
     }
+    if let Some(path) = ddk_rust {
+        records.push(ddk_rust_record(arch, path, dir)?);
+    }
     if let Some(wl) = wl {
         let data = crate::image::compress_parallel(wl, 6);
         records.push(record(crate::broadcom_wl::PACKAGE, crate::broadcom_wl::TITLE, arch, wl, Some(data), dir)?);
     }
     write_catalogue(&records, dir)
 }
-    if let Some(path) = ddk_rust {
-        records.push(ddk_rust_record(arch, path, dir)?);
-    }

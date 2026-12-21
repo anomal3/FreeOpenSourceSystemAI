@@ -33,7 +33,6 @@
 //! ничего из драйвер-хоста (GPL-2.0-only) в себя не линкует: она только
 //! зовёт компилятор и раскладывает файлы.
 //!
-//! # Подпись и режим разработчика
 //! # Rust (этап 2, 21.12)
 //!
 //! `ddk new <имя> --pci vvvv:dddd --lang rust [--template net|empty]` — проект
@@ -45,6 +44,7 @@
 //! готовыми core/alloc, `fossai-driver` из `/opt/ddk-rust/vendor`, без сети.
 //! `run/test/submit` — те же; пакет `ddk-<имя>` несёт `bin/<имя>`.
 //!
+//! # Подпись и режим разработчика
 //!
 //! Пакету с правом `devices` система верит, только если он подписан ключом
 //! из `/os-keys`. Ключа выпуска на машине нет и быть не может, поэтому
@@ -72,11 +72,11 @@ use user_progs::{
 };
 
 const DDK: &str = "/opt/ddk";
-const BASH: &str = "/opt/debian/bin/bash";
 /// The component ddk-rust (stage 2): rustc, cargo, fossai-driver.
 const DDK_RUST: &str = "/opt/ddk-rust";
 /// The target of drivers in Rust.
 const RUST_TARGET: &str = "x86_64-unknown-none";
+const BASH: &str = "/opt/debian/bin/bash";
 const CFG: &str = "/etc/ddk.cfg";
 const SPOOL: &str = "/var/spool/ddk";
 const ASK_DIR: &str = "/var/lib/drvd/ask";
@@ -150,11 +150,11 @@ fn main(words: &[String]) -> i64 {
 fn usage() {
     println("FossAi DDK 1.0 - drivers of Linux (C) and drivers in Rust built, run and tested on this machine");
     println("  ddk new <name> --pci vvvv:dddd [--from <dir> --path drivers/...] [--template net|empty] [--module <m>] [--wifi] [--force]");
+    println("  ddk new <name> --pci vvvv:dddd --lang rust [--template net|empty] [--force]   (component ddk-rust: crate fossai-driver)");
     println("  ddk build|run|stop|log|test [<name>]");
     println("  ddk submit [<name>] [--server <tracker url>]");
     println("  ddk devmode on|off|status");
     println("  ddk devices          the PCI cards of this machine (lspci), those without a driver marked");
-    println("  ddk new <name> --pci vvvv:dddd --lang rust [--template net|empty] [--force]   (component ddk-rust: crate fossai-driver)");
     println("  ddk list");
     println("Instructions for an AI agent: /opt/ddk/AGENTS.md");
 }
@@ -423,12 +423,12 @@ struct Project {
     wifi: bool,
     /// `net` — a network card (test: interface, DHCP, ping).
     kind: String,
+    /// `c` (the Linux driver host) or `rust` (a program on fossai-driver).
+    lang: String,
 }
 
 impl Project {
     fn package(&self) -> String {
-    /// `c` (the Linux driver host) or `rust` (a program on fossai-driver).
-    lang: String,
         format!("ddk-{}", self.name.replace('_', "-"))
     }
     fn build_dir(&self) -> String {
@@ -494,11 +494,11 @@ fn load(dir: &str) -> Res<Project> {
         modules,
         wifi: value(&text, "wifi") == Some("1"),
         kind: value(&text, "kind").unwrap_or("other").to_string(),
+        lang,
     })
 }
 
 /// The project named in the arguments, the one of the current directory, or
-        lang,
 /// the only one in `~/ddk`.
 fn project(words: &[String]) -> Res<Project> {
     if let Some(name) = words.first().filter(|w| !w.starts_with('-')) {
@@ -533,10 +533,6 @@ fn new(words: &[String]) -> Res {
         return Err(String::from("the name must be a C identifier: lower case letters, digits and _, up to 24"));
     }
     let pci = option(words, "--pci").and_then(parse_pci).ok_or("--pci vvvv:dddd is needed: the card this driver is for (devmgr / lspci)")?;
-    let dir = format!("{}/ddk/{name}", home());
-    if exists(&format!("{dir}/driver.cfg")) {
-        if !flag(words, "--force") {
-            return Err(format!("{dir} already exists (--force makes it anew)"));
     let lang = option(words, "--lang").unwrap_or("c");
     if !matches!(lang, "c" | "rust") {
         return Err(String::from("--lang is c (a driver of Linux in the driver host) or rust (fossai-driver)"));
@@ -546,17 +542,21 @@ fn new(words: &[String]) -> Res {
             "Rust for drivers is not installed (/opt/ddk-rust): Settings -> System -> For developers -> «Установить Rust», or `ui components add ddk-rust`",
         ));
     }
+    let dir = format!("{}/ddk/{name}", home());
+    if exists(&format!("{dir}/driver.cfg")) {
+        if !flag(words, "--force") {
+            return Err(format!("{dir} already exists (--force makes it anew)"));
         }
         remove_tree(&dir);
     }
     mkdir_p(&dir)?;
+    if lang == "rust" {
+        return new_rust(&name, pci, &dir, option(words, "--template").unwrap_or("empty"));
+    }
     let module = option(words, "--module").unwrap_or(&name).to_string();
     let wifi = flag(words, "--wifi");
     let (module_line, kind) = if let Some(from) = option(words, "--from") {
         let path = option(words, "--path").ok_or("--from needs --path: where the driver lies in the Linux tree (drivers/net/ethernet/intel/e1000)")?;
-    if lang == "rust" {
-        return new_rust(&name, pci, &dir, option(words, "--template").unwrap_or("empty"));
-    }
         let path = path.trim_matches('/');
         if path.contains("..") || !path.starts_with("drivers/") {
             return Err(String::from("--path is a directory of the Linux tree under drivers/"));
@@ -611,10 +611,6 @@ fn new(words: &[String]) -> Res {
     Ok(())
 }
 
-/// The PCI devices of this machine (`lspci` of the DDK): place, id, class,
-/// driver, state; a card without a driver is marked.
-fn devices_list() -> Res {
-    let mut buffer = vec![0u8; 16 * 1024];
 /// `ddk new --lang rust`: a cargo project from the template of ddk-rust.
 fn new_rust(name: &str, pci: (u16, u16), dir: &str, template: &str) -> Res {
     if !matches!(template, "net" | "empty") {
@@ -651,6 +647,10 @@ fn new_rust(name: &str, pci: (u16, u16), dir: &str, template: &str) -> Res {
     Ok(())
 }
 
+/// The PCI devices of this machine (`lspci` of the DDK): place, id, class,
+/// driver, state; a card without a driver is marked.
+fn devices_list() -> Res {
+    let mut buffer = vec![0u8; 16 * 1024];
     let got = devices(&mut buffer);
     let text = String::from_utf8_lossy(&buffer[..(got.max(0) as usize).min(buffer.len())]).into_owned();
     println("place         id         class  driver / state");
@@ -845,13 +845,13 @@ fn compile(p: &Project, rsp_dir: &str, source: &str, object: &str, args: &[Strin
 }
 
 fn build(p: &Project) -> Res {
+    if p.rust() {
+        return build_rust(p);
+    }
     if !exists(&format!("{DDK}/host/cflags")) {
         return Err(String::from("the DDK is not installed (/opt/ddk): Settings -> Apps -> Network components -> DDK, or `ui components add ddk`"));
     }
     let out = p.build_dir();
-    if p.rust() {
-        return build_rust(p);
-    }
     let objects_dir = format!("{out}/obj");
     let rsp_dir = format!("{out}/rsp");
     mkdir_p(&objects_dir)?;
@@ -1028,17 +1028,6 @@ fn build(p: &Project) -> Res {
     Ok(())
 }
 
-/// `(vendor, device)` of the `pci_device_id` tables of an object: symbols
-/// `__ldh_devtable_pci_*` of the layer, 40-byte entries (as xtask's
-/// `ldhost_c::pci_ids`).
-fn pci_ids(bytes: &[u8]) -> Vec<(u16, u16)> {
-    const PREFIX: &[u8] = b"__ldh_devtable_pci_";
-    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
-    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
-    let mut out = Vec::new();
-    if bytes.get(0..4) != Some(b"\x7fELF".as_slice()) || bytes.get(4) != Some(&2) {
-        return out;
 /// `ddk build` of a driver in Rust: cargo of ddk-rust, offline, in the
 /// project (`build/target`, `build/cargo-home`); the cards it claims are the
 /// `pci=` of `driver.cfg`.
@@ -1083,6 +1072,17 @@ fn build_rust(p: &Project) -> Res {
     Ok(())
 }
 
+/// `(vendor, device)` of the `pci_device_id` tables of an object: symbols
+/// `__ldh_devtable_pci_*` of the layer, 40-byte entries (as xtask's
+/// `ldhost_c::pci_ids`).
+fn pci_ids(bytes: &[u8]) -> Vec<(u16, u16)> {
+    const PREFIX: &[u8] = b"__ldh_devtable_pci_";
+    let u16_at = |at: usize| bytes.get(at..at + 2).map(|b| u16::from_le_bytes([b[0], b[1]]));
+    let u32_at = |at: usize| bytes.get(at..at + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+    let u64_at = |at: usize| bytes.get(at..at + 8).map(|b| u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]));
+    let mut out = Vec::new();
+    if bytes.get(0..4) != Some(b"\x7fELF".as_slice()) || bytes.get(4) != Some(&2) {
+        return out;
     }
     let (Some(shoff), Some(shentsize), Some(shnum)) = (u64_at(0x28), u16_at(0x3A), u16_at(0x3C)) else { return out };
     let section = |index: usize| -> Option<(u32, u64, u64, u32, u64)> {
@@ -1423,17 +1423,6 @@ fn license_ok(expression: &str) -> bool {
     !ids.is_empty() && (ids.iter().any(|id| GPL2.contains(id)) || ids.iter().all(|id| PERMISSIVE.contains(id)))
 }
 
-fn spdx(text: &str) -> Option<String> {
-    text.lines().take(12).find_map(|l| l.split_once("SPDX-License-Identifier:").map(|(_, r)| r.trim().trim_end_matches("*/").trim().to_string()))
-}
-
-fn json_escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 16);
-    for ch in text.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
 /// Licences a driver in Rust may carry: it is a program of its own on
 /// fossai-driver (MIT OR Apache-2.0) and goes into the tree of FossAi
 /// (GPL-3.0) as `drivers/contrib/<name>` - any free licence that tree takes.
@@ -1470,6 +1459,17 @@ fn cargo_license(text: &str) -> Option<String> {
     None
 }
 
+fn spdx(text: &str) -> Option<String> {
+    text.lines().take(12).find_map(|l| l.split_once("SPDX-License-Identifier:").map(|(_, r)| r.trim().trim_end_matches("*/").trim().to_string()))
+}
+
+fn json_escape(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 16);
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
@@ -1496,17 +1496,6 @@ fn base64(data: &[u8]) -> String {
 /// The files that go: everything of the driver, none of the build.
 fn submitted_files(p: &Project) -> Vec<String> {
     let mut out = Vec::new();
-    for top in ["linux", "src", "include"] {
-        for rel in walk(&format!("{}/{top}", p.dir)) {
-            out.push(format!("{top}/{rel}"));
-        }
-    }
-    for one in ["ddk_shim.c", "ddk_shim.h", "driver.cfg", "README.md", "NOTES.md"] {
-        if exists(&format!("{}/{one}", p.dir)) {
-            out.push(one.to_string());
-        }
-    }
-    out
     if p.rust() {
         for rel in walk(&format!("{}/src", p.dir)) {
             out.push(format!("src/{rel}"));
@@ -1518,6 +1507,17 @@ fn submitted_files(p: &Project) -> Vec<String> {
         }
         return out;
     }
+    for top in ["linux", "src", "include"] {
+        for rel in walk(&format!("{}/{top}", p.dir)) {
+            out.push(format!("{top}/{rel}"));
+        }
+    }
+    for one in ["ddk_shim.c", "ddk_shim.h", "driver.cfg", "README.md", "NOTES.md"] {
+        if exists(&format!("{}/{one}", p.dir)) {
+            out.push(one.to_string());
+        }
+    }
+    out
 }
 
 fn census_text() -> String {
@@ -1655,6 +1655,11 @@ fn submit(p: &Project, server: Option<&str>) -> Res {
         for line in &bad {
             println(&format!("ddk: license: {line}"));
         }
+        if p.rust() {
+            return Err(String::from(
+                "refused: Cargo.toml needs license = \"...\" and every .rs an SPDX line, with a free licence (GPL-2.0, GPL-3.0, LGPL, MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0); the template's is `// SPDX-License-Identifier: MIT OR Apache-2.0`",
+            ));
+        }
         return Err(String::from(
             "refused: every .c/.h must carry an SPDX line with GPL-2.0 (or MIT/BSD/ISC) - the driver host is GPL-2.0-only. Your own files: put `// SPDX-License-Identifier: GPL-2.0-only` as the first line; files of Linux carry theirs already (do not edit them)",
         ));
@@ -1666,11 +1671,6 @@ fn submit(p: &Project, server: Option<&str>) -> Res {
     let module_lines: Vec<String> = p.modules.iter().map(|l| {
         let mut w: Vec<&str> = l.split_whitespace().collect();
         if w.len() > 1 {
-        if p.rust() {
-            return Err(String::from(
-                "refused: Cargo.toml needs license = \"...\" and every .rs an SPDX line, with a free licence (GPL-2.0, GPL-3.0, LGPL, MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0); the template's is `// SPDX-License-Identifier: MIT OR Apache-2.0`",
-            ));
-        }
             w[1] = w[1].strip_prefix("linux/").unwrap_or(w[1]);
         }
         w.join(" ")
@@ -1682,6 +1682,7 @@ fn submit(p: &Project, server: Option<&str>) -> Res {
     json.push_str(&format!("\"claims\":\"{}\",", json_escape(claims.trim())));
     json.push_str(&format!("\"wifi\":{},", p.wifi));
     json.push_str(&format!("\"driver_kind\":\"{}\",", json_escape(&p.kind)));
+    json.push_str(&format!("\"lang\":\"{}\",", json_escape(&p.lang)));
     json.push_str(&format!("\"modules\":\"{}\",", json_escape(&module_lines.join("\n"))));
     json.push_str(&format!("\"config\":\"{}\",", json_escape(&cfg)));
     json.push_str(&format!("\"os\":{{\"version\":\"{}\",\"arch\":\"x86_64\"}},", json_escape(version.trim())));
@@ -1693,7 +1694,6 @@ fn submit(p: &Project, server: Option<&str>) -> Res {
     json.push_str(&licenses.iter().map(|(f, l)| format!("\"{}\":\"{}\"", json_escape(f), json_escape(l))).collect::<Vec<_>>().join(","));
     json.push_str("},\"files\":{");
     json.push_str(&bodies.iter().map(|(f, d)| format!("\"{}\":\"{}\"", json_escape(f), base64(d))).collect::<Vec<_>>().join(","));
-    json.push_str(&format!("\"lang\":\"{}\",", json_escape(&p.lang)));
     json.push_str("}}");
 
     // What goes, in the open: a preview file and the summary.
