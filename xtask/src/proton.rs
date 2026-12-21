@@ -566,11 +566,12 @@ pub fn build(arch: Arch) -> Result<()> {
         # (13.11): с работающим RPC он вешал UI Automation (`com_event_handlers_cs`),\n\
         # и создание окна игры ждало его без конца. `nsiproxy.sys` снова включён\n\
         # (16.11): ядро отвечает netlink, SIOCGIF* и /proc/net.\n\
-        # `mscoree` (.NET Framework, 21.12 - Mono в системе больше нет):\n\
-        # выключен, пока в префиксе нет wine-mono; поставили его туда\n\
-        # (`wine msiexec /i wine-mono-…-x86.msi`) - программы .NET Framework\n\
-        # идут через него.\n\
-        M=mscoree,; [ -d \"$WINEPREFIX/drive_c/windows/mono\" ] && M=\n\
+        # `mscoree` (21.12 - Mono в системе больше нет): выключен, пока в\n\
+        # префиксе нет ни wine-mono (`wine msiexec /i wine-mono-…-x86.msi` -\n\
+        # программы .NET Framework), ни .NET Desktop Runtime 5+ (`Program\n\
+        # Files/dotnet/shared`): загрузчику Wine mscoree нужен для любой\n\
+        # IL-only DLL, и CoreCLR (WPF на .NET 10) без него не грузит System.Runtime.\n\
+        M=mscoree,; { [ -d \"$WINEPREFIX/drive_c/windows/mono\" ] || [ -d \"$WINEPREFIX/drive_c/Program Files/dotnet/shared\" ]; } && M=\n\
         export WINEDLLOVERRIDES=\"${M}mshtml,tabtip.exe=${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}\"\n\
         export WINEDEBUG=${WINEDEBUG:-fixme-all}\n\
         # Геймпады (24.11.2026): ядро показывает каждый как виртуальный\n\
