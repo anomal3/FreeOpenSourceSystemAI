@@ -52,3 +52,44 @@ cargo xtask ddk-import 12 --dry-run                      # только пока
 ## Сборка DDK
 
 `cargo xtask ddk` — пакет в `build/pkg/ddk-1.0.fpk`; `cargo xtask repo -r --components` кладёт его в каталог компонентов выпуска (`ddk-1.0-x86_64.fzc`). Проверка всей цепочки — сценарий `ddk-e1000`: компонент со стенда, `devmode on`, `new` из исходников e1000, `build`, `run`, `test`, `submit` на трекер стенда, который проверяет файл тем же импортом.
+
+# Драйверы на Rust прямо в FossAi (DDK, этап 2)
+
+Драйвер на Rust — **своя программа** поверх крейта `fossai-driver` (`drivers/fossai-driver`, MIT OR Apache-2.0), без драйвер-хоста Linux и его слоя: `drvd` запускает её для карты (`<программа> vvvv:dddd <место>`), она берёт карту вызовами ядра `SYS_DEVICE_*`, ведёт её из пространства пользователя, а сетевая карта становится интерфейсом системы через кольцо `SYS_NETDEV` (`<имя> (rust)`). Упала — ядро забирает карту, система работает.
+
+## Крейт `fossai-driver`
+
+`no_std` + `alloc`, своя среда (вход с самоперемещением PIE, паника, куча, журнал), документация rustdoc на русском и английском. Цель — стандартная `x86_64-unknown-none` с готовыми `core`/`alloc` (стабильный Rust, без `-Zbuild-std`), компоновка — `fossai-driver.ld` крейта.
+
+| Модуль | Что |
+|---|---|
+| `pci::Device` | `open`/`from_args`, `config_read8/16/32`/`config_write*`, `find_capability`, `bar_size`, `map_bar` → `Mmio`, `ports` → `Ports`, `dma`/`dma_below` → `Dma`, `wait_irq(ms)` → `Irq::Came(n)`/`Timeout` (MSI или INTx; без прерываний — опрос) |
+| `mmio::Mmio` | `read8..64`/`write8..64`, `set32`, `clear32`, `wait32`, `barrier` — volatile, с проверкой границ окна |
+| `dma::Dma` | `phys`, `phys_at`, `read*`/`write*`, `read_bytes`/`write_bytes` (с барьерами), `fill` |
+| `net` | `NetCard` (`mac`, `link`, `interrupt`, `receive`, `transmit`, `reclaim`, `counters`) и `serve(&dev, &mut card)`; низкий уровень — `NetRing` |
+| `log` | `log!("...")` — строка журнала одной записью, `<имя пакета>: ...`; `Mac` для `{}` |
+| `time` | `uptime_ms`, `sleep_ms`, `delay_us`, `Deadline`, `wait_until` |
+| `sys` | номера вызовов, коды ошибок, раскладка кольца, сырой `syscall`, `read_file` |
+
+Лицензия крейта — MIT OR Apache-2.0: драйвер поверх него может нести любую свободную лицензию, которую берёт дерево FossAi (GPL-2.0, GPL-3.0, MIT, Apache-2.0, BSD…), а сам крейт не линкует крейтов FossAi под GPL-3.0 (номера вызовов выписаны, как в `ldhost-rt`). GPL-3.0 с исключением отвергнуто: это закрыло бы драйверам GPL-2.0-only (перенос из Linux), а разрешительная пара — обычай экосистемы Rust.
+
+## Тулчейн в системе: компонент `ddk-rust`
+
+Сетевой компонент `ddk-rust` (`needs=ddk`, пакет `ddk-rust-1.0.fpk`, `/opt/ddk-rust`): rustc и cargo **1.98.1** (официальный дистрибутив Linux x86-64, SHA-256 закреплены в `xtask/src/ddk_rust.rs`), `rust-lld`, готовые `core`/`alloc`/`compiler_builtins` цели `x86_64-unknown-none` (компонент `rust-std`), `fossai-driver` исходником в источнике-каталоге cargo `/opt/ddk-rust/vendor` (офлайн, без реестров), `share/cargo-config.toml` (цель, флаги, vendor, offline), шаблоны `rust-net` (рабочий драйвер e1000/82540EM) и `rust-empty`, лицензии Rust/LLVM/cargo. Хост-`std` не едет: build.rs и процедурных макросов у драйверов нет. **Временный мост**: rustc и cargo — программы Linux в слое Linux (glibc корня Debian), по правилу проекта их нужно заменить родными (ROADMAP).
+
+## Команды
+
+```
+ddk new <имя> --pci vvvv:dddd --lang rust [--template net|empty] [--force]
+ddk build <имя>     # bash /opt/ddk-rust/bin/ddk-cargo <проект> build --release (CARGO_HOME и target - в build/ проекта)
+ddk run|stop|log|test <имя>
+ddk submit <имя> [--server <трекер>]
+```
+
+Проект `~/ddk/<имя>`: `driver.cfg` (`lang=rust`, `pci=`, `kind=net|other`), `Cargo.toml` (`fossai-driver = "1.0"`, `license = ...`), `src/`. Пакет `ddk-<имя>` несёт `bin/<имя>`; проверки `ddk test` — карта взята (`<имя>: vvvv:dddd taken`), нет паники, для сети — интерфейс, DHCP, ping, драйвер жив. `ddk submit` — `license` в `Cargo.toml` и SPDX каждого `.rs` со свободной лицензией; JSON несёт `lang=rust`. Инструкция агенту — раздел «Rust» в `/opt/ddk/AGENTS.md`.
+
+## У нас
+
+`cargo xtask ddk-import <файл|номер>` для `lang=rust`: метка, лицензия, раскладка в `drivers/contrib/<имя>/` (член workspace `drivers/`, `[profile]`/`[workspace]` проекта снимаются), сборка на машине сборки тем же Rust уже при проверке. Пакет драйвера — `cargo xtask driver-pkg <имя>` (`build/pkg/<имя>-<версия>.fpk`, `driver=bin/<имя>`, `drives` из `driver.cfg`, подпись ключом выпуска). Нужен rustup `1.98.1` с целью `x86_64-unknown-none`: `rustup toolchain install 1.98.1 && rustup target add x86_64-unknown-none --toolchain 1.98.1`.
+
+`cargo xtask ddk-rust` — пакет (сначала собирает оба шаблона на машине сборки тем же vendor и флагами); `cargo xtask repo -r --components` кладёт `ddk-rust-1.0-x86_64.fzc` в каталог с `needs=ddk`. Проверка цепочки — сценарий `ddk-rust-e1000`.

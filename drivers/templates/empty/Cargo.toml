@@ -1,0 +1,30 @@
+# A FossAi driver in Rust (ddk new --lang rust --template empty; ddk help,
+# /opt/ddk/AGENTS.md, section "Rust"). `ddk build` builds it with cargo of
+# the component ddk-rust, offline: fossai-driver comes from /opt/ddk-rust/vendor.
+[package]
+name = "@NAME@"
+version = "0.1.0"
+edition = "2024"
+# The licence of YOUR driver (ddk submit checks it, and the SPDX line of every
+# .rs file): GPL-2.0, GPL-3.0, MIT, Apache-2.0, BSD, ISC... - see AGENTS.md.
+license = "MIT OR Apache-2.0"
+description = "@NAME@: a driver for FossAi in Rust (PCI @VENDOR_HEX@:@DEVICE_HEX@)"
+publish = false
+
+[[bin]]
+name = "@NAME@"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+fossai-driver = "1.0"
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+debug = false

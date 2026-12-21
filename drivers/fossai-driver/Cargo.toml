@@ -1,0 +1,20 @@
+[package]
+name = "fossai-driver"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Drivers of FossAi in Rust: PCI device, configuration space, BAR (MMIO), I/O ports, DMA memory, interrupts, a network interface of the system, log, time. no_std + alloc, a runtime of its own."
+authors = ["Виталий Ардашов", "Роман Кощеев"]
+repository = "https://github.com/anomal3/FreeOpenSourseSystemAI"
+categories = ["no-std", "hardware-support", "os"]
+keywords = ["fossai", "driver", "pci", "no-std"]
+# The DDK carries it in its offline vendor directory; it is not on crates.io.
+publish = false
+
+[lib]
+path = "src/lib.rs"
+test = true
+doctest = false
+
+[dependencies]

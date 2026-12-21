@@ -43,13 +43,15 @@ pub struct Known {
 }
 
 /// Тяжёлые пакеты, ушедшие из ISO (порядок страницы).
-pub const KNOWN: [Known; 6] = [
+pub const KNOWN: [Known; 7] = [
     Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Wine внутри Proton)", mib: 581 },
     Known { id: "chromium", title: "Chromium", about: "Браузер Chromium из Debian", mib: 152 },
     Known { id: "obs", title: "OBS Studio", about: "Запись экрана и трансляции", mib: 245 },
     Known { id: "vlc", title: "VLC", about: "Проигрыватель видео и музыки", mib: 92 },
     // 21.12: the DDK - build, run and test a driver of Linux on this machine.
     Known { id: "ddk", title: "Набор для драйверов (DDK)", about: "Драйверы Linux на C: сборка, проверка и отправка разработчикам", mib: 86 },
+    // 21.12, DDK stage 2: rustc and cargo for drivers in Rust (needs ddk).
+    Known { id: "ddk-rust", title: "Rust для драйверов (DDK)", about: "Драйверы на Rust: rustc и cargo в системе, крейт fossai-driver (нужен DDK)", mib: 170 },
     // 21.12: non-free - Broadcom's closed part is fetched by this machine
     // from Broadcom after the person accepts its licence.
     Known {

@@ -84,7 +84,7 @@
 - Хвосты Chromium и стола (`rename` поверх открытого файла) — [29.11](docs/roadmap/2026-11-29.md).
 
 ### ИИ-агенты и терминал
-- DDK, этап 2: драйверы на Rust в системе (свой SDK драйвера поверх `SYS_DEVICE_*`, `cargo` в системе или готовый `rustc`+`core`, шаблон, тот же `ddk run/test/submit`); этап 1 (C через драйвер-хост Linux) - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK».
+- DDK, этап 2: rustc и cargo компонента `ddk-rust` - **временный мост** (официальный дистрибутив Linux x86-64 через слой Linux); заменить родными программами FossAi (rustc на порте std freeos + родной LLVM - общий результат с «clang/lld родными»); крейт `fossai-driver`, шаблоны и `ddk ... --lang rust` остаются - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK этап 2: драйверы на Rust».
 - DDK, этап 1: настоящий агент (Claude Code/Codex) проходит `/opt/ddk/AGENTS.md` на драйвере, которого в системе нет; выкладка трекера с `/api/driver-submit` - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK».
 - Codex TUI (`pidfd_open`), псевдотерминалы `/dev/ptmx`, Ctrl+C в raw-режиме, ответы терминала на OSC 10/11 и DECRQM, `io_uring_setup`; Gemini CLI, Claude Code, OpenCode проверены только до первых экранов — [29.11](docs/roadmap/2026-11-29.md).
 
@@ -119,7 +119,7 @@
 
 Все записи по дням и индекс: [docs/roadmap/README.md](docs/roadmap/README.md). Свежие файлы:
 
-- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) и brcmfmac (Broadcom FullMAC PCIe: BCM4350, 4356, 43602, 4366, 4371...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`; хост ждёт интерфейс после `probe`; выпуск 0.9.1292 (GitHub Latest + зеркало); сетевые компоненты (Proton, Wine, Chromium, OBS, VLC из интернета, ISO 0,63 ГиБ); DDK - драйверы на C в системе (`ddk new/build/run/test/submit`, `xtask ddk-import`); без Mono и отдельного Wine (всё Windows - Proton)
+- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) и brcmfmac (Broadcom FullMAC PCIe: BCM4350, 4356, 43602, 4366, 4371...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`; хост ждёт интерфейс после `probe`; выпуск 0.9.1292 (GitHub Latest + зеркало); сетевые компоненты (Proton, Wine, Chromium, OBS, VLC из интернета, ISO 0,63 ГиБ); DDK - драйверы на C в системе (`ddk new/build/run/test/submit`, `xtask ddk-import`); DDK этап 2 - драйверы на Rust (крейт `fossai-driver`, компонент `ddk-rust`, `ddk new --lang rust`, `drivers/contrib`); без Mono и отдельного Wine (всё Windows - Proton)
 - [2026-12-20](docs/roadmap/2026-12-20.md): ath9k (Atheros 802.11n PCI) , rtw89 (Realtek Wi-Fi 6/6E/7 PCIe) и mt76 (MediaTek MT7921/MT7922/MT7925 PCIe) в драйвер-хосте Linux, пакет `ldhost-wifi`; пакет прошивок `ldhost-wifi-firmware` (rtw88, rtw89, mt76)
 - [2026-12-19](docs/roadmap/2026-12-19.md): запасной сервер обновлений - `update.fossai.blueboxproduction.ru` (GitHub первым), `game.*` - только баг-трекер
 - [2026-12-18](docs/roadmap/2026-12-18.md): `pkg remove` терялся при выключении (пропущенная фиксация btrfs в `sync`), остатки без пакета; btrfs при обрыве питания (тесты, `btrfs-powercut`), фиксация по концу сеанса (`persist`)

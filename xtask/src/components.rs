@@ -80,6 +80,8 @@ struct Record {
 }
 
 /// Имя и версия пакета из его манифеста (как их потом прочитает `pkg`).
+    /// Компоненты, которые ставятся раньше (`needs=`; 21.12: `ddk-rust` -> `ddk`).
+    needs: &'static str,
 fn name_version(bytes: &[u8]) -> Result<(String, String)> {
     let header = fpk::Header::parse(bytes).map_err(|err| anyhow::anyhow!("пакет не разбирается: {err:?}"))?;
     let start = header.manifest_offset() as usize;
@@ -150,6 +152,7 @@ fn record(id: &str, title: &str, arch: Arch, bytes: &[u8], data: Option<Vec<u8>>
     })
 }
 
+        needs: "",
 /// Записать `components` и `components.sig`.
 fn write_catalogue(records: &[Record], dir: &Path) -> Result<()> {
     let offers: Vec<components::build::Offer<'_>> = records
@@ -163,7 +166,7 @@ fn write_catalogue(records: &[Record], dir: &Path) -> Result<()> {
             size: r.size,
             sha256: r.sha256,
             unpacked: r.unpacked,
-            needs: "",
+            needs: r.needs,
             title: &r.title,
         })
         .collect();
@@ -208,6 +211,9 @@ pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
     }
     write_catalogue(&records, dir)
 }
+        // 21.12, DDK stage 2: Rust for drivers (rustc, cargo, fossai-driver),
+        // after the DDK (`needs=ddk`).
+        records.push(ddk_rust_record(arch, &crate::ddk_rust::build(arch)?, dir)?);
 
 /// Имя DDK в каталоге (для человека).
 const DDK_TITLE: &str = "Набор для драйверов (DDK)";
@@ -217,6 +223,15 @@ const DDK_TITLE: &str = "Набор для драйверов (DDK)";
 /// сервер стенда мог оборвать его на середине.
 fn demo_package() -> Vec<u8> {
     let mut text = Vec::with_capacity(3 << 19);
+/// Запись `ddk-rust` (нужен `ddk`).
+fn ddk_rust_record(arch: Arch, path: &Path, dir: &Path) -> Result<Record> {
+    let bytes = fs::read(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
+    let data = packed(crate::ddk_rust::PACKAGE, path, &bytes)?;
+    let mut record = record(crate::ddk_rust::PACKAGE, crate::ddk_rust::TITLE, arch, &bytes, Some(data), dir)?;
+    record.needs = crate::ddk::PACKAGE;
+    Ok(record)
+}
+
     let mut n = 0u32;
     while text.len() < 3 << 19 {
         text.extend_from_slice(format!("FossAi network component test line {n}\n").as_bytes());
@@ -241,7 +256,7 @@ fn demo_package() -> Vec<u8> {
 /// Каталог компонентов стенда: `demo` (сжатый `fzc`); с `ddk` - ещё DDK
 /// этой сборки (сценарии `ddk-*`, 21.12); с `wl` - пакет `broadcom-wl`
 /// (сценарий `broadcom-wl`).
-pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>, wl: Option<&[u8]>) -> Result<()> {
+pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>, ddk_rust: Option<&Path>, wl: Option<&[u8]>) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
     let bytes = demo_package();
     let data = crate::image::compress_parallel(&bytes, 6);
@@ -257,3 +272,6 @@ pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>, wl: Option<&[u8]>
     }
     write_catalogue(&records, dir)
 }
+    if let Some(path) = ddk_rust {
+        records.push(ddk_rust_record(arch, path, dir)?);
+    }

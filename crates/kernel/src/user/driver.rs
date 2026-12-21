@@ -356,7 +356,7 @@ impl Program {
     pub fn netdev_register(&mut self, handle: usize, ring_phys: u64) -> Result<&'static str, DriverError> {
         use user_abi::{
             NETDEV_DRIVER_E1000, NETDEV_DRIVER_E1000E, NETDEV_DRIVER_IGB, NETDEV_DRIVER_IGC, NETDEV_DRIVER_NAMED,
-            NETDEV_DRIVER_R8169, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT,
+            NETDEV_DRIVER_R8169, NETDEV_DRIVER_RUST, NETRING_BYTES, NETRING_DRIVER_AT, NETRING_MAC_AT, NETRING_MAGIC, NETRING_MAGIC_AT,
             NETRING_NAME_AT, NETRING_NAME_BYTES,
         };
         let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
@@ -388,7 +388,7 @@ impl Program {
             NETDEV_DRIVER_IGB => "igb (linux)",
             NETDEV_DRIVER_IGC => "igc (linux)",
             NETDEV_DRIVER_R8169 => "r8169 (linux)",
-            NETDEV_DRIVER_NAMED => {
+            NETDEV_DRIVER_NAMED | NETDEV_DRIVER_RUST => {
                 // SAFETY: the header is inside the buffer checked above.
                 let raw: [u8; NETRING_NAME_BYTES] = unsafe {
                     core::array::from_fn(|at| ((base + NETRING_NAME_AT + at) as *const u8).read_volatile())
@@ -400,7 +400,8 @@ impl Program {
                 {
                     return Err(DriverError::Invalid);
                 }
-                hosted_name(core::str::from_utf8(name).map_err(|_| DriverError::Invalid)?)
+                let name = core::str::from_utf8(name).map_err(|_| DriverError::Invalid)?;
+                hosted_name(name, if driver == NETDEV_DRIVER_RUST { "rust" } else { "linux" })
             }
             _ => return Err(DriverError::Invalid),
         };
@@ -642,12 +643,13 @@ impl Program {
 }
 
 /// `<name> (linux)` of a driver of the host that came by name
-/// (`NETDEV_DRIVER_NAMED`, 13.12), kept for the life of the kernel: the card,
+/// (`NETDEV_DRIVER_NAMED`, 13.12), `<name> (rust)` of a driver on
+/// `fossai-driver` (`NETDEV_DRIVER_RUST`, 21.12), kept for the life of the kernel: the card,
 /// the census and the report hold `&'static str`. One string per driver name,
 /// so a host that restarts does not leak.
-fn hosted_name(driver: &str) -> &'static str {
+fn hosted_name(driver: &str, kind: &str) -> &'static str {
     static NAMES: crate::sync::SpinLock<Vec<&'static str>> = crate::sync::SpinLock::new(Vec::new());
-    let wanted = alloc::format!("{driver} (linux)");
+    let wanted = alloc::format!("{driver} ({kind})");
     let mut names = NAMES.lock();
     if let Some(known) = names.iter().find(|known| **known == wanted) {
         return known;

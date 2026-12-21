@@ -27,6 +27,7 @@ mod craft;
 mod ddk;
 mod ddk_import;
 mod clrcheck;
+mod ddk_rust;
 mod numcheck;
 mod diskfile;
 mod firmware;
@@ -175,6 +176,13 @@ enum Command {
     /// ревизия, SHA-256), разобрать каждую и собрать пакет `wifi-iwlwifi`.
     Iwlwifi,
     /// Снять экран телефона по кабелю в PNG (`oem shot` + `get_staged`).
+    /// DDK, этап 2 (21.12): пакет `ddk-rust-<версия>.fpk` - rustc и cargo
+    /// (официальный дистрибутив, закреплённая версия), готовые core/alloc цели
+    /// `x86_64-unknown-none`, крейт `fossai-driver` офлайн и шаблоны Rust.
+    DdkRust(DdkArgs),
+    /// Пакет драйвера на Rust из `drivers/contrib/<имя>` (тот же Rust и флаги,
+    /// что у `ddk build` в системе), подписанный ключом выпуска.
+    DriverPkg(DriverPkgArgs),
     /// Том ext2 с браузером OBSOS для раздела `cache` телефона (10.11.2026):
     /// в `boot` вместе с ядром он не помещается. Записать —
     /// `fastboot flash cache build/phone-cache.img`.
@@ -554,6 +562,12 @@ struct DdkArgs {
 struct DdkImportArgs {
     /// Файл `.fbr` от `ddk submit` или номер присланного драйвера на трекере.
     source: String,
+#[derive(Args, Debug)]
+struct DriverPkgArgs {
+    /// Имя драйвера: каталог `drivers/contrib/<имя>`.
+    name: String,
+}
+
     /// Адрес трекера для номера (по умолчанию - боевой).
     #[arg(long)]
     tracker: Option<String>,
@@ -1097,6 +1111,16 @@ fn real_main() -> Result<()> {
 
         Command::Iwlwifi => {
             iwlfw::report()?;
+        }
+
+        Command::DdkRust(args) => {
+            let path = ddk_rust::build(args.arch)?;
+            say!("ddk-rust собран: {}", path.display());
+        }
+
+        Command::DriverPkg(args) => {
+            let path = ddk_rust::build_contrib(&args.name)?;
+            say!("пакет драйвера: {}", path.display());
         }
 
         Command::PhoneShot { out } => {

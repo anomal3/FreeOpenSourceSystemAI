@@ -2200,6 +2200,9 @@ pub const NETDEV_DRIVER_R8169: u32 = 5;
 /// as `<name> (linux)`. Any driver of the host gets a name this way, without a
 /// number of its own in the kernel.
 pub const NETDEV_DRIVER_NAMED: u32 = 0xFFFF;
+/// Driver id (21.12, DDK stage 2): as [`NETDEV_DRIVER_NAMED`], a driver
+/// written in Rust on the crate `fossai-driver` - shown as `<name> (rust)`.
+pub const NETDEV_DRIVER_RUST: u32 = 0xFFFE;
 /// Header: the driver's name for [`NETDEV_DRIVER_NAMED`].
 pub const NETRING_NAME_AT: usize = 32;
 /// Header: room for the name, the terminating zero included.

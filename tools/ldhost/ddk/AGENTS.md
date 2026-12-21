@@ -1,6 +1,6 @@
 # FossAi DDK — инструкция ИИ-агенту (Claude Code, Codex, OpenCode, Gemini CLI…)
 
-Ты работаешь **внутри FossAi** на машине человека. Задача: дать драйвер устройству этой машины, у которого его нет, — перенести драйвер Linux v6.12 (или написать по шаблону), собрать, запустить, проверить здесь и **отправить разработчикам FossAi** (`ddk submit`). Драйвер работает не в ядре, а в отдельной программе — драйвер-хосте Linux (`ldhost`): слой `linux-compat` даёт драйверу API ядра Linux, ядро FossAi отдаёт хосту устройство системными вызовами. Этап 1 — только C.
+Ты работаешь **внутри FossAi** на машине человека. Задача: дать драйвер устройству этой машины, у которого его нет, — перенести драйвер Linux v6.12 (или написать по шаблону), собрать, запустить, проверить здесь и **отправить разработчикам FossAi** (`ddk submit`). Драйвер работает не в ядре, а в отдельной программе — драйвер-хосте Linux (`ldhost`): слой `linux-compat` даёт драйверу API ядра Linux, ядро FossAi отдаёт хосту устройство системными вызовами. Этап 1 — C. Этап 2 — **драйвер на Rust** (раздел «Rust» в конце): своя программа на крейте `fossai-driver`, без слоя Linux.
 
 ## Правила
 
@@ -127,3 +127,81 @@ ddk devmode on        # человек подтверждает
 ddk run && ddk test   # чинить, пока не пройдёт
 ddk submit            # человек подтверждает
 ```
+
+## Rust (этап 2): свой драйвер на крейте `fossai-driver`
+
+### Когда писать на Rust
+
+- Драйвера Linux для карты **нет** (или он тянет полподсистемы, которых нет в слое: DRM, ALSA, V4L2, USB-гаджеты).
+- Устройство **простое**: регистры в BAR, кольца DMA, прерывания — сетевая карта, счётчик, датчик, мост к шине. Описание регистров (datasheet) есть или его понятно восстановить из драйвера Linux/BSD.
+- Хочется своего: без ~40 тысяч строк слоя, понятный код, который ляжет в FossAi как родной драйвер.
+
+Иначе — путь C выше (готовый драйвер Linux почти всегда быстрее и надёжнее).
+
+### Что нужно
+
+Компонент **`ddk-rust`** (ставит и `ddk`): «Параметры › Система › Для разработчиков › Установить Rust» или `ui components add ddk-rust`. В нём rustc и cargo **1.98.1**, цель `x86_64-unknown-none` с готовыми `core`/`alloc`, крейт `fossai-driver` (MIT OR Apache-2.0) в `/opt/ddk-rust/vendor`. **Сети cargo не нужно и не будет**: других крейтов, кроме `fossai-driver`, нет — `[dependencies]` не дописывай (нужное — пиши сам или переноси исходник в `src/` со своей лицензией). Сейчас rustc и cargo — дистрибутив Linux x86-64, который работает через слой Linux (временный мост, будут родными).
+
+### Проект
+
+```
+ddk new <имя> --pci vvvv:dddd --lang rust --template net     # сетевая карта: рабочий драйвер e1000 (82540EM) как образец
+ddk new <имя> --pci vvvv:dddd --lang rust --template empty   # пустой: берёт карту, показывает BAR и возможности, ждёт прерываний
+```
+
+`~/ddk/<имя>`: `driver.cfg` (`lang=rust`, `pci=`, `kind=net|other`), `Cargo.toml` (`license = ...` — лицензия ТВОЕГО драйвера), `src/main.rs`. Несколько id — `pci=8086:100e 8086:100f` в `driver.cfg`.
+
+### API `fossai-driver` (документация — rustdoc в `/opt/ddk-rust/vendor/fossai-driver-1.0.0/src/*.rs`, ru/en)
+
+```rust
+#![no_std]
+#![no_main]
+use fossai_driver::prelude::*;          // Device, Mmio, Dma, Ports, Irq, NetCard, log!, sleep_ms, delay_us, Deadline, Box, Vec...
+fossai_driver::driver_main!(main);      // вход; приставка журнала - имя пакета
+
+fn main(args: Args) -> Result<()> {
+    let dev = Device::from_args(&args)?;            // карта, которую дал drvd (vvvv:dddd в argv[1])
+    let rev = dev.config_read8(0x08)?;              // конфигурационное пространство (BAR и ROM - ядра, запись в них отказ)
+    let regs = dev.map_bar(0)?;                     // Mmio: read32/write32/set32/clear32/wait32(offset, mask, want, ms)
+    let ports = dev.ports(2)?;                      // BAR ввода-вывода: read8/16/32, write8/16/32
+    let ring = dev.dma_below(4096, 0xFFFF_FFFF)?;   // Dma: phys(), phys_at(off), read/write8..64, read_bytes/write_bytes
+    match dev.wait_irq(1000)? { Irq::Came(n) => { /* снять причину в регистре карты! */ } Irq::Timeout => {} }
+    log!("rev {rev:#x}, status {:#010x}", regs.read32(8));
+    Ok(())
+}
+```
+
+- **Сетевая карта**: реализуй `NetCard` (`mac`, `link`, `interrupt` — прочитать/снять причину, `receive(budget, deliver)`, `transmit(frame) -> bool`, `reclaim`, `counters`) и отдай `fossai_driver::net::serve(&dev, &mut card)` — кольцо ядра, регистрация интерфейса (`<имя> (rust)`), цикл приёма/передачи, линк. DHCP, ARP, TCP — ядра.
+- **INTx**: ядро гасит линию карты при срабатывании и открывает её на следующем `wait_irq`. Причину (ICR, ISR…) снимай **до** следующего ожидания, иначе прерывание повторится сразу. Без MSI и линии `wait_irq` сам переходит на опрос раз в мс.
+- **DMA**: целыми страницами, не больше 16 МиБ на программу, только пока держишь карту, назад по одному не отдаётся — бери всё в начале. Карта пишет туда без ведома компилятора — только методы `Dma` (volatile), не ссылки.
+- **Память и стек**: куча есть (`Box`, `Vec`, `String`, `alloc::format!`); стек 64 КиБ — большие массивы в кучу; один поток; без плавающей точки (цель soft-float — можно, но медленно).
+- **Время**: `sleep_ms`, `delay_us` (короче миллисекунды — циклом), `Deadline::after_ms`, `fossai_driver::time::wait_until(ms, || …)`.
+- **Файлы** (прошивка): `fossai_driver::sys::read_file("/opt/ddk-<имя>/firmware/x.bin")` — файлы `firmware/` проекта `ddk run` кладёт в пакет.
+- Чего нет в обёртках — `fossai_driver::sys::syscall(номер, a0, a1, a2)` с номерами из `sys`.
+
+### Сборка, запуск, проверка
+
+```
+ddk build <имя>     # cargo build --release офлайн: build/target/x86_64-unknown-none/release/<имя>; ошибки rustc - на экране и в build/build.log
+ddk devmode on      # один раз (человек подтверждает)
+ddk run <имя>       # пакет ddk-<имя> с bin/<имя>; drvd останавливает прежний драйвер карты и запускает твой
+ddk log <имя>       # строки «<имя>: ...» журнала ядра и drvd
+ddk test <имя>      # драйвер взял карту, нет паники; для kind=net - интерфейс, DHCP, ping, драйвер жив
+ddk stop <имя>      # карта - прежнему драйверу
+```
+
+| Что видно | Что делать |
+|---|---|
+| `error[E....]` rustc | читать текст ошибки, править `src/`, `ddk build` снова |
+| `no matching package named ...` | лишняя зависимость в `Cargo.toml`: офлайн есть только `fossai-driver` |
+| `<имя>: panic at src/main.rs:N` | проверка индекса/`unwrap`; `Mmio`/`Dma` паникуют на смещении за окном — это ошибка драйвера |
+| `<имя>: stopped: not allowed` | пакет без `permissions=devices` (его ставит `ddk run`) или режим разработчика выключен |
+| `taken (another driver holds the device)` | карту держит встроенный драйвер ядра; `ddk run` снимает только драйверы-программы — спроси человека |
+| нет `DHCP` в `ddk test` | смотри `ddk log`: линк (`link up`), счётчики `frames received/sent` раз в 5 с; кольцо приёма отдаёт кадры? прерывания снимаются? |
+
+**Готово**, когда: `ddk build` без ошибок, `ddk run` — «the driver runs», `ddk test` — «N of N passed», 10 минут работы без паники (для сети — ping и загрузка файла), `NOTES.md` описывает устройство, регистры и что не сделано.
+
+### Отправка
+
+`ddk submit <имя>`: в `Cargo.toml` — `license = "..."`, в каждом `.rs` — строка `// SPDX-License-Identifier: ...` со свободной лицензией, которую берёт FossAi (GPL-2.0, GPL-3.0, LGPL, MIT, Apache-2.0, BSD, ISC, Zlib, MPL-2.0; у шаблона — `MIT OR Apache-2.0`). Уходят `Cargo.toml`, `src/`, `driver.cfg`, `NOTES.md`, `README.md`, файлы лицензии и журналы `ddk test`/`ddk run`; у нас драйвер ложится в `drivers/contrib/<имя>` и собирается в пакет тем же Rust.
+

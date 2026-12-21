@@ -4355,7 +4355,7 @@ fn prepare_installed_disk(arch: Arch, release: bool) -> Result<PathBuf> {
 /// `/media`. Иначе сценарий зависел бы от того, шёл ли перед ним `update`:
 /// после него система работает под `0.2`, и предложенная `0.2` была бы отвергнута
 /// запретом отката — то есть проверка сети утонула бы в проверке версий.
-fn prepare_repo(built: &build::Built, ddk: bool, wl: bool) -> Result<()> {
+fn prepare_repo(built: &build::Built, ddk: bool, ddk_rust: bool, wl: bool) -> Result<()> {
     let (arch, release) = (built.arch, built.release);
     let dir = paths::test_repo_dir(arch, release);
     crate::repo::build(&[built], NET_UPDATE_VERSION, &dir)?;
@@ -4367,12 +4367,13 @@ fn prepare_repo(built: &build::Built, ddk: bool, wl: bool) -> Result<()> {
     // Сетевые компоненты (21.12): пробный `demo` вместо Proton
     // (`components-online`, `components-nonet`).
     // 21.12: `ddk-*` - the DDK of this build as a component too.
-    let ddk = if ddk { Some(crate::ddk::build_with(arch, release)?) } else { None };
+    let ddk_rust = if ddk_rust { Some(crate::ddk_rust::build_cached(arch)?) } else { None };
+    let ddk = if ddk { Some(crate::ddk_rust::stand_ddk(arch, release)?) } else { None };
     // 21.12, `broadcom-wl`: the non-free component, and Broadcom's tarball
     // (fetched here from Broadcom, checked) under `fetch/` - the guest's
     // `mirror=`; it never goes into a release.
     let wl = if wl { Some(crate::broadcom_wl::package(arch, release)?) } else { None };
-    crate::components::build_stand(arch, &dir, ddk.as_deref(), wl.as_deref())?;
+    crate::components::build_stand(arch, &dir, ddk.as_deref(), ddk_rust.as_deref(), wl.as_deref())?;
     if wl.is_some() {
         let tarball = crate::broadcom_wl::stand_tarball()?;
         let fetch = dir.join("fetch");
@@ -4914,7 +4915,9 @@ fn prepare_drives(
             // есть проверяется заодно и главное правило фазы: правка в `/etc`
             // читается **раньше** эталона, приехавшего с образом.
             if scenario.host_repo {
-                prepare_repo(built, scenario.name.starts_with("ddk-"), scenario.name == "broadcom-wl")?;
+                // 21.12: `ddk-rust*` and `ddk-settings` - Rust for drivers too.
+                let rust = scenario.name.starts_with("ddk-rust") || scenario.name == "ddk-settings";
+                prepare_repo(built, scenario.name.starts_with("ddk-"), rust, scenario.name == "broadcom-wl")?;
                 place_update_config(&disk, ports)?;
                 if scenario.name == "broadcom-wl" {
                     place_components_mirror(&disk, ports)?;

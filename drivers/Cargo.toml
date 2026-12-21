@@ -1,0 +1,30 @@
+# SPDX-License-Identifier: MIT OR Apache-2.0
+#
+# Drivers of FossAi written in Rust (DDK stage 2, 21.12.2026): the runtime
+# crate `fossai-driver` and the drivers sent with `ddk submit` and taken in by
+# `cargo xtask ddk-import` (`contrib/<name>`). A workspace of its own, apart
+# from the rest of the repository (GPL-3.0), built the way the DDK builds a
+# driver on the machine: the stable toolchain `xtask::ddk_rust::RUST_VERSION`,
+# the target `x86_64-unknown-none` with its prebuilt `core`/`alloc` (no
+# `-Zbuild-std`), the linker script `fossai-driver/fossai-driver.ld`
+# (`cargo xtask driver-pkg <name>`, docs/sdk/DRIVERS.md).
+#
+# A driver names `fossai-driver = "1.0"` as on the machine, where it comes
+# from the offline vendor directory of the component `ddk-rust`; here the
+# patch below gives the crate of this tree.
+[workspace]
+resolver = "2"
+members = ["fossai-driver", "contrib/*"]
+
+[patch.crates-io]
+fossai-driver = { path = "fossai-driver" }
+
+# As on the machine (`ddk build`): optimised, abort on panic, small.
+[profile.dev]
+opt-level = 1
+panic = "abort"
+
+[profile.release]
+opt-level = 2
+panic = "abort"
+debug = false

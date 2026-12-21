@@ -15,6 +15,14 @@
 //!    модуля ещё нет. `ldhost_c` собирает `contrib/<модуль>/ddk_shim.c` вместе
 //!    с модулем, `include/` - в пути поиска, `ddk_shim.h` - `-include`.
 //! 4. Печатает, что проверить дальше.
+//!
+//! Драйвер на Rust (`lang=rust`, DDK этап 2, 21.12): лицензия - `license`
+//! в `Cargo.toml` и SPDX каждого `.rs` (свободная лицензия, которую берёт
+//! дерево FossAi: GPL-2.0/3.0, LGPL, MIT, Apache-2.0, BSD, ISC, Zlib,
+//! MPL-2.0); файлы -> `drivers/contrib/<имя>/` (член workspace `drivers/`;
+//! `[profile.*]` и `[workspace]` проекта снимаются - они у workspace), сборка
+//! на машине сборки тем же Rust ([`crate::ddk_rust`]) уже при проверке; пакет
+//! - `cargo xtask driver-pkg <имя>`.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -294,6 +302,8 @@ pub struct Submission {
     pub modules: Vec<String>,
     pub files: BTreeMap<String, Vec<u8>>,
     pub test: String,
+    /// `c` or `rust`.
+    pub lang: String,
 }
 
 fn submission(bytes: &[u8]) -> Result<Submission> {
@@ -330,6 +340,7 @@ fn submission(bytes: &[u8]) -> Result<Submission> {
         modules: json.text("modules").lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect(),
         files,
         test: json.text("test"),
+        lang: if json.text("lang") == "rust" { String::from("rust") } else { String::from("c") },
     })
 }
 
@@ -351,10 +362,130 @@ pub struct Plan {
     pub known_modules: Vec<String>,
     pub licenses: usize,
     pub test_ok: String,
+    /// Rust: the size of the driver built on the host.
+    pub built: Option<u64>,
+}
+
+/// Same rule as `ddk submit` for Rust (ddk.rs `license_ok_rust`).
+fn license_ok_rust(expression: &str) -> bool {
+    const FREE: [&str; 17] = [
+        "GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-2.0+", "GPL-3.0", "GPL-3.0-only", "GPL-3.0-or-later", "GPL-3.0+",
+        "LGPL-2.1-or-later", "LGPL-3.0-or-later", "MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "MPL-2.0",
+    ];
+    let ids: Vec<&str> = expression
+        .split(|c: char| c.is_whitespace() || c == '(' || c == ')' || c == '/')
+        .filter(|w| !w.is_empty() && !matches!(*w, "OR" | "AND" | "WITH" | "or" | "and") && !w.ends_with("-exception"))
+        .collect();
+    let any_or = expression.contains(" OR ") || expression.contains('/');
+    !ids.is_empty() && if any_or { ids.iter().any(|id| FREE.contains(id)) } else { ids.iter().all(|id| FREE.contains(id)) }
+}
+
+/// `license` of `[package]`.
+fn cargo_license(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for line in text.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+        } else if in_package {
+            if let Some(value) = line.strip_prefix("license").map(str::trim_start).and_then(|r| r.strip_prefix('=')) {
+                return Some(value.trim().trim_matches('"').to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The Cargo.toml of a member of `drivers/`: without `[profile.*]` and
+/// `[workspace]` (the workspace has them).
+fn member_manifest(text: &str) -> String {
+    let mut out = String::new();
+    let mut skip = false;
+    for line in text.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            skip = trimmed.starts_with("[profile") || trimmed == "[workspace]";
+        }
+        if !skip {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out.trim_end().to_string() + "\n"
+}
+
+/// A driver in Rust: `drivers/contrib/<name>`, built on the host at once.
+fn plan_rust(sub: Submission) -> Result<Plan> {
+    let mut bad = Vec::new();
+    let mut licenses = 0;
+    match sub.files.get("Cargo.toml").map(|d| cargo_license(&String::from_utf8_lossy(d))) {
+        Some(Some(id)) if license_ok_rust(&id) => licenses += 1,
+        Some(Some(id)) => bad.push(format!("Cargo.toml: license = {id}")),
+        Some(None) => bad.push(String::from("Cargo.toml: нет license")),
+        None => bail!("в присланном драйвере на Rust нет Cargo.toml"),
+    }
+    for (path, data) in &sub.files {
+        if path.ends_with(".rs") {
+            match spdx(&String::from_utf8_lossy(&data[..data.len().min(2048)])) {
+                Some(id) if license_ok_rust(&id) => licenses += 1,
+                Some(id) => bad.push(format!("{path}: {id}")),
+                None => bad.push(format!("{path}: нет SPDX")),
+            }
+        }
+        if path == "build.rs" {
+            bail!("build.rs у драйвера не поддерживается (в системе нет std хоста)");
+        }
+    }
+    if !bad.is_empty() {
+        bail!("лицензия: нужна свободная лицензия, которую берёт FossAi, а у файлов:\n  {}", bad.join("\n  "));
+    }
+    let contrib = format!("contrib/{}", sub.name);
+    let root = paths::workspace_root().join("drivers").join(&contrib);
+    let mut files = Vec::new();
+    let mut placed: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+    for (path, data) in &sub.files {
+        // The lock of the workspace is drivers/Cargo.lock.
+        if path == "Cargo.lock" {
+            continue;
+        }
+        let data = if path == "Cargo.toml" { member_manifest(&String::from_utf8_lossy(data)).into_bytes() } else { data.clone() };
+        let to = root.join(path);
+        let state = match fs::read(&to) {
+            Ok(have) if have == data => "same",
+            Ok(_) => "update",
+            Err(_) => "new",
+        };
+        files.push(Placed { from: path.clone(), to, state });
+        placed.insert(path.clone(), data);
+    }
+    // Build it on the host the way `ddk build` did on the machine.
+    let check = paths::build_dir().join("ddk-rust").join("import-check").join(&sub.name);
+    let _ = fs::remove_dir_all(&check);
+    for (path, data) in &placed {
+        let to = check.join(path);
+        fs::create_dir_all(to.parent().unwrap())?;
+        if path == "Cargo.toml" {
+            fs::write(&to, format!("{}\n[workspace]\n", String::from_utf8_lossy(data)))?;
+        } else {
+            fs::write(&to, data)?;
+        }
+    }
+    let crate_name = String::from_utf8_lossy(&placed["Cargo.toml"])
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("name = ").map(|v| v.trim_matches('"').to_string()))
+        .context("в Cargo.toml нет name")?;
+    let binary = crate::ddk_rust::host_build_project(&check.join("Cargo.toml"), &crate_name)?;
+    let built = fs::metadata(&binary)?.len();
+    let test_ok = sub.test.lines().find(|l| l.starts_with("ddk test: ") && l.contains(" passed")).unwrap_or("нет итога ddk test").to_string();
+    let mut sub = sub;
+    sub.files = placed;
+    Ok(Plan { sub, contrib, files, module_lines: Vec::new(), known_modules: Vec::new(), licenses, test_ok, built: Some(built) })
 }
 
 fn plan(bytes: &[u8]) -> Result<Plan> {
     let sub = submission(bytes)?;
+    if sub.lang == "rust" {
+        return plan_rust(sub);
+    }
     let host = paths::workspace_root().join("tools/ldhost");
     // Licence of every source.
     let mut bad = Vec::new();
@@ -429,11 +560,27 @@ fn plan(bytes: &[u8]) -> Result<Plan> {
         module_lines.push((host.join("linux").join(list), words.join(" ")));
     }
     let test_ok = sub.test.lines().find(|l| l.starts_with("ddk test: ") && l.contains(" passed")).unwrap_or("нет итога ddk test").to_string();
-    Ok(Plan { sub, contrib, files, module_lines, known_modules, licenses, test_ok })
+    Ok(Plan { sub, contrib, files, module_lines, known_modules, licenses, test_ok, built: None })
 }
 
 fn summary(plan: &Plan) -> String {
     let count = |state: &str| plan.files.iter().filter(|f| f.state == state).count();
+    if let Some(built) = plan.built {
+        return format!(
+            "{} (rust): {} files ({} new, {} updated, {} same) -> drivers/{}, license ok ({} files), built on the host ({} KiB), {} ({}, card {})",
+            plan.sub.name,
+            plan.files.len(),
+            count("new"),
+            count("update"),
+            count("same"),
+            plan.contrib,
+            plan.licenses,
+            built / 1024,
+            plan.test_ok.trim_start_matches("ddk test: "),
+            plan.sub.os,
+            plan.sub.pci
+        );
+    }
     format!(
         "{}: {} files ({} same as tools/ldhost, {} new, {} updated), modules {}{}, license ok ({} sources), {} ({}, card {})",
         plan.sub.name,
@@ -484,7 +631,11 @@ pub fn run(source: &str, tracker: Option<&str>, dry_run: bool) -> Result<()> {
     };
     let plan = plan(&bytes)?;
     say!("ddk-import: {}", summary(&plan));
-    say!("  подпись .fbr верна, лицензия: {} исходников с SPDX, совместимым с GPL-2.0-only", plan.licenses);
+    if plan.built.is_some() {
+        say!("  подпись .fbr верна, лицензия: {} файлов со свободной лицензией", plan.licenses);
+    } else {
+        say!("  подпись .fbr верна, лицензия: {} исходников с SPDX, совместимым с GPL-2.0-only", plan.licenses);
+    }
     for file in &plan.files {
         let rel = file.to.strip_prefix(paths::workspace_root()).unwrap_or(&file.to);
         say!("  {:<7} {} -> {}", file.state, file.from, rel.display());
@@ -517,6 +668,14 @@ pub fn run(source: &str, tracker: Option<&str>, dry_run: bool) -> Result<()> {
         }
         text.push_str(&format!("# {} ({}, ddk-import)\n{line}\n", plan.sub.name, plan.sub.pci));
         fs::write(list, text)?;
+    }
+    if plan.built.is_some() {
+        say!();
+        say!("ddk-import: разложено в drivers/{}. Дальше:", plan.contrib);
+        say!("  1. посмотреть drivers/{}/ и git diff;", plan.contrib);
+        say!("  2. cargo xtask driver-pkg {} - пакет драйвера (тот же Rust {}, подпись ключом выпуска);", plan.sub.name, crate::ddk_rust::RUST_VERSION);
+        say!("  3. сценарий QEMU по образцу ddk-rust-e1000, если у QEMU есть такая карта; иначе - проверка на железе по журналу присланного.");
+        return Ok(());
     }
     say!();
     say!("ddk-import: разложено. Дальше:");

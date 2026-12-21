@@ -869,12 +869,21 @@ impl SettingsView {
             (Ctl::Button("Установить DDK", Weight::Primary), Some(Deed::CompGet(String::from("ddk"))))
         };
         y = row(pass, x, y, w, Some(Fi::Package), "DDK", &dev.ddk_state, ctl, deed);
+        // 21.12, DDK stage 2: rustc and cargo for drivers in Rust.
+        let (ctl, deed) = if dev.rust.installed {
+            (Ctl::Chip("УСТАНОВЛЕН", Tone::Ok), None)
+        } else if dev.rust.busy {
+            (Ctl::Chip("ИДЁТ", Tone::Accent), None)
+        } else {
+            (Ctl::Button("Установить Rust", Weight::Primary), Some(Deed::CompGet(String::from("ddk-rust"))))
+        };
+        y = row(pass, x, y, w, Some(Fi::Package), "Rust для драйверов", &dev.rust.state, ctl, deed);
         y = pass.group(x, y, w, "Мои драйверы");
         if dev.projects.is_empty() {
-            y = pass.note(x, y, w, "В ~/ddk проектов нет. Новый: ddk new <имя> --pci vvvv:dddd, затем ddk build и ddk run.");
+            y = pass.note(x, y, w, "В ~/ddk проектов нет. Новый: ddk new <имя> --pci vvvv:dddd [--lang rust], затем ddk build и ddk run.");
         }
         for project in &dev.projects {
-            let desc = format!("PCI {} · {}", project.pci, if project.built { "собран" } else { "не собран" });
+            let desc = format!("PCI {} · {}{}", project.pci, if project.rust { "Rust · " } else { "" }, if project.built { "собран" } else { "не собран" });
             let ctl = if project.running { Ctl::Chip("ЗАПУЩЕН", Tone::Ok) } else { Ctl::Value("Не запущен") };
             y = row(pass, x, y, w, Some(Fi::Cpu), &project.name, &desc, ctl, None);
         }
@@ -2370,6 +2379,16 @@ pub(super) struct DevProject {
     pub built: bool,
     /// Пакет `ddk-<имя>` стоит — `ddk run` отдал ему устройство.
     pub running: bool,
+    /// Драйвер на Rust (`lang=rust`, этап 2).
+    pub rust: bool,
+}
+
+/// Состояние сетевого компонента для строки страницы.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct CompRow {
+    pub installed: bool,
+    pub busy: bool,
+    pub state: String,
 }
 
 /// Что показывает «Для разработчиков»: собирается раз в секунду, пока
@@ -2380,7 +2399,30 @@ pub(super) struct DevInfo {
     pub ddk_installed: bool,
     pub ddk_busy: bool,
     pub ddk_state: String,
+    /// `ddk-rust` (21.12, этап 2).
+    pub rust: CompRow,
     pub projects: Vec<DevProject>,
+}
+
+/// Состояние компонента `id` словами (как у DDK).
+fn comp_row(id: &str, installed_text: &str, missing_text: &str) -> CompRow {
+    use super::super::netcomp;
+    let state = netcomp::state(id);
+    let package = state.as_ref().map_or_else(|| String::from(id), |s| if s.package.is_empty() { String::from(id) } else { s.package.clone() });
+    let installed = netcomp::installed(&package);
+    let wanted = netcomp::wanted().iter().any(|w| w == id);
+    let running = netcomp::running();
+    let (busy, text) = if installed {
+        let version = state.as_ref().map(|s| s.version.clone()).unwrap_or_default();
+        (false, if version.is_empty() { String::from(installed_text) } else { format!("Установлен · версия {version}") })
+    } else {
+        match &state {
+            Some(s) if wanted && s.state != "installed" => (running && !matches!(s.state.as_str(), "failed" | "retry"), netcomp::describe(s)),
+            _ if wanted && running => (true, String::from("В очереди")),
+            _ => (false, String::from(missing_text)),
+        }
+    };
+    CompRow { installed, busy, state: text }
 }
 
 /// Где лежит `ddk` из сетевого компонента.
@@ -2415,16 +2457,19 @@ pub(super) fn dev_info() -> DevInfo {
             let value = |key: &str| text.lines().map(str::trim).find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or("").trim().to_string();
             let name = value("name");
             let name = if name.is_empty() { entry.name.clone() } else { name };
-            let built = matches!(fs::read(&format!("{root}/{}/build/ldhost-{name}", entry.name), 1), Some(Ok(_)));
+            let rust = value("lang") == "rust";
+            let binary = if rust { format!("{root}/{}/build/target/x86_64-unknown-none/release/{name}", entry.name) } else { format!("{root}/{}/build/ldhost-{name}", entry.name) };
+            let built = matches!(fs::read(&binary, 1), Some(Ok(_)));
             let running = netcomp::installed(&format!("ddk-{}", name.replace('_', "-")));
-            projects.push(DevProject { name, pci: value("pci"), built, running });
+            projects.push(DevProject { name, pci: value("pci"), built, running, rust });
             if projects.len() == 16 {
                 break;
             }
         }
     }
     projects.sort_by(|a, b| a.name.cmp(&b.name));
-    DevInfo { mode: crate::devmode::mode(), ddk_installed: installed, ddk_busy: busy, ddk_state: text, projects }
+    let rust = comp_row("ddk-rust", "Установлен: rustc, cargo, fossai-driver", "Не установлен · сетевой компонент, загрузка ~170 МБ (нужен DDK)");
+    DevInfo { mode: crate::devmode::mode(), ddk_installed: installed, ddk_busy: busy, ddk_state: text, rust, projects }
 }
 
 /// Переключатель «Режим разработчика драйверов»: тот же `ddk devmode on|off`,
