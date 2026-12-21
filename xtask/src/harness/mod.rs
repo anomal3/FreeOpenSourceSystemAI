@@ -4339,7 +4339,7 @@ fn prepare_installed_disk(arch: Arch, release: bool) -> Result<PathBuf> {
 /// `/media`. Иначе сценарий зависел бы от того, шёл ли перед ним `update`:
 /// после него система работает под `0.2`, и предложенная `0.2` была бы отвергнута
 /// запретом отката — то есть проверка сети утонула бы в проверке версий.
-fn prepare_repo(built: &build::Built, ddk: bool) -> Result<()> {
+fn prepare_repo(built: &build::Built, ddk: bool, wl: bool) -> Result<()> {
     let (arch, release) = (built.arch, built.release);
     let dir = paths::test_repo_dir(arch, release);
     crate::repo::build(&[built], NET_UPDATE_VERSION, &dir)?;
@@ -4352,7 +4352,19 @@ fn prepare_repo(built: &build::Built, ddk: bool) -> Result<()> {
     // (`components-online`, `components-nonet`).
     // 21.12: `ddk-*` - the DDK of this build as a component too.
     let ddk = if ddk { Some(crate::ddk::build_with(arch, release)?) } else { None };
-    crate::components::build_stand(arch, &dir, ddk.as_deref())?;
+    // 21.12, `broadcom-wl`: the non-free component, and Broadcom's tarball
+    // (fetched here from Broadcom, checked) under `fetch/` - the guest's
+    // `mirror=`; it never goes into a release.
+    let wl = if wl { Some(crate::broadcom_wl::package(arch, release)?) } else { None };
+    crate::components::build_stand(arch, &dir, ddk.as_deref(), wl.as_deref())?;
+    if wl.is_some() {
+        let tarball = crate::broadcom_wl::stand_tarball()?;
+        let fetch = dir.join("fetch");
+        std::fs::create_dir_all(&fetch).with_context(|| format!("не удалось создать {}", fetch.display()))?;
+        std::fs::copy(&tarball, fetch.join(crate::broadcom_wl::TARBALL)).context("архив Broadcom на стенд")?;
+    } else {
+        let _ = std::fs::remove_dir_all(dir.join("fetch"));
+    }
 
     // Файл под проверку объёмной загрузки. Полмегабайта, а не образ системы: по
     // TLS в отладочной сборке под эмуляцией семьдесят семь мегабайт означали бы
@@ -4419,6 +4431,26 @@ fn place_update_config(disk_path: &std::path::Path, ports: HostPorts) -> Result<
     match fs.write_file_path("etc/ca.pem", ca.as_bytes(), 0o644, 0, 0)? {
         Some(_) => say!("стенд: гостю положен /etc/ca.pem с корнем стенда"),
         None => say!("стенд: /etc/ca.pem у гостя уже лежит"),
+    }
+    fs.finish()
+}
+
+/// `/etc/components.cfg` сценария `broadcom-wl` (21.12): `mirror=` - сервер
+/// стенда с архивом Broadcom (`prepare_repo`, каталог `fetch/`); `want=` и
+/// `accept=` гость пишет сам (`ui components accept`, окно UAC).
+fn place_components_mirror(disk_path: &std::path::Path, ports: HostPorts) -> Result<()> {
+    let text = format!(
+        "# Written by the harness: Broadcom's tarball of the non-free component\n\
+         # broadcom-wl is served by the host first.\n\
+         mirror=http://10.0.2.2:{}/fetch/\n",
+        ports.repo
+    );
+    let mut fs = crate::statefs::StateVolume::open(disk_path)?;
+    // A run before (components-online) left its own file: this one instead.
+    fs.remove_path("etc/components.cfg")?;
+    match fs.write_file_path("etc/components.cfg", text.as_bytes(), 0o644, 0, 0)? {
+        Some(_) => say!("стенд: гостю положен /etc/components.cfg (mirror=)"),
+        None => say!("стенд: /etc/components.cfg у гостя уже лежит"),
     }
     fs.finish()
 }
@@ -4846,8 +4878,11 @@ fn prepare_drives(
             // есть проверяется заодно и главное правило фазы: правка в `/etc`
             // читается **раньше** эталона, приехавшего с образом.
             if scenario.host_repo {
-                prepare_repo(built, scenario.name.starts_with("ddk-"))?;
+                prepare_repo(built, scenario.name.starts_with("ddk-"), scenario.name == "broadcom-wl")?;
                 place_update_config(&disk, ports)?;
+                if scenario.name == "broadcom-wl" {
+                    place_components_mirror(&disk, ports)?;
+                }
             }
             if scenario.name == "proton-net" {
                 place_ca_root(&disk)?;

@@ -191,7 +191,12 @@ int sscanf(const char *buf, const char *fmt, ...);
 #define MODULE_ALIAS_GENL_FAMILY(f) __ldh_eat_semicolon
 #define MODULE_ALIAS_NETPROTO(p) __ldh_eat_semicolon
 #define MODULE_ALIAS_RTNL_LINK(k) __ldh_eat_semicolon
-#define fs_initcall(fn) module_init(fn)
+/* fs_initcall: the only entry of cfg80211 (core.c); bcma's main.c (21.12)
+ * has a second one, bcma_init_bus_register, which its module_init calls itself
+ * first - by the name of the function, as the preprocessor can tell them. */
+#define fs_initcall(fn) __LDH_CAT(__ldh_fs_initcall_, fn)(fn)
+#define __ldh_fs_initcall_cfg80211_init(fn) module_init(fn)
+#define __ldh_fs_initcall_bcma_init_bus_register(fn) __ldh_eat_semicolon
 /* A second entry of a module, after every module_init (regulatory.db of
  * cfg80211): the table of the build calls ldh_late_init_<module> if there is one. */
 #undef late_initcall

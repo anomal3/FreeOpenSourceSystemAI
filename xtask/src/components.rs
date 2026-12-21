@@ -201,6 +201,11 @@ pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
         let bytes = fs::read(&ddk).with_context(|| format!("не удалось прочитать {}", ddk.display()))?;
         let data = packed(crate::ddk::PACKAGE, &ddk, &bytes)?;
         records.push(record(crate::ddk::PACKAGE, DDK_TITLE, arch, &bytes, Some(data), dir)?);
+        // 21.12: the non-free Broadcom wl - only our open part; its closed
+        // part the machine fetches from Broadcom itself (`crate::broadcom_wl`).
+        let wl = crate::broadcom_wl::package(arch, true)?;
+        let data = crate::image::compress_parallel(&wl, 6);
+        records.push(record(crate::broadcom_wl::PACKAGE, crate::broadcom_wl::TITLE, arch, &wl, Some(data), dir)?);
     }
     write_catalogue(&records, dir)
 }
@@ -235,8 +240,9 @@ fn demo_package() -> Vec<u8> {
 }
 
 /// Каталог компонентов стенда: `demo` (сжатый `fzc`); с `ddk` - ещё DDK
-/// этой сборки (сценарии `ddk-*`, 21.12).
-pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>) -> Result<()> {
+/// этой сборки (сценарии `ddk-*`, 21.12); с `wl` - пакет `broadcom-wl`
+/// (сценарий `broadcom-wl`).
+pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>, wl: Option<&[u8]>) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
     let bytes = demo_package();
     let data = crate::image::compress_parallel(&bytes, 6);
@@ -245,6 +251,10 @@ pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>) -> Result<()> {
         let bytes = fs::read(ddk).with_context(|| format!("не удалось прочитать {}", ddk.display()))?;
         let data = packed(crate::ddk::PACKAGE, ddk, &bytes)?;
         records.push(record(crate::ddk::PACKAGE, DDK_TITLE, arch, &bytes, Some(data), dir)?);
+    }
+    if let Some(wl) = wl {
+        let data = crate::image::compress_parallel(wl, 6);
+        records.push(record(crate::broadcom_wl::PACKAGE, crate::broadcom_wl::TITLE, arch, wl, Some(data), dir)?);
     }
     write_catalogue(&records, dir)
 }

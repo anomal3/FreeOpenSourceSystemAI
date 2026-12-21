@@ -439,4 +439,100 @@ static inline int kstrtou8_from_user(const char __user *s, size_t count, unsigne
 	return kstrtou8(buf, base, res);
 }
 
+/* ---- bcma and brcmsmac (21.12) ------------------------------------------------- */
+
+/* The ids of a core on the Broadcom AMBA bus (bcma) and on the older Sonics
+ * bus (ssb; bcma.h borrows its SPROM struct) - <linux/mod_devicetable.h>. */
+struct ssb_device_id {
+	__u16 vendor;
+	__u16 coreid;
+	__u8 revision;
+	__u8 __pad;
+} __attribute__((packed, aligned(2)));
+#define SSB_DEVICE(_vendor, _coreid, _revision) \
+	{ .vendor = _vendor, .coreid = _coreid, .revision = _revision, }
+#define SSB_ANY_VENDOR 0xFFFF
+#define SSB_ANY_ID 0xFFFF
+#define SSB_ANY_REV 0xFF
+
+struct bcma_device_id {
+	__u16 manuf;
+	__u16 id;
+	__u8 rev;
+	__u8 class;
+} __attribute__((packed, aligned(2)));
+#define BCMA_CORE(_manuf, _id, _rev, _class) \
+	{ .manuf = _manuf, .id = _id, .rev = _rev, .class = _class, }
+#define BCMA_ANY_MANUF 0xFFFF
+#define BCMA_ANY_ID 0xFFFF
+#define BCMA_ANY_REV 0xFF
+#define BCMA_ANY_CLASS 0xFF
+
+/* Device tree (bcma main.c reads the cores of a SoC from it): none here. */
+struct of_phandle_args {
+	struct device_node *np;
+	int args_count;
+	uint32_t args[16];
+};
+#define of_address_to_resource(np, index, r) (-EINVAL)
+#define of_irq_parse_one(np, index, out) (-EINVAL)
+#define of_irq_parse_raw(addr, out) (-EINVAL)
+#define irq_create_of_mapping(args) 0
+#define of_dma_configure(dev, np, force) 0
+#define of_platform_default_populate(np, lookup, parent) 0
+
+/* The watchdog platform device of a SoC chipcommon (never on PCI). */
+struct watchdog_device { int ldh_unused; };
+#define platform_device_register_data(parent, name, id, data, size) ((struct platform_device *)ERR_PTR(-ENODEV))
+
+/* brcmsmac: firmware too old (mac80211_if.c), the PHY's integer square root
+ * and the i/q of an angle (<linux/cordic.h> of the tag; bodies - wdrv.c). */
+#ifndef EIDRM
+#define EIDRM 43
+#endif
+unsigned long int_sqrt(unsigned long x);
+
+/* ---- Broadcom wl (21.12): its open part (broadcom-wl/) beyond the rest ------------ */
+
+/* No files of the kernel in the host: osl_os_open_image() gets "none". */
+#define O_RDONLY 0
+struct file *filp_open(const char *name, int flags, umode_t mode);
+int filp_close(struct file *file, void *id);
+ssize_t kernel_read(struct file *file, void *buf, size_t count, loff_t *pos);
+int vsprintf(char *buf, const char *fmt, va_list args);
+
+/* /proc/brcm_monitor<N>: not shown (no procfs). */
+struct proc_dir_entry { int ldh_unused; };
+struct proc_ops {
+	ssize_t (*proc_read)(struct file *, char __user *, size_t, loff_t *);
+	ssize_t (*proc_write)(struct file *, const char __user *, size_t, loff_t *);
+	loff_t (*proc_lseek)(struct file *, loff_t, int);
+	int (*proc_open)(struct inode *, struct file *);
+	int (*proc_release)(struct inode *, struct file *);
+};
+#define proc_create_data(name, mode, parent, ops, data) ((struct proc_dir_entry *)NULL)
+#define proc_create(name, mode, parent, ops) ((struct proc_dir_entry *)NULL)
+#define remove_proc_entry(name, parent) do { (void)(name); } while (0)
+#define pde_data(inode) ((inode)->i_private)
+
+/* Signals of a kernel thread: one thread, nobody sends them. */
+#ifndef SIGKILL
+#define SIGKILL 9
+#endif
+#ifndef SIGTERM
+#define SIGTERM 15
+#endif
+#define allow_signal(sig) do { } while (0)
+#define send_sig(sig, task, priv) 0
+
+/* The ethtool commands of SIOCETHTOOL (uapi/linux/ethtool.h, sockios.h). */
+#ifndef SIOCETHTOOL
+#define SIOCETHTOOL 0x8946
+#endif
+#define ETHTOOL_GDRVINFO 0x00000003
+#define ETHTOOL_GRXCSUM 0x00000014
+#define ETHTOOL_SRXCSUM 0x00000015
+#define ETHTOOL_GTXCSUM 0x00000016
+#define ETHTOOL_STXCSUM 0x00000017
+
 #endif /* LDHOST_WDRV_H */

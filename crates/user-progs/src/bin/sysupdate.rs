@@ -214,6 +214,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "driver" => exit(driver(argument, args.get(3))),
         "drivers" => exit(keep_catalogue(argument)),
         // 21.12: network components (Proton, Wine, Chromium, OBS, VLC).
+        // 21.12: `components accept <id>` - the licence of a non-free one.
+        "components" if argument == Some("accept") => exit(components_accept(args.get(3))),
         "components" => exit(components(argument)),
         _ => {
             usage();
@@ -228,6 +230,7 @@ fn usage() {
     println("               sysupdate driver vvvv:dddd [путь в репозитории]");
     println("               sysupdate drivers [путь в репозитории]");
     println("               sysupdate components [--once]");
+    println("               sysupdate components accept <компонент>  (лицензия несвободного: окно UAC)");
     println("  check — есть ли обновление; install — скачать и установить;");
     println("  серверы перечислены в /etc/update.cfg или в умолчаниях образа");
 }
@@ -2213,6 +2216,10 @@ fn process(
         comp.total = entry.size;
     }
     if package_installed(entry.package) {
+        // 21.12: a non-free one is installed when its closed part is here too.
+        if !fetched(entry.package) {
+            return fetch_closed(index, entry.package, trust);
+        }
         let comp = &mut dm().list[index];
         comp.state = "installed";
         comp.note = String::new();
@@ -2329,6 +2336,13 @@ fn process(
         notify(&format!("{title} не установлен"), "pkg install отказал; подробности - в журнале. «Повторить» - в «Параметрах».");
         return Outcome::GiveUp;
     }
+    // 21.12: the closed part of a non-free component, from its maker.
+    if !fetched(entry.package) {
+        match fetch_closed(index, entry.package, trust) {
+            Outcome::Installed => {}
+            other => return other,
+        }
+    }
     let comp = &mut dm().list[index];
     comp.state = "installed";
     comp.done = comp.total;
@@ -2362,7 +2376,7 @@ fn refresh() {
     for id in wanted {
         if let Some(comp) = old.iter().position(|comp| comp.id == id) {
             let mut comp = old_comp(&old[comp]);
-            if comp.state == "installed" && !package_installed(&comp.package) {
+            if comp.state == "installed" && !(package_installed(&comp.package) && fetched(&comp.package)) {
                 // Удалили (pkg remove) - снова в очередь.
                 comp.state = "queued";
             }
@@ -2379,7 +2393,7 @@ fn refresh() {
                 comp.title = title.clone();
             }
         }
-        if package_installed(&comp.package) {
+        if package_installed(&comp.package) && fetched(&comp.package) {
             comp.state = "installed";
         }
         dm().list.push(comp);
@@ -2447,8 +2461,9 @@ fn components(argument: Option<&str>) -> i64 {
         return 1;
     }
     // Разжатие держит индекс контейнера и кусок по 256 КиБ, манифест пакета
-    // бывает в мегабайт.
-    let _ = user_progs::heap_size(16 * 1024 * 1024);
+    // бывает в мегабайт; 21.12: закрытая часть несвободного компонента -
+    // архив (Broadcom: 2,9 МБ) и весь tar в памяти (7,4 МБ, рост вектора).
+    let _ = user_progs::heap_size(48 * 1024 * 1024);
     let once = argument == Some("--once");
     let _ = user_progs::mkdir(CACHE_DIR, 0o755);
     let _ = user_progs::mkdir(COMP_DIR, 0o755);
@@ -2543,6 +2558,292 @@ fn components(argument: Option<&str>) -> i64 {
         } else {
             delay = 1;
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Несвободные компоненты: закрытая часть от производителя (21.12)
+// ---------------------------------------------------------------------------
+//
+// Пакет компонента `broadcom-wl` - наша открытая обвязка (драйвер-хост с
+// открытой частью Broadcom wl). Закрытую часть, `lib/wlc_hybrid.o_shipped`,
+// FossAi не распространяет: лицензия Broadcom разрешает раздавать её только
+// целиком, неизменённой и с обязательством возместить Broadcom убытки, а
+// скомпоновать её с хостом под GPL-2.0 и раздать готовое нельзя. Поэтому её
+// скачивает эта машина - с сайта Broadcom, по `/opt/<пакет>/fetch.cfg`:
+//
+//   licence=Broadcom ...   имя лицензии для человека
+//   url=...                архив (несколько - зеркала одного файла, имя одно)
+//   size=, sha256=         архива
+//   member=, sha256=, to=  файл архива (.tar.gz), его хеш и куда положить
+//
+// и только если человек принял лицензию: `accept=<id>` в /etc/components.cfg
+// пишет `ui components accept <id>` после окна UAC (кнопка «Установить
+// Broadcom wl» Диспетчера устройств, `sysupdate components accept <id>`).
+// `mirror=<адрес>/` там же - свой сервер с этим же файлом первым (стенд,
+// машины без выхода к Broadcom); хеш тот же.
+
+const FETCH_TARGET: Target = Target {
+    file: "/var/cache/components/fetch.bin",
+    part: "/var/cache/components/fetch.bin.part",
+    want: "/var/cache/components/fetch.bin.want",
+};
+
+struct FetchMember {
+    name: String,
+    sha256: [u8; 32],
+    to: String,
+}
+
+struct FetchPlan {
+    licence: String,
+    urls: Vec<String>,
+    size: u64,
+    sha256: [u8; 32],
+    members: Vec<FetchMember>,
+}
+
+/// `/opt/<package>/fetch.cfg`; `None` - у пакета нет закрытой части.
+fn fetch_plan(package: &str) -> Option<FetchPlan> {
+    let text = read_text(&format!("/opt/{package}/fetch.cfg"), 16384)?;
+    let mut plan = FetchPlan { licence: String::new(), urls: Vec::new(), size: 0, sha256: [0; 32], members: Vec::new() };
+    for line in text.lines().map(str::trim).filter(|line| !line.starts_with('#')) {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        let value = value.trim();
+        match key.trim() {
+            "licence" => plan.licence = value.to_string(),
+            "url" if value.starts_with("https://") || value.starts_with("http://") => plan.urls.push(value.to_string()),
+            "size" => plan.size = value.parse().unwrap_or(0),
+            "sha256" => {
+                let hash = osupdate::from_hex::<32>(value).unwrap_or([0; 32]);
+                match plan.members.last_mut() {
+                    Some(member) if member.to.is_empty() => member.sha256 = hash,
+                    _ => plan.sha256 = hash,
+                }
+            }
+            "member" => plan.members.push(FetchMember { name: value.to_string(), sha256: [0; 32], to: String::new() }),
+            "to" if value.starts_with("/var/lib/") && !value.contains("..") => {
+                if let Some(member) = plan.members.last_mut() {
+                    member.to = value.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(plan)
+}
+
+/// Всё ли закрытое на месте (пакета без `fetch.cfg` это не касается).
+fn fetched(package: &str) -> bool {
+    let Some(plan) = fetch_plan(package) else { return true };
+    let mut info = user_abi::Stat::default();
+    plan.members.iter().all(|member| !member.to.is_empty() && user_progs::stat(&member.to, &mut info) == 0)
+}
+
+/// Значения ключа `key=` в `/etc/components.cfg`.
+fn config_words(key: &str) -> Vec<String> {
+    let text = read_text(COMP_CONFIG, 8192).unwrap_or_default();
+    let mut out = Vec::new();
+    for line in text.lines() {
+        if let Some(list) = line.trim().strip_prefix(key).and_then(|rest| rest.strip_prefix('=')) {
+            out.extend(list.split([' ', ',']).filter(|word| !word.is_empty()).map(ToString::to_string));
+        }
+    }
+    out
+}
+
+fn fetch_failed(index: usize, why: String, give_up: bool) -> Outcome {
+    let comp = &mut dm().list[index];
+    comp.state = if give_up { "failed" } else { "retry" };
+    comp.note = why;
+    comp.given_up = give_up;
+    save_status(&dm().list);
+    Line::to_log().str("sysupdate: компоненты: ").str(&dm().list[index].id).str(": ").str(&dm().list[index].note).end();
+    if give_up { Outcome::GiveUp } else { Outcome::Retry }
+}
+
+/// Скачать и разложить закрытую часть компонента `index` (пакет `package`).
+fn fetch_closed(index: usize, package: &str, trust: &mut Option<http::Trust<'static>>) -> Outcome {
+    let id = dm().list[index].id.clone();
+    let Some(plan) = fetch_plan(package) else { return Outcome::Installed };
+    if !config_words("accept").iter().any(|have| *have == id) {
+        return fetch_failed(
+            index,
+            format!(
+                "Нужно согласие с лицензией ({}): Диспетчер устройств › «Установить Broadcom wl» или sysupdate components accept {id}",
+                plan.licence
+            ),
+            true,
+        );
+    }
+    let Some(file) = plan.urls.first().and_then(|url| url.rsplit_once('/')).map(|(_, name)| name.to_string()) else {
+        return fetch_failed(index, String::from("В fetch.cfg нет адреса"), true);
+    };
+    if plan.size == 0 || plan.members.is_empty() || plan.urls.iter().any(|url| !url.ends_with(&format!("/{file}"))) {
+        return fetch_failed(index, String::from("fetch.cfg испорчен"), true);
+    }
+    // Свой сервер (mirror=) первым, потом адреса производителя.
+    let mut servers = Servers { list: [const { Server { base: Text::new() } }; MAX_SERVERS], len: 0 };
+    let bases = config_words("mirror").into_iter().chain(plan.urls.iter().map(|url| url[..url.len() - file.len()].to_string()));
+    for base in bases {
+        if servers.len == MAX_SERVERS || !(base.starts_with("http://") || base.starts_with("https://")) {
+            continue;
+        }
+        let entry = &mut servers.list[servers.len];
+        entry.base = Text::new();
+        if entry.base.push(&base) && (base.ends_with('/') || entry.base.push("/")) {
+            servers.len += 1;
+        }
+    }
+    dm().list[index].state = "downloading";
+    dm().list[index].note = format!("Закрытая часть: {file} с сайта производителя");
+    dm().list[index].total = plan.size;
+    dm().list[index].done = 0;
+    dm().current = index;
+    dm().shown = u64::MAX;
+    save_status(&dm().list);
+    Line::new().str("sysupdate: компоненты: закрытая часть ").str(&id).str(": ").str(&file).str(" (лицензия: ").str(&plan.licence).str(")").end();
+    let mirrors: Vec<usize> = (0..servers.len).collect();
+    if let Err(Failure::Mirrors(why) | Failure::Fatal(why)) =
+        download(&servers, &mirrors, &file, plan.size, &plan.sha256, &FETCH_TARGET, trust, Tell::Component)
+    {
+        return fetch_failed(index, format!("Закрытая часть не скачалась: {why}"), false);
+    }
+    Line::new().str("sysupdate: скачано и проверено: ").str(&file).end();
+    let archive = read_bytes(FETCH_TARGET.file, plan.size as usize + 1);
+    let _ = user_progs::remove(FETCH_TARGET.file);
+    let Some(tar) = archive.as_deref().and_then(gunzip) else {
+        return fetch_failed(index, format!("{file}: не gzip"), false);
+    };
+    for member in &plan.members {
+        let Some(data) = tar_member(&tar, &member.name) else {
+            return fetch_failed(index, format!("{file}: нет {}", member.name), true);
+        };
+        let mut hasher = fpk::Hasher::new();
+        hasher.update(data);
+        if hasher.finish() != member.sha256 {
+            return fetch_failed(index, format!("{}: не сходится с SHA-256", member.name), true);
+        }
+        if let Some((dir, _)) = member.to.rsplit_once('/') {
+            let _ = user_progs::mkdir(dir, 0o755);
+        }
+        if !write_bytes(&member.to, data) {
+            return fetch_failed(index, format!("Не удалось записать {}", member.to), false);
+        }
+        Line::new().str("sysupdate: компоненты: ").str(&member.to).str(" на месте (").num(data.len() as u64).str(" байт, SHA-256 сходится)").end();
+    }
+    Outcome::Installed
+}
+
+fn read_bytes(path: &str, limit: usize) -> Option<Vec<u8>> {
+    let fd = open(path);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut chunk = alloc::vec![0u8; 64 * 1024];
+    loop {
+        let got = read(fd, &mut chunk);
+        if got <= 0 || out.len() > limit {
+            break;
+        }
+        out.extend_from_slice(&chunk[..got as usize]);
+    }
+    close(fd);
+    (out.len() <= limit).then_some(out)
+}
+
+fn write_bytes(path: &str, data: &[u8]) -> bool {
+    let part = format!("{path}.part");
+    let fd = user_progs::open_write(&part, true, true);
+    if fd < 0 {
+        return false;
+    }
+    let mut at = 0;
+    while at < data.len() {
+        let wrote = user_progs::write(fd, &data[at..(at + 64 * 1024).min(data.len())]);
+        if wrote <= 0 {
+            close(fd);
+            return false;
+        }
+        at += wrote as usize;
+    }
+    close(fd);
+    user_progs::rename(&part, path) >= 0
+}
+
+/// Содержимое `.gz` (RFC 1952: заголовок, deflate, хвост не проверяется -
+/// хеш архива проверен целиком, хеш файла - отдельно).
+fn gunzip(data: &[u8]) -> Option<Vec<u8>> {
+    if data.len() < 18 || data[0] != 0x1f || data[1] != 0x8b || data[2] != 8 {
+        return None;
+    }
+    let flags = data[3];
+    let mut at = 10usize;
+    if flags & 4 != 0 {
+        let extra = usize::from(u16::from_le_bytes([*data.get(at)?, *data.get(at + 1)?]));
+        at += 2 + extra;
+    }
+    for bit in [8u8, 16] {
+        if flags & bit != 0 {
+            at += data.get(at..)?.iter().position(|&b| b == 0)? + 1;
+        }
+    }
+    if flags & 2 != 0 {
+        at += 2;
+    }
+    miniz_oxide::inflate::decompress_to_vec_with_limit(data.get(at..data.len() - 8)?, 64 << 20).ok()
+}
+
+/// Файл `name` архива tar (ustar: имя, приставка, размер восьмеричным).
+fn tar_member<'a>(tar: &'a [u8], name: &str) -> Option<&'a [u8]> {
+    let field = |block: &'a [u8]| -> &'a str {
+        let end = block.iter().position(|&b| b == 0).unwrap_or(block.len());
+        core::str::from_utf8(&block[..end]).unwrap_or("")
+    };
+    let mut at = 0usize;
+    while at + 512 <= tar.len() {
+        let header = &tar[at..at + 512];
+        if header.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let size = usize::from_str_radix(field(&header[124..136]).trim(), 8).ok()?;
+        let prefix = field(&header[345..500]);
+        let short = field(&header[..100]);
+        let full = if prefix.is_empty() { short.to_string() } else { format!("{prefix}/{short}") };
+        let body = at + 512;
+        if full.trim_start_matches("./") == name && matches!(header[156], b'0' | 0) {
+            return tar.get(body..body + size);
+        }
+        at = body + size.div_ceil(512) * 512;
+    }
+    None
+}
+
+/// `components accept <id>`: принять лицензию несвободного компонента -
+/// человек подтверждает окном UAC (ядро, `ui components accept`), служба
+/// запускается сама.
+fn components_accept(id: Option<&str>) -> i64 {
+    let Some(id) = id.filter(|id| comps::valid_id(id)) else {
+        usage();
+        return 2;
+    };
+    println(&format!("sysupdate: компонент {id} несвободный: подтвердите согласие с лицензией в окне системы"));
+    let mut out = alloc::vec![0u8; user_abi::KERNEL_COMMAND_OUT];
+    let line = format!("ui components accept {id}");
+    loop {
+        let got = user_progs::kernel_command(&line, &mut out);
+        if got == user_abi::ERR_AGAIN {
+            sleep_ms(500);
+            continue;
+        }
+        if got < 0 {
+            println(&format!("sysupdate: согласие не дано ({got})"));
+            return 1;
+        }
+        let text = String::from_utf8_lossy(&out[..got as usize]).to_string();
+        println(text.trim_end());
+        return if text.contains("FAILED") { 1 } else { 0 };
     }
 }
 

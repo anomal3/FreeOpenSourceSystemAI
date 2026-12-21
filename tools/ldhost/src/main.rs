@@ -271,6 +271,13 @@ fn parse_id(text: &str) -> Option<(u16, u16)> {
 
 /// The host: `ldhost vvvv:dddd [place]` (entered from `ldhost_rt`).
 fn main(args: Args) -> ! {
+    // 21.12: `ldhost wl-selftest` - the host of the component broadcom-wl
+    // loads Broadcom's closed object (fetched on this machine) and asks it
+    // which cards it runs, without a card (the scenario broadcom-wl).
+    if args.get(1) == Some("wl-selftest") {
+        clock::calibrate();
+        exit(i64::from(linux::wl_selftest()))
+    }
     let Some((vendor, device)) = args.get(1).and_then(parse_id) else {
         println("usage: ldhost vvvv:dddd [place]");
         exit(2)

@@ -31,6 +31,11 @@ pub const SYS_CLOSE: usize = 7;
 pub const SYS_SLEEP: usize = 12;
 /// `(len, flags, hint) -> address`: anonymous memory, zeroed.
 pub const SYS_MMAP: usize = 42;
+/// `(addr, len) -> 0`: give back memory of [`SYS_MMAP`].
+pub const SYS_MUNMAP: usize = 43;
+/// [`SYS_MMAP`]: memory for code the program writes itself - each page is
+/// either writable or executable, the kernel switches on access (W^X).
+pub const MAP_JIT: usize = 4;
 /// `(vendor << 16 | device, index) -> handle`: take a PCI function as its driver.
 pub const SYS_DEVICE_OPEN: usize = 68;
 /// `(handle, bar) -> address`: map a register window (uncached, whole BAR).
@@ -195,6 +200,8 @@ pub const WIFIDEV_DRIVER_RTW89: u32 = 7;
 pub const WIFIDEV_DRIVER_MT76: u32 = 8;
 pub const WIFIDEV_DRIVER_BRCMFMAC: u32 = 9;
 pub const WIFIDEV_DRIVER_RTLWIFI: u32 = 10;
+pub const WIFIDEV_DRIVER_BRCMSMAC: u32 = 11;
+pub const WIFIDEV_DRIVER_BROADCOM_WL: u32 = 12;
 
 // --- Errors (negative answers) --------------------------------------------------
 

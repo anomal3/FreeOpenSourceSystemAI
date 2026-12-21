@@ -352,3 +352,103 @@ f35de15858b68caafd910ef84c70660f89629de5a2d9856846263bf32ec19731  include/linux/
 5126ea2a9752d6a34153e375c10835f54f1db0cb2b1505bf244d2e76358e49ff  include/linux/platform_data/brcmfmac.h
 0dae88c2296d4fcbf7e0b4664b5f3ab00b11a7f3b4011ce0635408868f634e44  include/linux/ssb/ssb_regs.h
 ```
+
+## Wi-Fi: Broadcom brcmsmac на шине bcma (21.12)
+
+Собираются только в Wi-Fi-хост (`MODULES.wifi`). Из тега v6.12 (SHA-256 сверены с `linux-6.12.tar.xz` kernel.org; `brcmsmac/` - из `build/linux-src`, CRLF -> LF): `drivers/net/wireless/broadcom/brcm80211/brcmsmac/` целиком (без изменений; `led.c` не собирается - нет `CONFIG_BRCMSMAC_LEDS`), `drivers/bcma/` - `Kconfig`, `Makefile`, `bcma_private.h`, `scan.h` и собираемые `main.c scan.c core.c sprom.c driver_chipcommon.c driver_chipcommon_pmu.c driver_chipcommon_b.c driver_pci.c driver_pcie2.c host_pci.c` (без SoC-хоста, flash, GPIO, MIPS, GMAC, PCI host mode); заголовки `include/linux/bcma/*.h` (кроме `bcma_soc.h`; `bcma_regs.h` уже был), `include/linux/ssb/ssb.h` и `ssb_driver_{chipcommon,extif,mips,pci}.h` (`bcma.h` берёт `struct ssb_sprom`), `include/linux/bcm47xx_wdt.h`, `include/linux/cordic.h` (ISC), `include/linux/platform_data/brcmnand.h`. Свой `compat/include/linux/bcma/bcma.h` убран: brcmfmac теперь видит настоящий.
+
+| Модуль | Сборка | Чипы (PCI id `14e4:`) | Проверено |
+|---|---|---|---|
+| `bcma` | `CONFIG_BCMA_HOST_PCI CONFIG_BCMA_DRIVER_PCI`, `ids=` - в `drives` только карты brcmsmac | шина: PCI-мост чипа, ядра бэкплейна, chipcommon/PMU, SPROM/OTP, ядро PCIe | сборка |
+| `brcmsmac` | весь `brcmsmac-y` (с `phy/`) | BCM4313 (`4727`, `4313`), BCM43224 (`4353`, `0576`, `a8d8`), BCM43225 (`4357`) | сборка |
+
+Таблица PCI `bcma` называет и чужие карты: b43 (4331, 4358, 4359, 43a9, 43aa), только `wl` (4360, 43a0, 43b1, BCM43142 `4365` Dell/HP/Foxconn) - слово `ids=` строки `MODULES.wifi` (`xtask/src/ldhost_c.rs`) оставляет в `drives` пакета только карты, которые знает `brcms_c_chipmatch_pci`. Kconfig (`kmore.h`): `CONFIG_BCMA`, `CONFIG_BCMA_HOST_PCI`, `CONFIG_BCMA_DRIVER_PCI`, `CONFIG_BRCMSMAC`. Слой: маленькое ядро драйверов (`struct bus_type` с `match/probe/remove`, `driver_register`, `device_add` связывают устройства шины и драйверы в любом порядке - `compat/src/kmore.c`), `fs_initcall` по имени функции (`wnet.h`: у bcma их два), `module_exit` без точки с запятой, `bcma_device_id`/`ssb_device_id`, OF «нет», `int_sqrt`, свой CORDIC (`cordic_calc_iq`, `compat/src/wdrv.c`), `EIDRM`. Прошивки - `brcm/bcm43xx-0.fw`, `brcm/bcm43xx_hdr-0.fw` в `ldhost-wifi-firmware` (`LICENCE.broadcom_bcm43xx`).
+
+SHA-256 (v6.12):
+
+```text
+ad2701d8f56634a3157d0c7eb8582922d2f152b9c59be7d2d2b6c3507eb62217  drivers/bcma/Kconfig
+3bc4ab9dbcf1991c648402dd9d3006258c65f13409b52b029fef9b2ff6cbe141  drivers/bcma/Makefile
+443557825485265ef1297b754ff977ed7cf06eab9bcf84331d2e0458a29bd199  drivers/bcma/bcma_private.h
+a98c3cd149970b014f63a86409f585bed71cddbc9b211faac3335a1fe10127ad  drivers/bcma/core.c
+495e87b475a4a5b3e1f5e908e1bd7d1259abb52b64197e076e99d12b5fe2f3a6  drivers/bcma/driver_chipcommon.c
+eb6977652a50e41c52763930ed24af3c84b4c43b50b3ba94e9af4e4b8307a9b4  drivers/bcma/driver_chipcommon_b.c
+0e3be71bd4213268606984a4bb6c10fd4eee8be8ad44f5af284f3baf4e8fd68d  drivers/bcma/driver_chipcommon_pmu.c
+775c42bcc929c07151bf9fac3aeb72a8585e9362b89c934045c94e83d108a8fc  drivers/bcma/driver_pci.c
+803678ddafa1dbd8c4b0fb11c7f71b9803b57fb8721202e056df72283dba893c  drivers/bcma/driver_pcie2.c
+4ca982d917f65ba6c3f9e06edcbbd77abf9094b9cd4aae5d55fed1971acc3428  drivers/bcma/host_pci.c
+cf4b8b3d2557f4c55f4634dc6a1791958c4a748ee4e6e0be89f86df4878133e6  drivers/bcma/main.c
+5d0f52df69e544392e9e6efb6e2909850918c12f18dc8f2466ebcc9fcd233fd2  drivers/bcma/scan.c
+4b2dff724d39df4404e7a21a07769554d875fe403cb1109304f9df98e080bd07  drivers/bcma/scan.h
+b27ea54201c722d764ad9b1dbf777cfe4e7e0744f3ca441872df38944ce9aba5  drivers/bcma/sprom.c
+7deb6d790f3155b1689c694d7adb9a753e36dd823e7c7f99943767c3fdea9315  drivers/net/wireless/broadcom/brcm80211/brcmsmac/Makefile
+895658966ed0348c6cde7f9707c38b37845fccea74220c8a1807ca6e4658a917  drivers/net/wireless/broadcom/brcm80211/brcmsmac/aiutils.c
+11ae42f20c3af5f71d308dc49826757d46090c16ab372f216b37f523f1bea260  drivers/net/wireless/broadcom/brcm80211/brcmsmac/aiutils.h
+dee7899cc12da9af30934abc9f455930cc54c576323a27e30531d3ed47c1b5ea  drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.c
+26d3dc57b767ed1a56dd6d80add0ec95d755d66ed1bfbe7efb300d640bf3e0aa  drivers/net/wireless/broadcom/brcm80211/brcmsmac/ampdu.h
+5a0bb0974cb380affe086829f41eb658358fdca2e6e0d6588908b8bfa4a2c970  drivers/net/wireless/broadcom/brcm80211/brcmsmac/antsel.c
+b4647b12724755c89cebb514fbbab7291f8fb278822b012d246cb5a175013c72  drivers/net/wireless/broadcom/brcm80211/brcmsmac/antsel.h
+e7795bc7a40e1b2f9f79f0f342b59f1800c350cd04ce457c7d984c069c9174d8  drivers/net/wireless/broadcom/brcm80211/brcmsmac/brcms_trace_brcmsmac.h
+a9470e64e75713f167169306813185a7c6af5462af9eca0655aca7773cf7de19  drivers/net/wireless/broadcom/brcm80211/brcmsmac/brcms_trace_brcmsmac_msg.h
+b60725fc02c0f2cffe4f8396f2789a157017cac60066d443be42a121375db046  drivers/net/wireless/broadcom/brcm80211/brcmsmac/brcms_trace_brcmsmac_tx.h
+fc322430639d2b5fdcf483a1e452788f65d1ba48cd22473ceb8a6f35d8121237  drivers/net/wireless/broadcom/brcm80211/brcmsmac/brcms_trace_events.c
+450706195ef88a6170536bf1e391752079219d8284217ec63af1b5bcf6aac9e6  drivers/net/wireless/broadcom/brcm80211/brcmsmac/brcms_trace_events.h
+3e88c886f18d466f015ba048e7f66bda40d2f1031c9d9be66f9d60b510e8916c  drivers/net/wireless/broadcom/brcm80211/brcmsmac/channel.c
+6bb7dd194995401dc372daf7d6d81609747a9b7f3b875680b677ff5510d36588  drivers/net/wireless/broadcom/brcm80211/brcmsmac/channel.h
+4fcb03bded6a20b1ecb91e2614199e30496e05ae51c023a28b40f85014734e9e  drivers/net/wireless/broadcom/brcm80211/brcmsmac/d11.h
+c00fef428adbfceb95f7f1fd5b8eba8188787ea8e9b2a167edc3a34af48898e6  drivers/net/wireless/broadcom/brcm80211/brcmsmac/debug.c
+654ee1d788f568e57a92b4d956346cd52e2d32d73b98aff5c6b533258c5c3778  drivers/net/wireless/broadcom/brcm80211/brcmsmac/debug.h
+9728b391004be86a76b715947061b95dcd0072b5660d6c388105ce29a763706b  drivers/net/wireless/broadcom/brcm80211/brcmsmac/dma.c
+af00a51162d2c7e7f8b838a3da3edecd0b3c5c594b8fab139a9ae2292e71d9c8  drivers/net/wireless/broadcom/brcm80211/brcmsmac/dma.h
+5aa5dd3c1a75cd7dae9f785d60f341cf864845863f4a4bfdb988bed60a0bbf94  drivers/net/wireless/broadcom/brcm80211/brcmsmac/led.c
+1dfb4784311f981aaf8fdbc4f1e2cffe9acfc1402098b420bfc052fcd0187f34  drivers/net/wireless/broadcom/brcm80211/brcmsmac/led.h
+46afa5b61080a5c448823c3cfeb73b64f3eebdc6303d1af740fde409037e0d0b  drivers/net/wireless/broadcom/brcm80211/brcmsmac/mac80211_if.c
+bf871e3802df616625aec901c9acd9784f5758cc375f77e16225637d70124b26  drivers/net/wireless/broadcom/brcm80211/brcmsmac/mac80211_if.h
+464812fc6e8d142f05bdd88284211c4e33ef0d11f9766be3e59ff65b8b011ac4  drivers/net/wireless/broadcom/brcm80211/brcmsmac/main.c
+9291c1809db6f8d209d8caf090b2eba041d1ee16e44a0f773eb16610f4477a96  drivers/net/wireless/broadcom/brcm80211/brcmsmac/main.h
+372905dfca2fcc354e63faaad81af4f83ac72ae747789669e274faeab510cc13  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_cmn.c
+7d5432cc6cee861b8a4e5b8d6b43b6b297870964b9fbf0ea29191ed4cab555e3  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_hal.h
+36d3c0352c3cd717b522187224927cb6dae10a4edce6301ff942c892c3495d60  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_int.h
+dca39a97e450f93e1301c15c096a34de3f40fe53a25470599256e5fe919bf1ef  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_lcn.c
+82cc028594e343610c5183d07aacc4b82f72acdd68e7268e396197c27a9ca56f  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_lcn.h
+1fbb33c4c7bf7d0e70cc0b78aa4796ecd93f51f027dbd547d79917ea016c6512  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_n.c
+4eabc9a0109e4691f2cb9531e5324a82f9f53562ae428ada627739107591e7b2  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_qmath.c
+291e3b0f32b3c0e3b6b0e5fbbbe0aff2688ef3a9be793614acdd1213cfc94856  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_qmath.h
+9c2b416480e6bcf55efbae409b83901ef2120eb9479d6453c1b44daa4068ac18  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phy_radio.h
+1ecb672937ef44898667584248cb22c69e7fe021d83c04c4bd8d0c59da2212ff  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phyreg_n.h
+9b1028943e3717a0b5d71852855a9e4e2f79df88b6d5f17df4984d0107efc93a  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phytbl_lcn.c
+7ab6d833720e0a202ebd0a989bd7a166d4a5607209239c7ebab5c0fe1fc928cc  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phytbl_lcn.h
+32a0b50f2577fb27a13299e09c8879675c83c188b42f5a8e87baaccbfad84721  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phytbl_n.c
+9a0bb4049fe76e48109fcdbf474294a97ffa34a0fdb6b10259094925ea602eec  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy/phytbl_n.h
+ead0d0e97f1123f568aa85b385fc2288d54d98085d5671af8d37a2bdeb2be371  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy_shim.c
+2227c465e0e54c52693ea27081866027a7950eb7caa03b8ec18771b66d742a9f  drivers/net/wireless/broadcom/brcm80211/brcmsmac/phy_shim.h
+7267ac769bd7755720fee295e3bf8e0f7f7694b42f88a82e76d2ad2a475a35b8  drivers/net/wireless/broadcom/brcm80211/brcmsmac/pmu.c
+064bc90318c1bb097439e79569402968401b58652bf3f4e7d886e53a31e4b58f  drivers/net/wireless/broadcom/brcm80211/brcmsmac/pmu.h
+404d9d58c23867204ab3e1527ab4464986f9d8b96f2d9e6ade07cba99bf305ed  drivers/net/wireless/broadcom/brcm80211/brcmsmac/pub.h
+9ba156e753aaebf9a9ac7f2bdc46e5d89e2f5ded5036d44f162eaa80c4cfd9c9  drivers/net/wireless/broadcom/brcm80211/brcmsmac/rate.c
+edf4ca92fb7188c6d8b55e78bf428447ed5694e06eec5ed7cb989c6ce84d6241  drivers/net/wireless/broadcom/brcm80211/brcmsmac/rate.h
+db10e9f031a82233086f2c2d9d10203c28c79bb5849c50f6dd0ec32a260396ce  drivers/net/wireless/broadcom/brcm80211/brcmsmac/scb.h
+460ae07b17e4775f99bd97c0145c8e133d92823e68ee69d37614f7c9a68398fb  drivers/net/wireless/broadcom/brcm80211/brcmsmac/stf.c
+0c80efb5f5ec1d4e22b63dda54c080d8cf724d54e064d30a56dc7fae8f363007  drivers/net/wireless/broadcom/brcm80211/brcmsmac/stf.h
+1132d346140e4e699b3bf6028e82ca3402bc97938af9add52f5dca9760c2c92a  drivers/net/wireless/broadcom/brcm80211/brcmsmac/types.h
+f008de611a676f9bdb9a1c5ff9c5f32ed60d45cd7fb433efc9e96dd13b08885a  drivers/net/wireless/broadcom/brcm80211/brcmsmac/ucode_loader.c
+080da8bd3bdc1a19694a49eba0385fafa1fe2249ae3cf5ca6a66c7119d4270ca  drivers/net/wireless/broadcom/brcm80211/brcmsmac/ucode_loader.h
+69db8a3343dbef5de49eabeae054a37fdc72bfe38ed8cf771960a73d72683a60  include/linux/bcm47xx_wdt.h
+baf5a1fdbbe6ee119fa9179b524e13d2827c1502ed6d6954b67d605b4ab0b2db  include/linux/bcma/bcma.h
+a793bcb5ec55760e6018d456f81d58690c9dff33c33cbc89a1a59759b490a058  include/linux/bcma/bcma_driver_arm_c9.h
+3278707adf3e93ebdd1cb970495375d59b42a7a22bb4cd701ccb396e2597e83d  include/linux/bcma/bcma_driver_chipcommon.h
+0819d0e4781d9a79deb97145a1890a32d4696faf297d9fe486526faf7420cf4f  include/linux/bcma/bcma_driver_gmac_cmn.h
+348c45cd33105ef83c577704fa3403d7398980977eee4c55e4a9491542b321f7  include/linux/bcma/bcma_driver_mips.h
+622de66d3ff13589ae3933a4af3a6ba8fe0bfa5774fb931900846cf89b151860  include/linux/bcma/bcma_driver_pci.h
+ee2df0fc7b1fa04ce475d6dcca6cbacd49df39f4071a3d71188121946cc8b5aa  include/linux/bcma/bcma_driver_pcie2.h
+be607773af77b9b24b40bad6c5ac676a5a2c90930d3bbcaa430eede18a3c5428  include/linux/cordic.h
+0883434aa045da636c80dc324be5db04059828ad19cf43eee137a73b1ba2e011  include/linux/platform_data/brcmnand.h
+cbc58855c45689e1ead62f56f4c7eeb5e489a328f1af0291e30a86d0a250978d  include/linux/ssb/ssb.h
+63daccd1ad68b321a229c7b61d3c16eae985c6de9c8a843d663bdcc2e0006eeb  include/linux/ssb/ssb_driver_chipcommon.h
+abeeaac4288f228b8ae9f47bd04866b2204fe529fb669056bb94045569924c2d  include/linux/ssb/ssb_driver_extif.h
+c8a32c474e79fb613e27884692393af389c015404a1bc997d071d12b6623b544  include/linux/ssb/ssb_driver_mips.h
+2552069e0ecbc3febc563fdc7a5191879d5a44203c65eecf0404f0dbc915033c  include/linux/ssb/ssb_driver_pci.h
+e1e430ccbd3be73efc5cd224815606c26ef59a373c269a3a2946de1d1d40f585  include/uapi/linux/wireless.h
+```
+
+`include/uapi/linux/wireless.h` (типы Wireless Extensions) - для открытой части Broadcom wl (`../broadcom-wl`): `compat/include/linux/wireless.h` подключает его через `#include_next`.

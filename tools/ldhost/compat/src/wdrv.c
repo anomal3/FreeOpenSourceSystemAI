@@ -5,6 +5,7 @@
 // rest of the layer (20.12; see include/ldhost/wdrv.h).
 
 #include <ldhost/linux.h>
+#include <linux/cordic.h>
 
 void *devm_kmemdup(struct device *dev, const void *src, size_t len, gfp_t gfp)
 {
@@ -275,4 +276,100 @@ char *ldh_strnstr(const char *s1, const char *s2, size_t len)
 		s1++;
 	}
 	return NULL;
+}
+
+/* ---- brcmsmac (21.12; see wdrv.h) --------------------------------------------- */
+
+unsigned long int_sqrt(unsigned long x)
+{
+	unsigned long root = 0, bit = 1UL << (BITS_PER_LONG - 2);
+
+	while (bit > x)
+		bit >>= 2;
+	while (bit) {
+		if (x >= root + bit) {
+			x -= root + bit;
+			root = (root >> 1) + bit;
+		} else {
+			root >>= 1;
+		}
+		bit >>= 2;
+	}
+	return root;
+}
+
+/* atan(2^-k) in degrees, scaled by 2^16. */
+static const s32 ldh_cordic_atan[CORDIC_NUM_ITER] = {
+	2949120, 1740967, 919879, 466945, 234379, 117304, 58666, 29335, 14668,
+	7334, 3667, 1833, 917, 458, 229, 115, 57, 29,
+};
+
+/* cos and sin of theta degrees, scaled by 2^16: rotation by the angles of
+ * the table, starting from the CORDIC gain so that the vector ends at 1. */
+struct cordic_iq cordic_calc_iq(s32 theta)
+{
+	struct cordic_iq coord = { .i = CORDIC_ANGLE_GEN, .q = 0 };
+	s32 angle = 0, target, sign = 1;
+	int k;
+
+	theta %= 360;
+	if (theta > 180)
+		theta -= 360;
+	else if (theta < -180)
+		theta += 360;
+	if (theta > 90) {
+		theta -= 180;
+		sign = -1;
+	} else if (theta < -90) {
+		theta += 180;
+		sign = -1;
+	}
+	target = CORDIC_FIXED(theta);
+	for (k = 0; k < CORDIC_NUM_ITER; k++) {
+		s32 i = coord.i, q = coord.q;
+
+		if (angle < target) {
+			coord.i = i - (q >> k);
+			coord.q = q + (i >> k);
+			angle += ldh_cordic_atan[k];
+		} else {
+			coord.i = i + (q >> k);
+			coord.q = q - (i >> k);
+			angle -= ldh_cordic_atan[k];
+		}
+	}
+	coord.i *= sign;
+	coord.q *= sign;
+	return coord;
+}
+
+/* ---- Broadcom wl (21.12; see wdrv.h) ------------------------------------------- */
+
+struct file *filp_open(const char *name, int flags, umode_t mode)
+{
+	(void)name;
+	(void)flags;
+	(void)mode;
+	return ERR_PTR(-ENOENT);
+}
+
+int filp_close(struct file *file, void *id)
+{
+	(void)file;
+	(void)id;
+	return 0;
+}
+
+ssize_t kernel_read(struct file *file, void *buf, size_t count, loff_t *pos)
+{
+	(void)file;
+	(void)buf;
+	(void)count;
+	(void)pos;
+	return -EBADF;
+}
+
+int vsprintf(char *buf, const char *fmt, va_list args)
+{
+	return vsnprintf(buf, INT_MAX, fmt, args);
 }

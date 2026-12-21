@@ -18,6 +18,7 @@ mod out;
 mod arch;
 mod ath12k;
 mod btrfsfix;
+mod broadcom_wl;
 mod build;
 mod cbuild;
 mod components;

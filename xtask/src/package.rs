@@ -710,7 +710,9 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
         let bytes = fs::read(&host).with_context(|| format!("не удалось прочитать {}", host.display()))?;
         let mut drives = Vec::new();
         for module in crate::ldhost_c::pci_ids(arch, release)? {
-            if !module.dir.starts_with("drivers/net/wireless") {
+            // 21.12: the PCI table of brcmsmac's cards is the bus driver's
+            // (bcma, `ids=` of MODULES.wifi keeps only brcmsmac's).
+            if !module.dir.starts_with("drivers/net/wireless") && module.dir != "drivers/bcma" {
                 continue;
             }
             for id in module.ids {
@@ -733,9 +735,9 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
     // `BRCMF_PCIE_DEVICE_SUB`) - not BCM43142 `14e4:4365` of other boards.
     let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
     let mut package = Builder::new(Kind::Package, LDHOST_WIFI, "1.0");
-    package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi with iwlmvm and iwldvm, rtw88, rtw89, rtlwifi, ath9k, ath10k, mt7921e, mt7925e, brcmfmac): they run in a program, outside the kernel (GPL-2.0-only)");
+    package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi with iwlmvm and iwldvm, rtw88, rtw89, rtlwifi, ath9k, ath10k, mt7921e, mt7925e, brcmfmac, brcmsmac on bcma): they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы Wi-Fi из Linux");
-    package.field("about", "Wi-Fi-карты Intel, Realtek (rtw88, rtw89 - Wi-Fi 6/6E/7), MediaTek (mt7921e, mt7925e - Wi-Fi 6/6E/7) и Qualcomm Atheros (ath9k, ath10k - Wi-Fi 5), Realtek rtlwifi (802.11n), Broadcom (brcmfmac - BCM4350-4371, 43602) драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
+    package.field("about", "Wi-Fi-карты Intel, Realtek (rtw88, rtw89 - Wi-Fi 6/6E/7), MediaTek (mt7921e, mt7925e - Wi-Fi 6/6E/7) и Qualcomm Atheros (ath9k, ath10k - Wi-Fi 5), Realtek rtlwifi (802.11n), Broadcom (brcmfmac - BCM4350-4371, 43602; brcmsmac - BCM4313, BCM43224/43225) драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
     package.field("permissions", "devices");
     package.field("drives", &drives.join(" "));
     package.field("driver", "bin/ldhost");

@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# The modules of the host of the non-free component broadcom-wl (21.12,
+# FOSSAI_LDHOST_WIFI=wl): the wireless stack of the hwsim host (cfg80211,
+# mac80211, mac80211_hwsim - the bridge of compat/src/wifi.c needs them), then
+# wlblob - the loader of Broadcom's closed object, before wl - and wl, the
+# open part of Broadcom's driver. Directories are relative to linux/; a word
+# cflag=X adds a compiler flag to the module's files.
+wlblob ../broadcom-wl
+wl ../broadcom-wl cflag=-DUSE_CFG80211 cflag=-mstackrealign

@@ -52,6 +52,11 @@ typedef struct pm_message { int event; } pm_message_t;
 
 struct device_driver {
 	const char *name;
+	/* 21.12 (bcma): drivers of a bus - kmore.c, driver_register(). */
+	const struct bus_type *bus;
+	int (*probe)(struct device *dev);
+	int (*remove)(struct device *dev);
+	void (*shutdown)(struct device *dev);
 	const struct dev_pm_ops *pm;
 	struct module *owner;
 	bool suppress_bind_attrs;
@@ -62,7 +67,19 @@ struct device_driver {
 };
 
 struct device_type { const char *name; };
-struct bus_type { const char *name; };
+/* A bus with its own devices and drivers (21.12, bcma: the cores of a
+ * Broadcom chip): device_add() and driver_register() of kmore.c bind them by
+ * match() and call probe(), as the driver core of Linux does. */
+struct kobj_uevent_env;
+struct bus_type {
+	const char *name;
+	const struct attribute_group **dev_groups;
+	int (*match)(struct device *dev, const struct device_driver *drv);
+	int (*uevent)(const struct device *dev, struct kobj_uevent_env *env);
+	int (*probe)(struct device *dev);
+	void (*remove)(struct device *dev);
+	void (*shutdown)(struct device *dev);
+};
 struct kobject { const char *name; };
 struct attribute { const char *name; umode_t mode; };
 struct attribute_group { const char *name; struct attribute **attrs; };
@@ -238,8 +255,11 @@ struct module { const char *name; };
 	int __LDH_CAT(ldh_module_init_, LDH_MODULE)(void); \
 	int __LDH_CAT(ldh_module_init_, LDH_MODULE)(void) { return fn(); } \
 	__ldh_eat_semicolon
+/* Ends with a function, not a declaration: bcma's main.c writes
+ * module_exit(...) without a semicolon (21.12). */
 #define module_exit(fn) \
-	void (*const __LDH_CAT(ldh_module_exit_, LDH_MODULE))(void) __attribute__((__used__)) = fn
+	void (*const __LDH_CAT(ldh_module_exit_, LDH_MODULE))(void) __attribute__((__used__)) = fn; \
+	static inline void __LDH_CAT(__ldh_module_exit_end_, LDH_MODULE)(void) { }
 #define late_initcall(fn) module_init(fn)
 #define device_initcall(fn) module_init(fn)
 #define subsys_initcall(fn) module_init(fn)

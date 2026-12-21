@@ -85,6 +85,12 @@ struct Module {
     includes: Vec<PathBuf>,
     /// `-include` of every source: `contrib/<module>/ddk_shim.h` (21.12, DDK).
     forced: Option<PathBuf>,
+    /// `ids=vvvv:dddd,...` of the line (21.12, bcma): the only PCI ids of the
+    /// module's tables the package names - a bus driver claims cards of drivers
+    /// the host has not (b43) or that have no open driver at all (BCM43142).
+    only_ids: Option<Vec<(u16, u16)>>,
+    /// `cflag=X` words of the line (21.12, Broadcom wl: `-DUSE_CFG80211`).
+    flags: Vec<String>,
 }
 
 /// `-I` directories of `ccflags-y`/`subdir-ccflags-y` of a module's Makefile,
@@ -209,12 +215,20 @@ fn modules() -> Result<Vec<Module>> {
     }
     if let Some(mode) = wifi_mode() {
         let wifi = std::fs::read_to_string(linux.join("MODULES.wifi")).context("нет MODULES.wifi")?;
+        // `wl` (21.12): the host of the non-free component broadcom-wl - the
+        // stack of the hwsim host and the modules of broadcom-wl/MODULES.
+        let stack_only = mode == "hwsim" || mode == "wl";
         for line in wifi.lines() {
             let name = line.split_whitespace().next().unwrap_or("");
-            if mode != "hwsim" || line.starts_with('#') || ["cfg80211", "mac80211", "mac80211_hwsim"].contains(&name) {
+            if !stack_only || line.starts_with('#') || ["cfg80211", "mac80211", "mac80211_hwsim"].contains(&name) {
                 text.push('\n');
                 text.push_str(line);
             }
+        }
+        if mode == "wl" {
+            let wl = host_dir().join("broadcom-wl/MODULES");
+            text.push('\n');
+            text.push_str(&std::fs::read_to_string(&wl).with_context(|| format!("нет {}", wl.display()))?);
         }
     }
     let mut modules = Vec::new();
@@ -232,7 +246,24 @@ fn modules() -> Result<Vec<Module>> {
         }
         // `+file.o` adds to the Makefile's list, `-file.o` drops from it
         // (13.12, Wi-Fi: mac80211 names minstrel through a variable).
-        let words: Vec<String> = words.map(str::to_string).collect();
+        let mut words: Vec<String> = words.map(str::to_string).collect();
+        let flags: Vec<String> = words.iter().filter_map(|w| w.strip_prefix("cflag=")).map(str::to_string).collect();
+        words.retain(|w| !w.starts_with("cflag="));
+        let mut only_ids = None;
+        if let Some(at) = words.iter().position(|w| w.starts_with("ids=")) {
+            let list = words.remove(at);
+            let mut ids = Vec::new();
+            for id in list["ids=".len()..].split(',') {
+                let parsed = id.split_once(':').and_then(|(v, d)| {
+                    Some((u16::from_str_radix(v, 16).ok()?, u16::from_str_radix(d, 16).ok()?))
+                });
+                let Some(parsed) = parsed else {
+                    bail!("MODULES: {name}: плохой id {id} в ids=");
+                };
+                ids.push(parsed);
+            }
+            only_ids = Some(ids);
+        }
         let added: Vec<String> = words.iter().filter_map(|w| w.strip_prefix('+')).map(str::to_string).collect();
         let dropped: Vec<String> = words.iter().filter_map(|w| w.strip_prefix('-')).map(str::to_string).collect();
         let (objects, configs): (Vec<String>, Vec<String>) = words
@@ -280,6 +311,8 @@ fn modules() -> Result<Vec<Module>> {
             sources,
             includes,
             forced,
+            only_ids,
+            flags,
         });
     }
     Ok(modules)
@@ -379,6 +412,7 @@ fn out_dir(arch: Arch, release: bool) -> PathBuf {
     let variant = match wifi_mode().as_deref() {
         None => "ldhost/c",
         Some("hwsim") => "ldhost/c-hwsim",
+        Some("wl") => "ldhost/c-wl",
         Some(_) => "ldhost/c-wifi",
     };
     paths::target_dir()
@@ -443,6 +477,9 @@ pub fn pci_ids(arch: Arch, release: bool) -> Result<Vec<ModuleIds>> {
                     }
                 }
             }
+        }
+        if let Some(only) = &module.only_ids {
+            ids.retain(|id| only.contains(&id.id()));
         }
         plain_wins(&mut ids);
         let dir = module.dir.strip_prefix(&linux).unwrap_or(&module.dir).to_string_lossy().replace('\\', "/");
@@ -565,6 +602,7 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
                 args.push("-include".to_string());
                 args.push(forced.display().to_string());
             }
+            args.extend(module.flags.iter().cloned());
             args.push(format!("-DKBUILD_MODNAME=\"{}\"", module.name));
             args.push(format!("-DKBUILD_BASENAME=\"{stem}\""));
             args.push(format!("-DLDH_MODULE={}", module.name));

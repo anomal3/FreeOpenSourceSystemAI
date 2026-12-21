@@ -773,6 +773,21 @@ fn ask_drvd(verb: &str, argument: &str) -> bool {
     false
 }
 
+/// The non-free network component of Broadcom's closed `wl` (21.12).
+const WL_PACKAGE: &str = "broadcom-wl";
+
+/// What the person agrees to before `broadcom-wl` is installed.
+const WL_TERMS: &str = "Broadcom wl - несвободный драйвер: закрытая часть Broadcom под лицензией Broadcom (только с картами Broadcom, без изменений и обратной разработки, без гарантий). FossAi её не распространяет: после согласия эта машина скачает архив с сайта Broadcom и проверит его SHA-256. Нажмите «Принять лицензию и установить», чтобы согласиться";
+
+/// Is a package installed (`/var/lib/pkg/<name>.pkg`).
+fn component_installed(package: &str) -> bool {
+    let fd = open(&format!("/var/lib/pkg/{package}.pkg"));
+    if fd >= 0 {
+        close(fd);
+    }
+    fd >= 0
+}
+
 /// `vendor`, `device` and the subsystem of a device (21.12).
 fn pci_triple(device: &Device) -> Option<(u16, u16, Option<(u16, u16)>)> {
     let (vendor, model) = devnames::parse_id(&device.id)?;
@@ -835,6 +850,9 @@ enum Act {
     UseLinux,
     /// Вернуть карту встроенному драйверу.
     UseNative,
+    /// Поставить несвободный компонент Broadcom wl (21.12): первое нажатие -
+    /// условия лицензии, второе - согласие (окно UAC) и установка.
+    Wl,
 }
 
 impl Act {
@@ -847,6 +865,7 @@ impl Act {
             Act::Report => "report",
             Act::UseLinux => "linux",
             Act::UseNative => "native",
+            Act::Wl => "wl",
         }
     }
 }
@@ -1027,6 +1046,8 @@ struct Manager {
     /// «Удалить пакет» нажата один раз для этого устройства; второе нажатие
     /// («Подтвердить удаление») удаляет.
     remove_armed: Option<usize>,
+    /// «Установить Broadcom wl» нажата один раз (показаны условия лицензии).
+    wl_armed: Option<usize>,
     /// Места кнопок, напечатанные последними (по ним целится стенд).
     spots: RefCell<String>,
     /// Последняя строка журнала о драйвере выбранного устройства.
@@ -1057,6 +1078,7 @@ impl Manager {
             drv: DrvView::default(),
             notice: None,
             remove_armed: None,
+            wl_armed: None,
             spots: RefCell::new(String::new()),
             told_driver: String::new(),
         };
@@ -1194,6 +1216,7 @@ impl Manager {
         self.events = None;
         self.notice = None;
         self.remove_armed = None;
+        self.wl_armed = None;
         // Печатается **первый** выбор и только он: стенду нужна одна строка,
         // а человеку строка на каждое нажатие стрелки заливает терминал.
         if !self.logged_selection {
@@ -1377,6 +1400,12 @@ impl Manager {
             out.push((Act::Update, "Обновить драйвер", if newer { Weight::Primary } else { Weight::Normal }));
         } else {
             out.push((Act::Find, "Найти драйвер", Weight::Primary));
+            // 21.12: no open driver (BCM43142...) or not ported (b43) - the
+            // non-free component, if it is not there yet.
+            if pci_triple(device).is_some_and(|(v, d, s)| devnames::support::wl_runs(v, d, s)) && !component_installed(WL_PACKAGE) {
+                let armed = self.wl_armed == Some(self.selected);
+                out.push((Act::Wl, if armed { "Принять лицензию и установить" } else { "Установить Broadcom wl" }, Weight::Normal));
+            }
             out.push((Act::Report, "Сообщить о нехватке", Weight::Normal));
         }
         if package {
@@ -1559,6 +1588,24 @@ impl Manager {
                     })
                 } else {
                     refused
+                });
+            }
+            Act::Wl => {
+                if self.wl_armed != Some(self.selected) {
+                    self.wl_armed = Some(self.selected);
+                    println(&format!("devmgr: {id}: the licence of the non-free Broadcom wl shown"));
+                    self.notice = Some(String::from(WL_TERMS));
+                    return;
+                }
+                self.wl_armed = None;
+                let task = spawn(&format!("/bin/sysupdate components accept {WL_PACKAGE}"));
+                println(&format!("devmgr: {id}: asked to accept the licence of {WL_PACKAGE} and install it (#{task})"));
+                self.notice = Some(if task >= 0 {
+                    String::from(
+                        "Подтвердите согласие в окне системы. Потом служба поставит компонент и скачает закрытую часть с сайта Broadcom; ход - в «Параметры › Приложения › Сетевые компоненты»",
+                    )
+                } else {
+                    format!("sysupdate не запустился ({task})")
                 });
             }
             Act::Report => {

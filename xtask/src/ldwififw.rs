@@ -18,7 +18,8 @@
 //! lie flat in `firmware/` ([`flat`]); and brcmfmac (21.12, `brcm/brcmfmac*-pcie.bin`:
 //! BCM4350, 4356, 43570, 4358, 43602, 4366, 4371) under `LICENCE.broadcom_bcm43xx`
 //! and `LICENCE.cypress` - Cypress's 4356/43570 images and CLM blobs lie under
-//! the `brcm/` names WHENCE links them to ([`flat`]). A new driver adds its files and licence
+//! the `brcm/` names WHENCE links them to ([`flat`]); brcmsmac (21.12,
+//! `brcm/bcm43xx-0.fw`, `brcm/bcm43xx_hdr-0.fw`, same licence). A new driver adds its files and licence
 //! to [`FILES`] (ath9k needs none).
 //! Same tag of linux-firmware as the other packages
 //! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
@@ -142,6 +143,10 @@ pub const FILES: &[(&str, u64, &str)] = &[
     ("cypress/cyfmac4356-pcie.clm_blob", 5750, "8107aa3926c7a4ec35d8a0c508d5b563fa8b0b4a146aa912d6f3b2b4c06c1e4f"),
     ("cypress/cyfmac43570-pcie.bin", 558388, "5aeb8c18d6eca4ad1df580fdd97bb7a0ce0a286c109cab81532aca768ef9a560"),
     ("cypress/cyfmac43570-pcie.clm_blob", 5750, "3b170fa97e3f03f9527904abab70af3551874e2a0b4e5bb399285dc0c77732c8"),
+    // brcmsmac (21.12, BCM4313, BCM43224/43225): the microcode of the 802.11
+    // core and its header (WHENCE: version 610.812, LICENCE.broadcom_bcm43xx).
+    ("brcm/bcm43xx-0.fw", 96224, "24668c702e723d2b1caebda047ee975ce16d7edf23788bc447dc12bcaf246b0f"),
+    ("brcm/bcm43xx_hdr-0.fw", 180, "4aaa2ba62983d64b65f351908c59062a8a7c99100d190904c0e780d7c30f0dd0"),
 ];
 
 /// Where a file of [`FILES`] lies under `firmware/` of the package: as in

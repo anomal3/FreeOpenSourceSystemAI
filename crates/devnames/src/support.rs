@@ -15,9 +15,13 @@
 //!   802.11 core driver);
 //! * **an open Linux driver exists, FossAi has not ported it** - b43 (4311,
 //!   4312, 4315, 4318, 4319, 4320, 4324, 4325, 4321 `4328`-`432a`, 4322
-//!   `432b`-`432d`, 4331, 43227 `4358`, 43228 `4359`) and brcmsmac (4313
-//!   `4727`, 43224 `4353`/`0576`/`a8d8`, 43225 `4357`, 43217 `43a9`, 43131
+//!   `432b`-`432d`, 4331, 43227 `4358`, 43228 `4359`, 43217 `43a9`, 43131
 //!   `43aa`); most of them `wl` runs too.
+//!
+//! brcmsmac (4313 `4727`/`4313`, 43224 `4353`/`0576`/`a8d8`, 43225 `4357`)
+//! is in the Wi-Fi host since 21.12 (package `ldhost-wifi`) - those cards are
+//! not here. The closed `wl` comes as the non-free network component
+//! `broadcom-wl` (21.12): [`wl_runs`] - the device manager offers it.
 //!
 //! BCM4365 with the subsystem `14e4:4365` and BCM4355 (`14e4:4355` with
 //! `14e4:4355`) are brcmfmac's: the packages name them as `vvvv:dddd/ssss:ssss`
@@ -57,14 +61,8 @@ static CARDS: &[(u16, u16, Option<(u16, u16)>, Support)] = &[
     (0x14e4, 0x4331, None, Support::OpenAndWl("b43")),
     (0x14e4, 0x4358, None, Support::OpenAndWl("b43")),
     (0x14e4, 0x4359, None, Support::OpenAndWl("b43")),
-    (0x14e4, 0x4313, None, Support::OpenAndWl("brcmsmac")),
-    (0x14e4, 0x4727, None, Support::OpenAndWl("brcmsmac")),
-    (0x14e4, 0x4353, None, Support::OpenAndWl("brcmsmac, b43")),
-    (0x14e4, 0x4357, None, Support::OpenAndWl("brcmsmac, b43")),
-    (0x14e4, 0x0576, None, Support::Open("brcmsmac")),
-    (0x14e4, 0xa8d8, None, Support::Open("brcmsmac")),
-    (0x14e4, 0x43a9, None, Support::Open("brcmsmac")),
-    (0x14e4, 0x43aa, None, Support::Open("brcmsmac")),
+    (0x14e4, 0x43a9, None, Support::Open("b43")),
+    (0x14e4, 0x43aa, None, Support::Open("b43")),
 ];
 
 /// What is known about a card without a driver; `None` - nothing special.
@@ -83,24 +81,24 @@ pub fn closed_only(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> b
     support(vendor, device, subsystem) == Some(Support::ClosedOnly)
 }
 
+/// The closed Broadcom `wl` runs this card (the non-free network component
+/// `broadcom-wl`, 21.12): the device manager offers to install it.
+#[must_use]
+pub fn wl_runs(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> bool {
+    matches!(support(vendor, device, subsystem), Some(Support::ClosedOnly | Support::OpenAndWl(_)))
+}
+
 /// Words for the device manager: why there is no driver.
 #[must_use]
 pub fn note(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> Option<&'static str> {
     Some(match support(vendor, device, subsystem)? {
         Support::ClosedOnly => {
-            "Открытого драйвера для этой карты нет нигде, и в Linux тоже: её обслуживает только несвободный драйвер Broadcom wl. В FossAi он появится отдельным несвободным компонентом (скоро)"
-        }
-        Support::OpenAndWl("b43") => {
-            "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет; есть и несвободный драйвер Broadcom wl - он появится отдельным компонентом (скоро)"
-        }
-        Support::OpenAndWl("brcmsmac") => {
-            "Открытый драйвер Linux (brcmsmac) для этой карты есть, но в FossAi его пока нет; есть и несвободный драйвер Broadcom wl - он появится отдельным компонентом (скоро)"
+            "Открытого драйвера для этой карты нет нигде, и в Linux тоже: её обслуживает только несвободный драйвер Broadcom wl. Есть несвободный компонент Broadcom wl: Параметры › Приложения › Сетевые компоненты"
         }
         Support::OpenAndWl(_) => {
-            "Открытые драйверы Linux (brcmsmac, b43) для этой карты есть, но в FossAi их пока нет; есть и несвободный драйвер Broadcom wl - он появится отдельным компонентом (скоро)"
+            "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет. Есть несвободный компонент Broadcom wl: Параметры › Приложения › Сетевые компоненты"
         }
-        Support::Open("b43") => "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет",
-        Support::Open(_) => "Открытый драйвер Linux (brcmsmac) для этой карты есть, но в FossAi его пока нет",
+        Support::Open(_) => "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет",
     })
 }
 
@@ -121,12 +119,26 @@ mod tests {
     }
 
     #[test]
-    fn b43_and_brcmsmac_cards_are_not_closed() {
-        for device in [0x4311, 0x4315, 0x4331, 0x4359, 0x4727, 0x4353, 0x4357, 0xa8d8, 0x43a9, 0x43aa] {
+    fn b43_cards_are_not_closed() {
+        for device in [0x4311, 0x4315, 0x4331, 0x4359, 0x43a9, 0x43aa] {
             assert!(!closed_only(0x14e4, device, None), "{device:04x}");
-            assert!(note(0x14e4, device, None).is_some_and(|text| text.contains("Открытый") || text.contains("Открытые")));
+            assert!(note(0x14e4, device, None).is_some_and(|text| text.contains("Открытый")));
         }
         assert!(note(0x14e4, 0x4365, Some((0x105b, 0xe071))).is_some_and(|text| text.contains("Broadcom wl")));
+        // wl: the closed-only cards and b43's that it runs; not 43217/43131.
+        assert!(wl_runs(0x14e4, 0x4365, Some((0x105b, 0xe071))));
+        assert!(wl_runs(0x14e4, 0x4331, None));
+        assert!(!wl_runs(0x14e4, 0x43a9, None));
+        assert!(!wl_runs(0x14e4, 0x4365, Some((0x14e4, 0x4365))));
+    }
+
+    #[test]
+    fn brcmsmac_cards_have_a_driver_now() {
+        // 21.12: brcmsmac is in the Wi-Fi host - nothing to explain.
+        for device in [0x4313, 0x4727, 0x4353, 0x4357, 0x0576, 0xa8d8] {
+            assert_eq!(support(0x14e4, device, None), None, "{device:04x}");
+            assert!(!wl_runs(0x14e4, device, None));
+        }
         // brcmfmac's own cards and unknown ones: nothing to say.
         assert_eq!(note(0x14e4, 0x43a3, None), None);
         assert_eq!(note(0x10ec, 0x5209, None), None);

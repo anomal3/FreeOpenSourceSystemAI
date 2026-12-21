@@ -2003,6 +2003,14 @@ impl Program {
             return Ok((base, pages));
         }
         let bytes = pages * PAGE_SIZE;
+        // 21.12: under the window - the low area of Linux programs, for a
+        // native program too: the closed object of Broadcom's `wl` in the
+        // driver host is built for the kernel's code model (32-bit absolute
+        // addresses) and must lie below 2 GiB (`tools/ldhost/broadcom-wl`).
+        // Empty on AArch64 ([`LOW_BASE`] is the window there).
+        if hint < WINDOW_BASE {
+            return Ok(if self.low_range_free(hint, bytes) { (hint, pages) } else { (base, pages) });
+        }
         let Some(end) = hint.checked_add(bytes) else {
             return Ok((base, pages));
         };

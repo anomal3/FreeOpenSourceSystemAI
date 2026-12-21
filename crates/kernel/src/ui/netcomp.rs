@@ -13,6 +13,12 @@
 //! установленной системы, пока в `want=` есть неустановленное, и по кнопке
 //! «Скачать»/«Повторить». Одна служба за раз: задача запоминается.
 //! Оболочка: `ui components [status|start|add <id>|remove <id>|set <id>...]`.
+//!
+//! Несвободный компонент (21.12, `broadcom-wl`): пакет - наша открытая
+//! обвязка, а закрытую часть Broadcom служба скачивает на этой машине, только
+//! если человек принял лицензию Broadcom: `ui components accept <id>` пишет
+//! `accept=` (и `want=`) и, как `devmode on`, всегда спрашивает человека
+//! окном UAC ([`needs_consent`], `user/syscall.rs`).
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -37,7 +43,7 @@ pub struct Known {
 }
 
 /// Тяжёлые пакеты, ушедшие из ISO (порядок страницы).
-pub const KNOWN: [Known; 6] = [
+pub const KNOWN: [Known; 7] = [
     Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Proton и Wine)", mib: 581 },
     Known { id: "chromium", title: "Chromium", about: "Браузер Chromium из Debian", mib: 152 },
     Known { id: "wine", title: "Wine", about: "Программы Windows без Proton", mib: 86 },
@@ -45,6 +51,14 @@ pub const KNOWN: [Known; 6] = [
     Known { id: "vlc", title: "VLC", about: "Проигрыватель видео и музыки", mib: 92 },
     // 21.12: the DDK - build, run and test a driver of Linux on this machine.
     Known { id: "ddk", title: "Набор для драйверов (DDK)", about: "Драйверы Linux на C: сборка, проверка и отправка разработчикам", mib: 86 },
+    // 21.12: non-free - Broadcom's closed part is fetched by this machine
+    // from Broadcom after the person accepts its licence.
+    Known {
+        id: "broadcom-wl",
+        title: "Broadcom wl (несвободный)",
+        about: "Несвободный драйвер Wi-Fi Broadcom (BCM43142, BCM4352, BCM4360, b43-карты); закрытую часть машина скачает с сайта Broadcom после согласия с лицензией",
+        mib: 8,
+    },
 ];
 
 /// Задача службы, пока она идёт.
@@ -98,12 +112,63 @@ pub fn add(id: &str) -> Result<(), String> {
     start("asked").map(|_| ())
 }
 
+/// Принятые человеком лицензии несвободных компонентов: `accept=` (21.12).
+#[must_use]
+pub fn accepted() -> Vec<String> {
+    let text = crate::config::text(CONFIG, 8192);
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some(list) = line.trim().strip_prefix("accept=") {
+            out.extend(list.split([' ', ',']).filter(|id| valid(id)).map(ToString::to_string));
+        }
+    }
+    out
+}
+
+/// Человек принял лицензию несвободного компонента `id` (окно UAC уже было):
+/// `accept=` и `want=`, служба запускается.
+pub fn accept(id: &str) -> Result<(), String> {
+    if !valid(id) {
+        return Err(format!("'{id}' - не имя компонента"));
+    }
+    let mut list = accepted();
+    if !list.iter().any(|have| have == id) {
+        list.push(id.to_string());
+        let mut text = crate::config::text(CONFIG, 8192);
+        if text.is_empty() {
+            text = String::from("# Network components (sysupdate components).\n");
+        }
+        let text = crate::config::replace_key(&text, "accept", &list.join(" "));
+        crate::config::write(CONFIG, &text).map_err(|err| format!("{err:?}"))?;
+        kprintln!("  components  : the licence of '{id}' accepted (/etc/components.cfg accept=)");
+    }
+    add(id)
+}
+
+/// Команда, которую из программы исполняют только после окна UAC: принять
+/// лицензию несвободного компонента (21.12).
+#[must_use]
+pub fn needs_consent(command: &str) -> bool {
+    let mut words = command.split_whitespace();
+    words.next() == Some("ui") && words.next() == Some("components") && words.next() == Some("accept")
+}
+
 /// Убрать компонент из `want=`; стоящий пакет снимает `pkg remove`.
 pub fn remove(id: &str) -> Result<(), String> {
     let list: Vec<String> = wanted().into_iter().filter(|have| have != id).collect();
     store(&list)?;
     let package = state(id).map_or_else(|| id.to_string(), |s| s.package);
     kprintln!("  components  : '{id}' removed from /etc/components.cfg");
+    // 21.12: the closed part a non-free component fetched (`to=` of its
+    // fetch.cfg, only under /var/lib) goes with it.
+    if let Some(Ok((bytes, _))) = crate::fs::read(&format!("/opt/{package}/fetch.cfg"), 16384) {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        for to in text.lines().filter_map(|line| line.trim().strip_prefix("to=")) {
+            if to.starts_with("/var/lib/") && !to.contains("..") && matches!(crate::fs::remove_as(crate::vfs::perm::Credentials::ROOT, to), Some(Ok(()))) {
+                kprintln!("  components  : removed {to}");
+            }
+        }
+    }
     if installed(&package) {
         let line = format!("/bin/pkg remove {package}");
         crate::user::spawn(&line, crate::vfs::perm::Credentials::ROOT).map_err(|err| format!("{err:?}"))?;
@@ -248,6 +313,7 @@ pub fn command(words: &str) -> Result<String, String> {
         }
         ["start"] => start("shell").map(|started| String::from(if started { "started" } else { "nothing to start or running" })),
         ["add", id] => add(id).map(|()| format!("{id} added")),
+        ["accept", id] => accept(id).map(|()| format!("{id} accepted")),
         // The whole list at once (the harness: `ui components set demo`).
         ["set", ids @ ..] => {
             if let Some(bad) = ids.iter().find(|id| !valid(id)) {
@@ -259,6 +325,6 @@ pub fn command(words: &str) -> Result<String, String> {
             start("shell").map(|started| format!("want={} ({})", list.join(" "), if started { "started" } else { "not started" }))
         }
         ["remove", id] => remove(id).map(|()| format!("{id} removed")),
-        _ => Err(String::from("usage: ui components [status|start|add <id>|remove <id>|set <id>...]")),
+        _ => Err(String::from("usage: ui components [status|start|add <id>|accept <id>|remove <id>|set <id>...]")),
     }
 }

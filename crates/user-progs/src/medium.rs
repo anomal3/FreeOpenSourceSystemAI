@@ -182,10 +182,17 @@ pub fn find(name: &str, buffer: &mut [u8]) -> Option<Package> {
 /// open driver runs with this subsystem (`devnames::support::closed_only`:
 /// packages of 0.9.1292 name `14e4:4365` without the subsystem, and BCM43142
 /// is not the BCM4365 of brcmfmac). One rule for `drvd` and the device
-/// manager.
+/// manager. A package marked `nonfree=yes` (21.12: the component
+/// `broadcom-wl`, Broadcom's closed `wl`) takes only the cards no free
+/// driver of FossAi runs (`devnames::support::wl_runs`).
 #[must_use]
 pub fn serves(manifest: &Manifest<'_>, vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> bool {
     let closed = devnames::support::closed_only(vendor, device, subsystem);
+    // A non-free one takes only the cards no free driver here runs.
+    if manifest.field("nonfree") == Some("yes") {
+        return devnames::support::wl_runs(vendor, device, subsystem)
+            && manifest.drives().flatten().any(|drive| drive.matches(vendor, device, subsystem));
+    }
     manifest
         .drives()
         .flatten()

@@ -121,6 +121,15 @@
 #define CONFIG_BRCMFMAC_PROTO_MSGBUF 1
 #define CONFIG_BRCMFMAC_PCIE 1
 
+/* brcmsmac (21.12): Broadcom 802.11n softmac (mac80211) PCIe - BCM4313,
+ * BCM43224/43225 - on the Broadcom AMBA bus bcma: its PCI host and the PCIe
+ * core drivers (no SoC host, flash, GPIO, MIPS, GMAC, PCI host mode); no
+ * BRCMSMAC_LEDS, BRCMDBG, BRCM_TRACING. */
+#define CONFIG_BCMA 1
+#define CONFIG_BCMA_HOST_PCI 1
+#define CONFIG_BCMA_DRIVER_PCI 1
+#define CONFIG_BRCMSMAC 1
+
 /* ---- RCU (types.h has the read side; the callbacks wait for the turn) --------- */
 
 #undef call_rcu
@@ -555,10 +564,10 @@ struct dentry { int unused; };
 typedef unsigned int __poll_t;
 typedef struct { u32 val; } kuid_t;
 typedef struct { u32 val; } kgid_t;
-struct inode { void *i_private; };
-struct file { void *private_data; struct inode *f_inode; };
-struct poll_table_struct;
 typedef long long loff_t;
+struct inode { void *i_private; };
+struct file { void *private_data; struct inode *f_inode; loff_t f_pos; };
+struct poll_table_struct;
 struct file_operations {
 	struct module *owner;
 	loff_t (*llseek)(struct file *, loff_t, int);
@@ -605,7 +614,7 @@ struct debugfs_cancellation { struct list_head list; void (*cancel)(struct dentr
 #define simple_write_to_buffer(to, avail, ppos, from, count) ((ssize_t)-EINVAL)
 #define default_llseek NULL
 #define noop_llseek NULL
-#define generic_file_llseek NULL
+loff_t generic_file_llseek(struct file *file, loff_t offset, int whence);
 #define no_llseek NULL
 #define file_inode(f) ((f)->f_inode)
 struct seq_file { void *private; };
@@ -656,6 +665,10 @@ void class_unregister(const struct class *cls);
 struct class *class_create(const char *name);
 void class_destroy(const struct class *cls);
 int device_add(struct device *dev);
+int bus_register(const struct bus_type *bus);
+void bus_unregister(const struct bus_type *bus);
+int driver_register(struct device_driver *drv);
+void driver_unregister(struct device_driver *drv);
 void device_del(struct device *dev);
 int device_register(struct device *dev);
 void device_unregister(struct device *dev);

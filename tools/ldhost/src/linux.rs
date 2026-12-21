@@ -13,8 +13,8 @@ use core::ffi::{CStr, c_char, c_int, c_long, c_void};
 use ldhost_rt::abi::{FD_STDOUT, NETRING_SLOT_BYTES, NETRING_SLOTS};
 use ldhost_rt::{
     Line, close, device_bar_size, device_config_read, device_config_write, device_map,
-    device_port_read, device_port_write, device_wait, exit, netdev_doorbell, open_read, read,
-    sleep_ms, uptime_ms, write,
+    device_port_read, device_port_write, device_wait, exit, mmap_at, munmap, netdev_doorbell, open_read,
+    read, sleep_ms, uptime_ms, write,
 };
 
 use crate::{Ring, clock, dma};
@@ -23,6 +23,7 @@ use crate::{Ring, clock, dma};
 
 unsafe extern "C" {
     fn ldh_modules_init() -> c_int;
+    fn ldh_wl_selftest() -> c_int;
     fn ldh_pci_claims(vendor: u16, device: u16) -> *const c_char;
     fn ldh_pci_probe(handle: c_long, address: *const c_char) -> c_int;
     fn ldh_netdev_first() -> *mut c_void;
@@ -53,6 +54,13 @@ pub fn modules_init() -> i32 {
 }
 
 /// The driver of the layer that claims `vendor:device`, by its id table.
+/// Load Broadcom's object of `wl` and ask it about a few cards (21.12; the
+/// layer's own answer - not the wl host - is "no wl here", 3).
+pub fn wl_selftest() -> i32 {
+    // SAFETY: no arguments; the layer prints what it does.
+    unsafe { ldh_wl_selftest() }
+}
+
 pub fn claims(vendor: u16, device: u16) -> Option<&'static str> {
     // SAFETY: numbers in, a static name or null out.
     let name = unsafe { ldh_pci_claims(vendor, device) };
@@ -340,6 +348,41 @@ extern "C" fn ldh_host_wait_irq(ms: u32) -> c_long {
         return 0;
     }
     came as c_long
+}
+
+/// Memory below 2 GiB (21.12, Broadcom wl): the closed object of `wl` is
+/// built for the code model of the Linux kernel (absolute addresses in 32
+/// sign-extended bits), so it must lie where every address fits in them.
+/// `code` - pages to execute (`MAP_JIT`: written first, then run; the kernel
+/// keeps W^X). Zeroed; null if the low area has no room.
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_map_low(len: usize, code: c_int) -> *mut c_void {
+    const FIRST: usize = 0x1000_0000;
+    const END: usize = 0x8000_0000;
+    const STEP: usize = 0x0100_0000;
+    let len = len.next_multiple_of(4096);
+    let flags = if code != 0 { ldhost_rt::abi::MAP_JIT } else { 0 };
+    let mut hint = FIRST;
+    while hint + len <= END {
+        let addr = mmap_at(len, flags, hint);
+        if addr == hint as i64 {
+            return addr as *mut c_void;
+        }
+        if addr > 0 {
+            // Elsewhere: the place is taken (or the kernel has no low area).
+            munmap(addr as usize, len);
+        }
+        hint += STEP.max(len.next_multiple_of(STEP));
+    }
+    core::ptr::null_mut()
+}
+
+/// Give back memory of [`ldh_host_map_low`].
+#[unsafe(no_mangle)]
+extern "C" fn ldh_host_unmap(ptr: *mut c_void, len: usize) {
+    if !ptr.is_null() {
+        munmap(ptr as usize, len.next_multiple_of(4096));
+    }
 }
 
 #[unsafe(no_mangle)]

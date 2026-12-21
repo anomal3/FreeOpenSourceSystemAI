@@ -92,6 +92,8 @@ pub fn driver_name(id: u32) -> Option<&'static str> {
         user_abi::WIFIDEV_DRIVER_MT76 => "mt76 (linux)",
         user_abi::WIFIDEV_DRIVER_BRCMFMAC => "brcmfmac (linux)",
         user_abi::WIFIDEV_DRIVER_RTLWIFI => "rtlwifi (linux)",
+        user_abi::WIFIDEV_DRIVER_BRCMSMAC => "brcmsmac (linux)",
+        user_abi::WIFIDEV_DRIVER_BROADCOM_WL => "broadcom-wl (linux)",
         _ => return None,
     })
 }

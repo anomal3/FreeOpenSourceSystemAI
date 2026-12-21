@@ -1946,7 +1946,9 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     // 21.12, the DDK: `devmode on` and `consent` are the person's to say, for
     // root too (a program does not switch the mode on for itself); the mode
     // opens `dmesg` and `ping` to a session that is not root.
-    if crate::devmode::needs_consent(text) {
+    // 21.12: `ui components accept <id>` - the licence of a non-free
+    // component (Broadcom wl) is the person's to accept, as `devmode on`.
+    if crate::devmode::needs_consent(text) || crate::ui::netcomp::needs_consent(text) {
         match crate::ui::uac::gate(crate::sched::current().as_u32(), text.trim()) {
             crate::ui::uac::Verdict::Run => {}
             crate::ui::uac::Verdict::Wait => return ERR_AGAIN,

@@ -53,6 +53,9 @@ long ldh_host_file_open(const char *path);
 long ldh_host_file_read(long fd, void *buf, size_t len);
 void ldh_host_file_close(long fd);
 u64 ldh_host_uptime_ms(void);
+/* Zeroed memory below 2 GiB, `code` - executable (21.12, Broadcom wl). */
+void *ldh_host_map_low(size_t len, int code);
+void ldh_host_unmap(void *ptr, size_t len);
 u64 ldh_host_uptime_ns(void);
 void ldh_host_sleep_ms(u32 ms);
 void ldh_host_udelay(u32 usecs);

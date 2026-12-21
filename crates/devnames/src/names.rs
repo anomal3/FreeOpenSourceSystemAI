@@ -294,6 +294,9 @@ pub static DEVICES: &[(u16, u16, &str, &str)] = &[
     (0x14e4, 0x43a3, "Broadcom BCM4350 (802.11ac)", "Wi-Fi"),
     (0x14e4, 0x43b1, "Broadcom BCM4352 (802.11ac)", "Wi-Fi"),
     (0x14e4, 0x4727, "Broadcom BCM4313", "Wi-Fi"),
+    // brcmsmac (21.12): BCM43224 under a vendor id and its chip id.
+    (0x14e4, 0x0576, "Broadcom BCM43224", "Wi-Fi"),
+    (0x14e4, 0xa8d8, "Broadcom BCM43224", "Wi-Fi"),
     (0x14e4, 0x43ba, "Broadcom BCM43602", "Wi-Fi"),
     (0x14e4, 0x4365, "Broadcom BCM43142", "Wi-Fi"),
     // brcmfmac PCIe (21.12, brcm_hw_ids.h of Linux v6.12; 0x43a3 BCM4350 and

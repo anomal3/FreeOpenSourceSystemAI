@@ -39,7 +39,7 @@ pub use start::Args;
 use core::panic::PanicInfo;
 
 use abi::{
-    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, DEVICE_MAP_SIZE, DEVICE_PORT_WIDTH_SHIFT, DEVICE_PORT_WRITE, FD_STDERR, FD_STDOUT, NETDEV_DOORBELL, NETDEV_REGISTER, NETDEV_UNREGISTER, NETDEV_WIFI_REGISTER, SYS_CLOSE, SYS_DEVICE_CONFIG, SYS_DEVICE_MAP, SYS_DEVICE_OPEN, SYS_DEVICE_PORT, SYS_DEVICE_WAIT, SYS_DMA_ALLOC, SYS_EXIT, SYS_MMAP, SYS_NETDEV, SYS_OPEN, SYS_READ, SYS_SLEEP, SYS_UPTIME, SYS_WRITE, SYS_YIELD,
+    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, DEVICE_MAP_SIZE, DEVICE_PORT_WIDTH_SHIFT, DEVICE_PORT_WRITE, FD_STDERR, FD_STDOUT, NETDEV_DOORBELL, NETDEV_REGISTER, NETDEV_UNREGISTER, NETDEV_WIFI_REGISTER, SYS_CLOSE, SYS_DEVICE_CONFIG, SYS_DEVICE_MAP, SYS_DEVICE_OPEN, SYS_DEVICE_PORT, SYS_DEVICE_WAIT, SYS_DMA_ALLOC, SYS_EXIT, SYS_MMAP, SYS_MUNMAP, SYS_NETDEV, SYS_OPEN, SYS_READ, SYS_SLEEP, SYS_UPTIME, SYS_WRITE, SYS_YIELD,
 };
 
 /// A system call: `number` and three arguments; the answer (negative - an
@@ -122,6 +122,19 @@ pub fn uptime_ms() -> u64 {
 pub fn mmap(len: usize) -> i64 {
     // SAFETY: numbers; the kernel gives memory, it reads none.
     unsafe { syscall(SYS_MMAP, len, 0, 0) }
+}
+
+/// [`mmap`] with flags (`abi::MAP_JIT`) and the address the program would
+/// like (`hint`; the kernel may put it elsewhere - compare); 21.12.
+pub fn mmap_at(len: usize, flags: usize, hint: usize) -> i64 {
+    // SAFETY: numbers; the kernel gives memory, it reads none.
+    unsafe { syscall(SYS_MMAP, len, flags, hint) }
+}
+
+/// Give back `len` bytes at `addr` taken by [`mmap`]/[`mmap_at`].
+pub fn munmap(addr: usize, len: usize) -> i64 {
+    // SAFETY: the caller gives back only its own memory, which nobody uses.
+    unsafe { syscall(SYS_MUNMAP, addr, len, 0) }
 }
 
 /// Take PCI function `vendor:device` (the `index`-th such) as its driver; the

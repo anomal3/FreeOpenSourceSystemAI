@@ -120,3 +120,13 @@ rtl8821ae drivers/net/wireless/realtek/rtlwifi/rtl8821ae
 # says `brcmutil-objs =` - the objects are listed.
 brcmutil drivers/net/wireless/broadcom/brcm80211/brcmutil utils.o d11.o
 brcmfmac drivers/net/wireless/broadcom/brcm80211/brcmfmac CONFIG_BRCMFMAC CONFIG_BRCMFMAC_PROTO_MSGBUF CONFIG_BRCMFMAC_PCIE
+# Broadcom 802.11n softmac PCIe (21.12): the Broadcom AMBA bus bcma (its PCI
+# host, the PCIe gen1/gen2 core drivers; no SoC host, flash, GPIO, MIPS) and
+# brcmsmac, a mac80211 driver of the bus's 802.11 core. Chips BCM4313
+# (14e4:4727, 4313), BCM43224 (4353, 0576, a8d8), BCM43225 (4357) (firmware:
+# brcm/bcm43xx-0.fw, bcm43xx_hdr-0.fw of linux-firmware,
+# LICENCE.broadcom_bcm43xx). bcma's PCI table names more cards - b43's (4331,
+# 4358, 4359, 43a9, 43aa) and those only Broadcom's wl runs (4360, 43a0, 43b1,
+# BCM43142 4365 of Dell/HP/Foxconn) - the package names only brcmsmac's (ids=).
+bcma drivers/bcma CONFIG_BCMA_HOST_PCI CONFIG_BCMA_DRIVER_PCI ids=14e4:4727,14e4:4313,14e4:4353,14e4:0576,14e4:a8d8,14e4:4357
+brcmsmac drivers/net/wireless/broadcom/brcm80211/brcmsmac

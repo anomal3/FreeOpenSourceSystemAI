@@ -2389,6 +2389,11 @@ pub const WIFIDEV_DRIVER_MT76: u32 = 8;
 pub const WIFIDEV_DRIVER_BRCMFMAC: u32 = 9;
 /// Driver id: `rtlwifi (linux)` (21.12).
 pub const WIFIDEV_DRIVER_RTLWIFI: u32 = 10;
+/// Driver id: `brcmsmac (linux)` (21.12).
+pub const WIFIDEV_DRIVER_BRCMSMAC: u32 = 11;
+/// Driver id: `broadcom-wl (linux)` - Broadcom's closed `wl` in the driver host,
+/// the non-free network component `broadcom-wl` (21.12).
+pub const WIFIDEV_DRIVER_BROADCOM_WL: u32 = 12;
 /// Command: scan (see [`NETDEV_WIFI_REGISTER`] for the payloads).
 pub const WIFI_CMD_SCAN: u16 = 1;
 /// Command: authenticate and associate.

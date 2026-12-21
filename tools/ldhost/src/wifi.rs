@@ -25,7 +25,7 @@ use core::sync::atomic::{Ordering, fence};
 use ldhost_rt::abi::{
     WIFI_CMD_ADD_KEY, WIFI_CMD_AUTHORIZE, WIFI_CMD_CONNECT, WIFI_CMD_DEL_KEYS, WIFI_CMD_DISCONNECT,
     WIFI_CMD_POWER, WIFI_CMD_SCAN, WIFIDEV_DRIVER_ATH9K, WIFIDEV_DRIVER_ATH10K,
-    WIFIDEV_DRIVER_ATH11K, WIFIDEV_DRIVER_BRCMFMAC, WIFIDEV_DRIVER_HWSIM, WIFIDEV_DRIVER_IWLWIFI,
+    WIFIDEV_DRIVER_ATH11K, WIFIDEV_DRIVER_BRCMFMAC, WIFIDEV_DRIVER_BRCMSMAC, WIFIDEV_DRIVER_BROADCOM_WL, WIFIDEV_DRIVER_HWSIM, WIFIDEV_DRIVER_IWLWIFI,
     WIFIDEV_DRIVER_MT76, WIFIDEV_DRIVER_RTLWIFI, WIFIDEV_DRIVER_RTW88, WIFIDEV_DRIVER_RTW89, WIFIRING_BYTES,
     WIFIRING_CMD_HEAD_AT, WIFIRING_CMD_SLOTS, WIFIRING_CMD_TAIL_AT, WIFIRING_DATA_SLOTS,
     WIFIRING_DRIVER_AT, WIFIRING_EVT_HEAD_AT, WIFIRING_EVT_SLOTS, WIFIRING_EVT_TAIL_AT,
@@ -108,6 +108,10 @@ fn driver_id(driver: &str) -> Option<(u32, &'static str)> {
         "ath10k_pci" => (WIFIDEV_DRIVER_ATH10K, "Qualcomm Atheros 802.11ac (ath10k, Linux driver)"),
         "ath11k_pci" => (WIFIDEV_DRIVER_ATH11K, "Qualcomm 802.11ax (ath11k, Linux driver)"),
         "brcmfmac" => (WIFIDEV_DRIVER_BRCMFMAC, "Broadcom FullMAC (brcmfmac, Linux driver)"),
+        // 21.12: the bcma core driver (the wiphy's parent is the core).
+        "brcmsmac" => (WIFIDEV_DRIVER_BRCMSMAC, "Broadcom 802.11n (brcmsmac, Linux driver)"),
+        // 21.12: Broadcom's closed hybrid driver, component broadcom-wl.
+        "wl" => (WIFIDEV_DRIVER_BROADCOM_WL, "Broadcom 802.11 (wl, non-free)"),
         // The PCI driver of a chip module is named after the module (21.12:
         // rtw89_8851be, rtw89_8922ae, mt7925e, rtl8192ce ... had no ring
         // name and the host left) - by the family's prefix.

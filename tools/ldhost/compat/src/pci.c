@@ -663,3 +663,11 @@ void ldh_irq_dispatch(long count)
 		pr_info("first interrupt handled by the driver (%s)\n", actions[0].name ? actions[0].name : "?");
 	}
 }
+
+/* `ldhost wl-selftest` (21.12): only the host of the component broadcom-wl
+ * has Broadcom's wl (broadcom-wl/ldh_wl.c overrides this). */
+__attribute__((weak)) int ldh_wl_selftest(void)
+{
+	pr_err("ldhost: this host has no Broadcom wl\n");
+	return 3;
+}

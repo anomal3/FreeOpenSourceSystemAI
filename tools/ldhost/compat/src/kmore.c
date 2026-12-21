@@ -707,15 +707,118 @@ void class_destroy(const struct class *cls)
 	kfree(cls);
 }
 
+/* ---- A small driver core (21.12, bcma) -------------------------------------------- */
+
+/* Devices of a bus with match() and the drivers registered on it; a device is
+ * bound to the first driver whose match() says yes, then probe() of the bus
+ * (or of the driver) runs - when either of them appears. Other devices
+ * (wiphy, hwsim radios, classes) have no such bus: names only, as before. */
+#define LDH_BUS_DEVICES 64
+#define LDH_BUS_DRIVERS 16
+static struct device *ldh_bus_devices[LDH_BUS_DEVICES];
+static struct device_driver *ldh_bus_drivers[LDH_BUS_DRIVERS];
+
+static bool ldh_on_bus(const struct device *dev)
+{
+	return dev->bus && dev->bus->match;
+}
+
+static void ldh_bind(struct device *dev, struct device_driver *drv)
+{
+	const struct bus_type *bus = dev->bus;
+	int err;
+
+	if (dev->driver || drv->bus != bus || !bus->match(dev, drv))
+		return;
+	dev->driver = drv;
+	if (!dev->ldh_driver_name)
+		dev->ldh_driver_name = drv->name;
+	err = bus->probe ? bus->probe(dev) : drv->probe ? drv->probe(dev) : 0;
+	if (err) {
+		dev->driver = NULL;
+		if (err != -ENODEV && err != -ENXIO)
+			pr_warn("%s %s: probe failed: %d\n", drv->name, dev_name(dev), err);
+	}
+}
+
+static void ldh_unbind(struct device *dev)
+{
+	struct device_driver *drv = dev->driver;
+
+	if (!drv)
+		return;
+	if (dev->bus->remove)
+		dev->bus->remove(dev);
+	else if (drv->remove)
+		drv->remove(dev);
+	dev->driver = NULL;
+}
+
+int bus_register(const struct bus_type *bus)
+{
+	(void)bus;
+	return 0;
+}
+
+void bus_unregister(const struct bus_type *bus)
+{
+	(void)bus;
+}
+
 int device_add(struct device *dev)
 {
-	(void)dev;
+	int i;
+
+	if (!ldh_on_bus(dev))
+		return 0;
+	for (i = 0; i < LDH_BUS_DEVICES && ldh_bus_devices[i]; i++)
+		;
+	if (i == LDH_BUS_DEVICES)
+		return -ENOSPC;
+	ldh_bus_devices[i] = dev;
+	for (i = 0; i < LDH_BUS_DRIVERS && !dev->driver; i++)
+		if (ldh_bus_drivers[i])
+			ldh_bind(dev, ldh_bus_drivers[i]);
 	return 0;
 }
 
 void device_del(struct device *dev)
 {
-	(void)dev;
+	int i;
+
+	if (!ldh_on_bus(dev))
+		return;
+	ldh_unbind(dev);
+	for (i = 0; i < LDH_BUS_DEVICES; i++)
+		if (ldh_bus_devices[i] == dev)
+			ldh_bus_devices[i] = NULL;
+}
+
+int driver_register(struct device_driver *drv)
+{
+	int i;
+
+	for (i = 0; i < LDH_BUS_DRIVERS && ldh_bus_drivers[i]; i++)
+		;
+	if (i == LDH_BUS_DRIVERS)
+		return -ENOSPC;
+	ldh_bus_drivers[i] = drv;
+	for (i = 0; i < LDH_BUS_DEVICES; i++)
+		if (ldh_bus_devices[i])
+			ldh_bind(ldh_bus_devices[i], drv);
+	return 0;
+}
+
+void driver_unregister(struct device_driver *drv)
+{
+	int i;
+
+	for (i = 0; i < LDH_BUS_DEVICES; i++)
+		if (ldh_bus_devices[i] && ldh_bus_devices[i]->driver == drv)
+			ldh_unbind(ldh_bus_devices[i]);
+	for (i = 0; i < LDH_BUS_DRIVERS; i++)
+		if (ldh_bus_drivers[i] == drv)
+			ldh_bus_drivers[i] = NULL;
 }
 
 int device_register(struct device *dev)
@@ -1157,4 +1260,13 @@ int ldh_request_firmware_nowait(const char *name, struct device *dev, void *cont
 	INIT_WORK(&req->work, fw_request_work);
 	schedule_work(&req->work);
 	return 0;
+}
+
+/* No file of the layer can seek (21.12: Broadcom wl's osl_os_image_size()). */
+loff_t generic_file_llseek(struct file *file, loff_t offset, int whence)
+{
+	(void)file;
+	(void)offset;
+	(void)whence;
+	return -ESPIPE;
 }
