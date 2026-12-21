@@ -546,6 +546,40 @@ impl Table {
 /// разметки — операция, которая меняет диск, и делать её мимоходом внутри
 /// функции чтения нельзя; вызывающему честнее получить отказ.
 pub fn read(dev: &mut dyn BlockDevice) -> Result<Table> {
+    read_header_at(dev, 1)
+}
+
+/// Прочитать таблицу по **резервной** копии в хвосте носителя (21.12,
+/// «Управление дисками»). Только чтение: ничего не чинит.
+///
+/// Нужна правке таблицы на ходу: новая таблица пишется сначала в резервную
+/// копию, потом в основную, и обрыв питания между ними оставляет диск, у
+/// которого основная копия недописана, а резервная — уже новая и целая.
+pub fn read_backup(dev: &mut dyn BlockDevice) -> Result<Table> {
+    let last = dev.sector_count().checked_sub(1).ok_or(Error::TooSmall)?;
+    read_header_at(dev, last)
+}
+
+/// Какая копия таблицы прочиталась у [`read_either`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Which {
+    Primary,
+    Backup,
+}
+
+/// Основная копия, а не сошлась она — резервная (21.12). Ответ говорит,
+/// какая: вызывающий решает, переписать ли основную.
+pub fn read_either(dev: &mut dyn BlockDevice) -> Result<(Table, Which)> {
+    match read(dev) {
+        Ok(table) => Ok((table, Which::Primary)),
+        Err(primary) => match read_backup(dev) {
+            Ok(table) => Ok((table, Which::Backup)),
+            Err(_) => Err(primary),
+        },
+    }
+}
+
+fn read_header_at(dev: &mut dyn BlockDevice, header_lba: u64) -> Result<Table> {
     if !crate::sector_size_supported(dev.sector_size()) {
         return Err(Error::UnsupportedSectorSize(dev.sector_size()));
     }
@@ -560,7 +594,7 @@ pub fn read(dev: &mut dyn BlockDevice) -> Result<Table> {
     // это ещё один путь отказа там, где он не нужен.
     let mut buffer = [0u8; crate::MAX_SECTOR_SIZE];
     let header = &mut buffer[..sector];
-    dev.read(1, header)?;
+    dev.read(header_lba, header)?;
     if &header[0..8] != b"EFI PART" {
         return Err(Error::NotPartitioned);
     }
@@ -578,6 +612,11 @@ pub fn read(dev: &mut dyn BlockDevice) -> Result<Table> {
     let mut crc = Crc32::new();
     crc.update(&check[..header_size]);
     if crc.finish() != stored_crc {
+        return Err(Error::NotPartitioned);
+    }
+    // Заголовок обязан знать, где лежит он сам: копия, прочитанная не там,
+    // где записана (диск склонирован на больший), — не та копия.
+    if u64_at(header, 24) != header_lba {
         return Err(Error::NotPartitioned);
     }
 
@@ -632,6 +671,98 @@ pub fn read(dev: &mut dyn BlockDevice) -> Result<Table> {
         last_usable_lba: u64_at(header, 48),
         partitions,
     })
+}
+
+/// Имя раздела в виде поля записи: 36 знаков UTF-16LE, лишнее обрезается.
+#[must_use]
+pub fn encode_name(name: &str) -> [u8; 72] {
+    let mut out = [0u8; 72];
+    let mut at = 0;
+    for unit in name.encode_utf16() {
+        if at + 2 > out.len() {
+            break;
+        }
+        out[at..at + 2].copy_from_slice(&unit.to_le_bytes());
+        at += 2;
+    }
+    out
+}
+
+/// Переписать таблицу существующего диска (21.12, «Управление дисками»).
+///
+/// В отличие от [`write`] записи остаются **под своими номерами**
+/// (`Partition::index`): раздел 3 после удаления раздела 2 — по-прежнему
+/// раздел 3, и всё, что помнит разметку по номеру, не съезжает.
+///
+/// # Порядок записи — ради обрыва питания
+///
+/// 1. Резервная копия: массив записей, затем её заголовок; `flush`.
+/// 2. Основная: массив, защитный MBR, заголовок; `flush`.
+///
+/// Оборвись запись на первом шаге — основная копия старая и целая. На
+/// втором — основная недописана (сумма не сходится), а резервная уже новая
+/// и целая: [`read_either`] возьмёт её. Так диск всегда описан либо старой
+/// таблицей, либо новой, и никогда — смесью.
+pub fn write_table(dev: &mut dyn BlockDevice, disk_guid: Guid, partitions: &[Partition]) -> Result<()> {
+    check_device(dev)?;
+    let sector = dev.sector_size() as usize;
+    let sectors = dev.sector_count();
+    if sectors <= first_usable_lba(sector) + backup_sectors(sector) {
+        return Err(Error::TooSmall);
+    }
+    let first_usable = first_usable_lba(sector);
+    let last_usable = sectors - 1 - backup_sectors(sector);
+
+    // Проверка до первой записи: номера в пределах таблицы и без повторов,
+    // отрезки внутри доступного места и без перекрытий.
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    let mut seen = [false; ENTRY_COUNT as usize];
+    for part in partitions {
+        let index = part.index as usize;
+        if index >= ENTRY_COUNT as usize || seen[index] || part.type_guid.is_zero() {
+            return Err(Error::OutOfRange);
+        }
+        seen[index] = true;
+        if part.first_lba < first_usable || part.last_lba > last_usable || part.first_lba > part.last_lba {
+            return Err(Error::OutOfRange);
+        }
+        ranges.push((part.first_lba, part.last_lba));
+    }
+    ranges.sort_unstable();
+    for pair in ranges.windows(2) {
+        if pair[1].0 <= pair[0].1 {
+            return Err(Error::OutOfRange);
+        }
+    }
+
+    let mut entries = vec![0u8; (ENTRY_COUNT * ENTRY_SIZE) as usize];
+    for part in partitions {
+        let at = part.index as usize * ENTRY_SIZE as usize;
+        let slot = &mut entries[at..at + ENTRY_SIZE as usize];
+        slot[0..16].copy_from_slice(&part.type_guid.to_bytes());
+        slot[16..32].copy_from_slice(&part.unique_guid.to_bytes());
+        put_u64(slot, 32, part.first_lba);
+        put_u64(slot, 40, part.last_lba);
+        put_u64(slot, 48, part.attributes);
+        slot[56..128].copy_from_slice(&part.name);
+    }
+    let entries_crc = {
+        let mut crc = Crc32::new();
+        crc.update(&entries);
+        crc.finish()
+    };
+    let backup_entries_lba = sectors - backup_sectors(sector);
+    let backup_header_lba = sectors - 1;
+    let primary = header(disk_guid, 1, backup_header_lba, 2, first_usable, last_usable, entries_crc, sector);
+    let backup = header(disk_guid, backup_header_lba, 1, backup_entries_lba, first_usable, last_usable, entries_crc, sector);
+
+    dev.write(backup_entries_lba, &entries)?;
+    dev.write(backup_header_lba, &backup[..sector])?;
+    dev.flush()?;
+    dev.write(2, &entries)?;
+    dev.write(0, &protective_mbr(sectors, sector)[..sector])?;
+    dev.write(1, &primary[..sector])?;
+    dev.flush()
 }
 
 #[inline]

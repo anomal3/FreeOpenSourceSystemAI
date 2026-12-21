@@ -497,6 +497,305 @@ impl Writer {
         self.generation
     }
 
+    // --- размер тома и метка (21.12, «Управление дисками») -----------------------
+
+    /// Размер тома в байтах — поле `total_bytes` устройства.
+    #[must_use]
+    pub const fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Метка тома из суперблока.
+    #[must_use]
+    pub fn label(&self) -> &str {
+        let raw = &self.superblock[SB_LABEL..SB_LABEL + SB_LABEL_SIZE];
+        let end = raw.iter().position(|&byte| byte == 0).unwrap_or(raw.len());
+        core::str::from_utf8(&raw[..end]).unwrap_or("")
+    }
+
+    /// Сменить метку: одной фиксацией.
+    pub fn set_label(&mut self, dev: &mut dyn BlockDevice, label: &str) -> Result<()> {
+        let bytes = label.as_bytes();
+        if bytes.len() >= SB_LABEL_SIZE || bytes.contains(&0) {
+            return Err(Error::BadName);
+        }
+        self.commit(dev)?;
+        let field = &mut self.superblock[SB_LABEL..SB_LABEL + SB_LABEL_SIZE];
+        field.fill(0);
+        field[..bytes.len()].copy_from_slice(bytes);
+        // Суперблок пишется только фиксацией, а фиксация — только когда есть
+        // тронутое дерево: дерево кусков перестраивается без перемен.
+        let chunk_index = self.tree_index(objectid::CHUNK_TREE)?;
+        self.trees[chunk_index].dirty = true;
+        self.commit(dev)
+    }
+
+    /// Наименьший размер, до которого том сожмётся сейчас: все куски, кроме
+    /// пустых кусков данных, плюс первый мегабайт и копия суперблока.
+    /// Оценка снизу для человека; точный ответ даёт [`Writer::resize`].
+    pub fn min_bytes(&self) -> Result<u64> {
+        let usage = self.group_usage()?;
+        let mut need = MIB + STRIPE_LEN;
+        for chunk in self.chunks.iter() {
+            let (kind, used) = usage.iter().find(|(logical, ..)| *logical == chunk.logical).map_or((0, 1), |(_, kind, used)| (*kind, *used));
+            if !(used == 0 && kind == BLOCK_GROUP_DATA) {
+                need += chunk.length;
+            }
+        }
+        Ok(align_up(need, MIB).max(crate::MIN_VOLUME_BYTES))
+    }
+
+    /// Для тестов: размер, куски `(логический, длина, физический)` и
+    /// отрезки устройства `(начало, длина)` из дерева устройства.
+    #[cfg(test)]
+    pub(crate) fn device_layout(&self) -> (u64, Vec<(u64, u64, u64)>, Vec<(u64, u64)>) {
+        let chunks = self.chunks.iter().map(|chunk| (chunk.logical, chunk.length, chunk.physical)).collect();
+        let extents = self
+            .tree(objectid::DEV_TREE)
+            .map(|tree| {
+                tree.items
+                    .iter()
+                    .filter(|(key, _)| key.kind == item_type::DEV_EXTENT)
+                    .map(|(key, raw)| (key.offset, u64_at(raw, DEV_EXTENT_LENGTH)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        (self.total_bytes, chunks, extents)
+    }
+
+    /// Вид и занятость каждой группы: `(логический адрес, вид, занято)`.
+    fn group_usage(&self) -> Result<Vec<(u64, u64, u64)>> {
+        let mut out = Vec::new();
+        for (key, raw) in &self.tree(objectid::EXTENT_TREE)?.items {
+            if key.kind != item_type::BLOCK_GROUP_ITEM {
+                continue;
+            }
+            if raw.len() < BLOCK_GROUP_ITEM_SIZE {
+                return Err(Error::Corrupt);
+            }
+            push(&mut out, (key.objectid, u64_at(raw, BLOCK_GROUP_FLAGS) & BLOCK_GROUP_TYPE_MASK, u64_at(raw, BLOCK_GROUP_USED)))?;
+        }
+        Ok(out)
+    }
+
+    /// Поменять размер тома (21.12) — аналог `btrfs filesystem resize`.
+    ///
+    /// **Расширение** — одна фиксация: новый `total_bytes` в описании
+    /// устройства и в суперблоке. Раздел к этому времени уже обязан быть
+    /// больше (порядок «сначала раздел, потом том» — у вызывающего).
+    ///
+    /// **Сжатие** — куски, лежащие за новым концом, уходят внутрь:
+    ///
+    /// * пустой кусок данных просто снимается (кусок, группа, отрезок
+    ///   устройства);
+    /// * остальные **переезжают на устройстве**: кусок копируется целиком в
+    ///   свободный отрезок перед новым концом, и его описание указывает
+    ///   туда. Логические адреса не меняются — ни одно дерево, ни одна сумма
+    ///   не переписываются, меняются только дерево кусков и дерево
+    ///   устройства.
+    ///
+    /// # Обрыв питания
+    ///
+    /// Копия ложится только на место, которое прежнее состояние не занимает
+    /// ничем (вне кусков, мимо копий суперблока), и **до** фиксации, которая
+    /// на неё укажет. Оборвись сжатие на копировании — суперблок прежний,
+    /// куски на прежних местах, их байты не тронуты. Оборвись на фиксации —
+    /// как любая фиксация: прежний том или новый. Раздел уменьшают после
+    /// (у вызывающего).
+    pub fn resize(&mut self, dev: &mut dyn BlockDevice, new_total: u64) -> Result<()> {
+        if self.broken {
+            return Err(Error::Aborted);
+        }
+        disk::check_device(dev)?;
+        let sector = u64::from(dev.sector_size());
+        let new_total = align_down(new_total, u64::from(self.sectorsize));
+        if new_total < crate::MIN_VOLUME_BYTES {
+            return Err(Error::TooSmall);
+        }
+        let device_bytes = dev.sector_count().saturating_sub(self.first_lba).saturating_mul(sector);
+        if new_total > device_bytes {
+            return Err(Error::TooSmall);
+        }
+        // Всё накопленное — на диск: копия куска обязана совпасть с тем, что
+        // описывает последний суперблок.
+        self.commit(dev)?;
+        if new_total == self.total_bytes {
+            return Ok(());
+        }
+        if new_total > self.total_bytes {
+            self.broken = true;
+            self.set_total(new_total)?;
+            self.commit_resized(dev)
+        } else {
+            self.shrink(dev, new_total)
+        }
+    }
+
+    fn commit_resized(&mut self, dev: &mut dyn BlockDevice) -> Result<()> {
+        self.space = None;
+        self.data_hint = 0;
+        self.broken = false;
+        match self.commit(dev) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                self.broken = true;
+                Err(err)
+            }
+        }
+    }
+
+    /// Новый размер — в описание устройства и суперблок (в памяти).
+    fn set_total(&mut self, total: u64) -> Result<()> {
+        let chunk_index = self.tree_index(objectid::CHUNK_TREE)?;
+        let at = find(&self.trees[chunk_index].items, Key::new(objectid::DEV_ITEMS, item_type::DEV_ITEM, 1))
+            .map_err(|_| Error::Corrupt)?;
+        let device = &mut self.trees[chunk_index].items[at].1;
+        if device.len() < DEV_ITEM_SIZE {
+            return Err(Error::Corrupt);
+        }
+        put_u64(device, DEV_ITEM_TOTAL_BYTES, total);
+        self.trees[chunk_index].dirty = true;
+        put_u64(&mut self.superblock, SB_TOTAL_BYTES, total);
+        self.total_bytes = total;
+        Ok(())
+    }
+
+    fn shrink(&mut self, dev: &mut dyn BlockDevice, new_total: u64) -> Result<()> {
+        let usage = self.group_usage()?;
+        let kind_of = |logical: u64| usage.iter().find(|(at, ..)| *at == logical).map(|(_, kind, used)| (*kind, *used));
+
+        // Куски за новым концом: снять или перенести. Решается всё до первой
+        // записи — отказ (некуда перенести) оставляет том нетронутым.
+        let mut drop_list = Vec::new();
+        let mut move_list = Vec::new();
+        let mut staying = Vec::new();
+        let metadata_inside = self
+            .chunks
+            .iter()
+            .filter(|chunk| chunk.physical + chunk.length <= new_total)
+            .any(|chunk| kind_of(chunk.logical).is_some_and(|(kind, _)| kind == BLOCK_GROUP_METADATA));
+        for chunk in self.chunks.iter() {
+            let (kind, used) = kind_of(chunk.logical).ok_or(Error::Corrupt)?;
+            // Пустой кусок данных снимается и внутри тома: место под
+            // переезжающие куски.
+            if used == 0 && kind == BLOCK_GROUP_DATA {
+                push(&mut drop_list, *chunk)?;
+                continue;
+            }
+            if chunk.physical + chunk.length <= new_total {
+                push(&mut staying, (chunk.physical, chunk.length))?;
+                continue;
+            }
+            if kind == BLOCK_GROUP_SYSTEM {
+                // Кусок системы описан ещё и массивом суперблока; он лежит в
+                // первом мегабайте после mkfs и переезжать ему незачем.
+                return Err(Error::Unsupported);
+            }
+            if used == 0 && kind == BLOCK_GROUP_METADATA && metadata_inside {
+                push(&mut drop_list, *chunk)?;
+            } else {
+                push(&mut move_list, *chunk)?;
+            }
+        }
+        // Занятое устройство после сжатия: первый мегабайт и остающиеся куски.
+        // Копия суперблока может оказаться внутри переехавшего куска — как и
+        // у mkfs, — если отрезок полосы вокруг неё в куске ничем не занят:
+        // распределитель обходит его и дальше ([`Writer::mirrors`]).
+        let busy = busy_ranges(&self.tree(objectid::EXTENT_TREE)?.items, self.nodesize)?;
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        push(&mut taken, (0, MIB))?;
+        taken.extend_from_slice(&staying);
+        taken.sort_unstable();
+        // Крупные — первыми: им труднее найти место.
+        move_list.sort_unstable_by(|a, b| b.length.cmp(&a.length));
+        let mut moves = Vec::new();
+        for chunk in &move_list {
+            let target = place_chunk(&taken, new_total, chunk.logical, chunk.length, &busy).ok_or(Error::NoSpace)?;
+            let at = taken.partition_point(|&(start, _)| start < target);
+            taken.try_reserve(1).map_err(|_| Error::NoMemory)?;
+            taken.insert(at, (target, chunk.length));
+            push(&mut moves, (*chunk, target))?;
+        }
+
+        // 1. Копии кусков — на свободное место. Отрезок вокруг копии
+        // суперблока не пишется: он пуст в куске, а на диске там — копия
+        // прежнего суперблока, и до фиксации она ещё прежнему тому нужна.
+        let sector = sector_of(dev);
+        let mut buffer = try_zeroed(MIB as usize)?;
+        for (chunk, target) in &moves {
+            let mut done = 0u64;
+            while done < chunk.length {
+                let len = (chunk.length - done).min(MIB);
+                dev.read(self.first_lba + (chunk.physical + done) / sector, &mut buffer[..len as usize])?;
+                let (from, to) = (target + done, target + done + len);
+                let mut cursor = from;
+                for copy in SUPERBLOCK_COPIES {
+                    let window = align_down(copy, STRIPE_LEN);
+                    if window + STRIPE_LEN <= cursor || window >= to {
+                        continue;
+                    }
+                    if window > cursor {
+                        let (a, b) = ((cursor - from) as usize, (window - from) as usize);
+                        dev.write(self.first_lba + cursor / sector, &buffer[a..b])?;
+                    }
+                    cursor = (window + STRIPE_LEN).min(to);
+                }
+                if cursor < to {
+                    let (a, b) = ((cursor - from) as usize, len as usize);
+                    dev.write(self.first_lba + cursor / sector, &buffer[a..b])?;
+                }
+                done += len;
+            }
+        }
+        dev.flush()?;
+
+        // 2. Описания — в памяти; фиксация унесёт их на диск.
+        self.broken = true;
+        let chunk_index = self.tree_index(objectid::CHUNK_TREE)?;
+        let dev_index = self.tree_index(objectid::DEV_TREE)?;
+        let extent_index = self.tree_index(objectid::EXTENT_TREE)?;
+        let mut freed = 0u64;
+        for chunk in &drop_list {
+            let key = Key::new(objectid::FIRST_CHUNK_TREE, item_type::CHUNK_ITEM, chunk.logical);
+            let at = find(&self.trees[chunk_index].items, key).map_err(|_| Error::Corrupt)?;
+            self.trees[chunk_index].items.remove(at);
+            self.chunks.remove(chunk.logical)?;
+            let at = find(&self.trees[dev_index].items, Key::new(1, item_type::DEV_EXTENT, chunk.physical)).map_err(|_| Error::Corrupt)?;
+            self.trees[dev_index].items.remove(at);
+            let group = Key::new(chunk.logical, item_type::BLOCK_GROUP_ITEM, chunk.length);
+            let at = find(&self.trees[extent_index].items, group).map_err(|_| Error::Corrupt)?;
+            self.trees[extent_index].items.remove(at);
+            freed += chunk.length;
+        }
+        // Снятые куски — раньше переехавших: копия могла лечь на место
+        // пустого куска, и его отрезок устройства должен уйти первым.
+        for (chunk, target) in &moves {
+            let key = Key::new(objectid::FIRST_CHUNK_TREE, item_type::CHUNK_ITEM, chunk.logical);
+            let at = find(&self.trees[chunk_index].items, key).map_err(|_| Error::Corrupt)?;
+            let raw = &mut self.trees[chunk_index].items[at].1;
+            if raw.len() < CHUNK_HEAD_SIZE + STRIPE_SIZE {
+                return Err(Error::Corrupt);
+            }
+            put_u64(raw, CHUNK_HEAD_SIZE + STRIPE_OFFSET, *target);
+            self.chunks.set_physical(chunk.logical, *target)?;
+            let old = Key::new(1, item_type::DEV_EXTENT, chunk.physical);
+            let at = find(&self.trees[dev_index].items, old).map_err(|_| Error::Corrupt)?;
+            let (_, extent) = self.trees[dev_index].items.remove(at);
+            insert(&mut self.trees[dev_index].items, Key::new(1, item_type::DEV_EXTENT, *target), extent)?;
+        }
+        if freed > 0 {
+            let at = find(&self.trees[chunk_index].items, Key::new(objectid::DEV_ITEMS, item_type::DEV_ITEM, 1))
+                .map_err(|_| Error::Corrupt)?;
+            let device = &mut self.trees[chunk_index].items[at].1;
+            let used = u64_at(device, DEV_ITEM_BYTES_USED).saturating_sub(freed);
+            put_u64(device, DEV_ITEM_BYTES_USED, used);
+            self.trees[extent_index].dirty = true;
+        }
+        self.trees[dev_index].dirty = true;
+        self.set_total(new_total)?;
+        self.commit_resized(dev)
+    }
+
     // --- подгрузка листьев дерева ФС ---------------------------------------------
 
     /// Узел дерева по логическому адресу — с носителя, со сверкой суммы,
@@ -3360,6 +3659,44 @@ fn fit(start: u64, end: u64, want: u64, align: u64, partial: bool) -> Option<(u6
     } else {
         None
     }
+}
+
+/// Куда переехать куску `length` байт с логическим адресом `logical`:
+/// первый выровненный по мегабайту отрезок устройства до `end`, не задевающий
+/// занятого (`taken` — по возрастанию), у которого каждая попавшая внутрь
+/// копия суперблока приходится на пустой (по `busy`) отрезок полосы куска.
+fn place_chunk(taken: &[(u64, u64)], end: u64, logical: u64, length: u64, busy: &[(u64, u64)]) -> Option<u64> {
+    let fits = |begin: u64| {
+        SUPERBLOCK_COPIES.iter().filter(|&&copy| copy >= begin && copy < begin + length).all(|&copy| {
+            let window = align_down(logical + (copy - begin), STRIPE_LEN);
+            let at = busy.partition_point(|&(start, len)| start + len <= window);
+            busy.get(at).is_none_or(|&(start, _)| start >= window + STRIPE_LEN)
+        })
+    };
+    let mut gaps = Vec::new();
+    let mut cursor = MIB;
+    for &(start, len) in taken {
+        if start > cursor {
+            gaps.push((cursor, start));
+        }
+        cursor = cursor.max(start + len);
+    }
+    gaps.push((cursor, end));
+    for (from, to) in gaps {
+        let to = to.min(end);
+        let mut begin = align_up(from, MIB);
+        while begin + length <= to {
+            if fits(begin) {
+                return Some(begin);
+            }
+            begin += MIB;
+        }
+    }
+    None
+}
+
+fn sector_of(dev: &dyn BlockDevice) -> u64 {
+    u64::from(dev.sector_size()).max(1)
 }
 
 /// Размер нового куска. Правило своё: десятая часть тома, не меньше 8 МиБ и не

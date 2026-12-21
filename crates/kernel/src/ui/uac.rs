@@ -59,7 +59,10 @@ pub enum Verdict {
 /// May `program` run `command` now.
 pub fn gate(program: u32, command: &str) -> Verdict {
     let now = crate::time::uptime_ms();
-    if GRANT.lock().is_some_and(|(who, until)| who == program && now < until) {
+    // Каждое изменение дисков спрашивается отдельно (21.12): согласие на
+    // «расширить» не разрешает «удалить» следом.
+    let each_time = command.starts_with("diskpart ");
+    if !each_time && GRANT.lock().is_some_and(|(who, until)| who == program && now < until) {
         return Verdict::Run;
     }
     let mut ask = ASK.lock();
@@ -73,7 +76,9 @@ pub fn gate(program: u32, command: &str) -> Verdict {
                 State::Pending => Verdict::Wait,
                 State::Approved => {
                     *ask = None;
-                    *GRANT.lock() = Some((program, now + GRANT_MS));
+                    if !each_time {
+                        *GRANT.lock() = Some((program, now + GRANT_MS));
+                    }
                     Verdict::Run
                 }
                 State::Denied => {
@@ -116,6 +121,10 @@ fn describe(command: &str) -> alloc::borrow::Cow<'static, str> {
     if let Some(text) = crate::devmode::describe(command) {
         return alloc::borrow::Cow::Owned(text);
     }
+    // 21.12: «Управление дисками» — что станет с диском.
+    if let Some(text) = crate::diskmgr::describe(command) {
+        return alloc::borrow::Cow::Owned(text);
+    }
     alloc::borrow::Cow::Borrowed(describe_network(command))
 }
 
@@ -151,6 +160,9 @@ pub struct Prompt {
     yes: Rect,
     no: Rect,
     logged: bool,
+    /// What the command does, worked out once (21.12: the disk manager
+    /// reads the disk for «было → станет», not on every frame).
+    summary: String,
 }
 
 impl Prompt {
@@ -160,7 +172,8 @@ impl Prompt {
         let bounds = under.bounds();
         draw::blend_rect(&mut under, bounds, Color::rgb(0, 0, 0), 150);
         let password = crate::user::session::verify_password("").is_some_and(|empty_fits| !empty_fits);
-        Self { command, password, typed: String::new(), wrong: None, under, yes: Rect::EMPTY, no: Rect::EMPTY, logged: false }
+        let summary = String::from(describe(&command));
+        Self { command, password, typed: String::new(), wrong: None, under, yes: Rect::EMPTY, no: Rect::EMPTY, logged: false, summary }
     }
 
     fn submit(&mut self) -> Outcome {
@@ -235,13 +248,22 @@ impl Prompt {
         let x = card.x + px(24) as i32;
         let inner = w.saturating_sub(px(48));
         let line = |y: u32, height: u32| Rect::new(x, card.y + px(y) as i32, inner, px(height));
-        let mut put = |s: &mut Surface, role: Role, area: Rect, text: &str, color: Color| {
+        let put = |s: &mut Surface, role: Role, area: Rect, text: &str, color: Color| {
             paint::text_clipped(on, s, role, area.x, paint::baseline(on, role, area), area.w, text, color);
         };
         put(s, Role::Caption, line(16, 20), "Контроль учётных записей", p.ink4);
         put(s, Role::Heading, line(40, 34), "Разрешить это действие?", p.ink);
-        put(s, Role::Body, line(86, 24), &describe(&self.command), p.ink);
-        put(s, Role::Caption, line(112, 20), "Нужны права администратора.", p.ink4);
+        // «Что: подробности» — двумя строками (21.12, диски: было → станет).
+        match self.summary.split_once(": ") {
+            Some((what, detail)) if self.command.starts_with("diskpart ") => {
+                put(s, Role::Body, line(86, 24), what, p.ink);
+                put(s, Role::Caption, line(110, 22), detail, p.ink2);
+            }
+            _ => {
+                put(s, Role::Body, line(86, 24), &self.summary, p.ink);
+                put(s, Role::Caption, line(112, 20), "Нужны права администратора.", p.ink4);
+            }
+        }
         if self.password {
             let field = line(146, 38);
             draw::rounded(s, field, px(theme::R_ROW), fill, 255);

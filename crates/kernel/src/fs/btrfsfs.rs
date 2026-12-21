@@ -716,6 +716,38 @@ impl FileSystem for BtrfsMount {
         guard.disk.flush().map_err(|_| VfsError::Io)
     }
 
+    fn retire(&self) -> VfsResult<()> {
+        let mut guard = self.0.inner.lock();
+        if guard.writer.is_some() {
+            guard.commit()?;
+            guard.disk.flush().map_err(|_| VfsError::Io)?;
+        }
+        guard.writer = None;
+        guard.refused = Some(VfsError::ReadOnly);
+        Ok(())
+    }
+
+    /// 21.12: `btrfs filesystem resize` на смонтированном томе — одна
+    /// фиксация под замком тома ([`btrfs::Writer::resize`]).
+    fn grow_online(&self, bytes: u64) -> Option<VfsResult<()>> {
+        let mut guard = self.0.inner.lock();
+        if guard.writer.is_none() {
+            return Some(Err(VfsError::ReadOnly));
+        }
+        if let Err(err) = guard.commit() {
+            return Some(Err(err));
+        }
+        let Inner { disk, writer, reader_stale, .. } = &mut *guard;
+        let Some(active) = writer.as_mut() else { return Some(Err(VfsError::ReadOnly)) };
+        if bytes < active.total_bytes() {
+            return Some(Err(VfsError::Unsupported));
+        }
+        let result = active.resize(disk, bytes).map_err(convert);
+        *reader_stale = true;
+        let flushed = disk.flush().map_err(|_| VfsError::Io);
+        Some(result.and(flushed))
+    }
+
     /// Фиксация накопленного — служебной задачей раз в 5 с, `fsync` и после
     /// правок родных программ (как сброс у ext2).
     ///

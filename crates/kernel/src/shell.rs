@@ -2089,6 +2089,12 @@ fn run_builtin(line: &str) -> bool {
             }
         }
         // Per-adapter settings (25.11, «Сетевые подключения», `/bin/ncpa`).
+        // «Управление дисками» (21.12): то же ядро логики, что у окна.
+        "diskpart" => {
+            for line in crate::diskmgr::command(argument) {
+                sprintln!("{line}");
+            }
+        }
         "netcfg" => {
             for line in crate::net::adapter::command(argument) {
                 sprintln!("{line}");

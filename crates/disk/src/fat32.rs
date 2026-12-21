@@ -1415,6 +1415,54 @@ fn boot_sector(geometry: &Geometry, options: &FormatOptions) -> [u8; MAX_SECTOR_
     sector
 }
 
+/// Сменить метку тома FAT32 (21.12, «Управление дисками»): поле BPB в
+/// загрузочном секторе и его копии и запись-метка в первом кластере корня
+/// (её показывают файловые менеджеры). Нет записи — занимается первая
+/// свободная в этом кластере. Каждая запись — один сектор.
+pub fn set_label(dev: &mut dyn BlockDevice, first_lba: u64, label: &str) -> Result<()> {
+    let volume = open(dev, first_lba)?;
+    let geometry = volume.geometry();
+    let sector = geometry.sector_size;
+    let bytes = label_bytes(label);
+    let mut buf = [0u8; MAX_SECTOR_SIZE];
+    for lba in [first_lba, first_lba + u64::from(BACKUP_BOOT_SECTOR)] {
+        dev.read(lba, &mut buf[..sector])?;
+        buf[71..82].copy_from_slice(&bytes);
+        dev.write(lba, &buf[..sector])?;
+    }
+    let root = geometry.cluster_lba(ROOT_CLUSTER);
+    let mut free: Option<(u64, usize)> = None;
+    'scan: for at in 0..u64::from(geometry.sectors_per_cluster) {
+        dev.read(root + at, &mut buf[..sector])?;
+        for (index, entry) in buf[..sector].chunks_exact(DIR_ENTRY_SIZE).enumerate() {
+            let attr = entry[11];
+            if entry[0] == 0 {
+                free.get_or_insert((root + at, index));
+                break 'scan;
+            }
+            if entry[0] == 0xE5 {
+                free.get_or_insert((root + at, index));
+                continue;
+            }
+            if attr & 0x0F != 0x0F && attr & ATTR_VOLUME_ID != 0 && attr & 0x10 == 0 {
+                let offset = index * DIR_ENTRY_SIZE;
+                buf[offset..offset + 11].copy_from_slice(&bytes);
+                dev.write(root + at, &buf[..sector])?;
+                return dev.flush();
+            }
+        }
+    }
+    if let Some((lba, index)) = free {
+        dev.read(lba, &mut buf[..sector])?;
+        let offset = index * DIR_ENTRY_SIZE;
+        buf[offset..offset + DIR_ENTRY_SIZE].fill(0);
+        buf[offset..offset + 11].copy_from_slice(&bytes);
+        buf[offset + 11] = ATTR_VOLUME_ID;
+        dev.write(lba, &buf[..sector])?;
+    }
+    dev.flush()
+}
+
 /// Сектор FSInfo.
 fn fsinfo_sector(free_clusters: u32, next_free: u32) -> [u8; MAX_SECTOR_SIZE] {
     let mut sector = [0u8; MAX_SECTOR_SIZE];
@@ -1571,6 +1619,17 @@ mod tests {
         let fs = mount(&dev);
         assert_eq!(fs.fat_type(), fatfs::FatType::Fat32);
         assert_eq!(fs.volume_label(), "FREEOS ESP");
+    }
+
+    #[test]
+    fn the_label_changes_for_a_foreign_driver_too() {
+        let (mut dev, mut volume) = formatted();
+        volume.finish(&mut dev).expect("завершение");
+        drop(volume);
+        set_label(&mut dev, 0, "Data 2").expect("метка");
+        let fs = mount(&dev);
+        assert_eq!(fs.volume_label(), "DATA 2");
+        assert_eq!(fs.read_volume_label_from_root_dir().unwrap().as_deref(), Some("DATA 2"));
     }
 
     /// Обновление системы переписывает на ESP файлы другого размера — и чужой

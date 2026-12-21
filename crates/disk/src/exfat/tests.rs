@@ -226,3 +226,29 @@ fn time_round_trip() {
     assert_eq!(decode_time(stamp, 0, 0x80 | 12), 1_795_165_200);
     let _ = String::new().to_string();
 }
+
+#[test]
+fn our_format_mounts_writes_and_relabels() {
+    let mut disk = crate::MemDisk::new(64 * 2048).unwrap();
+    super::format(&mut disk, 2048, 60 * 2048, "STICK", 0x1234_5678).unwrap();
+    let disk = {
+        let mut volume = Volume::mount(disk, 2048, 60 * 2048, false).expect("свой том не монтируется");
+        assert_eq!(volume.label(), "STICK");
+        assert!(!volume.read_only());
+        let root = volume.root();
+        let file = volume.create(&root, "hello.txt", false, 0).unwrap();
+        volume.write(&file, 0, b"exfat from FossAi\n", 0).unwrap();
+        volume.clean().unwrap();
+        volume.into_device()
+    };
+    let mut disk = disk;
+    super::set_label(&mut disk, 2048, 60 * 2048, "Флешка").unwrap();
+    let mut volume = Volume::mount(disk, 2048, 60 * 2048, false).unwrap();
+    assert_eq!(volume.label(), "Флешка");
+    let root = volume.root();
+    let file = volume.lookup(&root, "HELLO.TXT").unwrap();
+    let mut buf = [0u8; 64];
+    let mut cursor = Cursor::default();
+    let got = volume.read(&file, 0, &mut buf, &mut cursor).unwrap();
+    assert_eq!(&buf[..got], b"exfat from FossAi\n");
+}

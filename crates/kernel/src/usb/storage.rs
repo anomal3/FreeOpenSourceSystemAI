@@ -115,6 +115,30 @@ static MOUNTED: SpinLock<[Option<StorageHandle>; MOUNT_POINTS.len()]> =
 static LABELS: SpinLock<[Option<String>; MOUNT_POINTS.len()]> = SpinLock::new([None, None, None, None]);
 /// The disks behind the points - for the safe removal (21.12).
 static DEVICES: SpinLock<[Option<Shared>; MOUNT_POINTS.len()]> = SpinLock::new([None, None, None, None]);
+/// Where the mounted volume starts (21.12, «Управление дисками»).
+static FIRST_LBAS: SpinLock<[u64; MOUNT_POINTS.len()]> = SpinLock::new([0; MOUNT_POINTS.len()]);
+/// Every USB disk that came up, mounted or not, with its handle (21.12):
+/// «Управление дисками» lists it and forgets it when it is pulled out.
+static DISKS: SpinLock<Vec<(StorageHandle, Shared)>> = SpinLock::new(Vec::new());
+
+/// The USB point that has `device`'s volume at `first_lba` mounted (21.12).
+#[must_use]
+pub fn point_of(device: &Shared, first_lba: u64) -> Option<&'static str> {
+    let devices = DEVICES.lock();
+    let lbas = FIRST_LBAS.lock();
+    (0..MOUNT_POINTS.len())
+        .find(|&index| devices[index].as_ref().is_some_and(|known| known.same(device)) && lbas[index] == first_lba)
+        .map(|index| MOUNT_POINTS[index])
+}
+
+/// The USB point of any volume of `device` (21.12, «Извлечь»).
+#[must_use]
+pub fn any_point_of(device: &Shared) -> Option<&'static str> {
+    let devices = DEVICES.lock();
+    (0..MOUNT_POINTS.len())
+        .find(|&index| devices[index].as_ref().is_some_and(|known| known.same(device)))
+        .map(|index| MOUNT_POINTS[index])
+}
 
 /// Safe removal (21.12, `eject /usb`): the volume is unmounted, the disk is
 /// told to write its cache out (SYNCHRONIZE CACHE). Writes go to the stick
@@ -162,6 +186,15 @@ pub fn settle() {
     loop {
         let next = GONE.lock().pop();
         let Some(handle) = next else { break };
+        let gone: Vec<Shared> = {
+            let mut disks = DISKS.lock();
+            let (out, keep): (Vec<_>, Vec<_>) = disks.drain(..).partition(|(known, _)| *known == handle);
+            *disks = keep;
+            out.into_iter().map(|(_, device)| device).collect()
+        };
+        for device in &gone {
+            crate::diskmgr::forget(device);
+        }
         // Точки выписываются под замком, а снимаются без него: таблица
         // монтирования — под мьютексом, и брать его, держа спин-замок, нельзя.
         let mut points = Vec::new();
@@ -217,6 +250,8 @@ fn bring_up(handle: StorageHandle) {
         if disk.read_only { ", write-protected" } else { "" }
     );
     let mut device = Shared::new(Box::new(disk));
+    crate::diskmgr::register("usb", 0, device.clone(), true);
+    DISKS.lock().push((handle, device.clone()));
 
     let Some(point) = MOUNTED.lock().iter().position(Option::is_none) else {
         kprintln!("  usb-storage : no free mount point; the device stays unmounted");
@@ -237,6 +272,7 @@ fn bring_up(handle: StorageHandle) {
             MOUNTED.lock()[point] = Some(handle);
             DEVICES.lock()[point] = Some(device.clone());
             LABELS.lock()[point] = Some(label.clone());
+            FIRST_LBAS.lock()[point] = first_lba;
             let how = if writable { "read-write" } else { "read-only" };
             kprintln!(
                 "  usb-storage : {kind} volume '{label}' ({origin}, LBA {first_lba}) mounted {how} at {path}"
@@ -616,6 +652,12 @@ fn foreign_volume(device: &Shared, first_lba: u64) -> Option<&'static str> {
         return Some("APFS (macOS)");
     }
     None
+}
+
+/// Том как `vfs::BlockDevice` (окно носителя с сектора `first_lba`) — для
+/// FAT32 на любом диске (21.12, «Управление дисками»).
+pub(crate) fn window(device: Shared, first_lba: u64, blocks: u64) -> Box<dyn vfs::BlockDevice> {
+    Box::new(Window { device, first_lba, blocks })
 }
 
 /// Том как `vfs::BlockDevice`: окно носителя с сектора `first_lba`.

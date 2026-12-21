@@ -210,6 +210,13 @@ fn covers(prefix: &str, path: &str) -> bool {
     rest.is_empty() || rest.starts_with('/')
 }
 
+/// Том, смонтированный ровно в `prefix` (21.12, «Управление дисками»:
+/// расширить раздел состояния на ходу, отключить свой том).
+#[must_use]
+pub fn volume_at(prefix: &str) -> Option<Arc<dyn FileSystem>> {
+    MOUNTS.lock().iter().find(|mount| mount.prefix == prefix).map(|mount| Arc::clone(&mount.fs))
+}
+
 /// Держит ли какой-нибудь смонтированный том долгая операция прямо сейчас.
 ///
 /// Для задачи стола (09.12, Роман: запись на диск, отмена — и весь экран

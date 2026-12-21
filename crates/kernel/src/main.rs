@@ -50,6 +50,7 @@ mod config;
 mod console;
 mod devices;
 mod devmode;
+mod diskmgr;
 mod display;
 mod fs;
 mod guard;
@@ -549,6 +550,8 @@ extern "C" fn resume_on_kernel_stack(boot_info: usize) -> ! {
 
     mount_initrd(&info);
     mount_disk_root(&info);
+    // Свои тома «Управления дисками» (`/mnt/<метка>`, 21.12).
+    diskmgr::automount();
     // Телефон: программы, которые не влезли в `boot`, — с раздела `cache`.
     #[cfg(all(target_arch = "aarch64", feature = "phone"))]
     {

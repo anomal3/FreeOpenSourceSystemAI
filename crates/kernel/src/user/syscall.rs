@@ -1948,13 +1948,17 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     // opens `dmesg` and `ping` to a session that is not root.
     // 21.12: `ui components accept <id>` - the licence of a non-free
     // component (Broadcom wl) is the person's to accept, as `devmode on`.
-    if crate::devmode::needs_consent(text) || crate::ui::netcomp::needs_consent(text) {
+    // 21.12, «Управление дисками»: смотреть может каждый, менять — только
+    // с согласия человека за экраном (окно UAC, root тоже: программа не
+    // переразмечает диск сама).
+    let disk_view = crate::diskmgr::is_read_only(text);
+    if crate::devmode::needs_consent(text) || crate::ui::netcomp::needs_consent(text) || crate::diskmgr::is_change(text) {
         match crate::ui::uac::gate(crate::sched::current().as_u32(), text.trim()) {
             crate::ui::uac::Verdict::Run => {}
             crate::ui::uac::Verdict::Wait => return ERR_AGAIN,
             crate::ui::uac::Verdict::Refused => return ERR_PERMISSION,
         }
-    } else if !super::credentials().is_root() && !open_window && !crate::devmode::opens(text) && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
+    } else if !super::credentials().is_root() && !open_window && !disk_view && !crate::devmode::opens(text) && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
         // 04.12: a change of the network adapter is asked of the person at the
         // desktop (`ui::uac`); everything else stays root's.
         if !crate::net::adapter::is_change(text) {

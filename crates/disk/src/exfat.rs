@@ -1705,5 +1705,276 @@ fn encode_time(unix: u64) -> (u32, u8, u8) {
     (stamp, ((second % 2) * 100) as u8, 0x80)
 }
 
+// --- форматирование (21.12, «Управление дисками») ------------------------------
+
+/// Размер кластера, как у Windows: до 256 МиБ — 4 КиБ, до 32 ГиБ — 32 КиБ,
+/// больше — 128 КиБ.
+fn cluster_bytes_for(volume: u64) -> u64 {
+    if volume <= 256 << 20 {
+        4096
+    } else if volume <= 32 << 30 {
+        32 * 1024
+    } else {
+        128 * 1024
+    }
+}
+
+/// Таблица прописных букв, сжатая (отрезки «без изменений» — `0xFFFF, N`):
+/// латиница, Latin-1 и кириллица. Остальное — как есть.
+fn upcase_table() -> Vec<u8> {
+    let mut map: Vec<(u16, u16)> = Vec::new();
+    for c in 0x61u16..=0x7A {
+        map.push((c, c - 0x20));
+    }
+    for c in 0xE0u16..=0xFE {
+        if c != 0xF7 {
+            map.push((c, c - 0x20));
+        }
+    }
+    map.push((0xFF, 0x178));
+    for c in 0x430u16..=0x44F {
+        map.push((c, c - 0x20));
+    }
+    for c in 0x450u16..=0x45F {
+        map.push((c, c - 0x50));
+    }
+    let mut words: Vec<u16> = Vec::new();
+    let mut next = 0u32;
+    for (from, to) in map {
+        let gap = u32::from(from) - next;
+        if gap > 0 {
+            words.push(0xFFFF);
+            words.push(gap as u16);
+        }
+        words.push(to);
+        next = u32::from(from) + 1;
+    }
+    let rest = 0x1_0000 - next;
+    words.push(0xFFFF);
+    words.push(rest.min(0xFFFF) as u16);
+    if rest > 0xFFFF {
+        words.push(0xFFFF);
+    }
+    words.iter().flat_map(|w| w.to_le_bytes()).collect()
+}
+
+fn rotate_sum(sum: u32, byte: u8) -> u32 {
+    (if sum & 1 != 0 { 0x8000_0000 } else { 0 }) + (sum >> 1) + u32::from(byte)
+}
+
+/// Записать метку в набор записей корня: 11 знаков UTF-16.
+fn label_entry(label: &str) -> Result<[u8; ENTRY]> {
+    let units: Vec<u16> = label.encode_utf16().collect();
+    if units.len() > 11 {
+        return Err(Error::BadName);
+    }
+    let mut entry = [0u8; ENTRY];
+    entry[0] = ENTRY_LABEL;
+    entry[1] = units.len() as u8;
+    for (i, unit) in units.iter().enumerate() {
+        entry[2 + 2 * i..4 + 2 * i].copy_from_slice(&unit.to_le_bytes());
+    }
+    if units.is_empty() {
+        // Метки нет: запись остаётся, но «не в работе».
+        entry[0] = ENTRY_LABEL & !IN_USE;
+    }
+    Ok(entry)
+}
+
+/// Создать том exFAT на `sectors` секторах с `base` (21.12): загрузочная
+/// область с копией и суммой, один FAT, карта занятости, таблица прописных,
+/// корневой каталог с меткой. Загрузочная область — последней: прерванное
+/// форматирование не оставляет тома, который открылся бы наполовину.
+pub fn format<D: BlockDevice>(dev: &mut D, base: u64, sectors: u64, label: &str, serial: u32) -> Result<()> {
+    let bps = u64::from(dev.sector_size());
+    if !crate::sector_size_supported(bps as u32) || dev.is_read_only() {
+        return Err(Error::Disk(crate::Error::ReadOnly));
+    }
+    if base + sectors > dev.sector_count() {
+        return Err(Error::Disk(crate::Error::OutOfRange));
+    }
+    let bytes = sectors * bps;
+    if bytes < 8 << 20 {
+        return Err(Error::Disk(crate::Error::TooSmall));
+    }
+    let entry = label_entry(label)?;
+    let cluster = cluster_bytes_for(bytes);
+    let spc = cluster / bps;
+    let sector_shift = bps.trailing_zeros();
+    let spc_shift = spc.trailing_zeros();
+    // FAT — с мегабайта (как у Windows на носителях больше 64 МиБ).
+    let fat_offset = (1 << 20) / bps;
+    let mut cluster_count = (sectors - fat_offset) / spc;
+    let (fat_length, heap_offset) = loop {
+        let fat_length = ((cluster_count + 2) * 4).div_ceil(bps);
+        let heap_offset = (fat_offset + fat_length).div_ceil(spc) * spc;
+        let fits = (sectors.saturating_sub(heap_offset)) / spc;
+        if fits >= cluster_count {
+            break (fat_length, heap_offset);
+        }
+        cluster_count = fits;
+    };
+    if cluster_count < 16 || cluster_count > 0xFFFF_FFF5 {
+        return Err(Error::Disk(crate::Error::TooSmall));
+    }
+    let bitmap_len = cluster_count.div_ceil(8);
+    let upcase = upcase_table();
+    let bitmap_clusters = bitmap_len.div_ceil(cluster);
+    let upcase_clusters = (upcase.len() as u64).div_ceil(cluster);
+    let bitmap_first = 2u64;
+    let upcase_first = bitmap_first + bitmap_clusters;
+    let root_first = upcase_first + upcase_clusters;
+    let used = bitmap_clusters + upcase_clusters + 1;
+
+    let write = |dev: &mut D, offset: u64, data: &[u8]| -> Result<()> {
+        let mut buf = data.to_vec();
+        let whole = (buf.len() as u64).div_ceil(bps) * bps;
+        buf.resize(whole as usize, 0);
+        dev.write(base + offset / bps, &buf)?;
+        Ok(())
+    };
+    let cluster_offset = |c: u64| heap_offset * bps + (c - 2) * cluster;
+
+    // FAT: служебные записи и цепочки трёх служебных объектов.
+    let fat_bytes = (fat_length * bps) as usize;
+    let mut fat = Vec::new();
+    fat.try_reserve_exact(fat_bytes).map_err(|_| Error::TooBig)?;
+    fat.resize(fat_bytes, 0);
+    let mut set = |index: u64, value: u32| {
+        let at = (index * 4) as usize;
+        fat[at..at + 4].copy_from_slice(&value.to_le_bytes());
+    };
+    set(0, 0xFFFF_FFF8);
+    set(1, 0xFFFF_FFFF);
+    for (first, count) in [(bitmap_first, bitmap_clusters), (upcase_first, upcase_clusters), (root_first, 1)] {
+        for c in first..first + count {
+            set(c, if c + 1 == first + count { EOC } else { (c + 1) as u32 });
+        }
+    }
+    write(dev, fat_offset * bps, &fat)?;
+    drop(fat);
+
+    // Карта занятости.
+    let mut bitmap = vec![0u8; (bitmap_clusters * cluster) as usize];
+    for c in 0..used {
+        bitmap[(c / 8) as usize] |= 1 << (c % 8);
+    }
+    write(dev, cluster_offset(bitmap_first), &bitmap)?;
+    drop(bitmap);
+    // Таблица прописных.
+    write(dev, cluster_offset(upcase_first), &upcase)?;
+    let upcase_sum = upcase.iter().fold(0u32, |sum, &b| rotate_sum(sum, b));
+    // Корень.
+    let mut root = vec![0u8; cluster as usize];
+    root[..ENTRY].copy_from_slice(&entry);
+    let bitmap_entry = &mut root[ENTRY..2 * ENTRY];
+    bitmap_entry[0] = ENTRY_BITMAP;
+    bitmap_entry[20..24].copy_from_slice(&(bitmap_first as u32).to_le_bytes());
+    bitmap_entry[24..32].copy_from_slice(&bitmap_len.to_le_bytes());
+    let upcase_entry = &mut root[2 * ENTRY..3 * ENTRY];
+    upcase_entry[0] = ENTRY_UPCASE;
+    upcase_entry[4..8].copy_from_slice(&upcase_sum.to_le_bytes());
+    upcase_entry[20..24].copy_from_slice(&(upcase_first as u32).to_le_bytes());
+    upcase_entry[24..32].copy_from_slice(&(upcase.len() as u64).to_le_bytes());
+    write(dev, cluster_offset(root_first), &root)?;
+    dev.flush()?;
+
+    // Загрузочная область: 12 секторов, копия — следом.
+    let mut region = vec![0u8; (12 * bps) as usize];
+    {
+        let boot = &mut region[..bps as usize];
+        boot[0..3].copy_from_slice(&[0xEB, 0x76, 0x90]);
+        boot[3..11].copy_from_slice(b"EXFAT   ");
+        boot[64..72].copy_from_slice(&base.to_le_bytes());
+        boot[72..80].copy_from_slice(&sectors.to_le_bytes());
+        boot[80..84].copy_from_slice(&(fat_offset as u32).to_le_bytes());
+        boot[84..88].copy_from_slice(&(fat_length as u32).to_le_bytes());
+        boot[88..92].copy_from_slice(&(heap_offset as u32).to_le_bytes());
+        boot[92..96].copy_from_slice(&(cluster_count as u32).to_le_bytes());
+        boot[96..100].copy_from_slice(&(root_first as u32).to_le_bytes());
+        boot[100..104].copy_from_slice(&serial.to_le_bytes());
+        boot[104..106].copy_from_slice(&0x0100u16.to_le_bytes());
+        boot[108] = sector_shift as u8;
+        boot[109] = spc_shift as u8;
+        boot[110] = 1;
+        boot[111] = 0x80;
+        boot[112] = ((used * 100) / cluster_count).min(100) as u8;
+        boot[120..510].fill(0xF4);
+        boot[510] = 0x55;
+        boot[511] = 0xAA;
+    }
+    for index in 1..9 {
+        let end = ((index + 1) * bps) as usize;
+        region[end - 4..end].copy_from_slice(&[0, 0, 0x55, 0xAA]);
+    }
+    let mut sum = 0u32;
+    for (index, byte) in region[..(11 * bps) as usize].iter().enumerate() {
+        if matches!(index, 106 | 107 | 112) {
+            continue;
+        }
+        sum = rotate_sum(sum, *byte);
+    }
+    for word in region[(11 * bps) as usize..].chunks_exact_mut(4) {
+        word.copy_from_slice(&sum.to_le_bytes());
+    }
+    write(dev, 12 * bps, &region)?;
+    dev.flush()?;
+    write(dev, 0, &region)?;
+    dev.flush()?;
+    Ok(())
+}
+
+/// Сменить метку тома exFAT (21.12): запись-метка корня, одним сектором.
+pub fn set_label<D: BlockDevice>(dev: &mut D, base: u64, sectors: u64, label: &str) -> Result<()> {
+    let entry = label_entry(label)?;
+    let sector = u64::from(dev.sector_size());
+    let mut first = vec![0u8; sector as usize];
+    dev.read(base, &mut first)?;
+    if &first[3..11] != b"EXFAT   " || first[510..512] != [0x55, 0xAA] {
+        return Err(Error::NotExfat);
+    }
+    let u32_at = |b: &[u8], at: usize| u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]);
+    let sector_shift = u32::from(first[108]);
+    let cluster_shift = sector_shift + u32::from(first[109]);
+    if !(9..=12).contains(&sector_shift) || cluster_shift > 25 || first[110] != 1 {
+        return Err(Error::ReadOnly);
+    }
+    let heap = u64::from(u32_at(&first, 88)) << sector_shift;
+    let root = u64::from(u32_at(&first, 96));
+    let volume = u64::from(u32_at(&first, 72)) << sector_shift;
+    if root < 2 || volume > sectors * sector {
+        return Err(Error::Corrupt);
+    }
+    let root_at = heap + ((root - 2) << cluster_shift);
+    let cluster = 1u64 << cluster_shift;
+    let mut buf = vec![0u8; sector as usize];
+    let mut free = None;
+    let mut offset = 0;
+    while offset < cluster {
+        let lba = base + (root_at + offset) / sector;
+        dev.read(lba, &mut buf)?;
+        for (index, raw) in buf.chunks_exact(ENTRY).enumerate() {
+            if raw[0] & !IN_USE == ENTRY_LABEL & !IN_USE {
+                let at = index * ENTRY;
+                buf[at..at + ENTRY].copy_from_slice(&entry);
+                dev.write(lba, &buf)?;
+                dev.flush()?;
+                return Ok(());
+            }
+            if raw[0] == 0 || raw[0] & IN_USE == 0 {
+                free.get_or_insert((lba, index));
+            }
+        }
+        offset += sector;
+    }
+    let (lba, index) = free.ok_or(Error::NoSpace)?;
+    dev.read(lba, &mut buf)?;
+    let at = index * ENTRY;
+    buf[at..at + ENTRY].copy_from_slice(&entry);
+    dev.write(lba, &buf)?;
+    dev.flush()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests;

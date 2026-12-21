@@ -1322,6 +1322,22 @@ fn execute(
     } else {
         String::new()
     };
+    // `{blank2g}` — a blank second disk of 2 GiB (21.12, «Управление
+    // дисками»): fresh every run, kept through `Step::Reset` (same file).
+    let blank_arg = if scenario.extra.iter().any(|s| s.contains("{blank2g}")) {
+        let image = paths::test_dir().join(format!("{prefix}-blank2g.img"));
+        let _ = std::fs::remove_file(&image);
+        let file = std::fs::File::create(&image).with_context(|| format!("{}", image.display()))?;
+        // Sparse on NTFS: a write at the tail (the backup GPT) must not make
+        // Windows zero-fill two gigabytes first - QEMU stalls on it.
+        if cfg!(windows) {
+            let _ = std::process::Command::new("fsutil").args(["sparse", "setflag"]).arg(&image).output();
+        }
+        file.set_len(2 << 30).with_context(|| format!("{}", image.display()))?;
+        crate::util::qemu_path(&image)?
+    } else {
+        String::new()
+    };
     // `{ventoy}` — a Ventoy stick (11.12): exFAT with the release ISO of the
     // run (the CD of the scenario) as a file, plus foreign and old ISOs.
     let ventoy_arg = if scenario.extra.iter().any(|s| s.contains("{ventoy}")) {
@@ -1355,7 +1371,7 @@ fn execute(
         if *s == "base=localtime" {
             return rtc_base_utc_plus(4 * 3600);
         }
-        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{ventoy}", &ventoy_arg).replace("{air}", &air_arg)
+        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{blank2g}", &blank_arg).replace("{ventoy}", &ventoy_arg).replace("{air}", &air_arg)
     }));
     // Лишние аргументы QEMU для всех сценариев разом, например `-accel whpx`:
     // гостевой код тогда исполняет настоящий процессор, а не эмулятор. Нужно

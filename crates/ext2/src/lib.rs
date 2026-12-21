@@ -58,6 +58,7 @@ mod check;
 mod edit;
 mod layout;
 mod read;
+mod resize;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -68,6 +69,7 @@ pub use check::{Fix, Problem, Report, check};
 pub use layout::{BlockSize, DIR_TYPE_DIRECTORY, Geometry, ROOT_INODE};
 pub use read::{DirEntry, Ext2, FileType, Inode};
 pub use edit::Editor;
+pub use resize::{limits as resize_limits, resize, set_label};
 pub use write::{FormatOptions, format, format_with};
 
 use core::fmt;

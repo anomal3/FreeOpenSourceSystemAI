@@ -1743,3 +1743,179 @@ fn a_power_cut_during_a_prefix_rebuild_keeps_untouched_files() {
     }
     assert!(generations.len() > 3, "обрывы не попали между фиксациями: {generations:?}");
 }
+
+// --- размер тома (21.12, «Управление дисками») ---------------------------------
+
+/// Куски и отрезки устройства сходятся, лежат внутри тома и не перекрываются.
+fn assert_device_layout(disk: &mut dyn BlockDevice, when: &str) -> u64 {
+    let writer = Writer::open(disk, 0).unwrap_or_else(|err| panic!("{when}: писатель не открылся: {err}"));
+    let (total, chunks, mut extents) = writer.device_layout();
+    let mut physical: Vec<(u64, u64)> = chunks.iter().map(|&(_, len, at)| (at, len)).collect();
+    physical.sort_unstable();
+    extents.sort_unstable();
+    assert_eq!(physical, extents, "{when}: куски и отрезки устройства расходятся");
+    for pair in physical.windows(2) {
+        assert!(pair[0].0 + pair[0].1 <= pair[1].0, "{when}: куски перекрываются: {pair:?}");
+    }
+    for &(at, len) in &physical {
+        assert!(at + len <= total, "{when}: кусок {at}+{len} за концом тома {total}");
+        assert!(at >= MIB, "{when}: кусок в первом мегабайте");
+    }
+    total
+}
+
+fn write_file(disk: &mut dyn BlockDevice, name: &str, data: &[u8]) {
+    let mut writer = Writer::open(disk, 0).unwrap();
+    writer.create_file(disk, 256, name, data, &attrs()).unwrap();
+    writer.commit(disk).unwrap();
+}
+
+#[test]
+fn a_grown_volume_takes_the_new_space() {
+    // Раздел 512 МиБ, том на первой половине.
+    let mut disk = MemDisk::new(512 * MIB / 512).unwrap();
+    format(&mut disk, 0, 256 * MIB / 512, &options()).unwrap();
+    let keep = pattern(3 * MIB as usize, 9);
+    write_file(&mut disk, "keep.bin", &keep);
+    {
+        let mut writer = Writer::open(&mut disk, 0).unwrap();
+        writer.resize(&mut disk, 512 * MIB).unwrap();
+        assert_eq!(writer.total_bytes(), 512 * MIB);
+    }
+    assert_eq!(Btrfs::mount(&mut disk, 0).unwrap().usage().0, 512 * MIB);
+    assert_eq!(assert_device_layout(&mut disk, "после расширения"), 512 * MIB);
+    // Файл, которому места в старом томе не хватило бы.
+    let big = pattern(300 * MIB as usize, 3);
+    write_file(&mut disk, "big.bin", &big);
+    assert_eq!(read_path(&mut disk, "/keep.bin"), keep);
+    assert_eq!(read_path(&mut disk, "/big.bin"), big);
+    assert_clean(&mut disk);
+    assert_device_layout(&mut disk, "после записи");
+}
+
+/// Том 512 МиБ: A (230 МиБ) и B (30 МиБ), A удалён — кусок B лежит за
+/// 256 МиБ, а перед ним пустые куски A.
+fn volume_with_tail_data() -> (MemDisk, Vec<u8>) {
+    let mut disk = fresh_volume(512);
+    let a = pattern(230 * MIB as usize, 1);
+    let b = pattern(30 * MIB as usize, 2);
+    write_file(&mut disk, "a.bin", &a);
+    write_file(&mut disk, "b.bin", &b);
+    write_file(&mut disk, "small.txt", b"small\n");
+    {
+        let mut writer = Writer::open(&mut disk, 0).unwrap();
+        writer.unlink(&mut disk, 256, "a.bin", 1).unwrap();
+        writer.commit(&mut disk).unwrap();
+    }
+    let (_, chunks, _) = Writer::open(&mut disk, 0).unwrap().device_layout();
+    assert!(chunks.iter().any(|&(_, len, at)| at + len > 256 * MIB), "кусков за 256 МиБ нет: {chunks:?}");
+    (disk, b)
+}
+
+#[test]
+fn a_shrunk_volume_moves_its_tail_inside() {
+    let (mut disk, b) = volume_with_tail_data();
+    {
+        let mut writer = Writer::open(&mut disk, 0).unwrap();
+        let min = writer.min_bytes().unwrap();
+        assert!(min <= 256 * MIB, "оценка {min}");
+        // Меньше, чем занято, — отказ без единой записи.
+        assert!(writer.resize(&mut disk, 128 * MIB).is_err());
+    }
+    assert_eq!(read_path(&mut disk, "/b.bin"), b);
+    {
+        let mut writer = Writer::open(&mut disk, 0).unwrap();
+        writer.resize(&mut disk, 256 * MIB).unwrap();
+    }
+    assert_eq!(assert_device_layout(&mut disk, "после сжатия"), 256 * MIB);
+    assert_eq!(Btrfs::mount(&mut disk, 0).unwrap().usage().0, 256 * MIB);
+    assert_eq!(read_path(&mut disk, "/b.bin"), b);
+    assert_clean(&mut disk);
+    // Хвост раздела больше не нужен тому: затираем — том обязан жить.
+    let mut raw = disk.into_vec();
+    raw[256 * MIB as usize..].fill(0xA5);
+    let mut disk = MemDisk::from_vec(raw).unwrap();
+    assert_eq!(read_path(&mut disk, "/b.bin"), b);
+    // И пишется дальше.
+    write_file(&mut disk, "after.txt", b"after shrink\n");
+    assert_eq!(read_path(&mut disk, "/after.txt"), b"after shrink\n");
+    assert_clean(&mut disk);
+    assert_device_layout(&mut disk, "после записи");
+}
+
+#[test]
+fn a_power_cut_during_a_shrink_leaves_the_old_volume_or_the_new_one() {
+    let (base, b) = volume_with_tail_data();
+    let pristine = base.into_vec();
+    let total = {
+        let mut dev = PowerCut { inner: MemDisk::from_vec(pristine.clone()).unwrap(), writes: 0, cut: usize::MAX };
+        let mut writer = Writer::open(&mut dev, 0).unwrap();
+        writer.resize(&mut dev, 256 * MIB).unwrap();
+        dev.writes
+    };
+    let step = (total / 31).max(1);
+    let (mut saw_old, mut saw_new) = (false, false);
+    let mut cut = 0;
+    while cut <= total + step {
+        let mut dev = PowerCut { inner: MemDisk::from_vec(pristine.clone()).unwrap(), writes: 0, cut };
+        {
+            let mut writer = Writer::open(&mut dev, 0).unwrap();
+            let _ = writer.resize(&mut dev, 256 * MIB);
+        }
+        let mut disk = dev.inner;
+        let when = format!("обрыв после {cut} из {total}");
+        let size = Btrfs::mount(&mut disk, 0).unwrap_or_else(|err| panic!("{when}: том не монтируется: {err}")).usage().0;
+        match size {
+            s if s == 512 * MIB => saw_old = true,
+            s if s == 256 * MIB => saw_new = true,
+            other => panic!("{when}: размер {other}"),
+        }
+        assert_eq!(read_path(&mut disk, "/b.bin"), b, "{when}");
+        assert_clean(&mut disk);
+        assert_device_layout(&mut disk, &when);
+        cut += step;
+    }
+    assert!(saw_old && saw_new, "обрывы не накрыли обе стороны");
+}
+
+#[test]
+fn a_power_cut_during_a_grow_leaves_the_old_size_or_the_new_one() {
+    let mut base = MemDisk::new(512 * MIB / 512).unwrap();
+    format(&mut base, 0, 200 * MIB / 512, &options()).unwrap();
+    let keep = pattern(2 * MIB as usize, 4);
+    write_file(&mut base, "keep.bin", &keep);
+    let pristine = base.into_vec();
+    let (mut saw_old, mut saw_new) = (false, false);
+    for cut in 0..40 {
+        let mut dev = PowerCut { inner: MemDisk::from_vec(pristine.clone()).unwrap(), writes: 0, cut };
+        {
+            let mut writer = Writer::open(&mut dev, 0).unwrap();
+            let _ = writer.resize(&mut dev, 500 * MIB);
+        }
+        let mut disk = dev.inner;
+        let size = Btrfs::mount(&mut disk, 0).unwrap().usage().0;
+        if size == 200 * MIB {
+            saw_old = true;
+        } else {
+            assert_eq!(size, 500 * MIB, "обрыв после {cut}");
+            saw_new = true;
+        }
+        assert_eq!(read_path(&mut disk, "/keep.bin"), keep);
+        assert_clean(&mut disk);
+        assert_device_layout(&mut disk, &format!("обрыв после {cut}"));
+    }
+    assert!(saw_old && saw_new);
+}
+
+#[test]
+fn the_label_changes_in_one_commit() {
+    let mut disk = fresh_volume(128);
+    {
+        let mut writer = Writer::open(&mut disk, 0).unwrap();
+        writer.set_label(&mut disk, "DATA1").unwrap();
+        assert_eq!(writer.label(), "DATA1");
+        assert_eq!(writer.set_label(&mut disk, &"x".repeat(300)).err(), Some(Error::BadName));
+    }
+    assert_eq!(Btrfs::mount(&mut disk, 0).unwrap().label(), "DATA1");
+    assert_clean(&mut disk);
+}

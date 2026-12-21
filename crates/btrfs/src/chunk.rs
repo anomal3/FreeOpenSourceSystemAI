@@ -117,6 +117,20 @@ impl ChunkMap {
         Ok(())
     }
 
+    /// Кусок переехал на другое место устройства (21.12, сжатие тома).
+    pub(crate) fn set_physical(&mut self, logical: u64, physical: u64) -> Result<()> {
+        let at = self.entries.binary_search_by_key(&logical, |entry| entry.logical).map_err(|_| Error::Corrupt)?;
+        self.entries[at].physical = physical;
+        Ok(())
+    }
+
+    /// Куска больше нет (21.12, сжатие тома: пустой кусок за новым концом).
+    pub(crate) fn remove(&mut self, logical: u64) -> Result<()> {
+        let at = self.entries.binary_search_by_key(&logical, |entry| entry.logical).map_err(|_| Error::Corrupt)?;
+        self.entries.remove(at);
+        Ok(())
+    }
+
     /// Где лежит логический адрес и сколько байт после него идут подряд.
     ///
     /// Второе значение существует, чтобы чтение большого экстента не

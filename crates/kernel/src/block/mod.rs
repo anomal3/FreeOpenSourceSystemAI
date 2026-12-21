@@ -239,6 +239,13 @@ impl Shared {
         self.inner.lock().requests()
     }
 
+    /// Тот же носитель (21.12, «Управление дисками»): обёртки одного диска
+    /// делят замок и счётчик.
+    #[must_use]
+    pub fn same(&self, other: &Shared) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
     /// Use the device without waiting for anybody (29.11, the panic dump):
     /// `None` - it is busy (its lock is held, or a parallel read is in
     /// flight) and `body` did not run. The lock stays taken on purpose: the
@@ -325,9 +332,18 @@ pub fn scan(disks: Vec<Disk>) -> Vec<Partition> {
         // Носитель оборачивается в общий замок **до** чтения таблицы: с этого
         // момента им пользуются все, кому достанется хоть один его раздел.
         let mut device = Shared::new(candidate.device);
+        // Каждый диск — в «Управление дисками» (21.12), и чистый тоже: на
+        // нём создают новую таблицу.
+        crate::diskmgr::register(name, unit, device.clone(), false);
 
-        let table = match disk::gpt::read(&mut device) {
-            Ok(table) => table,
+        let table = match disk::gpt::read_either(&mut device) {
+            Ok((table, disk::gpt::Which::Primary)) => table,
+            // Основная копия недописана (обрыв питания посреди правки
+            // таблицы), резервная цела: по ней.
+            Ok((table, disk::gpt::Which::Backup)) => {
+                kprintln!("  partitions  : {name} #{unit}: the primary GPT is damaged, using the backup copy");
+                table
+            }
             Err(err) => {
                 kprintln!("  partitions  : {name} #{unit}: {err}");
                 continue;

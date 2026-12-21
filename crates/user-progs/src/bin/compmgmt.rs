@@ -22,6 +22,11 @@
 //!   чтение, без аргументов: ничего не запускают), узел `/dev/dri/renderD128`
 //!   и драйверы Vulkan (`icd.d/*.json`).
 //!
+//! * «Диски и тома» с 21.12 — «Управление дисками» (`diskmgmt.msc`): диски
+//!   полосами, разделы и нераспределённое место, контекстное меню
+//!   (создать, удалить, форматировать, расширить, сжать, метка, таблица
+//!   разделов, извлечь) — [`diskpanel`], логика в ядре (`diskpart`).
+//!
 //! `compmgmt --page events|services|devices|users|disks|gpu` открывает окно
 //! сразу на узле; клавиши 1–6 — узлы в порядке дерева.
 
@@ -29,6 +34,9 @@
 #![no_main]
 
 extern crate alloc;
+
+#[path = "compmgmt/diskpanel.rs"]
+mod diskpanel;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -175,6 +183,7 @@ enum Act {
     Restart,
     OpenFiles,
     Cleanup,
+    DiskMenu,
     Settings(&'static str),
 }
 
@@ -196,6 +205,7 @@ fn actions(page: Page) -> &'static [(Act, Fi, &'static str)] {
         Page::Users => &[(Act::Refresh, Fi::Refresh, "Обновить"), (Act::Settings("accounts"), Fi::User, "Учётные записи")],
         Page::Disks => &[
             (Act::Refresh, Fi::Refresh, "Обновить"),
+            (Act::DiskMenu, Fi::Menu, "Действия"),
             (Act::OpenFiles, Fi::FolderOpen, "Открыть в Файлах"),
             (Act::Cleanup, Fi::Trash, "Очистка диска"),
         ],
@@ -299,6 +309,8 @@ struct Manager {
     visible: Shared<usize>,
     note: Option<String>,
     root: bool,
+    /// «Управление дисками» (21.12).
+    panel: diskpanel::Panel,
 }
 
 impl Manager {
@@ -312,6 +324,7 @@ impl Manager {
             visible: Shared::new(10),
             note: None,
             root: user_progs::uid() == 0,
+            panel: diskpanel::Panel::new(),
         };
         window.load(true);
         println(&format!("compmgmt: ready, page {}", page.key()));
@@ -327,7 +340,10 @@ impl Manager {
             Page::Services => services(),
             Page::Devices => devices(),
             Page::Users => users(),
-            Page::Disks => disks(announce),
+            Page::Disks => {
+                self.panel.load(announce);
+                disks(announce)
+            }
             Page::Gpu => gpu(),
         };
         self.selected = keep.and_then(|key| self.view.rows.iter().position(|row| matches!(row, Row::Item { key: k, .. } if *k == key)));
@@ -398,6 +414,11 @@ impl Manager {
                 self.load(true);
             }
             Act::Restart => self.restart(),
+            Act::DiskMenu => self.panel.open_menu_here(),
+            Act::OpenFiles if self.page == Page::Disks => match self.panel.selected_mount() {
+                Some(point) => self.launch(&format!("/bin/files {point}")),
+                None => self.note = Some(String::from("Выберите подключённый том")),
+            },
             Act::OpenFiles => match self.selected_key() {
                 Some(point) => self.launch(&format!("/bin/files {point}")),
                 None => self.note = Some(String::from("Выберите том в списке")),
@@ -480,6 +501,7 @@ impl Manager {
     fn enabled(&self, act: Act) -> bool {
         match act {
             Act::Restart => self.root && self.selected_key().is_some(),
+            Act::OpenFiles if self.page == Page::Disks => self.panel.selected_mount().is_some(),
             Act::OpenFiles => self.selected_key().is_some(),
             _ => true,
         }
@@ -490,6 +512,13 @@ impl App for Manager {
     /// Smallest window (24.11, WM SDK): the 250-point tree and a table beside it.
     fn size_limits(&self) -> app::SizeLimits {
         app::SizeLimits::min(680, 420)
+    }
+
+    fn key_with(&mut self, code: u32, mods: i32, latin: u32) -> bool {
+        if self.page == Page::Disks && self.panel.key(code, mods, latin) {
+            return true;
+        }
+        self.key(code)
     }
 
     fn key(&mut self, code: u32) -> bool {
@@ -519,6 +548,12 @@ impl App for Manager {
 
     fn click(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
         let plan = Plan::new(ctx, area, self.page);
+        if self.page == Page::Disks {
+            let region = disk_region(&plan);
+            if self.panel.modal() || region.contains(x, y) {
+                return self.panel.click(ctx, region, x, y);
+            }
+        }
         if let Some((act, ..)) = plan.buttons.iter().find(|(.., rect)| rect.contains(x, y)) {
             if self.enabled(*act) {
                 self.act(*act);
@@ -548,6 +583,22 @@ impl App for Manager {
         true
     }
 
+    fn click_right(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
+        if self.page != Page::Disks {
+            return false;
+        }
+        let plan = Plan::new(ctx, area, self.page);
+        self.panel.click_right(ctx, disk_region(&plan), x, y)
+    }
+
+    fn hover(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
+        if self.page != Page::Disks {
+            return false;
+        }
+        let plan = Plan::new(ctx, area, self.page);
+        self.panel.hover(ctx, disk_region(&plan), x, y)
+    }
+
     fn title(&self) -> Option<String> {
         Some(String::from("Computer Management\x1fУправление компьютером"))
     }
@@ -555,6 +606,9 @@ impl App for Manager {
     fn tick(&mut self, _info: &SysInfo) -> bool {
         // Журнал и видеокарта — по «Обновить»: журнал прыгал бы под глазами,
         // а команды видеокарты незачем гонять каждые пять секунд.
+        if self.page == Page::Disks && self.panel.modal() {
+            return false;
+        }
         if matches!(self.page, Page::Services | Page::Disks | Page::Devices) {
             self.load(false);
             return true;
@@ -612,6 +666,15 @@ impl App for Manager {
             None => (self.view.summary.as_str(), p.ink3),
         };
         paint::text_clipped(ctx, s, Role::Body, plan.head.x + pad, hy, room, summary, ink);
+
+        if self.page == Page::Disks {
+            self.panel.draw(ctx, s, disk_region(&plan));
+            let status = self.panel.note.clone().or_else(|| self.note.clone()).unwrap_or_else(|| {
+                String::from("Управление дисками · ←→ — разделы, ↑↓ — диски · ПКМ или Shift+F10 — действия · R — обновить")
+            });
+            kit::status_bar(ctx, s, plan.status, &status);
+            return;
+        }
 
         // Шапка столбцов.
         let columns = plan.columns(ctx, self.page);
@@ -672,7 +735,7 @@ impl App for Manager {
         let hint = match self.page {
             Page::Events => "A/E/W — все/ошибки/предупреждения",
             Page::Services => "Enter — перезапустить",
-            Page::Disks => "Enter — открыть том в «Файлах»",
+            Page::Disks => "ПКМ — действия",
             Page::Users => "Enter — учётные записи",
             Page::Devices | Page::Gpu => "Enter — диспетчер устройств",
         };
@@ -681,6 +744,11 @@ impl App for Manager {
         });
         kit::status_bar(ctx, s, plan.status, &status);
     }
+}
+
+/// Где узел «Диски и тома» рисует карту: под заголовком вида.
+fn disk_region(plan: &Plan) -> Rect {
+    Rect::new(plan.header.x, plan.header.y, plan.header.w, (plan.list.bottom() - plan.header.y).max(0) as u32)
 }
 
 fn tone_ink(ctx: Ctx, tone: Tone) -> mini_ui::Color {
