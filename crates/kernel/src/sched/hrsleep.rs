@@ -46,7 +46,9 @@ pub const SRC_XHCI: u32 = 1 << 0;
 /// The GPU raised a nonstall interrupt: a channel finished a submission
 /// (`display::nvidia_rm_intr`, DRM fence waits).
 pub const SRC_GPU: u32 = 1 << 1;
-const SOURCES: usize = 2;
+/// The EHCI controllers raised an interrupt (USB disk completions, 21.12).
+pub const SRC_EHCI: u32 = 1 << 2;
+const SOURCES: usize = 3;
 
 /// Fine sleeps on (`hrsleep on|off`).
 static ENABLED: AtomicBool = AtomicBool::new(true);

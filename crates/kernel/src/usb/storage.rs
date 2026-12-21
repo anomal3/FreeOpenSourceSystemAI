@@ -19,8 +19,10 @@
 //! # Что монтируется
 //!
 //! Первый том, который удалось открыть: разделы GPT, разделы MBR или
-//! «суперфлоппи» — FAT прямо с нулевого сектора, как у многих флешек. FAT32 и
-//! ext2 — только на чтение: съёмный носитель выдёргивают без спроса, а запись
+//! «суперфлоппи» — FAT прямо с нулевого сектора, как у многих флешек. ext2 —
+//! только на чтение. FAT32 с 21.12 — на чтение и запись (флешка — способ
+//! вынести файл с машины без сети; запись идёт сразу на носитель). Прежде:
+//! съёмный носитель выдёргивают без спроса, а запись
 //! в FAT ядро и не умеет. exFAT (20.11: внешние диски Windows, SSD Романа с
 //! игрой) — на чтение и запись: запись идёт сразу на носитель, том помечен
 //! грязным только пока пишут. Точки — `/usb`, `/usb1`, … по порядку.
@@ -35,7 +37,8 @@ use disk::BlockDevice as _;
 use crate::block::Shared;
 use crate::kprintln;
 use crate::sync::SpinLock;
-use crate::usb::xhci::{self, BulkError, StorageBuffer, StorageHandle};
+use crate::usb::xhci::{BulkError, StorageBuffer};
+use crate::usb::{ehci, xhci};
 use crate::vfs::{self, VfsError, VfsResult};
 
 /// Сигнатуры блоков команды и состояния.
@@ -51,6 +54,56 @@ const MOUNT_POINTS: [&str; 4] = ["/usb", "/usb1", "/usb2", "/usb3"];
 /// stage 2): the heavy packages of the Live system live there, not on the ESP.
 const ISO_POINTS: [&str; 4] = ["/iso-usb", "/iso-usb1", "/iso-usb2", "/iso-usb3"];
 
+/// A USB disk on the controller that brought it up (21.12: EHCI too - the
+/// Intel 6/7/8-series ports that stay on EHCI, the sticks behind its rate
+/// matching hub).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum StorageHandle {
+    Xhci(xhci::StorageHandle),
+    Ehci(ehci::StorageHandle),
+}
+
+impl StorageHandle {
+    /// The data window of one command, bytes.
+    fn window(self) -> Option<usize> {
+        match self {
+            Self::Xhci(h) => xhci::storage_window(h),
+            Self::Ehci(h) => ehci::storage_window(h),
+        }
+    }
+
+    /// The command block, the status block and the data window, for `f`.
+    fn with_buffers<R>(self, f: impl FnOnce(&mut [u8], &mut [u8], &mut [u8]) -> R) -> Option<R> {
+        match self {
+            Self::Xhci(h) => xhci::with_storage_buffers(h, f),
+            Self::Ehci(h) => ehci::with_storage_buffers(h, f),
+        }
+    }
+
+    fn bulk(self, dir_in: bool, buffer: StorageBuffer, len: usize) -> Result<usize, BulkError> {
+        match self {
+            Self::Xhci(h) => xhci::storage_bulk(h, dir_in, buffer, len),
+            Self::Ehci(h) => ehci::storage_bulk(h, dir_in, buffer, len),
+        }
+    }
+
+    /// Bulk-Only reset recovery.
+    fn reset(self) {
+        match self {
+            Self::Xhci(h) => xhci::storage_reset(h),
+            Self::Ehci(h) => ehci::storage_reset(h),
+        }
+    }
+
+    /// The controller, for the log.
+    const fn bus(self) -> &'static str {
+        match self {
+            Self::Xhci(_) => "xHCI",
+            Self::Ehci(_) => "EHCI",
+        }
+    }
+}
+
 /// Подключённые, но ещё не опрошенные накопители.
 static ARRIVED: SpinLock<Vec<StorageHandle>> = SpinLock::new(Vec::new());
 /// Выдернутые, чьи тома ещё смонтированы.
@@ -60,6 +113,33 @@ static MOUNTED: SpinLock<[Option<StorageHandle>; MOUNT_POINTS.len()]> =
     SpinLock::new([None; MOUNT_POINTS.len()]);
 /// Метки смонтированных томов — для события о снятии (03.12).
 static LABELS: SpinLock<[Option<String>; MOUNT_POINTS.len()]> = SpinLock::new([None, None, None, None]);
+/// The disks behind the points - for the safe removal (21.12).
+static DEVICES: SpinLock<[Option<Shared>; MOUNT_POINTS.len()]> = SpinLock::new([None, None, None, None]);
+
+/// Safe removal (21.12, `eject /usb`): the volume is unmounted, the disk is
+/// told to write its cache out (SYNCHRONIZE CACHE). Writes go to the stick
+/// at once anyway; after this the stick can be pulled out with nothing in
+/// flight. Returns the label of the volume.
+pub fn eject(path: &str) -> Result<String, &'static str> {
+    let path = path.trim_end_matches('/');
+    let index = MOUNT_POINTS.iter().position(|point| *point == path).ok_or("not a USB disk mount point (/usb, /usb1, ...)")?;
+    if MOUNTED.lock()[index].is_none() {
+        return Err("nothing is mounted there");
+    }
+    // Volumes first (their last writes), then the disk's own cache.
+    crate::fs::flush_all();
+    crate::fs::unmount(path);
+    crate::fs::unmount(ISO_POINTS[index]);
+    let device = DEVICES.lock()[index].take();
+    if let Some(mut device) = device {
+        let _ = device.flush();
+    }
+    MOUNTED.lock()[index] = None;
+    let label = LABELS.lock()[index].take().unwrap_or_default();
+    kprintln!("  usb-storage : {path} ('{label}') ejected: the disk may be pulled out");
+    event(super::events::Change::Unmounted, "storage", path, label.clone());
+    Ok(label)
+}
 
 /// Событие шины о накопителе (03.12, [`super::events`]).
 fn event(change: super::events::Change, kind: &'static str, place: &str, detail: String) {
@@ -89,6 +169,12 @@ pub fn settle() {
             if *slot == Some(handle) {
                 *slot = None;
                 points.push(*point);
+            }
+        }
+        for (index, point) in MOUNT_POINTS.iter().enumerate() {
+            if points.contains(point) {
+                let old = DEVICES.lock()[index].take();
+                drop(old);
             }
         }
         for point in points {
@@ -124,9 +210,11 @@ fn bring_up(handle: StorageHandle) {
     };
     let (sector, sectors) = (disk.sector_size, disk.sectors);
     kprintln!(
-        "  usb-storage : '{}', {sectors} sectors of {sector} B ({} MiB)",
+        "  usb-storage : {} disk '{}', {sectors} sectors of {sector} B ({} MiB){}",
+        handle.bus(),
         disk.name,
-        sectors * u64::from(sector) / (1024 * 1024)
+        sectors * u64::from(sector) / (1024 * 1024),
+        if disk.read_only { ", write-protected" } else { "" }
     );
     let mut device = Shared::new(Box::new(disk));
 
@@ -136,6 +224,7 @@ fn bring_up(handle: StorageHandle) {
         return;
     };
     let found = volumes(&mut device);
+    kprintln!("  usb-storage : {} volume(s) to try: {:?}", found.len(), found);
     // Живая флешка несёт журнал в своём разделе (`\FREEOS\LOG.TXT`), и
     // монтировать его незачем: ядро переписывает только сектора файла.
     for (first_lba, _, _) in &found {
@@ -146,6 +235,7 @@ fn bring_up(handle: StorageHandle) {
             let path = MOUNT_POINTS[point];
             crate::fs::mount_volume_at(path, fs);
             MOUNTED.lock()[point] = Some(handle);
+            DEVICES.lock()[point] = Some(device.clone());
             LABELS.lock()[point] = Some(label.clone());
             let how = if writable { "read-write" } else { "read-only" };
             kprintln!(
@@ -162,13 +252,31 @@ fn bring_up(handle: StorageHandle) {
     if mount_iso(&device, point, handle) {
         return;
     }
-    kprintln!("  usb-storage : no FAT32, exFAT or ext2 volume on the device");
-    event(
-        super::events::Change::Failed,
-        "storage",
-        "",
-        String::from("На накопителе нет тома FAT32, exFAT или ext2 (NTFS система пока не читает)"),
-    );
+    // What is there instead (21.12): a stick formatted NTFS by Windows is
+    // the common case - name it, so the person knows what to do.
+    let foreign = volumes(&mut device).iter().find_map(|(lba, _, _)| foreign_volume(&device, *lba));
+    match foreign {
+        Some(kind) => {
+            kprintln!("  usb-storage : the volume is {kind}, which this system does not read yet");
+            event(
+                super::events::Change::Failed,
+                "storage",
+                "",
+                alloc::format!(
+                    "Флешка размечена как {kind}: такой том система пока не читает. Отформатируйте её в FAT32 или exFAT (на компьютере с Windows: «Форматировать…»)"
+                ),
+            );
+        }
+        None => {
+            kprintln!("  usb-storage : no FAT32, exFAT or ext2 volume on the device");
+            event(
+                super::events::Change::Failed,
+                "storage",
+                "",
+                String::from("На накопителе нет тома FAT32, exFAT или ext2 (NTFS система пока не читает)"),
+            );
+        }
+    }
 }
 
 /// ISO plan, stage 2: a hybrid FossAi ISO written to the stick carries an
@@ -411,7 +519,10 @@ fn volumes(device: &mut Shared) -> Vec<(u64, u64, &'static str)> {
     let signed = first[510] == 0x55 && first[511] == 0xAA;
     // Загрузочный сектор FAT прямо на нулевом секторе — «суперфлоппи»: у
     // него та же подпись 55AA, и записи «разделов» там — это код загрузчика.
-    let boot_sector = (first[0] == 0xEB || first[0] == 0xE9) && &first[82..87] == b"FAT32";
+    // 21.12: NTFS and exFAT straight from sector 0 too (their boot code
+    // would otherwise be read as a partition table).
+    let boot_sector = (first[0] == 0xEB || first[0] == 0xE9)
+        && (&first[82..87] == b"FAT32" || &first[3..11] == b"NTFS    " || &first[3..11] == b"EXFAT   ");
     if signed && !boot_sector {
         for entry in 0..4 {
             let at = 446 + entry * 16;
@@ -441,9 +552,17 @@ fn open_volume(
 ) -> Option<(&'static str, String, Arc<dyn vfs::FileSystem>, bool)> {
     if device.sector_size() as usize == vfs::BLOCK_SIZE {
         let window = Window { device: device.clone(), first_lba, blocks: count };
-        if let Ok(fat) = crate::fs::Fat32::mount(Box::new(window)) {
+        // 21.12: read-write - a stick is how a file leaves a laptop
+        // without network, and most sticks are FAT32.
+        let fat = if device.is_read_only() {
+            crate::fs::Fat32::mount(Box::new(window))
+        } else {
+            crate::fs::Fat32::mount_writable(Box::new(window))
+        };
+        if let Ok(fat) = fat {
             let label = fat.label().unwrap_or_else(|| String::from("<unlabelled>"));
-            return Some(("FAT32", label, Arc::new(fat), false));
+            let writable = fat.writable();
+            return Some(("FAT32", label, Arc::new(fat), writable));
         }
     }
     // exFAT узнаётся по подписи и сумме загрузочной области; чужой том
@@ -468,6 +587,37 @@ fn open_volume(
         .map(|mount| ("ext2", String::from("-"), Arc::new(mount) as Arc<dyn vfs::FileSystem>, false))
 }
 
+/// A volume the system cannot mount, named by its boot sector (21.12).
+fn foreign_volume(device: &Shared, first_lba: u64) -> Option<&'static str> {
+    let sector = device.sector_size() as usize;
+    if sector < 512 {
+        return None;
+    }
+    let mut boot = alloc::vec![0u8; sector];
+    let mut device = device.clone();
+    device.read(first_lba, &mut boot).ok()?;
+    if &boot[3..11] == b"NTFS    " {
+        return Some("NTFS");
+    }
+    if &boot[54..62] == b"FAT16   " {
+        return Some("FAT16");
+    }
+    if &boot[54..62] == b"FAT12   " {
+        return Some("FAT12");
+    }
+    // HFS+ keeps its signature at byte 1024 of the volume.
+    if sector == 512 {
+        let mut header = alloc::vec![0u8; sector];
+        if device.read(first_lba + 2, &mut header).is_ok() && (&header[0..2] == b"H+" || &header[0..2] == b"HX") {
+            return Some("HFS+ (macOS)");
+        }
+    }
+    if &boot[32..36] == b"NXSB" {
+        return Some("APFS (macOS)");
+    }
+    None
+}
+
 /// Том как `vfs::BlockDevice`: окно носителя с сектора `first_lba`.
 struct Window {
     device: Shared,
@@ -484,8 +634,12 @@ impl vfs::BlockDevice for Window {
         device.read(self.first_lba + block, buf).map_err(|_| VfsError::Io)
     }
 
-    fn write_blocks(&self, _block: u64, _buf: &[u8]) -> VfsResult<()> {
-        Err(VfsError::Unsupported)
+    fn write_blocks(&self, block: u64, buf: &[u8]) -> VfsResult<()> {
+        if block + (buf.len() / vfs::BLOCK_SIZE) as u64 > self.blocks {
+            return Err(VfsError::Io);
+        }
+        let mut device = self.device.clone();
+        device.write(self.first_lba + block, buf).map_err(|_| VfsError::Io)
     }
 
     fn block_count(&self) -> u64 {
@@ -538,13 +692,16 @@ struct UsbDisk {
     window: usize,
     tag: u32,
     name: String,
+    /// The medium is write-protected (MODE SENSE, 21.12): a locked SD card
+    /// in an adapter, a QEMU drive with `readonly=on`.
+    read_only: bool,
 }
 
 impl UsbDisk {
     /// Опросить: `INQUIRY`, готовность, ёмкость.
     fn open(handle: StorageHandle) -> Result<Self, Error> {
-        let window = xhci::storage_window(handle).ok_or(Error::Bulk(BulkError::Gone))?;
-        let mut disk = Self { handle, sector_size: 512, sectors: 0, window, tag: 1, name: String::new() };
+        let window = handle.window().ok_or(Error::Bulk(BulkError::Gone))?;
+        let mut disk = Self { handle, sector_size: 512, sectors: 0, window, tag: 1, name: String::new(), read_only: false };
 
         let mut inquiry = [0u8; 36];
         disk.command(&[0x12, 0, 0, 0, 36, 0], Direction::In(&mut inquiry))?;
@@ -589,6 +746,13 @@ impl UsbDisk {
         }
         disk.sector_size = size;
         disk.sectors = sectors;
+        // Write protection: MODE SENSE(6), all pages, the 4-byte header only
+        // (as Linux `sd` asks first); bit 7 of byte 2 is WP. A device that
+        // refuses the command is taken as writable.
+        let mut header = [0u8; 4];
+        if disk.command(&[0x1A, 0, 0x3F, 0, 4, 0], Direction::In(&mut header)).is_ok() {
+            disk.read_only = header[2] & 0x80 != 0;
+        }
         Ok(disk)
     }
 
@@ -615,7 +779,7 @@ impl UsbDisk {
             Direction::In(buf) => (buf.len(), true),
             Direction::Out(buf) => (buf.len(), false),
         };
-        xhci::with_storage_buffers(handle, |command, _, _| {
+        handle.with_buffers(|command, _, _| {
             command.fill(0);
             command[0..4].copy_from_slice(&CBW_SIGNATURE.to_le_bytes());
             command[4..8].copy_from_slice(&tag.to_le_bytes());
@@ -629,32 +793,32 @@ impl UsbDisk {
             window_copy(handle, buf.len(), |window, range| window[range.clone()].copy_from_slice(&buf[range]))?;
         }
 
-        if let Err(err) = xhci::storage_bulk(handle, false, StorageBuffer::Command, 31) {
-            xhci::storage_reset(handle);
+        if let Err(err) = handle.bulk(false, StorageBuffer::Command, 31) {
+            handle.reset();
             return Err(err.into());
         }
         if length > 0 {
             // Остановка в фазе данных законна: накопитель отдал меньше, чем
             // просили, или отказал; точка уже сброшена, а итог скажет CSW.
-            match xhci::storage_bulk(handle, dir_in, StorageBuffer::Data, length) {
+            match handle.bulk(dir_in, StorageBuffer::Data, length) {
                 Ok(_) | Err(BulkError::Stalled) => {}
                 // hw-log18: a transaction error halts the xHCI endpoint; without
                 // Reset Recovery the next command waited on a halted ring.
                 Err(err) => {
                     if matches!(err, BulkError::Failed(_) | BulkError::Timeout) {
-                        xhci::storage_reset(handle);
+                        handle.reset();
                     }
                     return Err(err.into());
                 }
             }
         }
-        let status = match xhci::storage_bulk(handle, true, StorageBuffer::Status, 13) {
+        let status = match handle.bulk(true, StorageBuffer::Status, 13) {
             Ok(read) => read,
             // Остановка вместо CSW — попытка ещё одна, после сброса точки.
-            Err(BulkError::Stalled) => xhci::storage_bulk(handle, true, StorageBuffer::Status, 13)?,
+            Err(BulkError::Stalled) => handle.bulk(true, StorageBuffer::Status, 13)?,
             Err(err) => {
                 if matches!(err, BulkError::Failed(_) | BulkError::Timeout) {
-                    xhci::storage_reset(handle);
+                    handle.reset();
                 }
                 return Err(err.into());
             }
@@ -663,7 +827,7 @@ impl UsbDisk {
             let len = buf.len();
             window_copy(handle, len, |window, range| buf[range.clone()].copy_from_slice(&window[range]))?;
         }
-        let (signature, echoed, code) = xhci::with_storage_buffers(handle, |_, csw, _| {
+        let (signature, echoed, code) = handle.with_buffers(|_, csw, _| {
             (
                 u32::from_le_bytes([csw[0], csw[1], csw[2], csw[3]]),
                 u32::from_le_bytes([csw[4], csw[5], csw[6], csw[7]]),
@@ -672,14 +836,14 @@ impl UsbDisk {
         })
         .ok_or(Error::Bulk(BulkError::Gone))?;
         if status < 13 || signature != CSW_SIGNATURE || echoed != tag {
-            xhci::storage_reset(handle);
+            handle.reset();
             return Err(Error::BadStatus);
         }
         match code {
             0 => Ok(()),
             1 => Err(Error::Check { key: 0, asc: 0 }),
             _ => {
-                xhci::storage_reset(handle);
+                handle.reset();
                 Err(Error::Phase)
             }
         }
@@ -751,7 +915,7 @@ fn window_copy(
     let mut at = 0;
     while at < len {
         let end = len.min(at + COPY_PIECE);
-        xhci::with_storage_buffers(handle, |_, _, window| f(window, at..end)).ok_or(Error::Bulk(BulkError::Gone))?;
+        handle.with_buffers(|_, _, window| f(window, at..end)).ok_or(Error::Bulk(BulkError::Gone))?;
         at = end;
     }
     Ok(())
@@ -774,7 +938,7 @@ impl disk::BlockDevice for UsbDisk {
     }
 
     fn is_read_only(&self) -> bool {
-        false
+        self.read_only
     }
 
     fn read(&mut self, lba: u64, buf: &mut [u8]) -> disk::Result<()> {

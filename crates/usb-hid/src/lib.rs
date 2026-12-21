@@ -79,6 +79,7 @@ extern crate std;
 mod tests;
 
 pub mod config;
+pub mod intel;
 pub mod pad;
 
 pub use pad::PadState;

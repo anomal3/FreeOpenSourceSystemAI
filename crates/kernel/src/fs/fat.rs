@@ -1,4 +1,4 @@
-//! FAT32, только чтение.
+//! FAT32: чтение, а для флешек (21.12) и запись — см. раздел «Запись» внизу.
 //!
 //! Формат выбран не из любви к нему: спецификация UEFI требует, чтобы системный
 //! раздел (ESP) был FAT, и прошивка читает загрузчик именно оттуда. Значит, ядру
@@ -149,6 +149,13 @@ pub struct Geometry {
     pub root_cluster: u32,
     /// Во сколько блоков [`BLOCK_SIZE`] превращается один сектор тома.
     pub blocks_per_sector: u32,
+    /// First sector of the first FAT copy (21.12, writing).
+    pub reserved_sectors: u32,
+    /// The copies of the FAT are mirrored (ExtFlags bit 7 clear): a write
+    /// goes to all of them, otherwise only to the active one.
+    pub mirrored: bool,
+    /// Sector of FSInfo, 0 - none.
+    pub fsinfo_sector: u32,
 }
 
 impl Geometry {
@@ -311,6 +318,12 @@ impl Geometry {
             max_cluster,
             root_cluster,
             blocks_per_sector,
+            reserved_sectors,
+            mirrored: ext_flags & 0x0080 == 0,
+            fsinfo_sector: {
+                let at = u32::from(u16_at(boot, 48));
+                if at == 0 || at == 0xFFFF || at >= reserved_sectors { 0 } else { at }
+            },
         })
     }
 }
@@ -366,6 +379,35 @@ struct Volume {
     /// некешируемых чтения RAM-диска. Том только для чтения: цепочки не
     /// меняются, и карта не устаревает.
     maps: SpinLock<Vec<Arc<ChainMap>>>,
+    /// Mounted for writing (21.12, USB sticks): every change goes straight
+    /// to the device, FAT copies, directory entries and data alike.
+    writable: bool,
+    /// Writers one at a time (allocation, directory slots).
+    writer: crate::sync::Mutex<WriteState>,
+    /// Bumped by every write, under the cache lock: a reader that missed
+    /// does not put a sector read before the write into the cache.
+    generation: core::sync::atomic::AtomicU64,
+}
+
+/// What the writer keeps between operations.
+struct WriteState {
+    /// Where to look for a free cluster first.
+    next_free: u32,
+    /// FSInfo already marked «free count unknown».
+    fsinfo_done: bool,
+    /// The last place a write reached: (first cluster of the file, index in
+    /// the chain, cluster) - sequential writes do not walk the chain anew.
+    cursor: Option<(u32, u64, u32)>,
+    /// The end of the chain last grown: (first cluster, length, last).
+    tail: Option<(u32, u64, u32)>,
+}
+
+impl WriteState {
+    /// Chains were cut or freed: what the writer remembers is stale.
+    fn forget(&mut self) {
+        self.cursor = None;
+        self.tail = None;
+    }
 }
 
 /// Сколько карт цепочек держит том.
@@ -431,17 +473,26 @@ impl Volume {
     /// if another reader brought the same sector in meanwhile, its copy is
     /// used (the volume is read-only, both copies are the same).
     fn with_sector<R>(&self, sector: u64, f: impl FnOnce(&[u8]) -> R) -> VfsResult<R> {
-        {
+        let generation = {
             let cache = self.cache.lock();
             if let Some(hit) = cache.slots.iter().position(|slot| slot.sector == Some(sector)) {
                 return Ok(f(&cache.slots[hit].data));
             }
-        }
+            self.generation.load(core::sync::atomic::Ordering::Acquire)
+        };
 
         let mut buf = alloc_buf(self.geometry.bytes_per_sector as usize)?;
         self.read_sectors(sector, &mut buf)?;
 
         let mut cache = self.cache.lock();
+        // A write went on meanwhile (21.12): this copy may predate it - used
+        // once, not cached.
+        if self.generation.load(core::sync::atomic::Ordering::Acquire) != generation {
+            let result = f(&buf);
+            drop(cache);
+            drop(buf);
+            return Ok(result);
+        }
         if let Some(hit) = cache.slots.iter().position(|slot| slot.sector == Some(sector)) {
             let result = f(&cache.slots[hit].data);
             drop(cache);
@@ -726,9 +777,13 @@ impl Volume {
         let mut scanned: u32 = 0;
         let mut chain = self.chain(start)?;
 
+        let sector_bytes = self.geometry.bytes_per_sector as usize;
         while let Some(cluster) = chain.step()? {
             self.read_cluster(cluster, &mut buf)?;
-            for raw in buf.chunks_exact(DIR_ENTRY_SIZE) {
+            let base = self.cluster_sector(cluster)?;
+            for (slot, raw) in buf.chunks_exact(DIR_ENTRY_SIZE).enumerate() {
+                let at = slot * DIR_ENTRY_SIZE;
+                let pos = (base + (at / sector_bytes) as u64, at % sector_bytes);
                 scanned += 1;
                 if scanned > MAX_DIR_ENTRIES {
                     return Err(VfsError::Corrupt);
@@ -774,6 +829,7 @@ impl Volume {
                     mtime: dos_time(u16_at(raw, 24), u16_at(raw, 22)),
                     atime: dos_time(u16_at(raw, 18), 0),
                     ctime: dos_time(u16_at(raw, 16), u16_at(raw, 14)),
+                    pos,
                 };
                 if visit(&entry)? == Flow::Stop {
                     return Ok(());
@@ -836,6 +892,8 @@ struct RawEntry {
     mtime: u32,
     atime: u32,
     ctime: u32,
+    /// Where the short entry lies: sector of the volume and byte offset.
+    pos: (u64, usize),
 }
 
 /// A FAT date and time into Unix seconds, UTC (24.11). FAT keeps **local**
@@ -1091,6 +1149,23 @@ impl Fat32 {
     /// Читает и проверяет загрузочный сектор; ничего больше при монтировании не
     /// трогается, так что стоимость — одно чтение.
     pub fn mount(device: Box<dyn BlockDevice>) -> VfsResult<Self> {
+        Self::mount_with(device, false)
+    }
+
+    /// Mount for reading and writing (21.12): USB sticks. Writes go to the
+    /// device at once; FSInfo is marked «free count unknown» on the first
+    /// one, as Linux `vfat` does not keep it either.
+    pub fn mount_writable(device: Box<dyn BlockDevice>) -> VfsResult<Self> {
+        Self::mount_with(device, true)
+    }
+
+    /// Whether the volume takes writes.
+    #[must_use]
+    pub fn writable(&self) -> bool {
+        self.volume.writable
+    }
+
+    fn mount_with(device: Box<dyn BlockDevice>, writable: bool) -> VfsResult<Self> {
         if device.block_count() == 0 {
             return Err(VfsError::OutOfBounds);
         }
@@ -1102,7 +1177,17 @@ impl Fat32 {
 
         let mut maps = Vec::new();
         maps.try_reserve_exact(MAPS).map_err(|_| VfsError::OutOfMemory)?;
-        Ok(Self { volume: Arc::new(Volume { device, geometry, cache: SpinLock::new(cache), maps: SpinLock::new(maps) }) })
+        Ok(Self {
+            volume: Arc::new(Volume {
+                device,
+                geometry,
+                cache: SpinLock::new(cache),
+                maps: SpinLock::new(maps),
+                writable,
+                writer: crate::sync::Mutex::new(WriteState { next_free: 2, fsinfo_done: false, cursor: None, tail: None }),
+                generation: core::sync::atomic::AtomicU64::new(0),
+            }),
+        })
     }
 
     /// Разобранная геометрия тома — для диагностики при загрузке.
@@ -1146,7 +1231,16 @@ impl FileSystem for Fat32 {
             first_cluster: self.volume.geometry.root_cluster,
             size: 0,
             times: crate::vfs::Times::default(),
+            entry: None,
         }))
+    }
+
+    fn rename(&self, old: &str, new: &str) -> VfsResult<()> {
+        self.rename_path(old, new)
+    }
+
+    fn sync(&self) -> VfsResult<()> {
+        Ok(())
     }
 }
 
@@ -1157,6 +1251,8 @@ pub struct FatNode {
     first_cluster: u32,
     size: u64,
     times: crate::vfs::Times,
+    /// The short entry of the node (sector, offset); `None` - the root.
+    entry: Option<(u64, usize)>,
 }
 
 impl FatNode {
@@ -1171,13 +1267,14 @@ impl FatNode {
             entry.first_cluster
         };
         let times = crate::vfs::Times { mtime: entry.mtime, atime: entry.atime, ctime: entry.ctime };
-        Self { volume: Arc::clone(volume), kind, first_cluster, size: entry.size(), times }
+        Self { volume: Arc::clone(volume), kind, first_cluster, size: entry.size(), times, entry: Some(entry.pos) }
     }
 }
 
 impl Node for FatNode {
     fn metadata(&self) -> Metadata {
-        Metadata { mtime: self.times.mtime, ..Metadata::defaults(self.kind, self.size) }
+        let (_, size, mtime) = self.state();
+        Metadata { mtime, ..Metadata::defaults(self.kind, size) }
     }
 
     fn times(&self) -> crate::vfs::Times {
@@ -1191,7 +1288,32 @@ impl Node for FatNode {
         if self.kind != NodeKind::File {
             return Err(VfsError::WrongKind);
         }
-        self.volume.read_file(self.first_cluster, self.size, offset, buf)
+        let (first, size, _) = self.state();
+        self.volume.read_file(first, size, offset, buf)
+    }
+
+    fn write_at(&self, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        self.write_file(offset, data)
+    }
+
+    fn truncate(&self, size: u64) -> VfsResult<()> {
+        self.truncate_file(size)
+    }
+
+    fn create(&self, name: &str, _mode: u16, _uid: u32, _gid: u32) -> VfsResult<Box<dyn Node>> {
+        Ok(Box::new(self.make(name, false)?))
+    }
+
+    fn mkdir(&self, name: &str, _mode: u16, _uid: u32, _gid: u32) -> VfsResult<Box<dyn Node>> {
+        Ok(Box::new(self.make(name, true)?))
+    }
+
+    fn unlink(&self, name: &str) -> VfsResult<()> {
+        self.remove(name, false)
+    }
+
+    fn rmdir(&self, name: &str) -> VfsResult<()> {
+        self.remove(name, true)
     }
 
     fn list(&self) -> VfsResult<Vec<DirEntry>> {
@@ -1258,5 +1380,1018 @@ impl Node for FatNode {
             Some(node) => Ok(Box::new(node)),
             None => Err(VfsError::NotFound),
         }
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Запись (21.12): флешки FAT32
+// -----------------------------------------------------------------------------
+//
+// Чтение было единственным режимом, пока FAT32 означал только ESP. На ноутбуке
+// без сети флешка — единственный способ вынести файл, а флешки почти все
+// FAT32: том монтируется на запись ([`Fat32::mount_writable`]), и каждое
+// изменение сразу уходит на носитель — копии FAT, записи каталога, данные.
+// Журнала у FAT нет; порядок записей выбран так, чтобы обрыв оставлял в худшем
+// случае потерянные кластеры (их находит `chkdsk`), а не чужие данные в файле:
+// сначала кластер помечается занятым, потом в него пишут, потом его вписывают в
+// цепочку и в запись каталога; при удалении — наоборот.
+
+/// Наибольший размер файла FAT32: поле размера 32-битное.
+const MAX_FILE_SIZE: u64 = 0xFFFF_FFFF;
+/// Конец цепочки, который пишется (любое значение `>= CLUSTER_EOC` — конец).
+const CLUSTER_EOC_WRITE: u32 = 0x0FFF_FFFF;
+/// Атрибут «архивный»: файл изменён.
+const ATTR_ARCHIVE: u8 = 0x20;
+/// Подписи FSInfo.
+const FSINFO_LEAD: u32 = 0x4161_5252;
+const FSINFO_STRUCT: u32 = 0x6141_7272;
+
+/// Одна ячейка каталога: где лежит и что в ней.
+struct Slot {
+    pos: (u64, usize),
+    raw: [u8; DIR_ENTRY_SIZE],
+}
+
+/// Запись каталога с её ячейками: длинное имя занимает ячейки до короткой.
+struct Listed {
+    name: String,
+    short: [u8; 11],
+    first_slot: usize,
+    short_slot: usize,
+    attr: u8,
+    cluster: u32,
+}
+
+/// Текущие дата и время FAT (местные: FAT хранит время машины, писавшей его).
+fn dos_now() -> (u16, u16) {
+    let unix = crate::time::now_unix().unwrap_or(0) as i64 + i64::from(crate::time::offset_minutes()) * 60;
+    // До 1980 года FAT времени не знает: часы без настройки дают 1980-01-01.
+    if unix < 315_532_800 {
+        return (0x0021, 0);
+    }
+    let at = calendar::DateTime::from_unix(unix);
+    let year = (at.year - 1980).clamp(0, 127) as u16;
+    let date = (year << 9) | (u16::from(at.month) << 5) | u16::from(at.day);
+    let time = (u16::from(at.hour) << 11) | (u16::from(at.minute) << 5) | u16::from(at.second / 2);
+    (date, time)
+}
+
+/// Символы, допустимые в коротком имени, кроме букв и цифр.
+const SHORT_SPECIALS: &[u8] = b"!#$%&'()-@^_`{}~";
+
+fn short_char_ok(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric() || SHORT_SPECIALS.contains(&byte)
+}
+
+/// Имя, которое FAT не примет: управляющие символы, `"*/:<>?\|`, точка или
+/// пробел в конце (Windows их молча срезает, и файл звался бы иначе).
+fn bad_long_name(name: &str) -> bool {
+    name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.encode_utf16().count() > 255
+        || name.ends_with('.')
+        || name.ends_with(' ')
+        || name.chars().any(|ch| (ch as u32) < 0x20 || "\"*/:<>?\\|".contains(ch))
+}
+
+/// Имя целиком помещается в 8.3 (с учётом флагов регистра): короткая запись
+/// без длинного имени. Возвращает короткое имя и флаги регистра.
+fn exact_short(name: &str) -> Option<([u8; 11], u8)> {
+    let bytes = name.as_bytes();
+    let (base, ext) = match name.rfind('.') {
+        Some(0) => return None,
+        Some(dot) => (&bytes[..dot], &bytes[dot + 1..]),
+        None => (bytes, &b""[..]),
+    };
+    if base.is_empty() || base.len() > 8 || ext.len() > 3 || (name.contains('.') && ext.is_empty()) {
+        return None;
+    }
+    if !base.iter().chain(ext.iter()).all(|b| short_char_ok(*b)) {
+        return None;
+    }
+    // Регистр одной части — весь верхний или весь нижний, иначе нужен LFN.
+    let case = |part: &[u8]| -> Option<bool> {
+        let upper = part.iter().any(u8::is_ascii_uppercase);
+        let lower = part.iter().any(u8::is_ascii_lowercase);
+        if upper && lower { None } else { Some(lower) }
+    };
+    let (lower_base, lower_ext) = (case(base)?, case(ext)?);
+    let mut short = [b' '; 11];
+    for (i, b) in base.iter().enumerate() {
+        short[i] = b.to_ascii_uppercase();
+    }
+    for (i, b) in ext.iter().enumerate() {
+        short[8 + i] = b.to_ascii_uppercase();
+    }
+    if short[0] == ENTRY_FREE {
+        short[0] = ENTRY_KANJI_E5;
+    }
+    Some((short, (if lower_base { 0x08 } else { 0 }) | (if lower_ext { 0x10 } else { 0 })))
+}
+
+/// Короткое имя с числовым хвостом `~N` для длинного, не занятое в каталоге.
+fn generated_short(name: &str, taken: &[[u8; 11]]) -> VfsResult<[u8; 11]> {
+    let clean = |part: &str| -> Vec<u8> {
+        part.bytes()
+            .filter(|b| *b != b' ' && *b != b'.')
+            .map(|b| if short_char_ok(b) { b.to_ascii_uppercase() } else { b'_' })
+            .collect()
+    };
+    let (base, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => (clean(&name[..dot]), clean(&name[dot + 1..])),
+        _ => (clean(name), Vec::new()),
+    };
+    let base = if base.is_empty() { Vec::from(&b"FILE"[..]) } else { base };
+    for n in 1u32..1_000_000 {
+        let tail = alloc::format!("~{n}");
+        let keep = base.len().min(8 - tail.len());
+        let mut short = [b' '; 11];
+        short[..keep].copy_from_slice(&base[..keep]);
+        short[keep..keep + tail.len()].copy_from_slice(tail.as_bytes());
+        for (i, b) in ext.iter().take(3).enumerate() {
+            short[8 + i] = *b;
+        }
+        if short[0] == ENTRY_FREE {
+            short[0] = ENTRY_KANJI_E5;
+        }
+        if !taken.contains(&short) {
+            return Ok(short);
+        }
+    }
+    Err(VfsError::NoSpace)
+}
+
+/// Ячейки длинного имени для `name` при коротком `short`, в порядке на диске.
+fn lfn_slots(name: &str, short: &[u8; 11]) -> Vec<[u8; DIR_ENTRY_SIZE]> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let count = units.len().div_ceil(LFN_CHARS_PER_ENTRY);
+    let sum = short_checksum(short);
+    let mut out = Vec::new();
+    for order in (1..=count).rev() {
+        let mut raw = [0u8; DIR_ENTRY_SIZE];
+        raw[0] = order as u8 | if order == count { LFN_LAST } else { 0 };
+        raw[11] = ATTR_LONG_NAME;
+        raw[13] = sum;
+        for (position, &offset) in LFN_OFFSETS.iter().enumerate() {
+            let index = (order - 1) * LFN_CHARS_PER_ENTRY + position;
+            let unit = match index.cmp(&units.len()) {
+                core::cmp::Ordering::Less => units[index],
+                core::cmp::Ordering::Equal => 0x0000,
+                core::cmp::Ordering::Greater => 0xFFFF,
+            };
+            raw[offset..offset + 2].copy_from_slice(&unit.to_le_bytes());
+        }
+        out.push(raw);
+    }
+    out
+}
+
+/// Короткая запись: имя, атрибут, кластер, размер, время.
+fn short_slot(short: &[u8; 11], nt: u8, attr: u8, cluster: u32, size: u32) -> [u8; DIR_ENTRY_SIZE] {
+    let (date, time) = dos_now();
+    let mut raw = [0u8; DIR_ENTRY_SIZE];
+    raw[..11].copy_from_slice(short);
+    raw[11] = attr;
+    raw[12] = nt;
+    raw[14..16].copy_from_slice(&time.to_le_bytes());
+    raw[16..18].copy_from_slice(&date.to_le_bytes());
+    raw[18..20].copy_from_slice(&date.to_le_bytes());
+    raw[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    raw[22..24].copy_from_slice(&time.to_le_bytes());
+    raw[24..26].copy_from_slice(&date.to_le_bytes());
+    raw[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+    raw[28..32].copy_from_slice(&size.to_le_bytes());
+    raw
+}
+
+fn set_slot_cluster(raw: &mut [u8], cluster: u32) {
+    raw[20..22].copy_from_slice(&((cluster >> 16) as u16).to_le_bytes());
+    raw[26..28].copy_from_slice(&(cluster as u16).to_le_bytes());
+}
+
+impl Volume {
+    /// Записать подряд идущие секторы тома и обновить их копии в кеше.
+    fn write_sectors(&self, sector: u64, buf: &[u8]) -> VfsResult<()> {
+        if !self.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        if buf.is_empty() || buf.len() % BLOCK_SIZE != 0 {
+            return Err(VfsError::OutOfBounds);
+        }
+        let blocks = (buf.len() / BLOCK_SIZE) as u64;
+        let start = sector.checked_mul(u64::from(self.geometry.blocks_per_sector)).ok_or(VfsError::OutOfBounds)?;
+        let end = start.checked_add(blocks).ok_or(VfsError::OutOfBounds)?;
+        if end > self.device.block_count() {
+            return Err(VfsError::OutOfBounds);
+        }
+        self.device.write_blocks(start, buf)?;
+        let sector_bytes = self.geometry.bytes_per_sector as usize;
+        let count = (buf.len() / sector_bytes) as u64;
+        let mut cache = self.cache.lock();
+        for slot in &mut cache.slots {
+            if let Some(cached) = slot.sector {
+                if cached >= sector && cached < sector + count {
+                    let at = (cached - sector) as usize * sector_bytes;
+                    slot.data.copy_from_slice(&buf[at..at + sector_bytes]);
+                }
+            }
+        }
+        self.generation.fetch_add(1, core::sync::atomic::Ordering::AcqRel);
+        Ok(())
+    }
+
+    /// Прочитать сектор, поправить и записать обратно.
+    fn modify_sector(&self, sector: u64, f: impl FnOnce(&mut [u8])) -> VfsResult<()> {
+        let mut buf = alloc_buf(self.geometry.bytes_per_sector as usize)?;
+        self.with_sector(sector, |data| buf.copy_from_slice(data))?;
+        f(&mut buf);
+        self.write_sectors(sector, &buf)
+    }
+
+    /// Записать элемент FAT во все копии (или в активную, если зеркалирование
+    /// выключено). Старшие четыре бита сохраняются.
+    fn set_fat(&self, cluster: u32, value: u32) -> VfsResult<()> {
+        self.apply_fat(&mut [(cluster, value)])
+    }
+
+    /// Записать пачку элементов FAT: по одной записи на сектор таблицы и
+    /// копию (21.12: флешка, 8 МиБ кластерами по 512 байт - 16 тысяч
+    /// элементов; по записи на элемент это было 32 тысячи команд USB).
+    fn apply_fat(&self, entries: &mut [(u32, u32)]) -> VfsResult<()> {
+        let geometry = &self.geometry;
+        if entries.iter().any(|(cluster, _)| *cluster < 2 || *cluster > geometry.max_cluster) {
+            return Err(VfsError::Corrupt);
+        }
+        entries.sort_unstable_by_key(|(cluster, _)| *cluster);
+        let per_sector = geometry.bytes_per_sector / 4;
+        let copies = if geometry.mirrored { geometry.num_fats } else { 1 };
+        let mut at = 0;
+        while at < entries.len() {
+            let sector_in = entries[at].0 / per_sector;
+            let mut end = at;
+            while end < entries.len() && entries[end].0 / per_sector == sector_in {
+                end += 1;
+            }
+            let group = &entries[at..end];
+            for copy in 0..copies {
+                let start = if geometry.mirrored {
+                    u64::from(geometry.reserved_sectors) + u64::from(copy) * u64::from(geometry.fat_sectors)
+                } else {
+                    u64::from(geometry.fat_start)
+                };
+                self.modify_sector(start + u64::from(sector_in), |data| {
+                    for (cluster, value) in group {
+                        let within = ((cluster % per_sector) * 4) as usize;
+                        let old = u32_at(data, within);
+                        let new = (old & !FAT_ENTRY_MASK) | (value & FAT_ENTRY_MASK);
+                        data[within..within + 4].copy_from_slice(&new.to_le_bytes());
+                    }
+                })?;
+            }
+            at = end;
+        }
+        Ok(())
+    }
+
+    /// Карты цепочек устарели: цепочки меняются.
+    fn forget_maps(&self) {
+        let mut old = Vec::new();
+        if old.try_reserve_exact(MAPS).is_err() {
+            return;
+        }
+        {
+            let mut maps = self.maps.lock();
+            old.extend(maps.drain(..));
+        }
+        drop(old);
+    }
+
+    /// Первая запись в том: FSInfo — «свободных кластеров неизвестно».
+    fn touch_fsinfo(&self, state: &mut WriteState) -> VfsResult<()> {
+        if state.fsinfo_done {
+            return Ok(());
+        }
+        state.fsinfo_done = true;
+        let at = self.geometry.fsinfo_sector;
+        if at == 0 {
+            return Ok(());
+        }
+        let mut hint = None;
+        self.modify_sector(u64::from(at), |data| {
+            if u32_at(data, 0) == FSINFO_LEAD && u32_at(data, 484) == FSINFO_STRUCT {
+                hint = Some(u32_at(data, 492));
+                data[488..496].fill(0xFF);
+            }
+        })?;
+        if let Some(next) = hint.filter(|n| *n >= 2 && *n <= self.geometry.max_cluster) {
+            state.next_free = next;
+        }
+        Ok(())
+    }
+
+    /// Занять свободный кластер, пометить концом цепочки, по желанию
+    /// обнулить и прицепить за `prev`.
+    fn alloc_cluster(&self, state: &mut WriteState, prev: Option<u32>, zero: bool) -> VfsResult<u32> {
+        // Zeroed before it is linked in: a directory never shows garbage.
+        let cluster = self.alloc_many(state, if zero { None } else { prev }, 1)?[0];
+        if zero {
+            let zeros = alloc_buf(self.geometry.cluster_bytes as usize)?;
+            self.write_sectors(self.cluster_sector(cluster)?, &zeros)?;
+            if let Some(prev) = prev {
+                self.set_fat(prev, cluster)?;
+            }
+        }
+        Ok(cluster)
+    }
+
+    /// Занять `count` свободных кластеров (поиск с подсказки по кругу),
+    /// связать их цепочкой за `prev` и пометить конец. FAT пишется пачкой.
+    fn alloc_many(&self, state: &mut WriteState, prev: Option<u32>, count: usize) -> VfsResult<Vec<u32>> {
+        self.touch_fsinfo(state)?;
+        let max = self.geometry.max_cluster;
+        let per_sector = self.geometry.bytes_per_sector / 4;
+        let start = if state.next_free < 2 || state.next_free > max { 2 } else { state.next_free };
+        let mut found: Vec<u32> = Vec::new();
+        found.try_reserve(count).map_err(|_| VfsError::OutOfMemory)?;
+        let mut cluster = start;
+        let mut left = u64::from(max - 1);
+        while left > 0 && found.len() < count {
+            // Сектор FAT целиком за одно обращение к кешу.
+            let sector = u64::from(self.geometry.fat_start) + u64::from(cluster / per_sector);
+            let first = cluster % per_sector;
+            let span = (per_sector - first).min(max - cluster + 1);
+            self.with_sector(sector, |data| {
+                for k in 0..span {
+                    if found.len() >= count {
+                        break;
+                    }
+                    if u32_at(data, ((first + k) * 4) as usize) & FAT_ENTRY_MASK == 0 {
+                        found.push(cluster + k);
+                    }
+                }
+            })?;
+            left = left.saturating_sub(u64::from(span));
+            cluster = if cluster + span > max { 2 } else { cluster + span };
+        }
+        if found.len() < count {
+            return Err(VfsError::NoSpace);
+        }
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        entries.try_reserve(count + 1).map_err(|_| VfsError::OutOfMemory)?;
+        for (k, cluster) in found.iter().enumerate() {
+            entries.push((*cluster, found.get(k + 1).copied().unwrap_or(CLUSTER_EOC_WRITE)));
+        }
+        // The new clusters are marked before they are linked in: a cut
+        // between the two leaves lost clusters, never a chain into free ones.
+        self.apply_fat(&mut entries)?;
+        if let Some(prev) = prev {
+            self.set_fat(prev, found[0])?;
+        }
+        let last = found[count - 1];
+        state.next_free = if last >= max { 2 } else { last + 1 };
+        self.forget_maps();
+        Ok(found)
+    }
+
+    /// Освободить цепочку с `start`.
+    fn free_chain(&self, start: u32) -> VfsResult<()> {
+        if start < 2 {
+            return Ok(());
+        }
+        let mut clusters = Vec::new();
+        let mut chain = self.chain(start)?;
+        while let Some(cluster) = chain.step()? {
+            clusters.try_reserve(1).map_err(|_| VfsError::OutOfMemory)?;
+            clusters.push(cluster);
+        }
+        let mut entries: Vec<(u32, u32)> = clusters.into_iter().map(|cluster| (cluster, 0)).collect();
+        self.apply_fat(&mut entries)?;
+        self.forget_maps();
+        Ok(())
+    }
+
+    /// Кластер номер `index` цепочки `first` (курсор писателя ускоряет
+    /// последовательную запись) и последний кластер с длиной цепочки.
+    fn walk(&self, state: &mut WriteState, first: u32, index: u64) -> VfsResult<Option<u32>> {
+        let (mut at, mut cluster) = match state.cursor {
+            Some((known, from, cluster)) if known == first && from <= index => (from, cluster),
+            _ => {
+                if first < 2 {
+                    return Ok(None);
+                }
+                (0, first)
+            }
+        };
+        // Budget against a looped chain, as `Chain` has.
+        let mut budget = self.geometry.total_clusters;
+        while at < index {
+            if budget == 0 {
+                return Err(VfsError::Corrupt);
+            }
+            budget -= 1;
+            match self.next_cluster(cluster)? {
+                Some(next) => cluster = next,
+                None => return Ok(None),
+            }
+            at += 1;
+        }
+        state.cursor = Some((first, at, cluster));
+        Ok(Some(cluster))
+    }
+
+    /// Цепочка длиной не меньше `need` кластеров; возвращает первый кластер
+    /// (у пустого файла его не было).
+    fn ensure_clusters(&self, state: &mut WriteState, first: u32, need: u64) -> VfsResult<u32> {
+        if need == 0 {
+            return Ok(first);
+        }
+        let (mut count, mut last) = (0u64, None);
+        match state.tail {
+            Some((known, length, end)) if known == first && first >= 2 => {
+                count = length;
+                last = Some(end);
+            }
+            _ if first >= 2 => {
+                let mut chain = self.chain(first)?;
+                while let Some(cluster) = chain.step()? {
+                    count += 1;
+                    last = Some(cluster);
+                }
+            }
+            _ => {}
+        }
+        let mut first = first;
+        while count < need {
+            // In batches: the list of new clusters stays a few pages.
+            let batch = (need - count).min(16_384) as usize;
+            let clusters = self.alloc_many(state, last, batch)?;
+            if first < 2 {
+                first = clusters[0];
+            }
+            last = clusters.last().copied();
+            count += batch as u64;
+        }
+        if let Some(end) = last {
+            state.tail = Some((first, count, end));
+        }
+        Ok(first)
+    }
+
+    /// Оставить в цепочке `keep` кластеров. Возвращает первый (0 — пусто).
+    fn truncate_chain(&self, first: u32, keep: u64) -> VfsResult<u32> {
+        if first < 2 {
+            return Ok(0);
+        }
+        if keep == 0 {
+            self.free_chain(first)?;
+            return Ok(0);
+        }
+        let mut chain = self.chain(first)?;
+        let mut last = first;
+        for _ in 0..keep {
+            match chain.step()? {
+                Some(cluster) => last = cluster,
+                None => return Ok(first),
+            }
+        }
+        let rest = self.next_cluster(last)?;
+        self.set_fat(last, CLUSTER_EOC_WRITE)?;
+        if let Some(rest) = rest {
+            self.free_chain(rest)?;
+        }
+        self.forget_maps();
+        Ok(first)
+    }
+
+    /// Записать кусок внутри `run` подряд идущих кластеров с `cluster`:
+    /// целые секторы — одной записью, края — через чтение сектора.
+    fn write_in_run(&self, cluster: u32, run: u32, offset: usize, src: &[u8]) -> VfsResult<()> {
+        let sector_bytes = self.geometry.bytes_per_sector as usize;
+        if offset + src.len() > run as usize * self.geometry.cluster_bytes as usize {
+            return Err(VfsError::OutOfBounds);
+        }
+        let base = self.cluster_sector(cluster)?;
+        let mut sector = base + (offset / sector_bytes) as u64;
+        let mut within = offset % sector_bytes;
+        let mut done = 0usize;
+        while done < src.len() {
+            let remaining = src.len() - done;
+            if within == 0 && remaining >= sector_bytes {
+                let bytes = remaining / sector_bytes * sector_bytes;
+                self.write_sectors(sector, &src[done..done + bytes])?;
+                sector += (bytes / sector_bytes) as u64;
+                done += bytes;
+            } else {
+                let chunk = (sector_bytes - within).min(remaining);
+                self.modify_sector(sector, |data| data[within..within + chunk].copy_from_slice(&src[done..done + chunk]))?;
+                sector += 1;
+                done += chunk;
+                within = 0;
+            }
+        }
+        Ok(())
+    }
+
+    /// Записать `src` в файл с первым кластером `first` по смещению `offset`;
+    /// кластеры уже заведены. Источник `None` — нули. Подряд идущие кластеры
+    /// пишутся одной записью (до [`RUN_BYTES`]).
+    fn write_span(&self, state: &mut WriteState, first: u32, offset: u64, len: u64, src: Option<&[u8]>) -> VfsResult<()> {
+        const RUN_BYTES: u64 = 1024 * 1024;
+        let cluster_bytes = u64::from(self.geometry.cluster_bytes);
+        let zeros = if src.is_none() { alloc_buf(RUN_BYTES.min(len) as usize)? } else { Vec::new() };
+        let mut index = offset / cluster_bytes;
+        let mut cluster = self.walk(state, first, index)?.ok_or(VfsError::Corrupt)?;
+        let mut within = (offset % cluster_bytes) as usize;
+        let mut done = 0u64;
+        while done < len {
+            // The run of contiguous clusters from `cluster` covering the rest.
+            let want = (len - done + within as u64).min(RUN_BYTES.max(cluster_bytes));
+            let mut run = 1u32;
+            let mut last = cluster;
+            while u64::from(run) * cluster_bytes < want {
+                match self.next_cluster(last)? {
+                    Some(next) if next == last + 1 => {
+                        last = next;
+                        run += 1;
+                    }
+                    _ => break,
+                }
+            }
+            let take = (u64::from(run) * cluster_bytes - within as u64).min(len - done) as usize;
+            let piece = match src {
+                Some(src) => &src[done as usize..done as usize + take],
+                None => &zeros[..take.min(zeros.len())],
+            };
+            if piece.len() < take {
+                // Zeros longer than the buffer: in buffer-sized pieces.
+                let mut at = 0;
+                while at < take {
+                    let n = (take - at).min(zeros.len());
+                    self.write_in_run(cluster, run, within + at, &zeros[..n])?;
+                    at += n;
+                }
+            } else {
+                self.write_in_run(cluster, run, within, piece)?;
+            }
+            done += take as u64;
+            index += u64::from(run) - 1;
+            state.cursor = Some((first, index, last));
+            within = 0;
+            if done < len {
+                cluster = self.next_cluster(last)?.ok_or(VfsError::Corrupt)?;
+                index += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Все ячейки каталога по его цепочке, в порядке на диске, и последний
+    /// кластер цепочки.
+    fn slots(&self, start: u32) -> VfsResult<(Vec<Slot>, u32)> {
+        let mut buf = alloc_buf(self.geometry.cluster_bytes as usize)?;
+        let sector_bytes = self.geometry.bytes_per_sector as usize;
+        let mut out = Vec::new();
+        let mut last = start;
+        let mut chain = self.chain(start)?;
+        while let Some(cluster) = chain.step()? {
+            last = cluster;
+            self.read_cluster(cluster, &mut buf)?;
+            let base = self.cluster_sector(cluster)?;
+            for (index, raw) in buf.chunks_exact(DIR_ENTRY_SIZE).enumerate() {
+                if out.len() as u32 >= MAX_DIR_ENTRIES {
+                    return Err(VfsError::Corrupt);
+                }
+                let at = index * DIR_ENTRY_SIZE;
+                let mut copy = [0u8; DIR_ENTRY_SIZE];
+                copy.copy_from_slice(raw);
+                out.try_reserve(1).map_err(|_| VfsError::OutOfMemory)?;
+                out.push(Slot { pos: (base + (at / sector_bytes) as u64, at % sector_bytes), raw: copy });
+            }
+        }
+        Ok((out, last))
+    }
+
+    /// Записи каталога с их ячейками.
+    fn listed(slots: &[Slot]) -> Vec<Listed> {
+        let mut out = Vec::new();
+        let mut lfn = Lfn::new();
+        let mut lfn_start = None;
+        for (index, slot) in slots.iter().enumerate() {
+            let raw = &slot.raw;
+            match raw[0] {
+                ENTRY_END => break,
+                ENTRY_FREE => {
+                    lfn.reset();
+                    lfn_start = None;
+                    continue;
+                }
+                _ => {}
+            }
+            if raw[11] & ATTR_LONG_NAME_MASK == ATTR_LONG_NAME {
+                if raw[0] & LFN_LAST != 0 {
+                    lfn_start = Some(index);
+                }
+                lfn.push(raw);
+                continue;
+            }
+            let mut short = [0u8; 11];
+            short.copy_from_slice(&raw[0..11]);
+            let (name, first_slot) = match lfn.finish(&short) {
+                Some(long) => (long, lfn_start.unwrap_or(index)),
+                None => (short_name(&short, raw[12]), index),
+            };
+            lfn_start = None;
+            let cluster = ((u32::from(u16_at(raw, 20)) << 16) | u32::from(u16_at(raw, 26))) & FAT_ENTRY_MASK;
+            out.push(Listed { name, short, first_slot, short_slot: index, attr: raw[11], cluster });
+        }
+        out
+    }
+
+    /// Найти запись по имени (длинному или короткому).
+    fn find(list: &[Listed], name: &str) -> Option<usize> {
+        list.iter().position(|entry| {
+            entry.attr & ATTR_VOLUME_ID == 0
+                && (names_eq(&entry.name, name) || names_eq(&short_name(&entry.short, 0), name))
+        })
+    }
+
+    fn write_slot(&self, pos: (u64, usize), raw: &[u8; DIR_ENTRY_SIZE]) -> VfsResult<()> {
+        self.modify_sector(pos.0, |data| data[pos.1..pos.1 + DIR_ENTRY_SIZE].copy_from_slice(raw))
+    }
+
+    /// Положить ячейки `entries` в каталог `dir`: на место удалённых подряд или
+    /// в конец, нарастив каталог кластером. Возвращает место последней
+    /// (короткой) ячейки.
+    fn place(&self, state: &mut WriteState, dir: u32, entries: &[[u8; DIR_ENTRY_SIZE]]) -> VfsResult<(u64, usize)> {
+        let need = entries.len();
+        for _ in 0..2 {
+            let (slots, last) = self.slots(dir)?;
+            let end = slots.iter().position(|s| s.raw[0] == ENTRY_END).unwrap_or(slots.len());
+            let free = |s: &Slot| s.raw[0] == ENTRY_FREE || s.raw[0] == ENTRY_END;
+            let mut at = None;
+            let mut run = 0usize;
+            for (index, slot) in slots.iter().enumerate() {
+                if index > end + need {
+                    break;
+                }
+                if index >= end || free(slot) {
+                    run += 1;
+                    if run == need && index + 1 - need <= end {
+                        at = Some(index + 1 - need);
+                        break;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+            if let Some(start) = at {
+                for (k, raw) in entries.iter().enumerate() {
+                    self.write_slot(slots[start + k].pos, raw)?;
+                }
+                // Past the old end: the slot after the run must end the
+                // directory, whatever a foreign writer left there.
+                if start + need > end {
+                    if let Some(next) = slots.get(start + need) {
+                        if next.raw[0] != ENTRY_END {
+                            self.write_slot(next.pos, &[0u8; DIR_ENTRY_SIZE])?;
+                        }
+                    }
+                }
+                return Ok(slots[start + need - 1].pos);
+            }
+            if slots.len() + need > MAX_DIR_ENTRIES as usize {
+                return Err(VfsError::NoSpace);
+            }
+            // Места нет: каталог растёт на кластер (нулевой — конец записей).
+            let per_cluster = self.geometry.cluster_bytes as usize / DIR_ENTRY_SIZE;
+            let mut last = last;
+            for _ in 0..need.div_ceil(per_cluster) {
+                last = self.alloc_cluster(state, Some(last), true)?;
+            }
+        }
+        Err(VfsError::NoSpace)
+    }
+
+    /// Пометить ячейки удалёнными.
+    fn erase(&self, slots: &[Slot], entry: &Listed) -> VfsResult<()> {
+        for slot in &slots[entry.first_slot..=entry.short_slot] {
+            let mut raw = slot.raw;
+            raw[0] = ENTRY_FREE;
+            self.write_slot(slot.pos, &raw)?;
+        }
+        Ok(())
+    }
+
+    /// Ячейки новой записи `name` для каталога со списком `list`: длинное
+    /// имя, если нужно, и короткая с полями `tail` (байты 11..32 короткой).
+    fn entries_for(name: &str, list: &[Listed], tail: &[u8; DIR_ENTRY_SIZE]) -> VfsResult<Vec<[u8; DIR_ENTRY_SIZE]>> {
+        if bad_long_name(name) {
+            return Err(VfsError::BadPath);
+        }
+        let taken: Vec<[u8; 11]> = list.iter().map(|e| e.short).collect();
+        let mut out = Vec::new();
+        let mut short_raw = *tail;
+        match exact_short(name).filter(|(short, _)| !taken.contains(short)) {
+            Some((short, nt)) => {
+                short_raw[..11].copy_from_slice(&short);
+                short_raw[12] = nt;
+            }
+            None => {
+                let short = generated_short(name, &taken)?;
+                out.extend(lfn_slots(name, &short));
+                short_raw[..11].copy_from_slice(&short);
+                short_raw[12] = 0;
+            }
+        }
+        out.push(short_raw);
+        Ok(out)
+    }
+}
+
+impl FatNode {
+    /// Первый кластер, размер и время записи — свежие, из записи каталога
+    /// (у тома на запись другой узел того же файла мог его изменить).
+    fn state(&self) -> (u32, u64, u32) {
+        let fallback = (self.first_cluster, self.size, self.times.mtime);
+        let (Some(pos), true) = (self.entry, self.volume.writable) else {
+            return fallback;
+        };
+        if self.kind == NodeKind::Directory {
+            return fallback;
+        }
+        self.volume
+            .with_sector(pos.0, |data| {
+                let raw = &data[pos.1..pos.1 + DIR_ENTRY_SIZE];
+                if raw[0] == ENTRY_FREE || raw[0] == ENTRY_END {
+                    return fallback;
+                }
+                let cluster = ((u32::from(u16_at(raw, 20)) << 16) | u32::from(u16_at(raw, 26))) & FAT_ENTRY_MASK;
+                (cluster, u64::from(u32_at(raw, 28)), dos_time(u16_at(raw, 24), u16_at(raw, 22)))
+            })
+            .unwrap_or(fallback)
+    }
+
+    fn writable_file(&self) -> VfsResult<(u64, usize)> {
+        if !self.volume.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        if self.kind != NodeKind::File {
+            return Err(VfsError::WrongKind);
+        }
+        self.entry.ok_or(VfsError::WrongKind)
+    }
+
+    /// Вписать в запись каталога первый кластер, размер и время изменения.
+    fn store(&self, pos: (u64, usize), first: u32, size: u64) -> VfsResult<()> {
+        let (date, time) = dos_now();
+        self.volume.modify_sector(pos.0, |data| {
+            let raw = &mut data[pos.1..pos.1 + DIR_ENTRY_SIZE];
+            set_slot_cluster(raw, first);
+            raw[28..32].copy_from_slice(&(size as u32).to_le_bytes());
+            raw[22..24].copy_from_slice(&time.to_le_bytes());
+            raw[24..26].copy_from_slice(&date.to_le_bytes());
+            raw[18..20].copy_from_slice(&date.to_le_bytes());
+            raw[11] |= ATTR_ARCHIVE;
+        })
+    }
+
+    fn write_file(&self, offset: u64, data: &[u8]) -> VfsResult<usize> {
+        let pos = self.writable_file()?;
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let volume = &self.volume;
+        let mut state = volume.writer.lock();
+        let (first, size, _) = self.state();
+        let end = offset.checked_add(data.len() as u64).ok_or(VfsError::NoSpace)?;
+        if end > MAX_FILE_SIZE {
+            return Err(VfsError::NoSpace);
+        }
+        let cluster_bytes = u64::from(volume.geometry.cluster_bytes);
+        let first = volume.ensure_clusters(&mut state, first, end.max(size).div_ceil(cluster_bytes))?;
+        if offset > size {
+            volume.write_span(&mut state, first, size, offset - size, None)?;
+        }
+        volume.write_span(&mut state, first, offset, data.len() as u64, Some(data))?;
+        self.store(pos, first, end.max(size))?;
+        Ok(data.len())
+    }
+
+    fn truncate_file(&self, new_size: u64) -> VfsResult<()> {
+        let pos = self.writable_file()?;
+        if new_size > MAX_FILE_SIZE {
+            return Err(VfsError::NoSpace);
+        }
+        let volume = &self.volume;
+        let mut state = volume.writer.lock();
+        let (first, size, _) = self.state();
+        let cluster_bytes = u64::from(volume.geometry.cluster_bytes);
+        state.forget();
+        let first = if new_size < size {
+            volume.truncate_chain(first, new_size.div_ceil(cluster_bytes))?
+        } else if new_size > size {
+            let first = volume.ensure_clusters(&mut state, first, new_size.div_ceil(cluster_bytes))?;
+            volume.write_span(&mut state, first, size, new_size - size, None)?;
+            first
+        } else {
+            first
+        };
+        self.store(pos, first, new_size)
+    }
+
+    /// Создать файл или каталог в этом каталоге.
+    fn make(&self, name: &str, directory: bool) -> VfsResult<FatNode> {
+        if self.kind != NodeKind::Directory {
+            return Err(VfsError::WrongKind);
+        }
+        if !self.volume.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let volume = &self.volume;
+        let mut state = volume.writer.lock();
+        let (slots, _) = volume.slots(self.first_cluster)?;
+        let list = Volume::listed(&slots);
+        if Volume::find(&list, name).is_some() {
+            return Err(VfsError::Exists);
+        }
+        // Каталог: свой кластер с `.` и `..` — до записи о нём в родителе.
+        let cluster = if directory {
+            let cluster = volume.alloc_cluster(&mut state, None, true)?;
+            let parent = if self.first_cluster == volume.geometry.root_cluster { 0 } else { self.first_cluster };
+            let dot = short_slot(b".          ", 0, ATTR_DIRECTORY, cluster, 0);
+            let dotdot = short_slot(b"..         ", 0, ATTR_DIRECTORY, parent, 0);
+            let base = volume.cluster_sector(cluster)?;
+            volume.write_slot((base, 0), &dot)?;
+            volume.write_slot((base, DIR_ENTRY_SIZE), &dotdot)?;
+            cluster
+        } else {
+            0
+        };
+        let attr = if directory { ATTR_DIRECTORY } else { ATTR_ARCHIVE };
+        let tail = short_slot(&[b' '; 11], 0, attr, cluster, 0);
+        let entries = Volume::entries_for(name, &list, &tail)?;
+        let pos = match volume.place(&mut state, self.first_cluster, &entries) {
+            Ok(pos) => pos,
+            Err(err) => {
+                state.forget();
+                let _ = volume.free_chain(cluster);
+                return Err(err);
+            }
+        };
+        let mtime = crate::time::now_unix().unwrap_or(0) as u32;
+        Ok(FatNode {
+            volume: Arc::clone(volume),
+            kind: if directory { NodeKind::Directory } else { NodeKind::File },
+            first_cluster: cluster,
+            size: 0,
+            times: crate::vfs::Times { mtime, atime: mtime, ctime: mtime },
+            entry: Some(pos),
+        })
+    }
+
+    /// Удалить файл или пустой каталог.
+    fn remove(&self, name: &str, directory: bool) -> VfsResult<()> {
+        if self.kind != NodeKind::Directory {
+            return Err(VfsError::WrongKind);
+        }
+        if !self.volume.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let volume = &self.volume;
+        let mut state = volume.writer.lock();
+        state.forget();
+        let (slots, _) = volume.slots(self.first_cluster)?;
+        let list = Volume::listed(&slots);
+        let index = Volume::find(&list, name).ok_or(VfsError::NotFound)?;
+        let entry = &list[index];
+        if &entry.short == b".          " || &entry.short == b"..         " {
+            return Err(VfsError::BadPath);
+        }
+        let is_dir = entry.attr & ATTR_DIRECTORY != 0;
+        if is_dir != directory {
+            return Err(VfsError::WrongKind);
+        }
+        if is_dir && entry.cluster >= 2 {
+            let (inner, _) = volume.slots(entry.cluster)?;
+            let busy = Volume::listed(&inner)
+                .iter()
+                .any(|e| &e.short != b".          " && &e.short != b"..         " && e.attr & ATTR_VOLUME_ID == 0);
+            if busy {
+                return Err(VfsError::NotEmpty);
+            }
+        }
+        volume.erase(&slots, entry)?;
+        volume.free_chain(entry.cluster)
+    }
+
+    /// Найти в этом каталоге узел-каталог по имени.
+    fn child_dir(&self, name: &str) -> VfsResult<FatNode> {
+        let mut found = None;
+        self.volume.visit_dir(self.first_cluster, |entry| {
+            if !entry.is_volume_label() && (names_eq(&entry.name, name) || names_eq(&short_name(&entry.short, 0), name)) {
+                found = Some(FatNode::from_entry(&self.volume, entry));
+                return Ok(Flow::Stop);
+            }
+            Ok(Flow::Continue)
+        })?;
+        let node = found.ok_or(VfsError::NotFound)?;
+        if node.kind != NodeKind::Directory {
+            return Err(VfsError::WrongKind);
+        }
+        Ok(node)
+    }
+}
+
+impl Fat32 {
+    /// Каталог по пути от корня тома.
+    fn directory(&self, path: &str) -> VfsResult<FatNode> {
+        let mut node = FatNode {
+            volume: Arc::clone(&self.volume),
+            kind: NodeKind::Directory,
+            first_cluster: self.volume.geometry.root_cluster,
+            size: 0,
+            times: crate::vfs::Times::default(),
+            entry: None,
+        };
+        for part in path.split('/').filter(|p| !p.is_empty() && *p != ".") {
+            node = node.child_dir(part)?;
+        }
+        Ok(node)
+    }
+
+    /// `rename(2)`: файл или каталог в другое имя или каталог того же тома.
+    /// Новая запись пишется раньше, чем стирается старая: обрыв между ними
+    /// оставляет две записи одного файла, а не ни одной.
+    fn rename_path(&self, old: &str, new: &str) -> VfsResult<()> {
+        if !self.volume.writable {
+            return Err(VfsError::ReadOnly);
+        }
+        let split = |path: &str| -> VfsResult<(String, String)> {
+            let trimmed = path.trim_end_matches('/');
+            let (parent, name) = trimmed.rsplit_once('/').unwrap_or(("", trimmed));
+            if name.is_empty() || name == "." || name == ".." {
+                return Err(VfsError::BadPath);
+            }
+            Ok((String::from(parent), String::from(name)))
+        };
+        let (old_parent, old_name) = split(old)?;
+        let (new_parent, new_name) = split(new)?;
+        let old_trim = old.trim_end_matches('/');
+        if new.starts_with(old_trim) && new[old_trim.len()..].starts_with('/') {
+            return Err(VfsError::BadPath);
+        }
+        let from = self.directory(&old_parent)?;
+        let to = self.directory(&new_parent)?;
+        let volume = &self.volume;
+        let mut state = volume.writer.lock();
+        state.forget();
+
+        let (src_slots, _) = volume.slots(from.first_cluster)?;
+        let src_list = Volume::listed(&src_slots);
+        let src_index = Volume::find(&src_list, &old_name).ok_or(VfsError::NotFound)?;
+        let src = &src_list[src_index];
+        if &src.short == b".          " || &src.short == b"..         " {
+            return Err(VfsError::BadPath);
+        }
+        let src_raw = src_slots[src.short_slot].raw;
+        let same_dir = from.first_cluster == to.first_cluster;
+
+        // The target: the same entry (a change of case) - kept; another file
+        // - replaced, as `rename(2)` does; a directory - refused.
+        let (dst_slots, _) = volume.slots(to.first_cluster)?;
+        let dst_list = Volume::listed(&dst_slots);
+        if let Some(at) = Volume::find(&dst_list, &new_name) {
+            let dst = &dst_list[at];
+            let itself = same_dir && dst.short_slot == src.short_slot;
+            if !itself {
+                if dst.attr & ATTR_DIRECTORY != 0 || src.attr & ATTR_DIRECTORY != 0 {
+                    return Err(VfsError::Exists);
+                }
+                volume.erase(&dst_slots, dst)?;
+                volume.free_chain(dst.cluster)?;
+            }
+        }
+        let (dst_slots, _) = volume.slots(to.first_cluster)?;
+        let mut dst_list = Volume::listed(&dst_slots);
+        if same_dir {
+            // Its own short name is free for itself.
+            dst_list.retain(|e| e.short_slot != src.short_slot);
+        }
+        let entries = Volume::entries_for(&new_name, &dst_list, &src_raw)?;
+        // `place` takes free slots only, so the old ones are still there.
+        volume.place(&mut state, to.first_cluster, &entries)?;
+        volume.erase(&src_slots, src)?;
+        // A directory moved elsewhere: its `..` names the new parent.
+        if src.attr & ATTR_DIRECTORY != 0 && !same_dir && src.cluster >= 2 {
+            let parent = if to.first_cluster == volume.geometry.root_cluster { 0 } else { to.first_cluster };
+            let base = volume.cluster_sector(src.cluster)?;
+            volume.modify_sector(base, |data| {
+                if &data[DIR_ENTRY_SIZE..DIR_ENTRY_SIZE + 11] == b"..         " {
+                    set_slot_cluster(&mut data[DIR_ENTRY_SIZE..2 * DIR_ENTRY_SIZE], parent);
+                }
+            })?;
+        }
+        Ok(())
     }
 }

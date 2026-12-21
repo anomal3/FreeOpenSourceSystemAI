@@ -17,6 +17,9 @@ pub const HELLO: &str = "hello from a usb stick";
 pub const LATE: &str = "read from far into the stick";
 /// Размер `BIG.BIN`.
 pub const BIG: usize = 8 * 1024 * 1024;
+/// Размер `MID.BIN` (21.12): копия в несколько команд по 64 КиБ - запись
+/// флешки на EHCI, где QEMU отвечает на каждую передачу кадрами таймера.
+pub const MID: usize = 256 * 1024;
 
 const SIZE_MIB: u64 = 64;
 const FIRST_LBA: u64 = 2048;
@@ -37,6 +40,8 @@ pub fn build(path: &Path) -> Result<()> {
     let big: Vec<u8> = (0..BIG).map(|index| (index % 251) as u8).collect();
     volume.write_file_path(&mut dev, "DOCS/BIG.BIN", &big).map_err(fail)?;
     volume.write_file_path(&mut dev, "DOCS/LATE.TXT", LATE.as_bytes()).map_err(fail)?;
+    let mid: Vec<u8> = (0..MID).map(|index| (index * 7 % 253) as u8).collect();
+    volume.write_file_path(&mut dev, "DOCS/MID.BIN", &mid).map_err(fail)?;
     volume.finish(&mut dev).map_err(fail)?;
 
     let mut bytes = dev.into_vec();

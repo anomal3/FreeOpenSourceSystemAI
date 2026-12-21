@@ -3066,6 +3066,11 @@ fn usb_command(argument: &str) {
             usb::xhci::inject_faults(count);
             sprintln!("  usb      the next {count} xHCI addressing attempt(s) will fail (test)");
         }
+        // 21.12: safe removal of a USB disk - `usb eject /usb`.
+        Some("eject") => match usb::storage::eject(words.next().unwrap_or("/usb")) {
+            Ok(label) => sprintln!("  usb      '{label}' ejected: the disk may be pulled out"),
+            Err(why) => sprintln!("  usb      eject: {why}"),
+        },
         _ => usb_status(),
     }
 }
@@ -3135,6 +3140,9 @@ fn usb_status() {
                 usb.occupied,
                 usb.ports
             );
+            if usb.disks > 0 {
+                sprintln!("  ehci     {} disk(s)", usb.disks);
+            }
             sprintln!("  reports  {} parsed, {} transfer errors", usb.reports, usb.errors);
             sprintln!("  wakeups  {} of the ehci service task", usb.services);
             if usb.unrecoverable {

@@ -624,15 +624,16 @@ const NET_TX_SLOTS: usize = 8;
 
 /// Интерфейс накопителя Bulk-Only (класс 8, подкласс 6 — SCSI, протокол
 /// 0x50) и его две bulk-точки.
+/// Shared with EHCI (21.12).
 #[derive(Clone, Copy)]
-struct StorageInterface {
-    configuration: u8,
-    interface: u8,
+pub(super) struct StorageInterface {
+    pub(super) configuration: u8,
+    pub(super) interface: u8,
     /// Адреса точек с битом направления — для `CLEAR_FEATURE(ENDPOINT_HALT)`.
-    bulk_in: u8,
-    bulk_out: u8,
-    in_packet: u16,
-    out_packet: u16,
+    pub(super) bulk_in: u8,
+    pub(super) bulk_out: u8,
+    pub(super) in_packet: u16,
+    pub(super) out_packet: u16,
 }
 
 /// Накопитель: кольца bulk-точек, буфер данных и ожидаемое завершение.
@@ -799,7 +800,7 @@ impl Controller {
     ///
     /// Ядро должно исполняться на собственных таблицах страниц, а память с
     /// таблицами ACPI — оставаться нетронутой.
-    unsafe fn find_all(rsdp: u64) -> Result<Vec<pci::Device>, XhciError> {
+    unsafe fn find_all(rsdp: u64) -> Result<(Vec<pci::Device>, bool), XhciError> {
         // SAFETY: контракт функции.
         let root = unsafe { pci::Root::discover(rsdp) }.map_err(XhciError::Acpi)?;
         kprintln!("  pci         : {root}");
@@ -813,6 +814,9 @@ impl Controller {
         let census = unsafe { super::survey::take(&root) };
 
         let mut found = Vec::new();
+        // An Intel EHCI next to the xHCI: the ports may be shared (21.12,
+        // see [`route_intel_ports`]).
+        let mut intel_ehci = false;
         // SAFETY: контракт функции.
         unsafe {
             pci::for_each(&root, |device| {
@@ -821,6 +825,13 @@ impl Controller {
                     && device.prog_if == pci::PROG_IF_XHCI
                 {
                     found.push(*device);
+                }
+                if device.class == pci::CLASS_SERIAL_BUS
+                    && device.subclass == pci::SUBCLASS_USB
+                    && device.prog_if == PROG_IF_EHCI
+                    && device.vendor == usb_hid::intel::VENDOR_INTEL
+                {
+                    intel_ehci = true;
                 }
                 true
             });
@@ -832,7 +843,7 @@ impl Controller {
                 XhciError::NoController
             });
         }
-        Ok(found)
+        Ok((found, intel_ehci))
     }
 
     /// Поднять контроллер. `index` — его место в списке контроллеров и в
@@ -1616,7 +1627,7 @@ impl Controller {
         };
         let handle = UsbHandle { controller: self.index, serial: self.devices[index].serial };
         if self.devices[index].storage.is_some() {
-            super::storage::gone(handle);
+            super::storage::gone(super::storage::StorageHandle::Xhci(handle));
         }
         if self.devices[index].net.is_some() {
             super::net::gone(handle);
@@ -1960,7 +1971,7 @@ impl Controller {
             // Опрос накопителя и монтирование — после возврата контроллеров в
             // список: команды SCSI идут тем же путём, что и чтение во время
             // работы, а он ищет контроллер там.
-            super::storage::arrived(StorageHandle { controller: self.index, serial: device.serial });
+            super::storage::arrived(super::storage::StorageHandle::Xhci(StorageHandle { controller: self.index, serial: device.serial }));
         }
         if let Some(net) = &device.net {
             super::net::arrived(
@@ -4331,7 +4342,7 @@ fn find_net(bytes: &[u8]) -> Option<NetInterface> {
 }
 
 /// Найти в конфигурации интерфейс накопителя Bulk-Only и его bulk-точки.
-fn find_storage(bytes: &[u8]) -> Option<StorageInterface> {
+pub(super) fn find_storage(bytes: &[u8]) -> Option<StorageInterface> {
     let configuration = *bytes.get(5)?;
     let mut at = 0;
     let mut inside = None;
@@ -4487,7 +4498,7 @@ static DRIVEN: crate::sync::SpinLock<Vec<pci::Address>> = crate::sync::SpinLock:
 /// превратится в почти вечное.
 pub unsafe fn init(rsdp: u64) -> bool {
     // SAFETY: контракт функции.
-    let found = match unsafe { Controller::find_all(rsdp) } {
+    let (found, intel_ehci) = match unsafe { Controller::find_all(rsdp) } {
         Ok(found) => found,
         Err(err) => {
             kprintln!("  xhci        : unavailable: {err}");
@@ -4511,9 +4522,23 @@ pub unsafe fn init(rsdp: u64) -> bool {
             Ok(controller) => controller,
             Err(err) => {
                 kprintln!("  xhci        : {}: unavailable: {err}", device.address);
+                // The firmware may have routed shared ports to this xHCI
+                // already ("Smart Auto"): give them back to EHCI, which is
+                // brought up next, as Linux does when xhci-hcd goes away.
+                // SAFETY: the configuration space is mapped by the bus walk.
+                unsafe { release_intel_ports(&device, intel_ehci) };
                 continue;
             }
         };
+        // 21.12: Intel 7/8/9-series - the USB 2.0 lines and the SuperSpeed
+        // terminations of the shared ports to this xHCI, before the ports
+        // are enumerated (and before EHCI starts).
+        // SAFETY: the controller is up; the configuration space is mapped.
+        if unsafe { route_intel_ports(&device, intel_ehci) } {
+            // The devices on the moved ports disconnect from EHCI and connect
+            // here: give them the debounce time before the port scan.
+            sleep_ms(INTEL_ROUTE_SETTLE_MS);
+        }
         // SAFETY: контроллер работает.
         //
         // Контроллер остаётся поднятым, даже если ничего не нашлось, и это не
@@ -4675,6 +4700,109 @@ fn total(list: &[Controller]) -> Option<Summary> {
     let mut iter = list.iter();
     let first = iter.next()?.summary();
     Some(iter.fold(first, |acc, controller| acc.merge(controller.summary())))
+}
+
+/// How long the devices of ports just moved from EHCI take to show up here.
+const INTEL_ROUTE_SETTLE_MS: u64 = 250;
+
+/// Program Interface EHCI (for the look-around of [`Controller::find_all`]).
+const PROG_IF_EHCI: u8 = 0x20;
+
+/// Subsystem vendor and device of a PCI function (config `0x2C`).
+fn subsystem(device: &pci::Device) -> (u16, u16) {
+    let value = device.config32(0x2C);
+    (value as u16, (value >> 16) as u16)
+}
+
+/// Intel 7/8/9-series (21.12, Sony VAIO of a friend: no USB stick seen):
+/// route the shared ports to this xHCI, as Linux
+/// `usb_enable_intel_xhci_ports()` - `USB3_PSSEN` from `USB3PRM`, `XUSB2PR`
+/// from `XUSB2PRM`; the decision is [`usb_hid::intel::plan`]. Every step is
+/// logged: the routing is the first thing to read in a report from such a
+/// laptop. Returns whether a port moved.
+///
+/// # Safety
+///
+/// The configuration space of `device` is mapped; the xHCI is up.
+unsafe fn route_intel_ports(device: &pci::Device, intel_ehci: bool) -> bool {
+    use usb_hid::intel::{self, Routing};
+    let (usb3prm, xusb2prm) = if device.vendor == intel::VENDOR_INTEL {
+        (device.config32(intel::USB3PRM), device.config32(intel::XUSB2PRM))
+    } else {
+        (0, 0)
+    };
+    let sub = subsystem(device);
+    let chipset = intel::chipset(device.device).unwrap_or("Intel");
+    match intel::plan(device.vendor, sub, intel_ehci, usb3prm, xusb2prm) {
+        Routing::NotIntel => false,
+        Routing::NoEhci => {
+            if intel::chipset(device.device).is_some() {
+                kprintln!("  usb         : {chipset} xHCI without an Intel EHCI: all ports are the xHCI's");
+            }
+            false
+        }
+        Routing::SonyVaioT => {
+            kprintln!(
+                "  usb         : {chipset}, subsystem {:04x}:{:04x} (Sony VAIO T): the ports cannot be switched, USB 2.0 stays on EHCI",
+                sub.0,
+                sub.1
+            );
+            false
+        }
+        Routing::NoAnswer => {
+            kprintln!("  usb         : {chipset}: the port routing registers read {usb3prm:#x}/{xusb2prm:#x}; left alone");
+            false
+        }
+        Routing::Switch { usb3, usb2 } => {
+            let (ss_before, hs_before) = (device.config32(intel::USB3_PSSEN), device.config32(intel::XUSB2PR));
+            // SAFETY: the registers of Intel's xHCI, written as Linux does.
+            unsafe {
+                device.write_config32(intel::USB3_PSSEN, usb3);
+                device.write_config32(intel::XUSB2PR, usb2);
+            }
+            let (ss_after, hs_after) = (device.config32(intel::USB3_PSSEN), device.config32(intel::XUSB2PR));
+            kprintln!(
+                "  usb         : {chipset} {:04x}:{:04x} (subsystem {:04x}:{:04x}): EHCI->xHCI port routing: USB 3.0 SuperSpeed {ss_before:#06x} -> {ss_after:#06x} (allowed {usb3prm:#06x}), USB 2.0 {hs_before:#06x} -> {hs_after:#06x} (allowed {xusb2prm:#06x})",
+                device.vendor,
+                device.device,
+                sub.0,
+                sub.1
+            );
+            if usb3 == 0 && usb2 == 0 {
+                kprintln!("  usb         : the firmware allows no port to move: the USB 2.0 ports stay on EHCI");
+            } else if hs_after & usb2 != usb2 {
+                kprintln!("  usb         : not every allowed USB 2.0 port moved ({hs_after:#06x} of {usb2:#06x})");
+            }
+            intel::moved(hs_before, hs_after) != 0 || intel::moved(ss_before, ss_after) != 0
+        }
+    }
+}
+
+/// The xHCI did not come up: the shared ports back to EHCI (Linux
+/// `usb_disable_xhci_ports()`), or a stick in them would be seen by nobody.
+///
+/// # Safety
+///
+/// The configuration space of `device` is mapped.
+unsafe fn release_intel_ports(device: &pci::Device, intel_ehci: bool) {
+    use usb_hid::intel;
+    if device.vendor != intel::VENDOR_INTEL || !intel_ehci {
+        return;
+    }
+    let (ss, hs) = (device.config32(intel::USB3_PSSEN), device.config32(intel::XUSB2PR));
+    if ss == u32::MAX || (ss == 0 && hs == 0) {
+        return;
+    }
+    // SAFETY: see [`route_intel_ports`].
+    unsafe {
+        device.write_config32(intel::XUSB2PR, 0);
+        device.write_config32(intel::USB3_PSSEN, 0);
+    }
+    kprintln!(
+        "  usb         : the xHCI is down: ports given back to EHCI (USB 2.0 {hs:#06x} -> {:#06x}, SuperSpeed {ss:#06x} -> {:#06x})",
+        device.config32(intel::XUSB2PR),
+        device.config32(intel::USB3_PSSEN)
+    );
 }
 
 /// Забрать контроллер у прошивки (USB Legacy Support, xHCI 1.1, 7.1).

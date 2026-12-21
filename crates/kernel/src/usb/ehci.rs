@@ -76,6 +76,7 @@ use crate::mm::{DMA_SIZE, MapError, PAGE_SIZE, PhysAddr};
 use crate::pci;
 use crate::usb::hid::{Reader, choose_reader};
 use crate::usb::{self, ATTACHED_MAX, Attached, HidInterface, Stage, Timeout, sleep_ms};
+use crate::usb::xhci::{BulkError, StorageBuffer, StorageInterface, find_storage};
 
 // ---------------------------------------------------------------------------
 // Регистры (EHCI 1.0, глава 2)
@@ -193,6 +194,8 @@ pub fn on_interrupt() {
     }
     if ours {
         crate::sched::wake_irq(IRQ_SOURCE);
+        // USB disk transfers asleep in `storage_bulk` (21.12).
+        crate::sched::hrsleep::signal(crate::sched::hrsleep::SRC_EHCI);
     }
 }
 
@@ -295,6 +298,31 @@ const PAGE_TD_REPORT: usize = 0x1C0;
 const PAGE_REPORT: usize = 0x800;
 /// Сколько байт отчёта помещается в буфер.
 const REPORT_MAX: u16 = 64;
+
+// USB disks (21.12): two bulk QHs, the qTDs of one transfer, an inactive qTD
+// a short IN packet stops at, and the command and status blocks of Bulk-Only.
+const PAGE_BULK_IN_QH: usize = 0x200;
+const PAGE_BULK_OUT_QH: usize = 0x280;
+const PAGE_BULK_TD: usize = 0x300;
+/// Room for this many qTDs from [`PAGE_BULK_TD`], 0x40 each.
+const BULK_TDS: usize = 8;
+const PAGE_BULK_STOP: usize = 0x500;
+const PAGE_CBW: usize = 0x900;
+const PAGE_CSW: usize = 0x940;
+/// Bytes of one bulk qTD: four whole pages of the page-aligned data buffer
+/// (a qTD addresses five pages; the fifth is not needed when aligned).
+const BULK_TD_BYTES: usize = 4 * PAGE_SIZE;
+/// The data window of a disk: one command reads or writes this much at most
+/// (four qTDs; 16 KiB if the DMA window has no 64 KiB left).
+const STORAGE_WINDOW: usize = 4 * BULK_TD_BYTES;
+const STORAGE_WINDOW_SMALL: usize = BULK_TD_BYTES;
+/// A disk may think for seconds: spin-up behind a USB bridge, flash writes.
+const STORAGE_TIMEOUT_MS: u64 = 10_000;
+/// After a Bulk-Only reset nobody answered: fail at once for this long.
+const STORAGE_SICK_NS: u64 = 3_000_000_000;
+/// Poll a transfer this long before sleeping between checks.
+const STORAGE_SPIN_NS: u64 = 20_000;
+const STORAGE_SLEEP_NS: u64 = 500_000;
 
 /// Смещение данных внутри буфера управляющих передач: пакет SETUP лежит в
 /// начале страницы.
@@ -427,7 +455,7 @@ impl core::fmt::Display for EhciError {
             Self::ShortDescriptor => f.write_str("the descriptor came back shorter than it claims"),
             Self::HubDescriptor => f.write_str("the hub did not return its descriptor"),
             Self::NoHid => f.write_str(
-                "not a keyboard or a pointer: this kernel drives no other USB device yet",
+                "not a keyboard, a pointer, a hub or a Bulk-Only disk: this kernel drives no other USB device on EHCI yet",
             ),
             Self::UnknownHid => f.write_str("the HID interface speaks neither boot protocol nor a descriptor we understand"),
             Self::TooMany => f.write_str("more devices than the driver brings up"),
@@ -566,6 +594,22 @@ impl Pipe {
         (info1, info2)
     }
 
+    /// Поля QH bulk-точки (21.12, накопители): переключение DATA0/DATA1
+    /// ведёт сам QH. Полноскоростная флешка за высокоскоростным хабом идёт
+    /// через его транслятор — те же поля хаба и порта, что у управляющей.
+    fn bulk_info(&self, endpoint: u8, max_packet: u16) -> (u32, u32) {
+        let mut info1 = u32::from(self.address) | (u32::from(endpoint & 0x0F) << 8) | (u32::from(max_packet) << 16);
+        let mut info2 = INFO2_MULT_ONE;
+        match self.speed {
+            Speed::High => info1 |= INFO1_SPEED_HIGH | INFO1_NAK_RELOAD_HS,
+            Speed::Full | Speed::Low => {
+                info1 |= if self.speed == Speed::Low { INFO1_SPEED_LOW } else { INFO1_SPEED_FULL };
+                info2 |= self.tt_fields();
+            }
+        }
+        (info1, info2)
+    }
+
     /// Адрес хаба и номер порта транслятора в раскладке `info2`.
     fn tt_fields(&self) -> u32 {
         self.tt.map_or(0, |(hub, port)| (u32::from(hub) << 16) | (u32::from(port) << 23))
@@ -603,9 +647,39 @@ struct Device {
     secondary: bool,
     /// Сколько передач отчёта подряд кончились остановкой точки.
     halts: u32,
+    /// A USB disk (21.12): bulk QHs live in the device page.
+    storage: Option<Disk>,
 }
 
+/// A Bulk-Only disk on EHCI (21.12).
+struct Disk {
+    found: StorageInterface,
+    /// Page-aligned data window.
+    data: DmaBuffer,
+    window: usize,
+    /// Number of the bring-up: the handle of [`super::storage`].
+    serial: u32,
+    /// The transfer in flight: direction, qTD lengths.
+    flight: Option<(bool, usize, [u32; BULK_TDS])>,
+    /// hw-log18 as on xHCI: after a failed reset - fail at once until then.
+    sick_until: u64,
+}
+
+/// Счётчик подъёмов накопителей — ручка без адреса (адрес переиспользуется).
+static SERIALS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(1);
+
 impl Device {
+    /// What the device is, for the bus events and the log.
+    fn kind(&self) -> &'static str {
+        if self.hub_ports > 0 {
+            "hub"
+        } else if self.storage.is_some() {
+            "storage"
+        } else {
+            self.reader.as_ref().map_or("unknown", Reader::name)
+        }
+    }
+
     fn pipe(&self) -> Pipe {
         Pipe {
             // SAFETY: страница выделена `dma::alloc` и живёт, пока живёт
@@ -650,6 +724,8 @@ pub struct Controller {
     /// останавливается раз за разом (см. [`RECOVER_AFTER`]). Поднимает сверка
     /// портов — в задаче и без замка, потому что это сброс порта с паузами.
     recover: Vec<u8>,
+    /// Place in [`CONTROLLERS`]: the handle of a disk names it.
+    index: usize,
 }
 
 impl Controller {
@@ -761,6 +837,7 @@ impl Controller {
             last_error: None,
             unrecoverable: false,
             recover: Vec::new(),
+            index: 0,
         };
         // SAFETY: окно регистров отображено, буферы выделены и обнулены.
         unsafe { controller.start() }?;
@@ -991,6 +1068,7 @@ impl Controller {
             interface: (0, 0),
             secondary: false,
             halts: 0,
+            storage: None,
         };
 
         // SAFETY: страница выделена и обнулена.
@@ -1000,9 +1078,17 @@ impl Controller {
             Ok(extra) => {
                 let is_hub = device.hub_ports > 0;
                 let address = device.address;
-                let kind = if is_hub { "hub" } else { device.reader.as_ref().map_or("unknown", Reader::name) };
+                let kind = device.kind();
                 super::events::record(super::events::Change::Arrived, "ehci", kind, device.identity, alloc::format!("{place}"), alloc::string::String::new());
+                let disk = device.storage.as_ref().map(|disk| disk.serial);
                 self.devices.push(device);
+                if let Some(serial) = disk {
+                    // The bulk QHs into the asynchronous ring; the disk is
+                    // asked and mounted by `storage::settle` once the
+                    // controllers are back in the list.
+                    self.relink_async();
+                    super::storage::arrived(super::storage::StorageHandle::Ehci(StorageHandle { controller: self.index, serial }));
+                }
                 // Спутники — сразу следом: они уже настроены, и до общей
                 // пересборки периодического списка их кольца никуда не ведут.
                 self.devices.extend(extra);
@@ -1017,6 +1103,13 @@ impl Controller {
             }
             Err(failure) => {
                 let kind = if matches!(failure.1, EhciError::NoHid | EhciError::UnknownHid | EhciError::TooDeep) { "unsupported" } else { "failed" };
+                kprintln!(
+                    "  ehci        : {place}: device {:04x}:{:04x} not brought up ({kind}) while {}: {}",
+                    device.identity.0,
+                    device.identity.1,
+                    failure.0,
+                    failure.1
+                );
                 super::events::record(
                     super::events::Change::Failed,
                     "ehci",
@@ -1111,6 +1204,14 @@ impl Controller {
             return Ok(Vec::new());
         }
 
+        // A USB disk (21.12): the Intel 6/7/8-series ports that stay on EHCI,
+        // sticks behind its rate matching hub. HID first only when the
+        // device is not a disk, as on xHCI.
+        if let Some(disk) = find_storage(bytes) {
+            // SAFETY: устройство адресовано и описано.
+            unsafe { self.open_storage(device, disk) }.map_err(|err| (Stage::Configure, err))?;
+            return Ok(Vec::new());
+        }
         let found = usb::find_hid(bytes).ok_or((Stage::Describe, EhciError::NoHid))?;
         // Остальные интерфейсы HID выписываются **сейчас**, пока конфигурация
         // под рукой, и это не порядок ради порядка: `bytes` — срез буфера
@@ -1228,6 +1329,7 @@ impl Controller {
             interface: (found.interface, interfaces),
             secondary: true,
             halts: 0,
+            storage: None,
         };
 
         // SAFETY: контракт функции; управляющая точка — первой записи.
@@ -1820,6 +1922,13 @@ impl Controller {
         // для неё держит первая запись (см. [`Device::secondary`]).
         for device in self.devices.iter().rev().filter(|device| !device.secondary) {
             let pipe = device.pipe();
+            // A disk: its two bulk QHs follow the control one (21.12).
+            if device.storage.is_some() {
+                for qh in [PAGE_BULK_OUT_QH, PAGE_BULK_IN_QH] {
+                    pipe.write(qh + QH_NEXT, next);
+                    next = pipe.at(qh) | LINK_QH;
+                }
+            }
             pipe.write(PAGE_CONTROL_QH + QH_NEXT, next);
             next = pipe.at(PAGE_CONTROL_QH) | LINK_QH;
         }
@@ -1882,9 +1991,14 @@ impl Controller {
             if announce {
                 kprintln!("  ehci        : {} is empty now", device.place);
                 if !device.secondary {
-                    let kind = if device.hub_ports > 0 { "hub" } else { device.reader.as_ref().map_or("unknown", Reader::name) };
-                    super::events::record(super::events::Change::Gone, "ehci", kind, device.identity, alloc::format!("{}", device.place), alloc::string::String::new());
+                    super::events::record(super::events::Change::Gone, "ehci", device.kind(), device.identity, alloc::format!("{}", device.place), alloc::string::String::new());
                 }
+            }
+            if let Some(disk) = &device.storage {
+                // Unmounted by `storage::settle`; transfers find no device.
+                super::storage::gone(super::storage::StorageHandle::Ehci(StorageHandle { controller: self.index, serial: disk.serial }));
+                // SAFETY: the QHs are out of the ring (async advance above).
+                unsafe { dma::free(&disk.data) };
             }
             // SAFETY: страница больше не достижима ни из одного списка.
             unsafe { dma::free(&device.page) };
@@ -2069,11 +2183,207 @@ impl Controller {
         }
     }
 
+    // -----------------------------------------------------------------------
+    // USB disks (21.12)
+    // -----------------------------------------------------------------------
+
+    /// Bring a Bulk-Only disk up: `SET_CONFIGURATION`, the data window, two
+    /// bulk QHs (put into the ring by `attach`, after the device is listed).
+    ///
+    /// # Safety
+    ///
+    /// The device is addressed and described.
+    unsafe fn open_storage(&mut self, device: &mut Device, found: StorageInterface) -> Result<(), EhciError> {
+        let place = device.place;
+        // SAFETY: контракт функции.
+        unsafe {
+            self.control_transfer(device.pipe(), [0, usb::REQ_SET_CONFIGURATION, found.configuration, 0, 0, 0, 0, 0], 0, false)
+        }?;
+        let (data, window) = match dma::alloc(STORAGE_WINDOW) {
+            Ok(data) => (data, STORAGE_WINDOW),
+            Err(_) => (dma::alloc(STORAGE_WINDOW_SMALL)?, STORAGE_WINDOW_SMALL),
+        };
+        let pipe = device.pipe();
+        for (qh, endpoint, packet) in
+            [(PAGE_BULK_IN_QH, found.bulk_in, found.in_packet), (PAGE_BULK_OUT_QH, found.bulk_out, found.out_packet)]
+        {
+            let (info1, info2) = pipe.bulk_info(endpoint, packet.max(8));
+            pipe.write(qh + QH_INFO1, info1);
+            pipe.write(qh + QH_INFO2, info2);
+            pipe.write(qh + QH_CURRENT, 0);
+            pipe.write(qh + QH_OVERLAY_NEXT, LINK_TERMINATE);
+            pipe.write(qh + QH_OVERLAY_ALT, LINK_TERMINATE);
+            pipe.write(qh + QH_OVERLAY_TOKEN, 0);
+            pipe.write(qh + QH_NEXT, LINK_TERMINATE);
+        }
+        self.fill_td(pipe, PAGE_BULK_STOP, LINK_TERMINATE, LINK_TERMINATE, 0, 0);
+        let serial = SERIALS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        kprintln!(
+            "  ehci        : {place}: {} mass storage device {:04x}:{:04x} at address {}, interface {}, bulk IN {:#04x} ({} B) OUT {:#04x} ({} B), {} KiB window{}",
+            device.speed.name(),
+            device.identity.0,
+            device.identity.1,
+            device.address,
+            found.interface,
+            found.bulk_in,
+            found.in_packet,
+            found.bulk_out,
+            found.out_packet,
+            window / 1024,
+            match device.tt {
+                Some((hub, port)) => alloc::format!(", split transactions through the translator of hub {hub} port {port}"),
+                None => alloc::string::String::new(),
+            }
+        );
+        device.storage = Some(Disk { found, data, window, serial, flight: None, sick_until: 0 });
+        Ok(())
+    }
+
+    /// Put one bulk transfer on the QH of its direction. Returns the bytes
+    /// asked for.
+    ///
+    /// # Safety
+    ///
+    /// `index` is a listed disk; its bulk QHs are in the ring.
+    unsafe fn queue_bulk(&mut self, index: usize, dir_in: bool, buffer: StorageBuffer, len: usize) -> Result<usize, BulkError> {
+        let segment = self.segment;
+        let interrupt = report_interrupt();
+        let device = &mut self.devices[index];
+        let pipe = device.pipe();
+        let Some(disk) = device.storage.as_mut() else {
+            return Err(BulkError::Gone);
+        };
+        if disk.sick_until > crate::time::uptime_ns() {
+            return Err(BulkError::NotAnswering);
+        }
+        let (phys, len) = match buffer {
+            StorageBuffer::Command => (pipe.at(PAGE_CBW), len.min(31)),
+            StorageBuffer::Status => (pipe.at(PAGE_CSW), len.min(13)),
+            StorageBuffer::Data => (disk.data.phys().as_u64() as u32, len.min(disk.window)),
+        };
+        let qh = if dir_in { PAGE_BULK_IN_QH } else { PAGE_BULK_OUT_QH };
+        let pid = if dir_in { TOKEN_PID_IN } else { TOKEN_PID_OUT };
+        let count = len.div_ceil(BULK_TD_BYTES).clamp(1, BULK_TDS);
+        let mut lengths = [0u32; BULK_TDS];
+        for k in 0..count {
+            let at = PAGE_BULK_TD + k * 0x40;
+            let offset = k * BULK_TD_BYTES;
+            let piece = len.saturating_sub(offset).min(BULK_TD_BYTES);
+            lengths[k] = piece as u32;
+            let last = k + 1 == count;
+            let next = if last { LINK_TERMINATE } else { pipe.at(at + 0x40) };
+            // A short IN packet ends the transfer: the controller follows the
+            // alternate pointer to the inactive qTD and leaves the rest.
+            let alt = if dir_in { pipe.at(PAGE_BULK_STOP) } else { LINK_TERMINATE };
+            let start = phys + offset as u32;
+            pipe.write(at + TD_NEXT, next);
+            pipe.write(at + TD_ALT, alt);
+            pipe.write(at + TD_BUFFER, start);
+            let page = start & !(PAGE_SIZE as u32 - 1);
+            for j in 1..5u32 {
+                pipe.write(at + TD_BUFFER + j as usize * 4, page.wrapping_add(j * PAGE_SIZE as u32));
+            }
+            for j in 0..5 {
+                pipe.write(at + TD_BUFFER_HIGH + j * 4, segment);
+            }
+            let ioc = if last { interrupt } else { 0 };
+            pipe.write(at + TD_TOKEN, TOKEN_ACTIVE | pid | TOKEN_RETRIES | ioc | ((piece as u32) << TOKEN_LENGTH_SHIFT));
+        }
+        disk.flight = Some((dir_in, count, lengths));
+        // The QH is idle; its data toggle stays in the overlay token (the QH
+        // keeps it, not the qTDs). The transfer starts with the last write.
+        let toggle = pipe.read(qh + QH_OVERLAY_TOKEN) & TOKEN_TOGGLE;
+        pipe.write(qh + QH_OVERLAY_TOKEN, toggle);
+        pipe.write(qh + QH_OVERLAY_ALT, LINK_TERMINATE);
+        pipe.write(qh + QH_OVERLAY_NEXT, pipe.at(PAGE_BULK_TD));
+        Ok(len)
+    }
+
+    /// The transfer in flight: `None` - still running.
+    fn poll_bulk(&mut self, index: usize) -> Option<Result<usize, BulkError>> {
+        let device = &mut self.devices[index];
+        let pipe = device.pipe();
+        let disk = device.storage.as_mut()?;
+        let (_, count, lengths) = disk.flight?;
+        let mut moved = 0usize;
+        let mut finished = false;
+        for k in 0..count {
+            let token = pipe.read(PAGE_BULK_TD + k * 0x40 + TD_TOKEN);
+            if token & TOKEN_HALTED != 0 {
+                disk.flight = None;
+                let stalled = token & (TOKEN_BABBLE | TOKEN_BUFFER_ERROR | TOKEN_XACT | TOKEN_MISSED) == 0;
+                return Some(Err(if stalled { BulkError::Stalled } else { BulkError::Failed(token) }));
+            }
+            if token & TOKEN_ACTIVE != 0 {
+                break;
+            }
+            let left = (token >> TOKEN_LENGTH_SHIFT) & TOKEN_LENGTH_MASK;
+            moved += lengths[k].saturating_sub(left) as usize;
+            if k + 1 == count || left != 0 {
+                finished = true;
+                if left != 0 {
+                    // A short packet: the qTDs after it are never reached.
+                    for later in k + 1..count {
+                        pipe.write(PAGE_BULK_TD + later * 0x40 + TD_TOKEN, 0);
+                    }
+                }
+                break;
+            }
+        }
+        if finished {
+            disk.flight = None;
+            Some(Ok(moved))
+        } else {
+            None
+        }
+    }
+
+    /// Stop the transfer in flight (it timed out): halt both QHs' overlays
+    /// and forget the qTDs. The reset recovery clears the halt.
+    fn cancel_bulk(&mut self, index: usize) {
+        let device = &mut self.devices[index];
+        let pipe = device.pipe();
+        if let Some(disk) = device.storage.as_mut() {
+            disk.flight = None;
+        }
+        for qh in [PAGE_BULK_IN_QH, PAGE_BULK_OUT_QH] {
+            pipe.write(qh + QH_OVERLAY_TOKEN, TOKEN_HALTED);
+        }
+        for k in 0..BULK_TDS {
+            pipe.write(PAGE_BULK_TD + k * 0x40 + TD_TOKEN, 0);
+        }
+        sleep_ms(2);
+    }
+
+    /// `CLEAR_FEATURE(ENDPOINT_HALT)` and a fresh QH overlay (DATA0) for one
+    /// bulk endpoint - after a STALL, or in the reset recovery.
+    ///
+    /// # Safety
+    ///
+    /// `index` is a listed disk.
+    unsafe fn clear_bulk_halt(&mut self, index: usize, dir_in: bool) -> Result<(), EhciError> {
+        let device = &self.devices[index];
+        let pipe = device.pipe();
+        let Some(disk) = device.storage.as_ref() else {
+            return Ok(());
+        };
+        let endpoint = if dir_in { disk.found.bulk_in } else { disk.found.bulk_out };
+        let qh = if dir_in { PAGE_BULK_IN_QH } else { PAGE_BULK_OUT_QH };
+        // SAFETY: the control QH of the device is in the ring.
+        let result = unsafe { self.control_transfer(pipe, [0x02, 0x01, 0, 0, endpoint, 0, 0, 0], 0, false) }.map(|_| ());
+        // The device resets its toggle to DATA0 on CLEAR_FEATURE; so does the QH.
+        pipe.write(qh + QH_OVERLAY_TOKEN, 0);
+        pipe.write(qh + QH_OVERLAY_ALT, LINK_TERMINATE);
+        pipe.write(qh + QH_OVERLAY_NEXT, LINK_TERMINATE);
+        result
+    }
+
     fn summary_into(&self, summary: &mut Summary) {
         summary.controllers += 1;
         summary.ports += self.ports;
         summary.occupied += self.connected.count_ones() as usize;
         summary.hubs += self.devices.iter().filter(|d| d.hub_ports > 0).count();
+        summary.disks += self.devices.iter().filter(|d| d.storage.is_some()).count();
         for device in self.devices.iter().filter(|d| d.reader.is_some()) {
             summary.devices += 1;
             let Some(reader) = device.reader.as_ref() else { continue };
@@ -2188,6 +2498,8 @@ pub struct Summary {
     pub keyboards: usize,
     pub mice: usize,
     pub hubs: usize,
+    /// USB disks (21.12).
+    pub disks: usize,
     /// Корневых портов всего и сколько из них заняты устройствами этого драйвера.
     pub ports: usize,
     pub occupied: usize,
@@ -2247,20 +2559,22 @@ pub unsafe fn init(rsdp: u64) -> bool {
                 // прерывания позже — первый отчёт пришёл бы без сигнала, и
                 // заметить это можно было бы только по сроку ожидания,
                 // который его подберёт.
+                controller.index = controllers.len();
                 enable_interrupts(controllers.len(), device, &controller);
                 // SAFETY: контроллер работает.
                 unsafe { controller.attach_devices() };
                 let mut summary = Summary::default();
                 controller.summary_into(&mut summary);
                 kprintln!(
-                    "  ehci        : {}: {} device(s) on {} of {} port(s), {} hub(s), {} keyboard(s), {} pointer(s)",
+                    "  ehci        : {}: {} device(s) on {} of {} port(s), {} hub(s), {} keyboard(s), {} pointer(s), {} disk(s)",
                     device.address,
                     summary.devices,
                     summary.occupied,
                     summary.ports,
                     summary.hubs,
                     summary.keyboards,
-                    summary.mice
+                    summary.mice,
+                    summary.disks
                 );
                 controllers.push(controller);
             }
@@ -2278,6 +2592,8 @@ pub unsafe fn init(rsdp: u64) -> bool {
     });
     let any = !controllers.is_empty();
     *CONTROLLERS.lock() = controllers;
+    // Disks found while the list was being built: asked and mounted now.
+    super::storage::settle();
     any && (keyboard || mouse)
 }
 
@@ -2389,11 +2705,12 @@ fn poll_hotplug() {
             controller.summary_into(&mut summary);
         }
         kprintln!(
-            "  ehci        : now {} device(s), {} hub(s), {} keyboard(s), {} pointer(s)",
+            "  ehci        : now {} device(s), {} hub(s), {} keyboard(s), {} pointer(s), {} disk(s)",
             summary.devices,
             summary.hubs,
             summary.keyboards,
-            summary.mice
+            summary.mice,
+            summary.disks
         );
         let keyboard = controllers.iter().any(|c| c.has(usb::PROTOCOL_KEYBOARD));
         let mouse = controllers.iter().any(|c| c.has(usb::PROTOCOL_MOUSE));
@@ -2405,6 +2722,185 @@ fn poll_hotplug() {
         });
     }
     *CONTROLLERS.lock() = controllers;
+    super::storage::settle();
+}
+
+// ---------------------------------------------------------------------------
+// USB disks on EHCI: the transport of `usb::storage` (21.12)
+// ---------------------------------------------------------------------------
+
+/// A disk: the controller's place in the list and the bring-up number.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct StorageHandle {
+    controller: usize,
+    serial: u32,
+}
+
+/// Why the device cannot be reached right now.
+enum Reach {
+    /// The controllers are out of the list (the port scan has them): wait.
+    Busy,
+    Gone,
+}
+
+fn with_storage<R>(handle: StorageHandle, f: impl FnOnce(&mut Controller, usize) -> R) -> Result<R, Reach> {
+    let mut list = CONTROLLERS.lock();
+    let Some(controller) = list.get_mut(handle.controller) else {
+        return Err(Reach::Busy);
+    };
+    let index = controller
+        .devices
+        .iter()
+        .position(|d| d.storage.as_ref().is_some_and(|disk| disk.serial == handle.serial))
+        .ok_or(Reach::Gone)?;
+    Ok(f(controller, index))
+}
+
+/// [`with_storage`], waiting while the port scan holds the controllers.
+fn with_storage_patient<R>(handle: StorageHandle, f: impl FnOnce(&mut Controller, usize) -> R) -> Result<R, Reach> {
+    let mut timeout = Timeout::new(STORAGE_TIMEOUT_MS);
+    let mut f = Some(f);
+    loop {
+        match with_storage(handle, |c, i| (f.take().expect("called once"))(c, i)) {
+            Err(Reach::Busy) => {}
+            other => return other,
+        }
+        if timeout.expired() {
+            return Err(Reach::Busy);
+        }
+        pause();
+    }
+}
+
+/// Between two looks at the list: give the CPU away when we may.
+fn pause() {
+    if crate::arch::interrupts::enabled() && crate::sched::preemption_on() {
+        crate::sched::yield_now();
+    } else {
+        core::hint::spin_loop();
+    }
+}
+
+/// The data window of one command, bytes.
+#[must_use]
+pub fn storage_window(handle: StorageHandle) -> Option<usize> {
+    with_storage_patient(handle, |c, i| c.devices[i].storage.as_ref().map_or(0, |d| d.window)).ok()
+}
+
+/// The command block (CBW), the status block (CSW) and the data window, for
+/// `f`, under the controllers' lock.
+pub fn with_storage_buffers<R>(handle: StorageHandle, f: impl FnOnce(&mut [u8], &mut [u8], &mut [u8]) -> R) -> Option<R> {
+    with_storage_patient(handle, |c, i| {
+        let device = &c.devices[i];
+        let disk = device.storage.as_ref()?;
+        // SAFETY: the device page and the data window live while the device
+        // is listed, and the list is locked; the slices do not overlap.
+        let (command, status, data) = unsafe {
+            let page = device.page.as_ptr::<u8>();
+            (
+                core::slice::from_raw_parts_mut(page.add(PAGE_CBW), 31),
+                core::slice::from_raw_parts_mut(page.add(PAGE_CSW), 13),
+                core::slice::from_raw_parts_mut(disk.data.as_ptr::<u8>(), disk.window),
+            )
+        };
+        Some(f(command, status, data))
+    })
+    .ok()
+    .flatten()
+}
+
+/// One bulk transfer of a disk: `len` bytes of `buffer`. Returns the bytes
+/// moved. Queued under the lock, waited for without it: a short poll, then
+/// sleeps until the controller's interrupt or half a millisecond.
+pub fn storage_bulk(handle: StorageHandle, dir_in: bool, buffer: StorageBuffer, len: usize) -> Result<usize, BulkError> {
+    let mut timeout = Timeout::new(STORAGE_TIMEOUT_MS);
+    let started = crate::time::uptime_ns();
+    // SAFETY: `with_storage` found a listed disk; its QHs are in the ring.
+    match with_storage_patient(handle, |c, i| unsafe { c.queue_bulk(i, dir_in, buffer, len) }) {
+        Ok(queued) => {
+            queued?;
+        }
+        Err(Reach::Gone) => return Err(BulkError::Gone),
+        Err(Reach::Busy) => return Err(BulkError::Timeout),
+    }
+    let fine = WANT_INTERRUPTS.load(core::sync::atomic::Ordering::Relaxed)
+        && crate::arch::interrupts::enabled()
+        && crate::sched::preemption_on()
+        && crate::sched::hrsleep::enabled();
+    let mut polls = 0u32;
+    loop {
+        polls = polls.saturating_add(1);
+        let seen = crate::sched::hrsleep::generation(crate::sched::hrsleep::SRC_EHCI);
+        match with_storage(handle, |c, i| c.poll_bulk(i)) {
+            Ok(Some(Ok(moved))) => return Ok(moved),
+            Ok(Some(Err(BulkError::Stalled))) => {
+                // SAFETY: a listed disk.
+                let _ = with_storage(handle, |c, i| unsafe { c.clear_bulk_halt(i, dir_in) });
+                return Err(BulkError::Stalled);
+            }
+            Ok(Some(Err(err))) => {
+                kprintln!("  usb-storage : EHCI bulk {} failed: {err:?}", if dir_in { "IN" } else { "OUT" });
+                return Err(err);
+            }
+            Ok(None) | Err(Reach::Busy) => {}
+            Err(Reach::Gone) => return Err(BulkError::Gone),
+        }
+        if timeout.expired() {
+            let _ = with_storage(handle, |c, i| c.cancel_bulk(i));
+            kprintln!("  usb-storage : EHCI bulk {} of {len} B did not complete in {STORAGE_TIMEOUT_MS} ms", if dir_in { "IN" } else { "OUT" });
+            return Err(BulkError::Timeout);
+        }
+        let now = crate::time::uptime_ns();
+        if fine && now.saturating_sub(started) > STORAGE_SPIN_NS {
+            crate::sched::hrsleep::sleep_until_ns(now + STORAGE_SLEEP_NS, crate::sched::hrsleep::SRC_EHCI, seen, || false);
+            continue;
+        }
+        if polls > 64 {
+            pause();
+        } else {
+            core::hint::spin_loop();
+        }
+    }
+}
+
+/// Bulk-Only reset recovery (BOT 5.3.4): the class reset, then the halts of
+/// both bulk endpoints cleared. A disk that does not answer the reset fails
+/// at once for 3 s instead of costing another reset per command.
+pub fn storage_reset(handle: StorageHandle) {
+    let started = crate::time::uptime_ms();
+    let answered = with_storage(handle, |c, i| {
+        let device = &c.devices[i];
+        let Some(disk) = device.storage.as_ref() else { return false };
+        if disk.sick_until > crate::time::uptime_ns() {
+            return false;
+        }
+        let (pipe, interface) = (device.pipe(), disk.found.interface);
+        c.cancel_bulk(i);
+        // SAFETY: the control QH of the device is in the ring.
+        let reset = unsafe { c.control_transfer(pipe, [0x21, 0xFF, 0, 0, interface, 0, 0, 0], 0, false) };
+        if let Err(err) = &reset {
+            kprintln!("  usb-storage : Bulk-Only reset failed: {err}");
+        }
+        // SAFETY: a listed disk.
+        unsafe {
+            let _ = c.clear_bulk_halt(i, true);
+            let _ = c.clear_bulk_halt(i, false);
+        }
+        let answered = reset.is_ok();
+        if !answered {
+            if let Some(disk) = c.devices[i].storage.as_mut() {
+                disk.sick_until = crate::time::uptime_ns() + STORAGE_SICK_NS;
+            }
+        }
+        answered
+    });
+    if let Ok(answered) = answered {
+        let took = crate::time::uptime_ms().saturating_sub(started);
+        kprintln!(
+            "  usb-storage : EHCI reset in {took} ms{}",
+            if answered { "" } else { ", the disk does not answer: transfers fail at once for 3 s" }
+        );
+    }
 }
 
 /// Сводка по всем контроллерам.
