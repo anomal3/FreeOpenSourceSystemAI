@@ -1594,6 +1594,77 @@ const WINSIZE_STEPS: &[Step] = &[
     Step::Shot("03-files"),
 ];
 
+/// Сценарий `dblclick` (21.12, Роман: «после двойного клика с одного клика
+/// продолжает открываться то, что открывал»): после двойного щелчка серия
+/// начинается заново — одиночные щелчки с паузой ~760 мс и третий быстрый
+/// щелчок ничего не открывают; на столе (значок «Файлы») и в «Файлах»
+/// (папка). Лишнее «открыть» видно по номеру `double-click #N`.
+const DBLCLICK_STEPS: &[Step] = &[
+    Step::Await(PROMPT, BOOT),
+    Step::Line("mkdir -p /tmp/dbl/a/c/d"),
+    Step::Line("mkdir -p /tmp/dbl/a/e/f"),
+    Step::Line("ls /tmp/dbl/a"),
+    Step::Await(PROMPT, 15_000),
+    Step::Aim(aim::Aim::Minimize("Terminal")),
+    Step::Click,
+    Step::Await("desktop     : minimized 'Terminal'", 15_000),
+    // Стол: двойной открывает, окно закрыть, три одиночных — ничего.
+    Step::Aim(aim::Aim::Icon(0)),
+    Step::DoubleClick,
+    Step::Await("desktop     : icon double-click #1", 15_000),
+    Step::Await("files: window", 30_000),
+    Step::Wait(3_000),
+    Step::Aim(aim::Aim::Close("Files")),
+    Step::Click,
+    Step::Await("desktop     : closed the window of ", 15_000),
+    Step::Wait(1_000),
+    Step::Aim(aim::Aim::Icon(0)),
+    Step::Click,
+    Step::Wait(450),
+    Step::Click,
+    Step::Wait(450),
+    Step::Click,
+    Step::Wait(3_000),
+    Step::Shot("01-desktop-singles"),
+    // «Файлы»: двойной по папке входит в неё, потом одиночные по строке —
+    // не входят; двойной и сразу третий щелчок — вход один.
+    Step::Line("run -b /bin/files /tmp/dbl"),
+    Step::Await("files: /tmp/dbl has 1 entries", 30_000),
+    Step::Wait(2_000),
+    Step::Aim(aim::Aim::FilesRow(0)),
+    Step::DoubleClick,
+    Step::Await("files: row double-click #1", 15_000),
+    Step::Await("files: /tmp/dbl/a has 2 entries", 15_000),
+    Step::Wait(1_500),
+    Step::Aim(aim::Aim::FilesRow(0)),
+    Step::Click,
+    Step::Wait(450),
+    Step::Click,
+    Step::Wait(450),
+    Step::Click,
+    Step::Wait(2_000),
+    Step::Shot("02-files-singles"),
+    Step::Aim(aim::Aim::FilesRow(0)),
+    Step::DoubleClick,
+    Step::Click,
+    Step::Await("files: row double-click #2", 15_000),
+    Step::Await("files: /tmp/dbl/a/c has 1 entries", 15_000),
+    Step::Wait(2_000),
+    Step::Absent("files: row double-click #3"),
+    Step::Aim(aim::Aim::Close("Files")),
+    Step::Click,
+    Step::Await("desktop     : closed the window of ", 15_000),
+    Step::Wait(1_000),
+    // Стол: тройной быстрый — одно «открыть» (#2: одиночные выше не открыли).
+    Step::Aim(aim::Aim::Icon(0)),
+    Step::DoubleClick,
+    Step::Click,
+    Step::Await("desktop     : icon double-click #2", 15_000),
+    Step::Await("files: window", 30_000),
+    Step::Wait(3_000),
+    Step::Absent("desktop     : icon double-click #3"),
+];
+
 /// Сценарий `winlimits` (24.11, WM SDK): программы говорят столу свой
 /// наименьший (и наибольший) размер; окно, сжатое за уголок до упора, —
 /// на этом размере, и ничего в нём не наезжает друг на друга (снимки).
@@ -7729,6 +7800,30 @@ pub const ALL: &[Scenario] = &[
         memory: "",
         extra: &[],
         steps: WINSIZE_STEPS,
+    },
+    Scenario {
+        name: "dblclick",
+        about: "Двойной щелчок не «залипает» (21.12): после двойного одиночные щелчки с паузой ~760 мс и третий быстрый ничего не открывают — значок «Файлы» на столе и папка в «Файлах» (`mini_ui::click`).",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: DBLCLICK_STEPS,
     },
     Scenario {
         name: "winsize-2k",

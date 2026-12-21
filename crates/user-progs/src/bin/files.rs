@@ -91,13 +91,11 @@ use user_progs::{
 /// Переезд не должен быть заметен снаружи — в этом половина его проверки.
 const TITLE: &str = "Files";
 
-/// Два щелчка по одной строке не дальше этого срока — двойной щелчок.
-///
-/// Полсекунды, как в Windows по умолчанию. До фазы С4 открывал **второй
-/// щелчок по уже выбранной строке**, сколько бы времени ни прошло, — и человек,
-/// щёлкнувший строку через минуту, чтобы вернуть на неё взгляд, попадал внутрь
-/// каталога. Роман назвал это «ужас, не интуитивно», и это было верно.
-const DOUBLE_CLICK_MS: u64 = 500;
+// Двойной щелчок по строке — `mini_ui::click` (21.12): 500 мс и 4 px по
+// одной строке, после «открыть» серия заново. До фазы С4 открывал **второй
+// щелчок по уже выбранной строке**, сколько бы времени ни прошло, — и человек,
+// щёлкнувший строку через минуту, чтобы вернуть на неё взгляд, попадал внутрь
+// каталога. Роман назвал это «ужас, не интуитивно», и это было верно.
 
 /// «Путь» страницы «Этот компьютер».
 ///
@@ -1067,8 +1065,8 @@ struct Files {
     /// Указатель вошёл в окно: до этого времени смотреть, не бросили ли
     /// сюда строки другого окна.
     item_watch: Option<u64>,
-    /// Последний щелчок по строке: её номер и время — для двойного щелчка.
-    last_click: Option<(usize, u64)>,
+    /// Серия щелчков по строке (её номер) — для двойного щелчка.
+    last_click: mini_ui::click::Clicks<usize>,
     menu: Option<Menu>,
     props: Option<Props>,
     /// Ответ последнего действия — в строке состояния, пока не будет
@@ -1714,7 +1712,7 @@ impl Files {
             list_rows: Cell::new(1),
             item_offer: None,
             item_watch: None,
-            last_click: None,
+            last_click: mini_ui::click::Clicks::new(),
             menu: None,
             props: None,
             note: None,
@@ -4191,7 +4189,7 @@ impl Files {
         // Полосы прокрутки (20.11): бегунок тянут, по дорожке листают
         // страницами.
         if self.preview.is_none() && self.props.is_none() && self.press_bars(ctx, &plan, x, y) {
-            self.last_click = None;
+            self.last_click.reset();
             return true;
         }
 
@@ -4298,7 +4296,7 @@ impl Files {
             // выделение, нажатие с протяжкой — рамка выделения; с Ctrl рамка
             // добавляет к отмеченному. Строка `selected` остаётся курсором
             // клавиатуры, но не подсвечена.
-            self.last_click = None;
+            self.last_click.reset();
             if self.on_computer() || self.error.is_some() {
                 return false;
             }
@@ -4313,9 +4311,9 @@ impl Files {
         };
         // Одиночный щелчок выбирает, двойной открывает. Двойного щелчка окно
         // не получает — приходят два обычных, — и «двойной» здесь значит
-        // «второй по той же строке не позже [`DOUBLE_CLICK_MS`]».
-        let now = monotonic_ms();
-        let double = matches!(self.last_click, Some((last, at)) if last == index && now.saturating_sub(at) <= DOUBLE_CLICK_MS);
+        // «второй по той же строке за 500 мс и 4 px» (`mini_ui::click`).
+        self.last_click.set_slop(mini_ui::click::slop(ctx.scale.pct()));
+        let double = self.last_click.double(index, x, y, monotonic_ms());
         // Простой щелчок снимает отметки — как в Проводнике. Но щелчок по
         // строке внутри выделения его не трогает до отпускания: может быть,
         // выделение сейчас потащат (21.11).
@@ -4329,11 +4327,13 @@ impl Files {
         // Строка, видная краем, выезжает целиком.
         self.scroll.follow(index);
         if double {
-            self.last_click = None;
+            // Номер — для сценария `dblclick` (лишнее «открыть» видно по счёту).
+            static OPENS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let n = OPENS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            println(&format!("files: row double-click #{n}"));
             self.picked.clear();
             return self.open_selected();
         }
-        self.last_click = Some((index, now));
         // Нажатие на строке — возможно, начало перетаскивания.
         self.start_drag(index, x, y, if inside { ClickAfter::Collapse } else { ClickAfter::Nothing });
         true
@@ -7531,7 +7531,7 @@ impl App for Files {
                         self.no_cursor = false;
                         self.start_drag(index, x, y, if was { ClickAfter::Unpick } else { ClickAfter::Nothing });
                     }
-                    self.last_click = None;
+                    self.last_click.reset();
                     println(&format!("files: {} item(s) marked", self.picked.len()));
                     return true;
                 }

@@ -74,8 +74,6 @@ const SAMPLE_WEBP_ANIM: &[u8] = include_bytes!("../../../../webp/tests/data/anim
 /// Most zoom: 3200 %.
 const MAX_ZOOM: u64 = 32 * ONE;
 
-/// Double click: time and distance.
-const DOUBLE_MS: u64 = 450;
 
 /// A note at the bottom lives this long.
 const NOTE_MS: u64 = 3_500;
@@ -190,7 +188,8 @@ struct Photos {
     hover: Option<Btn>,
     pointer: (i32, i32),
     drag: Option<((i32, i32), (i64, i64))>,
-    last_click: (u64, i32, i32),
+    /// Double click on the picture (`mini_ui::click`, 21.12).
+    last_click: mini_ui::click::Clicks<()>,
     ask: Option<Question>,
     dialog: Option<Dialog>,
     note: Option<(String, u64)>,
@@ -280,7 +279,7 @@ impl Photos {
             hover: None,
             pointer: (-1, -1),
             drag: None,
-            last_click: (0, 0, 0),
+            last_click: mini_ui::click::Clicks::new(),
             ask: None,
             dialog: None,
             note: None,
@@ -1188,10 +1187,8 @@ impl App for Photos {
                 }
             }
         }
-        let now = monotonic_ms();
-        let (t, lx, ly) = self.last_click;
-        if now.saturating_sub(t) <= DOUBLE_MS && (x - lx).abs() <= 6 && (y - ly).abs() <= 6 {
-            self.last_click = (0, 0, 0);
+        self.last_click.set_slop(mini_ui::click::slop(ctx.scale.pct()));
+        if self.last_click.double((), x, y, monotonic_ms()) {
             self.drag = None;
             if self.fit || self.zoom_in(plan.view) != ONE {
                 self.set_actual(plan.view, Some((x, y)));
@@ -1200,7 +1197,6 @@ impl App for Photos {
             }
             return true;
         }
-        self.last_click = (now, x, y);
         self.drag = Some(((x, y), self.offsets(plan.view)));
         false
     }

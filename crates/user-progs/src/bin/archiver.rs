@@ -63,7 +63,6 @@ const ESCAPE: u32 = 0x1B;
 const BACKSPACE: u32 = 0x08;
 const TAB: u32 = '\t' as u32;
 const SPACE: u32 = ' ' as u32;
-const DOUBLE_CLICK_MS: u64 = 500;
 /// Самая длинная строка запуска у ядра.
 const LINE_LIMIT: usize = 255;
 /// Сколько вывода 7zz держать (список большого архива — мегабайты).
@@ -741,7 +740,8 @@ struct Archiver {
     selected: usize,
     picked: Vec<bool>,
     scroll: Scroll,
-    last_click: (u64, usize),
+    /// Двойной щелчок по строке (`mini_ui::click`, 21.12).
+    last_click: mini_ui::click::Clicks<usize>,
     job: Option<Job>,
     /// «Подробнее» of the progress window opened (29.11).
     progress_expanded: bool,
@@ -965,7 +965,7 @@ impl Archiver {
             selected: 0,
             picked: Vec::new(),
             scroll: Scroll::new(),
-            last_click: (0, usize::MAX),
+            last_click: mini_ui::click::Clicks::new(),
             job: None,
             progress_expanded: true,
             overlay: Overlay::None,
@@ -2176,20 +2176,19 @@ impl App for Archiver {
         let Some(index) = self.scroll.row_at(y, list.y, plan.step()).filter(|index| *index < self.rows.len()) else {
             return false;
         };
-        let now = monotonic_ms();
         if mods & WIN_MOD_CTRL != 0 {
             if let Some(slot) = self.picked.get_mut(index) {
                 *slot = !*slot;
             }
             self.selected = index;
+            self.last_click.reset();
             return true;
         }
-        let double = self.last_click.1 == index && now.saturating_sub(self.last_click.0) <= DOUBLE_CLICK_MS;
-        self.last_click = (now, index);
+        self.last_click.set_slop(mini_ui::click::slop(ctx.scale.pct()));
+        let double = self.last_click.double(index, x, y, monotonic_ms());
         self.selected = index;
         self.picked.iter_mut().for_each(|slot| *slot = false);
         if double {
-            self.last_click = (0, usize::MAX);
             self.open_selected();
         }
         true

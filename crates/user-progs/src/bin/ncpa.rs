@@ -62,7 +62,6 @@ const CMD_H: u32 = 44;
 const STATUS_H: u32 = 28;
 const TILE_W: u32 = 310;
 const TILE_H: u32 = 66;
-const DOUBLE_MS: u64 = 450;
 
 // ---------------------------------------------------------------------------
 // What the kernel says
@@ -523,7 +522,8 @@ struct Ncpa {
     rename: Option<Line>,
     message: Option<(String, bool)>,
     root: bool,
-    last_click: (u64, usize),
+    /// Двойной щелчок по плитке / строке свойств (`mini_ui::click`, 21.12).
+    last_click: mini_ui::click::Clicks<usize>,
     /// Where the keyboard's context menu opens: under the selected tile
     /// (remembered when drawn).
     anchor: core::cell::Cell<(i32, i32)>,
@@ -655,7 +655,7 @@ impl Ncpa {
             rename: None,
             message: None,
             root: user_progs::uid() == 0,
-            last_click: (0, usize::MAX),
+            last_click: mini_ui::click::Clicks::new(),
             anchor: core::cell::Cell::new((140, 160)),
             done: false,
             solo: false,
@@ -1321,10 +1321,8 @@ impl Ncpa {
             Some(Dialog::Props { selected }) => {
                 let l = props_layout(ctx, frame.body);
                 if let Some(n) = l.rows.iter().position(|r| r.contains(x, y)) {
-                    let now = monotonic_ms();
-                    let double = *selected == n && now.saturating_sub(self.last_click.0) <= DOUBLE_MS && self.last_click.1 == 1000 + n;
+                    let double = self.last_click.double(1000 + n, x, y, monotonic_ms()) && *selected == n;
                     *selected = n;
-                    self.last_click = (now, 1000 + n);
                     if double && n == 0 {
                         self.open_ipv4();
                     }
@@ -1846,12 +1844,9 @@ impl App for Ncpa {
         }
         match plan.tiles.iter().position(|rect| rect.contains(x, y)) {
             Some(n) => {
-                let now = monotonic_ms();
-                let double = self.last_click.1 == n && now.saturating_sub(self.last_click.0) <= DOUBLE_MS;
+                let double = self.last_click.double(n, x, y, monotonic_ms());
                 self.selected = Some(n);
-                self.last_click = (now, n);
                 if double {
-                    self.last_click = (0, usize::MAX);
                     self.key_with(ENTER, 0, 0);
                 }
             }

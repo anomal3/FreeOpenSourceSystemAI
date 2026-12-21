@@ -43,6 +43,8 @@ extern crate alloc;
 pub mod boxdraw;
 /// Классика — кромки и элементы Windows 98 (22.11).
 pub mod classic;
+/// Двойной щелчок — одно правило для стола и программ (21.12).
+pub mod click;
 pub mod draw;
 /// Окно «Открыть» / «Сохранить как» — одно на все программы (20.11).
 pub mod filedlg;

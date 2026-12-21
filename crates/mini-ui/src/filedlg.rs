@@ -108,8 +108,6 @@ const BACKSPACE: u32 = 0x08;
 /// Псевдопапка «Этот компьютер»: тома и папки пользователя.
 pub const COMPUTER: &str = "computer:";
 
-/// Двойной щелчок — второй щелчок по тому же месту не позже этого.
-const DOUBLE_CLICK_MS: u64 = 500;
 /// Самое длинное имя и путь, которые примет поле.
 const MAX_FIELD: usize = 255;
 
@@ -839,7 +837,8 @@ pub struct FileDialog {
     type_menu: Option<usize>,
     /// Переименование строки (новая папка): номер в `rows` и поле.
     rename: Option<(usize, Line)>,
-    last_click: Option<(Target, u64)>,
+    /// Двойной щелчок по строке ([`crate::click`], 21.12).
+    last_click: crate::click::Clicks<Target>,
     /// Полоса прокрутки (20.11 — общая [`kit::ScrollBar`]): смещение в
     /// точках, захват бегунка и подсветка. Список листается линиями, и
     /// смещение — всегда `top`, умноженное на высоту линии.
@@ -914,7 +913,7 @@ impl FileDialog {
             confirm: None,
             type_menu: None,
             rename: None,
-            last_click: None,
+            last_click: crate::click::Clicks::new(),
             scroll: kit::Scroll::new(),
             hover: None,
             geometry: Cell::new(None),
@@ -1867,7 +1866,7 @@ impl FileDialog {
                 self.focus = Focus::Places;
                 self.place_cursor = at;
                 let path = self.places[at].path.clone();
-                self.last_click = Some((Target::Place(at), now));
+                self.last_click.press(Target::Place(at), x, y, now);
                 self.go(host, &path);
             }
             return Outcome::Pending;
@@ -1913,12 +1912,11 @@ impl FileDialog {
                 self.selected = None;
                 return Outcome::Pending;
             };
-            let double = matches!(self.last_click, Some((Target::Row(prev), when)) if prev == at && now.saturating_sub(when) <= DOUBLE_CLICK_MS);
-            self.last_click = Some((Target::Row(at), now));
+            self.last_click.set_slop(crate::click::slop(ctx.scale.pct()));
+            let double = self.last_click.double(Target::Row(at), x, y, now);
             self.select(at);
             self.take_name_from_selection();
             if double {
-                self.last_click = None;
                 return self.activate(host);
             }
             return Outcome::Pending;

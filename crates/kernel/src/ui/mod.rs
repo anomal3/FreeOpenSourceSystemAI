@@ -128,13 +128,9 @@ use window::{Hit, RenameStep, Window};
 /// перерисовки, то есть цена тоже не нулевая.
 const MOVE_STEP: i32 = 32;
 
-/// За сколько миллисекунд два щелчка считаются двойным.
-///
-/// Полсекунды — то, к чему человек привык за тридцать лет чужих рабочих столов,
-/// но время здесь меряется в миг разбора щелчка, а не нажатия: под нагрузкой
-/// (Chromium под VirtualBox, 24.10) второй щелчок разбирался позже и двойным
-/// не засчитывался. Отсюда запас до 700 мс.
-const DOUBLE_CLICK_MS: u64 = 700;
+// Двойной щелчок — `mini_ui::click` (21.12): 500 мс и 4 px, как в Windows;
+// время — прихода нажатия (`PointerEvent::at_ms`), поэтому запас 700 мс
+// (24.10, время разбора под нагрузкой) больше не нужен.
 
 /// The desktop lives in the heap (12.12): [`with_desktop`] takes it out of the
 /// lock for the time of the action, and a `Compositor` by value (~21 KiB with
@@ -562,11 +558,12 @@ static SELECT_SCROLL_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::Ato
 /// Вид уже прокручивался за этим выделением (журнал — раз на жест).
 static SELECT_SCROLLED: AtomicBool = AtomicBool::new(false);
 
-static LAST_ICON_CLICK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
-static LAST_ICON: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
-/// Последний щелчок по заголовку окна (20.11): окно, время, точка. Второй
-/// щелчок туда же за [`DOUBLE_CLICK_MS`] разворачивает окно или возвращает.
-static LAST_TITLE: SpinLock<Option<(App, u64, i32, i32)>> = SpinLock::new(None);
+/// Двойной щелчок по значку стола (21.12: общее правило `mini_ui::click` —
+/// до него время запоминалось на каждом щелчке и серия после «открыть» не
+/// начиналась заново, и одиночные щелчки после двойного открывали значок).
+static ICON_CLICKS: SpinLock<mini_ui::click::Clicks<usize>> = SpinLock::new(mini_ui::click::Clicks::new());
+/// Двойной щелчок по заголовку окна (20.11): развернуть окно или вернуть.
+static TITLE_CLICKS: SpinLock<mini_ui::click::Clicks<App>> = SpinLock::new(mini_ui::click::Clicks::new());
 
 /// Что делает левая кнопка, нажатая на столе, пока её держат (01.11).
 enum IconGesture {
@@ -3722,7 +3719,7 @@ fn icon_gesture_end(desktop: &mut Compositor, x: i32, y: i32) {
             }
             // Перенос — не щелчок: следующий щелчок не должен стать вторым
             // щелчком двойного.
-            LAST_ICON.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+            ICON_CLICKS.lock().reset();
         }
         IconGesture::Carry { .. } => {}
         IconGesture::Band { .. } => {
@@ -4930,7 +4927,7 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
             // Ctrl+щелчок — добавить к выделению или убрать, как в Windows;
             // двойным щелчком он не считается.
             desktop.toggle_icon(index);
-            LAST_ICON.store(u32::MAX, core::sync::atomic::Ordering::Relaxed);
+            ICON_CLICKS.lock().reset();
             return;
         }
         // По выделенному значку — выделение остаётся: так его тянут
@@ -4943,14 +4940,19 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         if !theme::is_mobile() {
             *ICON_GESTURE.lock() = Some(IconGesture::Carry { x0: x, y0: y, moved: false });
         }
-        // Второй щелчок по тому же значку в пределах [`DOUBLE_CLICK_MS`]
-        // открывает его. Порог во времени, а не «щелчок с Shift» и не
-        // «одиночный открывает»: так это работает у всех, кто видел стол.
-        // Время прихода нажатия, а не разбора (см. `PointerEvent::at_ms`).
+        // Второй щелчок по тому же значку в пределах
+        // [`mini_ui::click::DOUBLE_CLICK_MS`] и 4 px открывает его; после
+        // «открыть» серия начинается заново (21.12, `mini_ui::click`). Порог
+        // во времени, а не «щелчок с Shift» и не «одиночный открывает»: так
+        // это работает у всех, кто видел стол. Время прихода нажатия, а не
+        // разбора (см. `PointerEvent::at_ms`).
         let now = if at_ms == 0 { crate::time::uptime_ms() } else { at_ms };
-        let last = LAST_ICON_CLICK.swap(now, core::sync::atomic::Ordering::Relaxed);
-        let key = index as u32;
-        let same = LAST_ICON.swap(key, core::sync::atomic::Ordering::Relaxed) == key;
+        let (clicks, since) = {
+            let mut tracker = ICON_CLICKS.lock();
+            tracker.set_slop(mini_ui::click::slop(desktop.scale().pct()));
+            let since = tracker.since(index, now);
+            (tracker.press(index, x, y, now), since)
+        };
         // Пальцем открывают с одного раза. Двойной щелчок придуман мышью и для
         // мыши: там указатель стоит на месте между нажатиями, и второе попадает
         // туда же само собой. Палец между двумя нажатиями уходит с экрана, и
@@ -4959,15 +4961,19 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         // Второй щелчок по тому же значку, не засчитанный двойным, — в
         // журнал с зазором: иначе «двойной щелчок не работает» снаружи не
         // разобрать (VirtualBox, 24.10).
-        if same && now.saturating_sub(last) > DOUBLE_CLICK_MS && now.saturating_sub(last) < 3_000 {
-            kprintln!("  desktop     : second click on the icon after {} ms, not a double click", now.saturating_sub(last));
+        if clicks == 1 && since.is_some_and(|ms| ms < 3_000) {
+            kprintln!("  desktop     : second click on the icon after {} ms, not a double click", since.unwrap_or(0));
         }
         if theme::is_mobile() {
             // Открывает отпускание, а держание поднимает (см. [`IconHold`]).
             *ICON_HOLD.lock() = Some(IconHold { index, x0: x, y0: y, at: now, lifted: false });
             return;
         }
-        if same && now.saturating_sub(last) <= DOUBLE_CLICK_MS {
+        if clicks == 2 {
+            // Номер — для сценария `dblclick` (лишнее «открыть» видно по счёту).
+            static OPENS: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            let n = OPENS.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+            kprintln!("  desktop     : icon double-click #{n}");
             open_icon(desktop, index);
             desktop.refresh_panel(status);
         }
@@ -5011,15 +5017,11 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         // поднял его, но запомнить его надо и тогда.
         if let Some(app) = app.filter(|_| hit == Hit::Title && !popup) {
             let now = if at_ms == 0 { crate::time::uptime_ms() } else { at_ms };
-            let slop = 6 * desktop.scale().pct() as i32 / 100;
+            // Третий щелчок — снова первый, а не второй двойной.
             let double = {
-                let mut last = LAST_TITLE.lock();
-                let double = last.is_some_and(|(was, at, lx, ly)| {
-                    was == app && now.saturating_sub(at) <= DOUBLE_CLICK_MS && (x - lx).abs() <= slop && (y - ly).abs() <= slop
-                });
-                // Третий щелчок — снова первый, а не второй двойной.
-                *last = if double { None } else { Some((app, now, x, y)) };
-                double
+                let mut tracker = TITLE_CLICKS.lock();
+                tracker.set_slop(mini_ui::click::slop(desktop.scale().pct()));
+                tracker.double(app, x, y, now)
             };
             if double {
                 desktop.set_drag(None);
