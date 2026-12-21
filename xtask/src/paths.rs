@@ -257,7 +257,15 @@ fn stamp_name(slug: &str, arch: Arch, release: bool, extension: &str) -> String 
 /// цепочки (см. `Target::shares_target_disk`), а цепочка у конфигурации одна,
 /// и две сразу её не запускают. Раньше профиля в имени не было, и debug с
 /// release молча пользовались одним диском по очереди — теперь их два.
+///
+/// `FOSSAI_TARGET_DISK` (21.12) - свой диск вместо общего: несколько агентов
+/// на одном ПК гоняют цепочку одновременно, и общий диск переписывал бы
+/// установщик соседа посреди чужого сценария.
 pub fn target_disk(arch: Arch, release: bool) -> PathBuf {
+    if let Some(own) = std::env::var_os("FOSSAI_TARGET_DISK").filter(|value| !value.is_empty()) {
+        let own = PathBuf::from(own);
+        return if own.is_absolute() { own } else { workspace_root().join(own) };
+    }
     build_dir().join(format!(
         "target-{}-{}.img",
         arch.name(),

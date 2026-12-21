@@ -186,6 +186,11 @@ pub trait Fs {
     fn mkdir(&mut self, path: &str, mode: u32) -> Result<(), FsError>;
     fn remove(&mut self, path: &str) -> Result<(), FsError>;
     fn rename(&mut self, old: &str, new: &str) -> Result<(), FsError>;
+    /// Обрезать или продлить открытый файл до `size` байт (21.12, `ATTR_SIZE`
+    /// в `SETSTAT`/`FSETSTAT`).
+    fn truncate(&mut self, _file: i64, _size: u64) -> Result<(), FsError> {
+        Err(FsError::Unsupported)
+    }
     /// Строка в журнал системы. Куски, а не одна строка: кучи нет.
     fn log(&mut self, _parts: &[&str]) {}
 }
@@ -630,15 +635,40 @@ impl<F: Fs> Server<F> {
     }
 
     fn setstat(&mut self, kind: u8, reader: &mut Reader<'_>) -> Outcome {
-        if kind == FXP_SETSTAT {
+        let target = if kind == FXP_SETSTAT {
             let raw = reader.string().ok_or(BAD)?;
-            self.path(raw)?;
+            Err(self.path(raw)?)
         } else {
-            self.slot(reader)?;
-        }
+            Ok(self.slot(reader)?)
+        };
         let attrs = read_attrs(reader).ok_or(BAD)?;
-        // Нечего менять — нечего и отказывать: пустой запрос выполнен.
-        if attrs.flags & !ATTR_EXTENDED == 0 {
+        // Размер (21.12): `scp` обрезает им файл, записанный поверх прежнего.
+        if let Some(size) = attrs.size {
+            match target {
+                Ok(slot) => {
+                    let handle = self.handles[slot].ok_or(BAD_HANDLE)?;
+                    if handle.directory || !handle.writable {
+                        return Err((FX_PERMISSION_DENIED, "the handle is not open for writing"));
+                    }
+                    if let Err(err) = self.fs.truncate(handle.file, size) {
+                        return Err(self.refuse("truncate", &handle.path, err));
+                    }
+                }
+                Err(path) => {
+                    let file = match self.fs.open_write(path.as_str(), false) {
+                        Ok(file) => file,
+                        Err(err) => return Err(self.refuse("truncate", &path, err)),
+                    };
+                    let done = self.fs.truncate(file, size);
+                    self.fs.close(file);
+                    if let Err(err) = done {
+                        return Err(self.refuse("truncate", &path, err));
+                    }
+                }
+            }
+        }
+        // Нечего менять - нечего и отказывать: пустой запрос выполнен.
+        if attrs.flags & !(ATTR_EXTENDED | ATTR_SIZE) == 0 {
             return Ok(0);
         }
         Err((FX_OP_UNSUPPORTED, "attributes cannot be changed on this system"))
@@ -867,14 +897,13 @@ fn code_of(err: FsError) -> (u32, &'static str) {
 /// сдвинуться дальше.
 struct Attrs {
     flags: u32,
+    size: Option<u64>,
     permissions: Option<u32>,
 }
 
 fn read_attrs(reader: &mut Reader<'_>) -> Option<Attrs> {
     let flags = reader.u32()?;
-    if flags & ATTR_SIZE != 0 {
-        read_u64(reader)?;
-    }
+    let size = if flags & ATTR_SIZE != 0 { Some(read_u64(reader)?) } else { None };
     if flags & ATTR_UIDGID != 0 {
         reader.u32()?;
         reader.u32()?;
@@ -897,7 +926,7 @@ fn read_attrs(reader: &mut Reader<'_>) -> Option<Attrs> {
             reader.string()?;
         }
     }
-    Some(Attrs { flags, permissions })
+    Some(Attrs { flags, size, permissions })
 }
 
 fn write_attrs(w: &mut Writer<'_>, meta: &Meta) {

@@ -11,7 +11,9 @@
 # `permissions` — права пакета.
 # `rev` — наша пересборка того же выпуска (версия пакета `<тег>.<rev>`, чтобы
 # craftupd её поставил): 1 — 14.12, open() libc с O_NONBLOCK (WordCraft не
-# открывал файлы).
+# открывал файлы); 2 — 21.12, WordCraft пишет в журнал, что открыл
+# (`wordcraft: opened <путь>: N paragraphs`), а не открывшийся файл - окном
+# ошибки, не одной строкой состояния под пустым документом.
 
 [gridcraft]
 repo = "storytold/gridcraft"
@@ -31,7 +33,7 @@ cargo_package = "wordcraft"
 caption = "WordCraft — Документы"
 icon = "assets/app-icon/hicolor/256x256/apps/ai.storyteller.wordcraft.png"
 permissions = "windows files"
-rev = "1"
+rev = "2"
 
 [pdfcraft]
 repo = "storytold/pdfcraft"

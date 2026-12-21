@@ -1,0 +1,43 @@
+diff --git a/apps/wordcraft/src/main.rs b/apps/wordcraft/src/main.rs
+index e353991..e2b8476 100644
+--- a/apps/wordcraft/src/main.rs
++++ b/apps/wordcraft/src/main.rs
+@@ -473,6 +473,17 @@ fn open_non_unicode(app: &mut WordApp, path: &std::path::Path) {
+     }
+ }
+ 
++/// FossAi: a file named on the command line that didn't open is said in a message box, beside
++/// the status line: a double-click that brings up a blank document must not read as an empty file.
++fn show_open_error(msg: String) {
++    let shown = std::thread::Builder::new().name("open error".into()).spawn(move || {
++        rfd::MessageDialog::new().set_level(rfd::MessageLevel::Error).set_title("WordCraft").set_description(msg).show();
++    });
++    if let Err(e) = shown {
++        log::error!("couldn't show the open error: {e}");
++    }
++}
++
+ /// Parses the command line, installs logging and the panic hook, restores preferences and window
+ /// geometry, opens requested documents or the Start screen, starts the control server when
+ /// asked, and runs the eframe event loop.
+@@ -661,8 +672,18 @@ fn main() -> eframe::Result {
+             }
+             // A Word template named here starts a new document based on it (#3433).
+             for f in files {
+-                if let Err(e) = app.open_from_platform(&f, None) {
+-                    app.report_open_failure(&f, &e);
++                // FossAi: what the file was and what it opened as, for the log (21.12: a document
++                // opened by a double-click came up empty).
++                let size = std::fs::metadata(&f).map(|m| m.len().to_string()).unwrap_or_else(|e| e.to_string());
++                match app.open_from_platform(&f, None) {
++                    Ok(r) => log::info!("opened {f}: {} paragraphs, {} words, {size} bytes", r["paragraphs"], r["words"]),
++                    Err(e) => {
++                        log::warn!("could not open {f} ({size} bytes): {e}");
++                        let msg = app.report_open_failure(&f, &e);
++                        // The status line alone went unseen: the window showed the blank start
++                        // document, which read as the file opening empty.
++                        show_open_error(msg);
++                    }
+                 }
+             }
+             for f in other_files {

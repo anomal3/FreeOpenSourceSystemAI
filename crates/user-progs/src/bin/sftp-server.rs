@@ -203,6 +203,13 @@ impl sftp::Fs for Kernel {
         check(open_write(path, false, truncate))
     }
 
+    fn truncate(&mut self, file: i64, size: u64) -> Result<(), FsError> {
+        let file = usize::try_from(file).map_err(|_| FsError::Io)?;
+        let size = usize::try_from(size).map_err(|_| FsError::NoSpace)?;
+        // SAFETY: только числа - дескриптор и длина.
+        check(unsafe { user_progs::raw_syscall(user_abi::SYS_FDCTL, file, user_abi::FDCTL_TRUNCATE, size) }).map(|_| ())
+    }
+
     fn create(&mut self, path: &str, mode: u32) -> Result<i64, FsError> {
         check(create(path, (mode & 0o777) as u16))
     }

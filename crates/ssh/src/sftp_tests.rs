@@ -135,6 +135,13 @@ impl Fs for Memory {
         Ok(bytes.len())
     }
 
+    fn truncate(&mut self, file: i64, size: u64) -> Result<(), FsError> {
+        let path = self.path_of(file)?;
+        let (_, data) = self.nodes.get_mut(&path).ok_or(FsError::Io)?;
+        data.resize(size as usize, 0);
+        Ok(())
+    }
+
     fn size(&mut self, file: i64) -> Result<u64, FsError> {
         let path = self.path_of(file)?;
         Ok(self.nodes[&path].1.len() as u64)
@@ -520,6 +527,59 @@ fn handle_table_is_bounded() {
     assert_eq!(open(&mut server, "/etc/passwd", FXF_READ), Err(FX_FAILURE));
     server.close_all();
     assert!(open(&mut server, "/etc/passwd", FXF_READ).is_ok());
+}
+
+/// 21.12: `scp` OpenSSH 9.x пишет поверх файла без `TRUNC` и обрезает его
+/// `FSETSTAT` с размером. Без этого файл короче прежнего оставался с хвостом
+/// прежнего - `.docx`, залитый поверх, не открывался.
+#[test]
+fn fsetstat_size_truncates_an_overwritten_file() {
+    let mut server = server();
+    server.fs.nodes.insert("/home/roman/a.docx".into(), (false, vec![7u8; 17_091]));
+    let handle = open(&mut server, "a.docx", FXF_WRITE | FXF_CREAT).unwrap();
+    let body = call(&mut server, |w| {
+        w.byte(FXP_WRITE);
+        w.u32(2);
+        w.string(&handle);
+        w.u32(0);
+        w.u32(0);
+        w.string(&[1u8; 1022]);
+    });
+    assert_eq!(status_of(&body), FX_OK);
+    assert_eq!(server.fs.nodes["/home/roman/a.docx"].1.len(), 17_091, "без TRUNC хвост на месте");
+    let body = call(&mut server, |w| {
+        w.byte(FXP_FSETSTAT);
+        w.u32(3);
+        w.string(&handle);
+        w.u32(ATTR_SIZE);
+        w.u32(0);
+        w.u32(1022);
+    });
+    assert_eq!(status_of(&body), FX_OK);
+    assert_eq!(server.fs.nodes["/home/roman/a.docx"].1, vec![1u8; 1022]);
+    // Права по-прежнему не меняются - отказ, а размер по пути - да.
+    let body = call(&mut server, |w| {
+        w.byte(FXP_SETSTAT);
+        w.u32(4);
+        w.string(b"a.docx");
+        w.u32(ATTR_SIZE | ATTR_PERMISSIONS);
+        w.u32(0);
+        w.u32(10);
+        w.u32(0o600);
+    });
+    assert_eq!(status_of(&body), FX_OP_UNSUPPORTED);
+    assert_eq!(server.fs.nodes["/home/roman/a.docx"].1.len(), 10);
+    // Каталог и файл, который нельзя писать, - отказ.
+    let body = call(&mut server, |w| {
+        w.byte(FXP_SETSTAT);
+        w.u32(5);
+        w.string(b"/etc/passwd");
+        w.u32(ATTR_SIZE);
+        w.u32(0);
+        w.u32(0);
+    });
+    assert_eq!(status_of(&body), FX_PERMISSION_DENIED);
+    assert_eq!(server.fs.nodes["/etc/passwd"].1, b"roman:1000".to_vec());
 }
 
 #[test]

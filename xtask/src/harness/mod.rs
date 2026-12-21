@@ -4657,6 +4657,13 @@ fn prepare_drives(
                 }
                 _ => {}
             }
+            // Craft (21.12): the packages built now, not the ones the disk got
+            // when it was installed - `pkg` would keep the older program.
+            if matches!(scenario.name, "craft-open-save" | "files-open-types") {
+                for (name, bytes) in crate::craft::packages(arch)? {
+                    crate::package::place_media_file(&disk, &name, &bytes)?;
+                }
+            }
             // drvd-firstboot-nonet (21.12): a package naming only cards with a
             // subsystem, as ldhost-wifi names brcmfmac's BCM4365.
             if scenario.name == "drvd-firstboot-nonet" {
