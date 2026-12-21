@@ -55,6 +55,73 @@ pub fn is_official(value: &str) -> bool {
     value.trim_end_matches('/').eq_ignore_ascii_case(GITHUB.trim_end_matches('/'))
 }
 
+/// Итоги последнего опроса серверов (21.12): `sysupdate` пишет строку на
+/// сервер после `check`, `install`, каталога драйверов и компонентов, а
+/// «Параметры › Обновление системы» показывают по ним «GitHub — доступен»
+/// вместо адресов. Поля через табуляцию: `server=<адрес>`, `state=ok|fail`,
+/// `ms=<время ответа>`, `at=<время Unix>`, `version=<что предложил>`,
+/// `chosen=1` (последнее обновление взято отсюда), `note=<причина отказа>`.
+pub const STATUS_FILE: &str = "/var/lib/osupdate/servers.status";
+
+/// Каталог [`STATUS_FILE`].
+pub const STATUS_DIR: &str = "/var/lib/osupdate";
+
+/// Кто это — для человека, без адреса (21.12, Роман: «для чего в
+/// параметрах ссылки? в GitHub всё есть»).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Label<'a> {
+    /// GitHub Releases проекта.
+    GitHub,
+    /// Своё зеркало по HTTPS (или без схемы).
+    Mirror,
+    /// Своё зеркало по обычному HTTP — запасной путь для машины без часов.
+    MirrorPlain,
+    /// Прежний свой сервер (`game.*`, `89.125.121.42`).
+    Old,
+    /// Чужой сервер: имя узла (с портом, если он назван), без схемы и пути.
+    Other(&'a str),
+}
+
+/// Имя узла строки `server=`: без схемы, порта и пути.
+#[must_use]
+pub fn host(value: &str) -> &str {
+    let value = value.trim();
+    let rest = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")).unwrap_or(value);
+    rest.split(['/', ':']).next().unwrap_or("")
+}
+
+/// Как назвать сервер строки `server=` человеку.
+#[must_use]
+pub fn label(value: &str) -> Label<'_> {
+    let value = value.trim();
+    let name = host(value);
+    if value.trim_end_matches('/').eq_ignore_ascii_case(GITHUB.trim_end_matches('/')) || name.eq_ignore_ascii_case("github.com") {
+        return Label::GitHub;
+    }
+    if name.eq_ignore_ascii_case(OWN_HOST) || name == OWN_ADDRESS {
+        return if value.starts_with("http://") { Label::MirrorPlain } else { Label::Mirror };
+    }
+    if name.eq_ignore_ascii_case(OLD_HOST) || name == OLD_ADDRESS {
+        return Label::Old;
+    }
+    let rest = value.strip_prefix("https://").or_else(|| value.strip_prefix("http://")).unwrap_or(value);
+    Label::Other(rest.split('/').next().unwrap_or(""))
+}
+
+/// Один ли это сервер: строка `server=` и адрес из [`STATUS_FILE`]
+/// (`sysupdate` дописывает косую черту, старая запись без схемы становится
+/// `http://узел/путь/`).
+#[must_use]
+pub fn same(config: &str, status: &str) -> bool {
+    let config = config.trim();
+    let status = status.trim();
+    if config.starts_with("http://") || config.starts_with("https://") {
+        config.trim_end_matches('/').eq_ignore_ascii_case(status.trim_end_matches('/'))
+    } else {
+        status.starts_with("http://") && host(status).eq_ignore_ascii_case(config)
+    }
+}
+
 /// Файл настроек — копия умолчаний какого-то образа: строки `server=` есть, и
 /// все они официальные. Тогда верен порядок эталона нового образа.
 #[must_use]
@@ -76,4 +143,26 @@ pub fn is_stock(text: &str) -> bool {
         }
     }
     any
+}
+
+#[cfg(test)]
+mod label_tests {
+    use super::{GITHUB, Label, label, same};
+
+    #[test]
+    fn names_of_the_stock_servers() {
+        assert_eq!(label(GITHUB), Label::GitHub);
+        assert_eq!(label("https://update.fossai.blueboxproduction.ru/freeos/"), Label::Mirror);
+        assert_eq!(label("http://update.fossai.blueboxproduction.ru/freeos/"), Label::MirrorPlain);
+        assert_eq!(label("89.125.121.42"), Label::Old);
+        assert_eq!(label("http://10.0.2.2:8080/freeos/"), Label::Other("10.0.2.2:8080"));
+        assert_eq!(label("10.0.2.2"), Label::Other("10.0.2.2"));
+    }
+
+    #[test]
+    fn a_status_line_finds_its_config_line() {
+        assert!(same("https://update.fossai.blueboxproduction.ru/freeos", "https://update.fossai.blueboxproduction.ru/freeos/"));
+        assert!(same("89.125.121.42", "http://89.125.121.42/freeos/"));
+        assert!(!same("https://update.fossai.blueboxproduction.ru/freeos/", "http://update.fossai.blueboxproduction.ru/freeos/"));
+    }
 }

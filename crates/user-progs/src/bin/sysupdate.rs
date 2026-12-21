@@ -612,9 +612,12 @@ fn offers(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option
     let trusted = trusted_keys()?;
     let mut out = Offers { list: [Offer::EMPTY; MAX_SERVERS], len: 0 };
 
+    let mut probes: [Option<Probe>; MAX_SERVERS] = [const { None }; MAX_SERVERS];
     for index in 0..servers.len {
         let server = &servers.list[index];
+        let started = probe_start();
         let Some(index_text) = signed_text(server, &INDEX_FILES, &trusted, trust) else {
+            probes[index] = Some(Probe::failed(started));
             continue;
         };
 
@@ -622,6 +625,7 @@ fn offers(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option
             Ok(parsed) => parsed,
             Err(err) => {
                 Line::to_log().str("sysupdate: ").str(err.text()).end();
+                probes[index] = Some(Probe::refused(started, "индекс не разбирается"));
                 continue;
             }
         };
@@ -629,9 +633,11 @@ fn offers(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option
             Ok(image) => image,
             Err(err) => {
                 Line::to_log().str("sysupdate: ").str(err.text()).end();
+                probes[index] = Some(Probe::refused(started, "нет образа для этой машины"));
                 continue;
             }
         };
+        probes[index] = Some(Probe::answered(started, image.version));
 
         // Выпуск отозван подписанным индексом: не предлагаем и не качаем.
         if parsed.revoked(image.version) {
@@ -662,9 +668,11 @@ fn offers(servers: &Servers, trust: &mut Option<http::Trust<'static>>) -> Option
     }
 
     if out.len == 0 {
+        save_probes(servers, &probes, None);
         println("sysupdate: ни один репозиторий не ответил — проверить обновления не удалось");
         return None;
     }
+    save_probes(servers, &probes, Some(out.best().server));
     if servers.len > 1 {
         let best = out.best();
         Line::new()
@@ -717,6 +725,7 @@ fn signed_text(
     trusted: &Trusted,
     trust: &mut Option<http::Trust<'static>>,
 ) -> Option<&'static str> {
+    set_note("");
     let text = fetch_text(server, files.file, trust)?;
     // Подпись читается **после** файла и в тот же буфер нельзя: файл нужен
     // целиком, чтобы посчитать по нему хеш. Поэтому под подпись — стек: она
@@ -725,6 +734,7 @@ fn signed_text(
     let signature_len = fetch_into(server, files.signature, &mut signature_text, trust)?;
     let Ok(signature_text) = core::str::from_utf8(&signature_text[..signature_len]) else {
         Line::to_log().str("sysupdate: ").str(files.signature).str(" — не текст").end();
+        set_note("подпись не текст");
         return None;
     };
     let Some(signature) = index::parse_signature(signature_text) else {
@@ -733,6 +743,7 @@ fn signed_text(
             .str(files.signature)
             .str(" нет подписи ed25519")
             .end();
+        set_note("нет подписи");
         return None;
     };
 
@@ -745,6 +756,7 @@ fn signed_text(
             .str(files.what)
             .str(" не совпадает ни с одним доверенным ключом")
             .end();
+        set_note("подпись не сошлась");
         return None;
     }
     Line::new().str("sysupdate: подпись ").str(files.what).str(" верна — ключ из доверенных").end();
@@ -833,6 +845,7 @@ fn fetch_into(
                     .str(name)
                     .str(" больше, чем система согласна прочитать")
                     .end();
+                set_note("ответ слишком большой");
             } else {
                 complain(name, err);
             }
@@ -856,6 +869,11 @@ fn with_buffers<T>(body: impl FnOnce(&mut http::Buffers<'_>) -> T) -> T {
 
 /// Сказать про отказ HTTP вслух и с числом там, где число есть.
 fn complain(name: &str, err: http::Error) {
+    if let http::Error::Status(code) = err {
+        set_note(&format!("{} ({code})", err.text_ru()));
+    } else {
+        set_note(err.text_ru());
+    }
     let mut line = Line::to_log();
     line.str("sysupdate: ").str(name).str(": ").str(err.text_ru());
     if let http::Error::Status(code) = err {
@@ -1620,15 +1638,21 @@ fn keep_catalogue(path: Option<&str>) -> i64 {
     let Some((servers, mut trust)) = prepare(path) else { return 1 };
     let Some(trusted) = trusted_keys() else { return 1 };
 
+    let mut probes: [Option<Probe>; MAX_SERVERS] = [const { None }; MAX_SERVERS];
     for index in 0..servers.len {
         let server = &servers.list[index];
+        let started = probe_start();
         let Some(text) = signed_text(server, &CATALOGUE_FILES, &trusted, &mut trust) else {
+            probes[index] = Some(Probe::failed(started));
             continue;
         };
         if let Err(err) = Catalogue::parse(text) {
             Line::new().str("sysupdate: ").str(err.text()).end();
+            probes[index] = Some(Probe::refused(started, "каталог драйверов не разбирается"));
             continue;
         }
+        probes[index] = Some(Probe::answered(started, ""));
+        save_probes(&servers, &probes, None);
         let records = text.lines().filter(|line| line.trim().strip_prefix("arch=") == Some(ARCH)).count();
         let _ = user_progs::mkdir(CACHE_DIR, 0o755);
         let _ = user_progs::mkdir(CACHE_DRIVERS, 0o755);
@@ -1661,6 +1685,7 @@ fn keep_catalogue(path: Option<&str>) -> i64 {
         return 0;
     }
 
+    save_probes(&servers, &probes, None);
     println("sysupdate: ни один репозиторий не отдал каталог драйверов");
     1
 }
@@ -2377,17 +2402,24 @@ fn old_comp(comp: &Comp) -> Comp {
 
 /// Подписанный каталог компонентов с первого репозитория, который его отдал.
 fn fetch_components(servers: &Servers, trusted: &Trusted, trust: &mut Option<http::Trust<'static>>) -> Option<String> {
+    let mut probes: [Option<Probe>; MAX_SERVERS] = [const { None }; MAX_SERVERS];
     for index in 0..servers.len {
+        let started = probe_start();
         let Some(text) = signed_text(&servers.list[index], &COMPONENT_FILES, trusted, trust) else {
+            probes[index] = Some(Probe::failed(started));
             continue;
         };
         if let Err(err) = comps::Catalogue::parse(text) {
             Line::to_log().str("sysupdate: ").str(err.text()).end();
+            probes[index] = Some(Probe::refused(started, "каталог компонентов не разбирается"));
             continue;
         }
+        probes[index] = Some(Probe::answered(started, ""));
+        save_probes(servers, &probes, None);
         let _ = write_text(COMP_CATALOGUE, text);
         return Some(text.to_string());
     }
+    save_probes(servers, &probes, None);
     None
 }
 
@@ -2511,5 +2543,112 @@ fn components(argument: Option<&str>) -> i64 {
         } else {
             delay = 1;
         }
+    }
+}
+
+// ── Итоги опроса серверов (21.12) ───────────────────────────────────────────
+//
+// Роман: «для чего в параметрах ссылки? сделай типа update-github — ok».
+// После каждого опроса (`check`, `install`, каталоги драйверов и компонентов)
+// программа пишет строку на сервер в `osupdate::servers::STATUS_FILE`:
+// ответил ли он, за сколько, что предложил, откуда взято обновление.
+// «Параметры» показывают по ней «GitHub — доступен», а не адреса. Сервер,
+// которого этот опрос не спрашивал (каталог берётся у первого ответившего),
+// сохраняет прежнюю строку.
+
+/// Ответ одного сервера.
+struct Probe {
+    ok: bool,
+    ms: u64,
+    version: String,
+    note: String,
+}
+
+/// Причина последнего отказа: её ставят `complain` и проверка подписи.
+static mut NOTE: String = String::new();
+
+fn set_note(text: &str) {
+    // SAFETY: программа однопоточная; статик принадлежит этой задаче.
+    let note = unsafe { &mut *core::ptr::addr_of_mut!(NOTE) };
+    note.clear();
+    note.push_str(text);
+}
+
+fn take_note() -> String {
+    // SAFETY: см. `set_note`.
+    let note = unsafe { &mut *core::ptr::addr_of_mut!(NOTE) };
+    core::mem::take(note)
+}
+
+/// Начало опроса одного сервера: причина прежнего отказа забыта.
+fn probe_start() -> u64 {
+    set_note("");
+    user_progs::uptime_ms()
+}
+
+impl Probe {
+    fn answered(started: u64, version: &str) -> Self {
+        Self { ok: true, ms: user_progs::uptime_ms().saturating_sub(started), version: version.to_string(), note: String::new() }
+    }
+
+    /// Не ответил или ответ не прошёл проверку: причина — из `NOTE`.
+    fn failed(started: u64) -> Self {
+        let mut note = take_note();
+        if note.is_empty() {
+            note = String::from("нет ответа");
+        }
+        Self { ok: false, ms: user_progs::uptime_ms().saturating_sub(started), version: String::new(), note }
+    }
+
+    /// Ответил, но не тем.
+    fn refused(started: u64, why: &str) -> Self {
+        Self { ok: false, ms: user_progs::uptime_ms().saturating_sub(started), version: String::new(), note: why.to_string() }
+    }
+}
+
+/// Поле строки итогов (`key=value` через табуляцию).
+fn status_field<'a>(line: &'a str, key: &str) -> &'a str {
+    line.split('\t').find_map(|f| f.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or("")
+}
+
+/// Записать итоги опроса: строки опрошенных серверов — новые, прочих — как
+/// были. `chosen` — чьё предложение выбрано (`check`/`install`); без него
+/// отметка остаётся у прежнего.
+fn save_probes(servers: &Servers, probes: &[Option<Probe>], chosen: Option<usize>) {
+    use osupdate::servers::{STATUS_DIR, STATUS_FILE};
+    let previous = read_text(STATUS_FILE, 8192).unwrap_or_default();
+    let now = time_now();
+    let clean = |text: &str| text.replace(['\t', '\n', '\r'], " ");
+    let mut out = String::new();
+    for index in 0..servers.len {
+        let base = servers.list[index].base.as_str();
+        let old = previous.lines().find(|line| status_field(line, "server") == base);
+        match probes.get(index).and_then(Option::as_ref) {
+            Some(probe) => {
+                let mark = match chosen {
+                    Some(best) => best == index,
+                    None => old.is_some_and(|line| status_field(line, "chosen") == "1"),
+                };
+                out.push_str(&format!(
+                    "server={base}\tstate={}\tms={}\tat={now}\tversion={}\tchosen={}\tnote={}\n",
+                    if probe.ok { "ok" } else { "fail" },
+                    probe.ms,
+                    clean(&probe.version),
+                    u8::from(mark),
+                    clean(&probe.note)
+                ));
+            }
+            None => {
+                if let Some(line) = old {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+            }
+        }
+    }
+    let _ = user_progs::mkdir("/var/lib", 0o755);
+    let _ = user_progs::mkdir(STATUS_DIR, 0o755);
+    if write_text(STATUS_FILE, &out) {
+        Line::new().str("sysupdate: итоги опроса серверов записаны в ").str(STATUS_FILE).end();
     }
 }

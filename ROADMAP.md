@@ -81,7 +81,7 @@
 
 ### ИИ-агенты и терминал
 - DDK, этап 2: драйверы на Rust в системе (свой SDK драйвера поверх `SYS_DEVICE_*`, `cargo` в системе или готовый `rustc`+`core`, шаблон, тот же `ddk run/test/submit`); этап 1 (C через драйвер-хост Linux) - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK».
-- DDK, этап 1: настоящий агент (Claude Code/Codex) проходит `/opt/ddk/AGENTS.md` на драйвере, которого в системе нет; страница «Параметры › Для разработчиков» (режим разработчика драйверов, сейчас только `ddk devmode`); выкладка трекера с `/api/driver-submit` - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK».
+- DDK, этап 1: настоящий агент (Claude Code/Codex) проходит `/opt/ddk/AGENTS.md` на драйвере, которого в системе нет; выкладка трекера с `/api/driver-submit` - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK».
 - Codex TUI (`pidfd_open`), псевдотерминалы `/dev/ptmx`, Ctrl+C в raw-режиме, ответы терминала на OSC 10/11 и DECRQM, `io_uring_setup`; Gemini CLI, Claude Code, OpenCode проверены только до первых экранов — [29.11](docs/roadmap/2026-11-29.md).
 
 ### Отчёты об ошибках

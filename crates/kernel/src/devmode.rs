@@ -18,7 +18,10 @@
 //! подписан этим ключом (ключа выпуска на машине нет); `drvd` запускает такие
 //! пакеты раньше прочих; человек без root читает журнал ядра (`dmesg`) и
 //! шлёт `ping` — так `ddk log`/`ddk test` видят свой драйвер. Выключение
-//! (`devmode off`) — сразу, без вопроса: оно только отнимает.
+//! (`devmode off`) с 21.12 тоже подтверждается окном: переключатель
+//! «Параметры › Система › Для разработчиков» (`ui::settings`) запускает
+//! тот же `ddk devmode on|off`, и человек должен видеть, что режим
+//! меняется, в обе стороны.
 //!
 //! `consent <текст>` — второй вопрос человеку через то же окно: «отправить
 //! драйвер разработчикам FossAi» (`ddk submit`).
@@ -36,12 +39,37 @@ pub fn enabled() -> bool {
         .is_some_and(|(bytes, _)| String::from_utf8_lossy(&bytes).lines().any(|line| line.trim() == "devmode=1"))
 }
 
+/// Что записано в `/etc/ddk.cfg` - для «Параметров › Для разработчиков».
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Mode {
+    pub on: bool,
+    /// Открытый ключ разработчика, 64 hex.
+    pub key: String,
+    /// Кто включил.
+    pub uid: Option<u32>,
+    /// Когда включён (время Unix, 0 - неизвестно).
+    pub since: u64,
+}
+
+/// Состояние режима одним чтением файла.
+#[must_use]
+pub fn mode() -> Mode {
+    let text = crate::config::read(FILE, 1024).map(|(bytes, _)| String::from_utf8_lossy(&bytes).into_owned()).unwrap_or_default();
+    let value = |key: &str| text.lines().find_map(|line| line.trim().strip_prefix(key).and_then(|rest| rest.strip_prefix('='))).map(str::trim);
+    Mode {
+        on: value("devmode") == Some("1"),
+        key: value("key").unwrap_or("").into(),
+        uid: value("uid").and_then(|uid| uid.parse().ok()),
+        since: value("since").and_then(|since| since.parse().ok()).unwrap_or(0),
+    }
+}
+
 /// Команды, которые человек подтверждает окном (для всех, root тоже).
 #[must_use]
 pub fn needs_consent(command: &str) -> bool {
     let mut words = command.split_whitespace();
     match words.next() {
-        Some("devmode") => words.next() == Some("on"),
+        Some("devmode") => matches!(words.next(), Some("on" | "off")),
         Some("consent") => true,
         _ => false,
     }
@@ -60,6 +88,9 @@ pub fn opens(command: &str) -> bool {
 pub fn describe(command: &str) -> Option<String> {
     let mut words = command.split_whitespace();
     match words.next() {
+        Some("devmode") if words.next() == Some("off") => {
+            Some(String::from("Выключить режим разработчика драйверов: пакеты ddk-* больше не ставятся и не запускаются"))
+        }
         Some("devmode") => Some(String::from("Включить режим разработчика драйверов: доверять пакетам ddk-*, подписанным ключом этой машины")),
         Some("consent") => Some(String::from(command.trim().trim_start_matches("consent").trim())),
         _ => None,

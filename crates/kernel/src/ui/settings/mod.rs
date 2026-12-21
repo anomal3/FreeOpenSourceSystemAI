@@ -70,6 +70,9 @@ pub enum Section {
     About,
     /// «Удалённый рабочий стол» (29.11, RDP — `/bin/rdpd`).
     Remote,
+    /// «Для разработчиков» (21.12, как в Windows 11): режим разработчика
+    /// драйверов (`ddk devmode`), DDK, свои драйверы (`ddk list`).
+    Developers,
     Devices,
     Keyboard,
     Usb,
@@ -128,7 +131,7 @@ const NAV: [Section; 13] = [
 ];
 
 /// Все страницы — для поиска.
-const ALL: [Section; 34] = [
+const ALL: [Section; 35] = [
     Section::Home,
     Section::System,
     Section::Display,
@@ -137,6 +140,7 @@ const ALL: [Section; 34] = [
     Section::Storage,
     Section::About,
     Section::Remote,
+    Section::Developers,
     Section::Devices,
     Section::Keyboard,
     Section::Usb,
@@ -177,6 +181,7 @@ impl Section {
             Section::Storage => "Хранилище",
             Section::About => "О системе",
             Section::Remote => "Удалённый рабочий стол",
+            Section::Developers => "Для разработчиков",
             Section::Devices => "Устройства",
             Section::Keyboard => "Клавиатура",
             Section::Usb => "USB-устройства",
@@ -218,7 +223,13 @@ impl Section {
     /// Чей это подраздел.
     pub const fn parent(self) -> Option<Section> {
         match self {
-            Section::Display | Section::Sound | Section::Power | Section::Storage | Section::About | Section::Remote => {
+            Section::Display
+            | Section::Sound
+            | Section::Power
+            | Section::Storage
+            | Section::About
+            | Section::Remote
+            | Section::Developers => {
                 Some(Section::System)
             }
             Section::Keyboard | Section::Usb => Some(Section::Devices),
@@ -251,6 +262,7 @@ impl Section {
             Section::Storage => Fi::Drive,
             Section::About => Fi::Info,
             Section::Remote => Fi::Monitor,
+            Section::Developers => Fi::Terminal,
             Section::Devices | Section::Keyboard => Fi::Keyboard,
             Section::Usb => Fi::Usb,
             Section::Network => Fi::Globe,
@@ -310,6 +322,7 @@ impl Section {
             Section::Storage => "Диски, тома, проверка файловых систем",
             Section::About => "Версия, архитектура, оборудование",
             Section::Remote => "Подключение к этому компьютеру по RDP (mstsc)",
+            Section::Developers => "Режим разработчика драйверов, DDK, свои драйверы",
             Section::Devices => "Клавиатура и USB",
             Section::Keyboard => "Раскладка и горячие клавиши",
             Section::Usb => "Подключённые устройства и контроллеры",
@@ -334,7 +347,7 @@ impl Section {
             Section::Accounts => "Кто может входить в систему",
             Section::Time => "Часовой пояс, раскладка, язык",
             Section::Privacy => "Что система делает с вашими данными",
-            Section::Update => "Слоты A/B, серверы, проверка",
+            Section::Update => "Слоты A/B, источники обновлений, проверка",
             Section::Recovery => "Проверка тома и меню загрузки",
         }
     }
@@ -350,6 +363,7 @@ impl Section {
             Section::Storage => "хранилище диск том проверка fsck смонтировано место",
             Section::About => "о системе версия архитектура процессор память время работы сборка",
             Section::Remote => "удалённый рабочий стол удаленный rdp mstsc remote desktop 3389 nla подключение терминал",
+            Section::Developers => "для разработчиков режим разработчика драйверов драйвер ddk devmode ключ подпись dmesg ping linux",
             Section::Devices => "устройства",
             Section::Keyboard => "клавиатура раскладка горячие клавиши alt shift тачпад touchpad прокрутка двумя пальцами касание",
             Section::Usb => "usb xhci ehci ohci контроллер мышь планшет",
@@ -534,6 +548,8 @@ enum Deed {
     CompGet(String),
     /// «Удалить» сетевого компонента (21.12).
     CompRemove(String),
+    /// «Режим разработчика драйверов» (21.12): `ddk devmode on|off`.
+    DevMode(bool),
     Install(String),
     AskRemove(String),
     Remove(String),
@@ -718,7 +734,10 @@ struct Cache {
     /// Servers of `update.cfg` (03.12): read when the page opens, not on
     /// every redraw - the card redraws with each percent of an update, and
     /// a read of /etc under the desktop's lock waited for the disk.
-    update_servers: Vec<String>,
+    /// 21.12: names and the state of the last poll, not addresses.
+    update_servers: Vec<pages::ServerView>,
+    /// «Для разработчиков» (21.12): режим, DDK, проекты `~/ddk`.
+    dev: pages::DevInfo,
 }
 
 /// Высота и ширина окна, которые оно видело последними: клавиатуре нужна
@@ -888,6 +907,7 @@ impl SettingsView {
                 self.cache.drivers = pages::driver_offers();
                 self.cache.update_servers = pages::update_servers();
             }
+            Section::Developers => self.cache.dev = pages::dev_info(),
             Section::Display => self.displays.reload(),
             Section::Privacy => {
                 crate::panicdump::bug_ui_reload();
@@ -983,12 +1003,15 @@ impl SettingsView {
         if used {
             self.follow_focus();
             // «Сеть» (11.12): куда встал фокус — для сценариев стенда.
-            if self.page == Section::Network && !self.on_sections {
+            if matches!(self.page, Section::Network | Section::Developers | Section::Update) && !self.on_sections {
                 if let Some(deed) = self.deeds().into_iter().nth(self.action) {
                     let name = match deed {
                         Deed::NetDiag => String::from("NetDiag"),
                         Deed::Launch(path) => format!("Launch({path})"),
                         Deed::Open(section) => format!("Open({section:?})"),
+                        Deed::DevMode(on) => format!("DevMode({on})"),
+                        Deed::CompGet(id) => format!("CompGet({id})"),
+                        Deed::CheckUpdates => String::from("CheckUpdates"),
                         _ => String::from("other"),
                     };
                     kprintln!("  settings    : focus {name}");
@@ -1022,7 +1045,19 @@ impl SettingsView {
         // «Обновление системы» follows the update (03.12): redrawn when its
         // phase or percent moved, not every second.
         if self.page == Section::Update && pages::update_moved() {
+            // 21.12: a finished check wrote the state of each server.
+            self.cache.update_servers = pages::update_servers();
             return true;
+        }
+        // «Для разработчиков» (21.12): the mode changes in the UAC window
+        // and the DDK downloads in the background - looked at once a second.
+        if self.page == Section::Developers {
+            let now = pages::dev_info();
+            if now != self.cache.dev {
+                self.cache.dev = now;
+                return true;
+            }
+            return false;
         }
         // «Отправить отчёт сейчас» (06.12): the answer of bugreport appears
         // in a file; look at it once a second while the page is open.
@@ -1878,6 +1913,7 @@ impl SettingsView {
                     Err(err) => Report::bad(err),
                 });
             }
+            Deed::DevMode(on) => self.report = Some(pages::dev_mode(on)),
             Deed::CompRemove(id) => {
                 self.report = Some(match super::netcomp::remove(&id) {
                     Ok(()) => Report::ok(format!("{id} удаляется")),

@@ -29,7 +29,7 @@ impl SettingsView {
             Section::Home => self.home(pass, x, y, w),
             Section::System => {
                 let mut y = y;
-                for section in [Section::Display, Section::Sound, Section::Power, Section::Storage, Section::Remote, Section::About] {
+                for section in [Section::Display, Section::Sound, Section::Power, Section::Storage, Section::Remote, Section::Developers, Section::About] {
                     y = nav_row(pass, x, y, w, section);
                 }
             }
@@ -39,6 +39,7 @@ impl SettingsView {
             Section::Storage => self.storage(pass, x, y, w),
             Section::About => self.about(pass, x, y, w),
             Section::Remote => super::remote::page(pass, x, y, w),
+            Section::Developers => self.developers(pass, x, y, w),
             Section::Devices => {
                 let mut y = y;
                 for section in [Section::Keyboard, Section::Usb, Section::Network] {
@@ -809,15 +810,72 @@ impl SettingsView {
         }
         y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Подпись обновлений", "Ставится только образ с доверенной подписью", Ctl::Value("Обязательна"), None);
         y = row(pass, x, y, w, Some(Fi::Folder), "Что сохраняется", "/etc, /home, /var, /opt живут на разделе состояния", Ctl::Mono("state"), None);
-        y = pass.group(x, y, w, "Серверы");
+        // 21.12 (Роман: «для чего в параметрах ссылки? в GitHub всё есть»):
+        // names and the state of the last poll; the addresses stay in
+        // /etc/update.cfg.
+        y = pass.group(x, y, w, "Источники обновлений");
         let servers = &self.cache.update_servers;
         if servers.is_empty() {
-            y = pass.note(x, y, w, "В update.cfg не задан ни один сервер.");
+            y = pass.note(x, y, w, "Источники обновлений не заданы.");
         }
         for server in servers {
-            y = row(pass, x, y, w, Some(Fi::Globe), server, "", Ctl::None, None);
+            let ctl = match server.chip {
+                Some((label, tone)) => Ctl::Chip(label, tone),
+                None => Ctl::Value("Не проверялся"),
+            };
+            y = row(pass, x, y, w, Some(Fi::Globe), &server.name, &server.desc, ctl, None);
         }
-        pass.note(x, y + ctx.px(4) as i32, w, "То же из терминала: sysupdate check, sysupdate install.");
+        pass.note(x, y + ctx.px(4) as i32, w, "Состояние — по последней проверке. То же из терминала: sysupdate check, sysupdate install.");
+    }
+
+    // ── Для разработчиков (21.12) ────────────────────────────────────────────
+
+    /// «Для разработчиков», как в Windows 11: режим разработчика драйверов
+    /// (переключатель запускает тот же `ddk devmode on|off`, что терминал, -
+    /// с окном подтверждения), DDK как сетевой компонент, свои драйверы.
+    fn developers(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
+        let ctx = pass.ctx;
+        let dev = &self.cache.dev;
+        let mut y = pass.group(x, y, w, "Режим разработчика драйверов");
+        y = row(
+            pass,
+            x,
+            y,
+            w,
+            Some(Fi::ShieldCheck),
+            "Режим разработчика драйверов",
+            "Ставить и запускать свои драйверы: пакеты ddk-*, подписанные ключом этой машины; журнал ядра (dmesg) и ping без root",
+            Ctl::Toggle(dev.mode.on),
+            Some(Deed::DevMode(!dev.mode.on)),
+        );
+        if dev.mode.on {
+            let key = format!("{}…", &dev.mode.key[..dev.mode.key.len().min(16)]);
+            let mut desc = String::from("Открытый ключ разработчика (закрытый — ~/.config/ddk/devkey)");
+            if dev.mode.since != 0 {
+                desc = format!("{desc} · включён {}", when(dev.mode.since));
+            }
+            y = row(pass, x, y, w, Some(Fi::Lock), "Доверенный ключ", &desc, Ctl::Mono(&key), None);
+        }
+        y = pass.note(x, y, w, "Включение и выключение подтверждаются в окне контроля учётных записей. Ключ доверяется только пакетам ddk-* и только на этой машине. То же из терминала: ddk devmode on|off|status.");
+        y = pass.group(x, y + ctx.px(4) as i32, w, "Набор для драйверов (DDK)");
+        let (ctl, deed) = if dev.ddk_installed {
+            (Ctl::Chip("УСТАНОВЛЕН", Tone::Ok), None)
+        } else if dev.ddk_busy {
+            (Ctl::Chip("ИДЁТ", Tone::Accent), None)
+        } else {
+            (Ctl::Button("Установить DDK", Weight::Primary), Some(Deed::CompGet(String::from("ddk"))))
+        };
+        y = row(pass, x, y, w, Some(Fi::Package), "DDK", &dev.ddk_state, ctl, deed);
+        y = pass.group(x, y, w, "Мои драйверы");
+        if dev.projects.is_empty() {
+            y = pass.note(x, y, w, "В ~/ddk проектов нет. Новый: ddk new <имя> --pci vvvv:dddd, затем ddk build и ddk run.");
+        }
+        for project in &dev.projects {
+            let desc = format!("PCI {} · {}", project.pci, if project.built { "собран" } else { "не собран" });
+            let ctl = if project.running { Ctl::Chip("ЗАПУЩЕН", Tone::Ok) } else { Ctl::Value("Не запущен") };
+            y = row(pass, x, y, w, Some(Fi::Cpu), &project.name, &desc, ctl, None);
+        }
+        let _ = y;
     }
 
     fn recovery(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
@@ -2196,9 +2254,84 @@ pub(super) fn update_moved() -> bool {
     SEEN.swap(key, Ordering::Relaxed) != key
 }
 
+/// Строка «Источников обновлений» (21.12): имя и состояние последнего
+/// опроса, без адреса.
+#[derive(Clone)]
+pub(super) struct ServerView {
+    pub name: String,
+    pub desc: String,
+    /// `None` — не проверялся.
+    pub chip: Option<(&'static str, Tone)>,
+}
+
+/// Время для человека: сегодня — «14:05», иначе «21.12 14:05».
+fn when(unix: u64) -> String {
+    let offset = i64::from(crate::time::offset_minutes()) * 60;
+    let at = calendar::DateTime::from_unix(unix as i64 + offset);
+    let today = crate::time::now_local().is_some_and(|now| now.year == at.year && now.month == at.month && now.day == at.day);
+    if today {
+        format!("{:02}:{:02}", at.hour, at.minute)
+    } else {
+        format!("{:02}.{:02} {:02}:{:02}", at.day, at.month, at.hour, at.minute)
+    }
+}
+
 /// Серверы обновлений из `update.cfg` — в том порядке, в каком их пробует
-/// `sysupdate`.
-pub(super) fn update_servers() -> Vec<String> {
+/// `sysupdate`, — с итогами последнего опроса (`osupdate::servers::STATUS_FILE`).
+pub(super) fn update_servers() -> Vec<ServerView> {
+    use osupdate::servers::{self, Label};
+    let status = match fs::read(servers::STATUS_FILE, 8192) {
+        Some(Ok((bytes, _))) => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => String::new(),
+    };
+    let field = |line: &str, key: &str| -> String {
+        line.split('\t').find_map(|f| f.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or("").to_string()
+    };
+    let mut spare = 0;
+    let list: Vec<ServerView> = update_server_lines()
+        .into_iter()
+        .map(|value| {
+            let name = match servers::label(&value) {
+                Label::GitHub => String::from("GitHub"),
+                Label::Mirror => String::from("Зеркало FossAi"),
+                Label::MirrorPlain => String::from("Зеркало FossAi (HTTP)"),
+                Label::Old => String::from("Прежний сервер FossAi"),
+                Label::Other(host) if !host.is_empty() => host.to_string(),
+                Label::Other(_) => {
+                    spare += 1;
+                    format!("Запасной сервер {spare}")
+                }
+            };
+            let Some(line) = status.lines().find(|line| servers::same(&value, &field(line, "server"))) else {
+                return ServerView { name, desc: String::from("Ещё не проверялся"), chip: None };
+            };
+            let at = field(line, "at").parse::<u64>().unwrap_or(0);
+            let at = if at == 0 { String::new() } else { format!(" · {}", when(at)) };
+            if field(line, "state") == "ok" {
+                let mut desc = format!("Ответ за {} мс{at}", field(line, "ms"));
+                let version = field(line, "version");
+                if !version.is_empty() {
+                    desc = format!("{desc} · предлагает {version}");
+                }
+                if field(line, "chosen") == "1" {
+                    desc.push_str(" · обновление берётся отсюда");
+                }
+                ServerView { name, desc, chip: Some(("ДОСТУПЕН", Tone::Ok)) }
+            } else {
+                let note = field(line, "note");
+                let desc = if note.is_empty() { format!("Не ответил{at}") } else { format!("Не ответил: {note}{at}") };
+                ServerView { name, desc, chip: Some(("НЕТ ОТВЕТА", Tone::Bad)) }
+            }
+        })
+        .collect();
+    for server in &list {
+        crate::kprintln!("  settings    : update source {}: {}", server.name, server.chip.map_or("не проверялся", |(label, _)| label));
+    }
+    list
+}
+
+/// Строки `server=` действующего `update.cfg`.
+fn update_server_lines() -> Vec<String> {
     let Some((bytes, _)) = config::read("update.cfg", 8192) else {
         return Vec::new();
     };
@@ -2210,11 +2343,114 @@ pub(super) fn update_servers() -> Vec<String> {
             text = String::from_utf8_lossy(&stock).to_string();
         }
     }
-    text.lines()
+    let mut list: Vec<String> = text
+        .lines()
         .filter_map(|line| line.trim().strip_prefix("server="))
-        .map(|value| value.to_string())
+        .map(|value| value.trim().to_string())
         .take(4)
-        .collect()
+        .collect();
+    // The old entry without a scheme is asked first (`sysupdate`).
+    if let Some(index) = list.iter().position(|value| !value.starts_with("http://") && !value.starts_with("https://")) {
+        let bare = list.remove(index);
+        list.insert(0, bare);
+    }
+    list
+}
+
+// ── Для разработчиков (21.12) ───────────────────────────────────────────────
+
+/// Свой драйвер из `~/ddk/<имя>/driver.cfg` (как `ddk list`).
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct DevProject {
+    pub name: String,
+    pub pci: String,
+    pub built: bool,
+    /// Пакет `ddk-<имя>` стоит — `ddk run` отдал ему устройство.
+    pub running: bool,
+}
+
+/// Что показывает «Для разработчиков»: собирается раз в секунду, пока
+/// страница открыта (режим меняется в окне подтверждения, DDK качается фоном).
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(super) struct DevInfo {
+    pub mode: crate::devmode::Mode,
+    pub ddk_installed: bool,
+    pub ddk_busy: bool,
+    pub ddk_state: String,
+    pub projects: Vec<DevProject>,
+}
+
+/// Где лежит `ddk` из сетевого компонента.
+const DDK_BIN: &str = "/opt/ddk/bin/ddk";
+
+pub(super) fn dev_info() -> DevInfo {
+    use super::super::netcomp;
+    let state = netcomp::state("ddk");
+    let package = state.as_ref().map_or_else(|| String::from("ddk"), |s| if s.package.is_empty() { String::from("ddk") } else { s.package.clone() });
+    let installed = netcomp::installed(&package);
+    let wanted = netcomp::wanted().iter().any(|id| id == "ddk");
+    let running = netcomp::running();
+    let (busy, text) = if installed {
+        let version = state.as_ref().map(|s| s.version.clone()).unwrap_or_default();
+        (false, if version.is_empty() { String::from("Установлен: clang, ld.lld, слой Linux для драйверов") } else { format!("Установлен · версия {version}") })
+    } else {
+        match &state {
+            Some(s) if wanted && s.state != "installed" => (running && !matches!(s.state.as_str(), "failed" | "retry"), netcomp::describe(s)),
+            _ if wanted && running => (true, String::from("В очереди")),
+            _ => (false, String::from("Не установлен · сетевой компонент, загрузка ~86 МБ")),
+        }
+    };
+    let home = super::super::context::home_dir();
+    let root = format!("{}/ddk", home.trim_end_matches('/'));
+    let mut projects = Vec::new();
+    if let Some(Ok(entries)) = fs::list(&root) {
+        for entry in entries.into_iter().filter(|e| matches!(e.kind, crate::vfs::NodeKind::Directory) && !e.name.starts_with('.')) {
+            let Some(Ok((bytes, _))) = fs::read(&format!("{root}/{}/driver.cfg", entry.name), 4096) else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            let value = |key: &str| text.lines().map(str::trim).find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('='))).unwrap_or("").trim().to_string();
+            let name = value("name");
+            let name = if name.is_empty() { entry.name.clone() } else { name };
+            let built = matches!(fs::read(&format!("{root}/{}/build/ldhost-{name}", entry.name), 1), Some(Ok(_)));
+            let running = netcomp::installed(&format!("ddk-{}", name.replace('_', "-")));
+            projects.push(DevProject { name, pci: value("pci"), built, running });
+            if projects.len() == 16 {
+                break;
+            }
+        }
+    }
+    projects.sort_by(|a, b| a.name.cmp(&b.name));
+    DevInfo { mode: crate::devmode::mode(), ddk_installed: installed, ddk_busy: busy, ddk_state: text, projects }
+}
+
+/// Переключатель «Режим разработчика драйверов»: тот же `ddk devmode on|off`,
+/// что набрал бы человек (ключ машины в `~/.config/ddk/devkey`, окно
+/// подтверждения ядра, `/etc/ddk.cfg`), — от имени сеанса, без терминала.
+pub(super) fn dev_mode(on: bool) -> super::Report {
+    if !matches!(fs::read(DDK_BIN, 1), Some(Ok(_))) {
+        if on {
+            crate::kprintln!("  settings    : driver developer mode: the DDK is not installed");
+            return super::Report::bad(String::from("сначала установите DDK — кнопка «Установить DDK» ниже"));
+        }
+        // DDK removed while the mode is on: nothing of it is left to trust
+        // with, the kernel turns the mode off by itself.
+        let uid = crate::user::session::credentials().uid;
+        let said = crate::devmode::command("devmode off", uid).join("; ");
+        return super::Report::ok(format!("режим выключен ({said})"));
+    }
+    let verb = if on { "on" } else { "off" };
+    let line = format!("{DDK_BIN} devmode {verb}");
+    match crate::user::spawn(&line, crate::user::session::credentials()) {
+        Ok(id) => {
+            crate::kprintln!("  settings    : started '{line}' as {id}");
+            super::Report::ok(String::from("Подтвердите в окне контроля учётных записей"))
+        }
+        Err(err) => {
+            crate::kprintln!("  settings    : cannot start '{line}': {err}");
+            super::Report::bad(format!("ddk не запустился: {err}"))
+        }
+    }
 }
 
 // ── Оформление (20.11, `ui::look`) ──────────────────────────────────────────
