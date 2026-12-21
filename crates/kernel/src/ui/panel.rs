@@ -1586,7 +1586,7 @@ impl Panel {
         let icon_x = if labelled { rect.x + m.side as i32 / 2 } else { rect.x + (rect.w as i32 - side as i32) / 2 };
         let icon_rect = Rect::new(icon_x, rect.y + (rect.h as i32 - side as i32) / 2 - ctx.px(1) as i32, side, side);
         // Окно закреплённой программы рисуется её значком: у окна программы
-        // значок общий (`dotnet`, `mono`), у закрепления — свой.
+        // значок общий (`dotnet`), у закрепления — свой.
         match slot.pin.and_then(|index| self.pins.get(index)) {
             Some(pin) => pin.art.draw(ctx, &mut self.surface, icon_rect),
             None => first.art.draw(ctx, &mut self.surface, icon_rect),

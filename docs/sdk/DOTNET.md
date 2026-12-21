@@ -60,7 +60,7 @@ if (CurrentPackage.HasPermission("net")) { /* показать «Обновит�
    находит ссылки программы на несистемные сборки (`FossAi.Sdk`), читает `<имя>.dll` рядом с ней
    и подключает их (`Vm::add_library`, `clr_vm::assembly_references`); типы, которых нет в corelib, ищутся
    в них по имени. Так в пакете `.fpk` работает любая библиотека на IL, не только SDK.
-6. Mono (`ports/mono`) работает другим путём (настоящий `DllImport` через libc); для него этот SDK не предназначен.
+6. Mono в системе нет с 21.12: программы .NET Framework 4.x - через Proton (wine-mono в префиксе) или пересборка под net10.0, см. [COMPAT.md](COMPAT.md).
 
 Добавить свой метод: объявить `extern` с `InternalCall` в `Interop`, добавить строку в `TABLE` и ветку в
 `natives::call`, метод в `Host`.

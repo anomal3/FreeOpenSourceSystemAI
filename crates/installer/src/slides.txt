@@ -36,9 +36,9 @@ en.text = The desktop, the Start menu, the taskbar and the windows work the way 
 icon = Apps
 image = apps
 ru.title = Программы для Linux и игры для Windows
-ru.text = Через Wine и Proton здесь запускаются обычные программы и игры для Windows. Программы для Linux работают без пересборки.
+ru.text = Через Proton здесь запускаются обычные программы и игры для Windows. Программы для Linux работают без пересборки.
 en.title = Linux programs and Windows games
-en.text = Wine and Proton run ordinary Windows programs and games here. Linux programs work as they are, with no rebuilding.
+en.text = Proton runs ordinary Windows programs and games here. Linux programs work as they are, with no rebuilding.
 
 [slide]
 icon = Refresh

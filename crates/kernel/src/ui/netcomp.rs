@@ -1,4 +1,4 @@
-//! Сетевые компоненты (21.12): Proton, Wine, Chromium, OBS и VLC больше не едут
+//! Сетевые компоненты (21.12): Proton, Chromium, OBS и VLC больше не едут
 //! в ISO — их скачивает установленная система.
 //!
 //! Что качать, лежит в `/etc/components.cfg` (`want=proton obs`): его пишет
@@ -43,10 +43,9 @@ pub struct Known {
 }
 
 /// Тяжёлые пакеты, ушедшие из ISO (порядок страницы).
-pub const KNOWN: [Known; 7] = [
-    Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Proton и Wine)", mib: 581 },
+pub const KNOWN: [Known; 6] = [
+    Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Wine внутри Proton)", mib: 581 },
     Known { id: "chromium", title: "Chromium", about: "Браузер Chromium из Debian", mib: 152 },
-    Known { id: "wine", title: "Wine", about: "Программы Windows без Proton", mib: 86 },
     Known { id: "obs", title: "OBS Studio", about: "Запись экрана и трансляции", mib: 245 },
     Known { id: "vlc", title: "VLC", about: "Проигрыватель видео и музыки", mib: 92 },
     // 21.12: the DDK - build, run and test a driver of Linux on this machine.
@@ -76,7 +75,8 @@ pub fn wanted() -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for line in text.lines() {
         if let Some(list) = line.trim().strip_prefix("want=") {
-            for id in list.split([' ', ',']).filter(|id| valid(id)) {
+            // 21.12: `wine` - теперь `proton` (`osupdate::components::current_id`).
+            for id in list.split([' ', ',']).filter(|id| valid(id)).map(osupdate::components::current_id) {
                 if !out.iter().any(|have| have == id) {
                     out.push(id.to_string());
                 }

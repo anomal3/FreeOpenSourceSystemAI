@@ -55,7 +55,6 @@ mod mesa;
 mod obs;
 mod proton;
 mod tmnf;
-mod wine;
 mod vlc;
 mod nodejs;
 mod rider;
@@ -590,7 +589,7 @@ struct RepoArgs {
     #[arg(long)]
     drivers: bool,
     /// Только каталог сетевых компонентов (21.12: `components`,
-    /// `components.sig` и сжатые пакеты Proton, Wine, Chromium, OBS, VLC),
+    /// `components.sig` и сжатые пакеты Proton, Chromium, OBS, VLC),
     /// без образов и индекса. Полная сборка репозитория кладёт его тоже.
     #[arg(long)]
     components: bool,

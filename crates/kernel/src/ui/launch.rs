@@ -117,7 +117,7 @@ fn desktop_field(file: &str, key: &str) -> Option<String> {
 /// Запуск программы Windows ли это: имя и откуда значок. `None` — нет
 /// (служебные вызовы сценариев, проверки GPU).
 fn classify(line: &str) -> Option<(String, Source)> {
-    let windows = ["/opt/proton/bin/fossai-proton", "/opt/wine/bin/fossai-wine", "/opt/tmnf/bin/tmnf"];
+    let windows = ["/opt/proton/bin/fossai-proton", "/opt/tmnf/bin/tmnf"];
     if !windows.iter().any(|script| line.contains(script)) {
         return None;
     }
@@ -147,7 +147,7 @@ fn classify(line: &str) -> Option<(String, Source)> {
             return Some((String::from("Diablo II: Resurrected"), Source::None));
         }
     }
-    // Путь к программе Windows среди аргументов (`fossai-wine game.exe`).
+    // Путь к программе Windows среди аргументов (`fossai-proton game.exe`).
     if let Some(exe) = words.iter().skip(2).find(|word| {
         let lower = word.to_ascii_lowercase();
         [".exe", ".msi", ".lnk", ".bat"].iter().any(|ext| lower.ends_with(ext))
@@ -158,8 +158,7 @@ fn classify(line: &str) -> Option<(String, Source)> {
     // Без аргументов — «Программы Windows» (пакет proton: настройка префикса).
     let args = words.iter().skip_while(|word| !windows.iter().any(|script| word.ends_with(script))).count();
     if args <= 1 {
-        let caption = if line.contains("fossai-wine") { "Wine" } else { "Proton" };
-        return Some((String::from(caption), Source::None));
+        return Some((String::from("Proton"), Source::None));
     }
     None
 }

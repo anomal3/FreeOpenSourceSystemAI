@@ -94,7 +94,7 @@ Proton и Wine. Архитектуры — x86-64 и aarch64, загрузка �
 - Диспетчер задач, Диспетчер устройств, «Сетевые подключения», средства администрирования
 - Ножницы (Win+Shift+S, PrtScr), запись экрана, просмотр фото, архиватор (7-Zip), `mc`
 - Офисные программы Craft: PdfCraft, WordCraft, GridCraft, MailCraft
-- C# и WinForms: свой .NET-рантайм и Mono
+- C# и WinForms: свой .NET-рантайм
 
 </details>
 
@@ -112,7 +112,7 @@ Proton и Wine. Архитектуры — x86-64 и aarch64, загрузка �
 <summary><b>Linux-программы и игры</b></summary>
 
 - Слой Linux: программы Debian работают без пересборки
-- Proton и Wine, DXVK — игры и программы Windows
+- Proton (Wine внутри), DXVK — игры и программы Windows
 - Chromium (с демонстрацией экрана и микрофоном), OBS Studio, VLC
 - Node.js и ИИ-агенты: Claude Code, Codex, Gemini CLI, OpenCode
 

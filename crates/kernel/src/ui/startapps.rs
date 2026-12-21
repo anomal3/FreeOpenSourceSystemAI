@@ -21,7 +21,7 @@ use super::window::App;
 pub enum Launch {
     /// Окно, которое открывает сам стол.
     App(App),
-    /// Программа из `/bin` и хвост её команды (сборка для `mono`/`dotnet`).
+    /// Программа из `/bin` и хвост её команды (сборка для `dotnet`).
     Program(&'static str, &'static str),
 }
 
@@ -72,7 +72,7 @@ pub static FOLDERS: [Folder; 4] = [
 /// обхода: первые четыре строки («Терминал», «Параметры», «О системе»,
 /// «Файлы») стоят на своих местах с фазы С3 — на них считают нажатия
 /// сценарии стенда.
-pub static ENTRIES: [Entry; 28] = [
+pub static ENTRIES: [Entry; 26] = [
     Entry {
         key: "terminal",
         caption: "Терминал",
@@ -163,30 +163,8 @@ pub static ENTRIES: [Entry; 28] = [
         needs: "",
         group: "/bin/calc",
     },
-    // Примеры WinForms (фазы 62a–62b) и витрина своей среды .NET. Строки нет,
-    // если нет файла примера.
-    Entry {
-        key: "forms",
-        caption: "Форма WinForms",
-        about: "пример Mono: кнопка, поле, флажок",
-        folder: "folder:sdk",
-        art: "code-editor",
-        icon: Icon::Grid,
-        launch: Launch::Program("mono", "/usr/share/mono/forms.exe"),
-        needs: "/usr/share/mono/forms.exe",
-        group: "/bin/mono",
-    },
-    Entry {
-        key: "popups",
-        caption: "Меню и списки",
-        about: "пример Mono: всплывающие окна, вопрос",
-        folder: "folder:sdk",
-        art: "code-editor",
-        icon: Icon::Grid,
-        launch: Launch::Program("mono", "/usr/share/mono/popups.exe"),
-        needs: "/usr/share/mono/popups.exe",
-        group: "/bin/mono",
-    },
+    // Витрина своей среды .NET (примеры Mono сняты 21.12). Строки нет, если
+    // нет файла примера.
     Entry {
         key: "gallery",
         caption: "Примеры .NET",

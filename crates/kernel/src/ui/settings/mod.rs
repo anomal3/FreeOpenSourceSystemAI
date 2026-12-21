@@ -98,7 +98,7 @@ pub enum Section {
     Explorer,
     Apps,
     Packages,
-    /// «Сетевые компоненты» (21.12): Proton, Wine, Chromium, OBS, VLC из
+    /// «Сетевые компоненты» (21.12): Proton, Chromium, OBS, VLC из
     /// интернета (`ui::netcomp`, `sysupdate components`).
     Components,
     Services,
@@ -341,7 +341,7 @@ impl Section {
             Section::Explorer => "Файловый менеджер",
             Section::Apps => "Пакеты и службы",
             Section::Packages => "Установленные .fpk в /opt",
-            Section::Components => "Proton, Chromium, Wine, OBS, VLC — из интернета",
+            Section::Components => "Proton, Chromium, OBS, VLC — из интернета",
             Section::Services => "Что запускает /bin/init",
             Section::DefaultApps => "Какой программой открывать файлы",
             Section::Accounts => "Кто может входить в систему",

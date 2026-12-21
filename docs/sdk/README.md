@@ -119,7 +119,7 @@ ssh -p 2222 roman@127.0.0.1 "pkg install /tmp/demo-0.1.0.fpk"
 - **Visual Studio / Rider:** «Создать проект» → «FossAi WinForms» → имя → «Собрать». Рядом с `.dll` в `bin\<Конфигурация>\` появляется `<Имя>.fpk` — его и ставят в FossAi (`pkg install <Имя>.fpk`). В окне вывода сборки: `FossAi: пакет готов - …`.
 - **Командная строка:** `dotnet new fossai-winforms -n MyApp`, `cd MyApp`, `dotnet build`.
 - **Консольная программа:** шаблон «FossAi Console» (`dotnet new fossai-console -n MyTool`). В «Пуске» её нет (`console = true` в `fossai.toml`); после `pkg install MyTool.fpk` запуск в Терминале: `/bin/dotnet /opt/mytool/MyTool.dll [аргументы]`.
-- **WPF** своя среда .NET и Mono не поддерживают (нет PresentationFramework/milcore) — шаблона нет; окно — WinForms.
+- **WPF** своя среда .NET не поддерживает (нет PresentationFramework/milcore) — шаблона нет; окно — WinForms.
 - Имя пакета, версия, описание и разрешения — в `fossai.toml` проекта. Подписать ключом разработчика: `dotnet build -p:FossAiSign=true`.
 - Без установленного упаковщика сборка не падает: собирается только `.dll` и выводится предупреждение, как его поставить.
 - Пакет шаблона для NuGet: `dotnet pack tools\fossai-templates\FossAi.Templates.csproj`.
@@ -136,8 +136,7 @@ ssh -p 2222 roman@127.0.0.1 "pkg install /tmp/demo-0.1.0.fpk"
 на вашем ПК (без него `build` скажет об этом и остановится); дерево FossAi для C# не нужно.
 
 ```text
-cargo fossai new demo-cs --lang cs                  # своя среда .NET (по умолчанию)
-cargo fossai new demo-cs --lang cs --runtime mono   # Mono, программа для .NET Framework 4.x
+cargo fossai new demo-cs --lang cs                  # своя среда .NET (/bin/dotnet)
 cd demo-cs
 cargo fossai build                                  # dotnet build -c Release -> bin/fossai/
 cargo fossai pack --unsigned                        # target/fossai/demo-cs-0.1.0.fpk
@@ -145,22 +144,20 @@ cargo fossai run                                    # шаги установк�
 ```
 
 В проекте: `demo-cs.csproj`, `Program.cs` (окно с надписью и кнопкой: по щелчку меняется текст,
-на третьем - `MessageBox`) и `fossai.toml` с `type = "dotnet"`, `runtime = "clr"|"mono"` и
-`bin = "demo-cs.dll"` (для Mono `demo-cs.exe`). Остальные поля (`name`, `version`, `summary`,
+на третьем - `MessageBox`) и `fossai.toml` с `type = "dotnet"`, `runtime = "clr"` и
+`bin = "demo-cs.dll"`. Остальные поля (`name`, `version`, `summary`,
 `caption`, `permissions`) - те же, что у Rust-проекта; для окна нужно `permissions = "windows"`.
 
 **Как система запускает .NET.** Своя среда: `/bin/dotnet /opt/<имя>/<имя>.dll` (`crates/clr-vm`,
 `crates/clr-meta`; рядом с dll лежит `<имя>.runtimeconfig.json`, как у образцов
-[`tools/dotnet/samples`](../../tools/dotnet/samples)). Mono: `/bin/mono /opt/<имя>/<имя>.exe`
-(образцы [`ports/mono/samples`](../../ports/mono/samples)). `pack` кладёт сборку, runtimeconfig
-(у Mono - `.config`) и соседние dll в корень пакета, то есть в `/opt/<имя>/`, а строку запуска
+[`tools/dotnet/samples`](../../tools/dotnet/samples)). Mono нет с 21.12 (`runtime = "mono"` -
+ошибка): программы .NET Framework 4.x - через Proton или пересборка, [COMPAT.md](COMPAT.md).
+`pack` кладёт сборку, runtimeconfig и соседние dll в корень пакета, то есть в `/opt/<имя>/`, а строку запуска
 пишет в `start=` манифеста: по ней программа попадает в «Пуск». Права порождённой программы -
 из `permissions=` пакета, хотя исполняемый файл - системный `/bin/dotnet`.
 
 **Сборка.** Своя среда: `dotnet build -c Release -o bin/fossai` для `net10.0-windows`
-(`UseWindowsForms`, как у образцов). Mono: `csc` из .NET Framework (путь Windows
-`Framework64\v4.0.30319`) или `csc`/`mcs` из PATH, иначе `dotnet build` проекта под `net472`
-(язык C# 5, ссылочные сборки .NET Framework скачает NuGet). `--arch` и `--release` для C#
+(`UseWindowsForms`, как у образцов). `--arch` и `--release` для C#
 не нужны: сборка одна на все архитектуры.
 
 Что из .NET поддерживает своя среда - в [COMPAT.md](COMPAT.md#программы-на-c-net). Проверка:

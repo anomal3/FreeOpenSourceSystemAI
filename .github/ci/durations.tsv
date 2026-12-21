@@ -142,12 +142,6 @@ mc	23
 menus	58
 mmap	6
 mobile	80
-mono	7
-mono-drawing	60
-mono-forms	18
-mono-installed	6
-mono-net	11
-mono-popups	40
 mouse	78
 multihead	84
 multihead-ui	61
@@ -322,7 +316,6 @@ wifi-ui-2k	90
 winapps	35
 winapps-real	17
 window	7
-wine	63
 winlimits	55
 winpath	14
 winsize	18

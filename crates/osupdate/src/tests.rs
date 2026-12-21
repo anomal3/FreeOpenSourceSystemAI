@@ -371,6 +371,9 @@ fn a_bad_component_record_or_a_foreign_signature_is_refused() {
     assert_eq!(components::Catalogue::parse(&good).unwrap().find("x", "x86_64").unwrap().unpacked, 5);
     assert!(components::valid_id("ldhost-ddk2"));
     assert!(!components::valid_id("-x") && !components::valid_id("a b") && !components::valid_id(""));
+    // 21.12: `want=wine` прежних установок качает Proton.
+    assert_eq!(components::current_id("wine"), "proton");
+    assert_eq!(components::current_id("obs"), "obs");
 
     let key = SigningKey::from_bytes(&[9u8; 32]);
     let trusted = Trusted::parse(&alloc::format!("ed25519 {} working\n", crate::to_hex(&key.verifying_key().to_bytes())));

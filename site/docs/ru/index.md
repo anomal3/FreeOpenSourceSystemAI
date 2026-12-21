@@ -84,7 +84,7 @@ FossAi — операционная система, написанная с пу
 
 -   **C# и WinForms**
 
-    Свой .NET-рантайм и Mono; SDK для C# с шаблонами для Visual Studio и Rider.
+    Свой .NET-рантайм; SDK для C# с шаблонами для Visual Studio и Rider.
 
     ![Программа на C# в FossAi](../assets/screens/sdk-cs.jpg)
 

@@ -249,19 +249,6 @@ pub fn probe() -> Result<Payload, Error> {
         }
     }
 
-    // Mono (фаза 60): образец и библиотеки классов — тем же шагом, что
-    // настройки. Их отсутствие установку не срывает: без них не заработает
-    // только `/bin/mono`, а там, где её не собирали, нет и её самой.
-    for (source, target) in MONO.into_iter().chain(MONO_LIB) {
-        match stat(&mut src, source, What::Defaults) {
-            Ok(size) => {
-                logln!("[payload] mono file {source}: {size} bytes");
-                items.push(Item { source, target, what: What::Defaults, size });
-            }
-            Err(_) => logln!("[payload] {source} is missing; /bin/mono will lack it"),
-        }
-    }
-
     // Шрифты (фаза 61) — тем же шагом. Без них не рисуется текст: ни у cairo,
     // ни у `System.Drawing`.
     for (source, target) in FONTS.into_iter().chain(SYSTEM_FONTS) {
@@ -345,7 +332,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 91] = [
+const PROGRAMS: [(&CStr16, &str); 90] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -492,9 +479,6 @@ const PROGRAMS: [(&CStr16, &str); 91] = [
     // очереди второго разбора). Для установщика она ничем не отличается от
     // остальных: тот же ELF, то же место на носителе, то же имя в `/bin`.
     (cstr16!("\\FREEOS\\BIN\\LUA"), "lua"),
-    // Рантайм Mono 6.14.1 (фаза 58b): едет, только если собран по рецепту
-    // `ports/mono/configure.sh`, — как Lua без `cargo xtask thirdparty`.
-    (cstr16!("\\FREEOS\\BIN\\MONO"), "mono"),
     // curl 8.23 (фаза 65d): HTTP и HTTPS из командной строки, корни — из
     // `/etc/ca.pem`. Едет, только если собран `cargo xtask thirdparty`.
     (cstr16!("\\FREEOS\\BIN\\CURL"), "curl"),
@@ -548,84 +532,6 @@ const DEFAULTS: [(&CStr16, &str); 5] = [
 /// что язык в ней работает, не набирая программу руками в терминале.
 const LUA: [(&CStr16, &str); 1] =
     [(cstr16!("\\FREEOS\\LUA\\DEMO.LUA"), "usr/share/lua/demo.lua")];
-
-/// Образец сборки C# для Mono (фаза 60).
-///
-/// Список обязан совпадать с `PAYLOAD_MONO` в `xtask/src/arch.rs`.
-const MONO: [(&CStr16, &str); 4] = [
-    (cstr16!("\\FREEOS\\MONO\\HELLO.EXE"), "usr/share/mono/hello.exe"),
-    // Фаза 61b: System.Drawing — рисует и сверяет точки картинки.
-    (cstr16!("\\FREEOS\\MONO\\DRAWING.EXE"), "usr/share/mono/drawing.exe"),
-    // Фаза 62: WinForms — форма с кнопкой, полем и флажком.
-    (cstr16!("\\FREEOS\\MONO\\FORMS.EXE"), "usr/share/mono/forms.exe"),
-    // Фаза 62b: всплывающие окна, перетаскивание, размер формы, главное меню.
-    (cstr16!("\\FREEOS\\MONO\\POPUPS.EXE"), "usr/share/mono/popups.exe"),
-];
-
-/// Библиотеки классов Mono (фаза 60) — туда, где их ищет рантайм: mscorlib в
-/// `4.5`, остальные сборки в GAC.
-///
-/// Список обязан совпадать с `MONO_BCL` в `xtask/src/cbuild.rs`. На носителе их
-/// может не быть — там, где Mono не собиралась, нет и её самой.
-const MONO_LIB: [(&CStr16, &str); 15] = [
-    (cstr16!("\\FREEOS\\MONOLIB\\MSCORLIB.DLL"), "usr/lib/mono/4.5/mscorlib.dll"),
-    // Фаза 66a: настройки рантайма (sysconfdir Mono — `/usr/lib`).
-    (cstr16!("\\FREEOS\\MONOLIB\\MACHINE.CFG"), "usr/lib/mono/4.5/machine.config"),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSTEM.DLL"),
-        "usr/lib/mono/gac/System/4.0.0.0__b77a5c561934e089/System.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSCORE.DLL"),
-        "usr/lib/mono/gac/System.Core/4.0.0.0__b77a5c561934e089/System.Core.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSCONF.DLL"),
-        "usr/lib/mono/gac/System.Configuration/4.0.0.0__b03f5f7f11d50a3a/System.Configuration.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSXML.DLL"),
-        "usr/lib/mono/gac/System.Xml/4.0.0.0__b77a5c561934e089/System.Xml.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSSEC.DLL"),
-        "usr/lib/mono/gac/System.Security/4.0.0.0__b03f5f7f11d50a3a/System.Security.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSNUM.DLL"),
-        "usr/lib/mono/gac/System.Numerics/4.0.0.0__b77a5c561934e089/System.Numerics.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSDRAW.DLL"),
-        "usr/lib/mono/gac/System.Drawing/4.0.0.0__b03f5f7f11d50a3a/System.Drawing.dll",
-    ),
-    // Фаза 62: WinForms и её ссылки.
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSWINF.DLL"),
-        "usr/lib/mono/gac/System.Windows.Forms/4.0.0.0__b77a5c561934e089/System.Windows.Forms.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\ACCESS.DLL"),
-        "usr/lib/mono/gac/Accessibility/4.0.0.0__b03f5f7f11d50a3a/Accessibility.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\MONOPSX.DLL"),
-        "usr/lib/mono/gac/Mono.Posix/4.0.0.0__0738eb9f132ed756/Mono.Posix.dll",
-    ),
-    // Фаза 66a: на неё ссылается `HttpWebRequest`.
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\MONOSEC.DLL"),
-        "usr/lib/mono/gac/Mono.Security/4.0.0.0__0738eb9f132ed756/Mono.Security.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\MONOWEB.DLL"),
-        "usr/lib/mono/gac/Mono.WebBrowser/4.0.0.0__0738eb9f132ed756/Mono.WebBrowser.dll",
-    ),
-    (
-        cstr16!("\\FREEOS\\MONOLIB\\SYSSOAP.DLL"),
-        "usr/lib/mono/gac/System.Runtime.Serialization.Formatters.Soap/4.0.0.0__b03f5f7f11d50a3a/System.Runtime.Serialization.Formatters.Soap.dll",
-    ),
-];
 
 /// Шрифты (фаза 61). Список обязан совпадать с `FONTS` в `xtask/src/cbuild.rs`.
 const FONTS: [(&CStr16, &str); 2] = [
@@ -717,7 +623,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 35] = [
+const PACKAGES: [(&CStr16, &str); 34] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Requires a package no medium carries: `pkg` refuses it (13.12).
@@ -761,8 +667,6 @@ const PACKAGES: [(&CStr16, &str); 35] = [
     (cstr16!("\\FREEOS\\PKG\\LINUXWEB.FPK"), "linuxweb-150.fpk"),
     // Java (JetBrains Runtime 25 из дистрибутива Rider) — тоже только если собран.
     (cstr16!("\\FREEOS\\PKG\\JBR.FPK"), "jbr-25.fpk"),
-    // Wine 11 (фаза 71j) — тоже только если собран.
-    (cstr16!("\\FREEOS\\PKG\\WINE.FPK"), "wine-11.fpk"),
     // GE-Proton (12.11) — только если собран и `FOSSAI_WITH_PROTON=1`.
     (cstr16!("\\FREEOS\\PKG\\PROTON.FPK"), "proton-11.fpk"),
     // Trackmania Nations Forever на Proton (12.11, шаг 8) — вместе с Proton.

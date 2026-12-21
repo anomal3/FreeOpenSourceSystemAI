@@ -2415,6 +2415,12 @@ fn find_program(name: &str) -> Option<String> {
     if exists(&native) {
         return Some(native);
     }
+    // 21.12: отдельного пакета Wine нет - `wine ...` идёт в Proton со всем
+    // его окружением (префикс `~/.proton`, `wine` без слов - Блокнот), а не
+    // в голый загрузчик `/opt/proton/bin/wine`.
+    if matches!(name, "wine" | "wine64") && exists("/opt/proton/bin/fossai-proton") && exists("/opt/debian/bin/bash") {
+        return Some(String::from("/opt/debian/bin/bash /opt/proton/bin/fossai-proton"));
+    }
     let mut packages: alloc::vec::Vec<String> = match fs::list("/opt") {
         Some(Ok(entries)) => entries.into_iter().filter(|entry| entry.kind == NodeKind::Directory).map(|entry| entry.name).collect(),
         _ => alloc::vec::Vec::new(),

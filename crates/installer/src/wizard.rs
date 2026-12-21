@@ -1854,7 +1854,7 @@ fn page_components(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
         }
         let size = st.sizes[i];
         if st.downloads[i] > 0 {
-            // A bundle partly on the medium (extras: Wine from the network).
+            // A bundle partly on the medium (a package of it from the network).
             let mut text = if size > 0 { format!("{} + ", size_text(size, ru)) } else { String::new() };
             text.push_str(&format!("~{}", size_text(st.downloads[i], ru)));
             ui.text_right(Role::Caption, r.right() - ui.u(10), r.y + ui.u(8), &text, P.ink3);

@@ -120,9 +120,6 @@ enum How {
     /// Java (JetBrains Runtime 25) из дистрибутива Rider для Linux — см.
     /// [`crate::java`].
     Java,
-    /// Wine 11 (WineHQ для bookworm) и библиотеки Debian, которые он грузит
-    /// (фаза 71j) — см. [`crate::wine`].
-    Wine,
     /// GE-Proton (12.11) без Steam и свои зависимости — см. [`crate::proton`].
     Proton,
     /// OBS Studio из Debian 13 (23.11) и то, что он загружает, — см.
@@ -211,7 +208,7 @@ struct Project {
 /// проверка компилятора, `Makefile`, работа с файлами и с памятью, и никакой
 /// зависимости от Linux. Ровно тот класс проекта, ради которого набор и
 /// существует.
-const PROJECTS: [Project; 31] = [
+const PROJECTS: [Project; 30] = [
     Project {
         name: "zlib",
         version: "1.3.1",
@@ -694,17 +691,6 @@ const PROJECTS: [Project; 31] = [
         how: How::Java,
         installs: &[],
     },
-    // Wine (фаза 71j): пакеты WineHQ для bookworm и библиотеки Debian;
-    // адреса и хеши — в `crate::wine` (качает он сам), здесь — главный пакет.
-    Project {
-        name: "wine",
-        version: "11",
-        url: crate::wine::MAIN_URL,
-        sha256: crate::wine::MAIN_SHA256,
-        unpacked: "debian",
-        how: How::Wine,
-        installs: &[],
-    },
     // Proton (12.11): готовая сборка GE-Proton и свои зависимости из Debian;
     // архив в полгигабайта — только по имени или с `FOSSAI_WITH_PROTON=1`.
     Project {
@@ -807,12 +793,6 @@ pub fn build_all(arches: &[Arch], refresh: bool, only: &[String]) -> Result<()> 
             }
             for &arch in arches {
                 crate::java::build(arch)?;
-            }
-            continue;
-        }
-        if project.how == How::Wine {
-            for &arch in arches {
-                crate::wine::build(arch)?;
             }
             continue;
         }
@@ -1244,7 +1224,7 @@ fn build(project: &Project, source: &Path, arch: Arch) -> Result<()> {
         }
         // Файлы не собираются: их кладёт `build_all`, один раз на обе
         // архитектуры.
-        How::Files(_) | How::Games(_) | How::Model | How::Debian | How::Chromium | How::Java | How::Wine | How::Proton | How::Obs | How::Vlc | How::SevenZip | How::Rupor | How::Nodejs => {
+        How::Files(_) | How::Games(_) | How::Model | How::Debian | How::Chromium | How::Java | How::Proton | How::Obs | How::Vlc | How::SevenZip | How::Rupor | How::Nodejs => {
             return Ok(());
         }
         How::NetSurf => crate::netsurf::build(source, &work, arch)?,

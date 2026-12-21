@@ -37,7 +37,7 @@ fn release_env() {
         // same file the test harness packs. The old default build/obsos-webrtc-out
         // (0.1.1 on Servo 0.8) is no longer picked up; FOSSAI_OBSOS_DIR still
         // overrides it by hand.
-        // Network components (21.12, the owner's decision): Proton, Wine,
+        // Network components (21.12, the owner's decision): Proton,
         // Chromium, OBS and VLC are not on the ISO any more - the release
         // repository carries them (`cargo xtask repo -r`, `components`), the
         // installed system downloads the chosen ones. FOSSAI_ISO_EMBED_HEAVY=1
@@ -113,7 +113,7 @@ pub fn release_iso(arch: Arch) -> Result<()> {
         bail!("release ISO too big for a GitHub release asset:\n  {}", too_big.join("\n  "));
     }
     if crate::components::online() {
-        say!("network components (Proton, Wine, Chromium, OBS, VLC) are NOT on the ISO:");
+        say!("network components (Proton, Chromium, OBS, VLC) are NOT on the ISO:");
         say!("  cargo xtask repo -r -a {} puts components, components.sig and the .fzc files into build/repo -", arch.name());
         say!("  publish them with the index (GitHub release and the mirror)");
     }

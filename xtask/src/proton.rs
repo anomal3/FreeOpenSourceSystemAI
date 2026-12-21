@@ -6,21 +6,23 @@
 //! # Что берётся из архива
 //!
 //! Каталог `files/` GE-Proton как есть: `bin/wine`, `bin/wineserver`,
-//! `lib/wine/x86_64-unix` (модули Unix, без X11/звука/USB — как у `wine.rs`),
+//! `lib/wine/x86_64-unix` (модули Unix, без X11/PulseAudio/USB),
 //! `lib/wine/{x86_64,i386}-windows` (PE-библиотеки, 32-битные — для нового
 //! WoW64, шаг 4 плана), DXVK и VKD3D-Proton, `share/wine`. Не берётся:
 //! `lib/wine/i386-unix` и `lib/i386-linux-gnu` (32-битный код Linux — его ядро
 //! не исполняет; 32-битные программы Windows пойдут новым WoW64 внутри
 //! 64-битного процесса), `share/default_pfx` (шаблон префикса Steam под
 //! X11: свой шаблон снимает сценарий `proton-prefix`, см. [`PREFIX_SNAPSHOT`]),
-//! `wine-preloader` (см. `wine.rs`).
+//! `wine-preloader` (он заранее занимает нижние адреса; у нас `ld.so` и
+//! `mmap` и так кладут всё выше 512 ГиБ, а сам он - статический PIE без
+//! метки ABI, ядро не узнаёт в нём программу Linux).
 //!
 //! # Свои зависимости
 //!
 //! Модули Unix GE-Proton собраны в Steam Runtime и ждут от него библиотек.
 //! Часть лежит в архиве (`files/lib/x86_64-linux-gnu`), остальное — по
 //! замыканию `DT_NEEDED`: что есть в корне Debian 12 — берётся оттуда, чего
-//! нет — из пакетов Debian (`wine::PACKAGES` и свои ниже). Не нашлось —
+//! нет — из пакетов Debian ([`WINE_DEPS`] и свои ниже). Не нашлось —
 //! сборка останавливается со списком: молча собранный пакет с дырой
 //! выглядел бы потом как «Wine не стартует».
 
@@ -76,8 +78,9 @@ const SKIP_PREFIXES: [&str; 12] = [
     // mmdevapi берёт его сразу и молча.
     "lib/wine/x86_64-windows/winepulse.drv",
     "lib/wine/i386-windows/winepulse.drv",
-    // wine-mono и Gecko: .NET — своим `clr-vm`, HTML-движок не нужен; в
-    // скрипте они и так выключены (`mscoree,mshtml=`).
+    // wine-mono и Gecko: .NET — своим `/bin/dotnet`, HTML-движок не нужен; в
+    // скрипте они выключены (`mscoree,mshtml=`). Программе .NET Framework
+    // wine-mono ставят в префикс сами - тогда сценарий включает `mscoree`.
     "share/wine/mono/",
     "share/wine/gecko/",
     "lib/wine/i386-unix/",
@@ -89,8 +92,8 @@ const SKIP_PREFIXES: [&str; 12] = [
     "bin/xrandr",
 ];
 
-/// Модули Unix, которые не кладутся (как `wine::SKIP_UNIX`), и модули
-/// Proton, которым нужно то, чего в системе нет:
+/// Модули Unix, которые не кладутся: им нужно то, чего в системе нет (X11,
+/// PulseAudio, GStreamer, USB, сканеры, камеры), и модули Proton:
 /// * `winedmo.so` — видео через FFmpeg (VA-API, VDPAU, DRM, X11) — позже;
 /// * `winscard.so` — смарт-карты (pcsclite);
 /// * `amd_ags_x64.so` — служба видеокарт AMD (`libdrm_amdgpu`);
@@ -125,12 +128,39 @@ const SKIP_UNIX: &[&str] = &[
     "winebth.so",
 ];
 
-/// Что `dlopen`-ит Wine сам и что должно быть: шрифты (как у `wine.rs`) и
+/// Что `dlopen`-ит Wine сам и что должно быть: шрифты (FreeType, fontconfig) и
 /// GnuTLS — HTTPS и сертификаты программ Windows (`bcrypt`, `secur32`).
 const DLOPEN: [&str; 3] = ["libfreetype.so.6", "libfontconfig.so.1", "libgnutls.so.30"];
 
+/// Пакеты Debian (снимок 20261020, `Packages` bookworm), которые нужны модулям
+/// Unix Wine (`DT_NEEDED`) и FreeType/fontconfig. До 21.12 их держал
+/// отдельный пакет Wine (`xtask/src/wine.rs`, снят: всё делает Proton).
+pub const WINE_DEPS: [(&str, &str); 15] = [
+    // `ntdll.so`: раскрутка стека.
+    ("pool/main/libu/libunwind/libunwind8_1.6.2-3_amd64.deb", "7b297868682836e4c87be349f17e4a56bc287586e3576503e84a5cb5485ce925"),
+    ("pool/main/x/xz-utils/liblzma5_5.4.1-1+deb12u1_amd64.deb", "f96d8876b53ec89d76a992bc199679b818cf518225a768954d9451fb556a4eb7"),
+    // `winewayland.so` (libwayland и libxkbcommon перекрывает [`TRIXIE`]).
+    ("pool/main/w/wayland/libwayland-client0_1.21.0-1_amd64.deb", "1f002d028b8b79eec9847c636d8886d10dfe8c884cc2bebe18086b1391c5a28d"),
+    ("pool/main/w/wayland/libwayland-egl1_1.21.0-1_amd64.deb", "cb4225f0e15e00a3570d4cbc288c87ff477d73e741c3f1c5a6d47cf350d45378"),
+    ("pool/main/libf/libffi/libffi8_3.4.4-1_amd64.deb", "6d9f6c25c30efccce6d4bceaa48ea86c329a3432abb360a141f76ac223a4c34a"),
+    ("pool/main/libx/libxkbcommon/libxkbcommon0_1.5.0-1_amd64.deb", "e3fe045b9a33a101de1c5a912a4a10928db055c3f68930f47eccbb44d7c7d54e"),
+    ("pool/main/libx/libxkbcommon/libxkbregistry0_1.5.0-1_amd64.deb", "5324e265dffb33dd0b8d4d8e8730bd459ad3476d80035077fee8eaffa551e4f7"),
+    ("pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3~deb12u6_amd64.deb", "4460e39dda10a815881374217cde08474747cfa018358cd8612c14b390eff53b"),
+    ("pool/main/i/icu/libicu72_72.1-3+deb12u1_amd64.deb", "f7f6f99c6d7b025914df2447fc93e11d22c44c0c8bdd8b6f36691c9e7ddcef88"),
+    // `win32u.so` открывает FreeType сам (`dlopen`): без него нет текста.
+    ("pool/main/f/freetype/libfreetype6_2.12.1+dfsg-5+deb12u4_amd64.deb", "8043e479f73f29992d652e3f9dfe8b17f9780c7ea6330afe379ec5f9f188ac44"),
+    ("pool/main/libp/libpng1.6/libpng16-16_1.6.39-2+deb12u5_amd64.deb", "a56d64bfaa9da12aafb83347909e62e6fd5fd251e6b34c194065911a30359978"),
+    ("pool/main/b/brotli/libbrotli1_1.0.9-2+b6_amd64.deb", "563b4caec1aa5e876bd3355b36e7a38e1484baf5a293b48d1e8bd22db786e4d7"),
+    ("pool/main/b/bzip2/libbz2-1.0_1.0.8-5+b1_amd64.deb", "54149da3f44b22d523b26b692033b84503d822cc5122fed606ea69cc83ca5aeb"),
+    ("pool/main/e/expat/libexpat1_2.5.0-1+deb12u2_amd64.deb", "2255e62fc22a86d2c544b8a3f516da9aee19383ad5742722ab4ce7f66a30dbc8"),
+    // Fontconfig (`dlopen`): без него `win32u` Wine 11 зовёт `FcPatternCreate`
+    // по пустому указателю в конце `gdi_init` — `user32` не доходит до
+    // станции окон, и `explorer /desktop` плодится без конца (06.11).
+    ("pool/main/f/fontconfig/libfontconfig1_2.14.1-4_amd64.deb", "16ee38d374e064f534116dc442b086ef26f9831f1c0af7e5fb4fe4512e700649"),
+];
+
 /// Свои пакеты Debian (снимок 20261020, `Packages` bookworm) сверх
-/// `wine::PACKAGES`: GnuTLS и то, на чём он стоит; libudev - для
+/// [`WINE_DEPS`]: GnuTLS и то, на чём он стоит; libudev - для
 /// `winebus.so` (gamepads, 24.11.2026: it reads sysfs itself, no udevd).
 const PACKAGES: [(&str, &str); 9] = [
     ("pool/main/s/systemd/libudev1_252.39-1~deb12u2_amd64.deb", "6f7e08f11c4809d2e5998c775f7b423ab5ec2ce0309494b4a2615037052245e2"),
@@ -158,7 +188,7 @@ const GLIBC: [(&str, &str); 1] = [(
 /// зовёт `wl_display_create_queue_with_name` (libwayland 1.23) и
 /// `xkb_compose_table_iterator_*` (libxkbcommon 1.6) — с библиотеками
 /// bookworm `dlopen` драйвера молча падал, и `explorer` оставался без окна.
-/// Раскладываются после `wine::PACKAGES` и перекрывают их.
+/// Раскладываются после [`WINE_DEPS`] и перекрывают их.
 const TRIXIE: [(&str, &str); 4] = [
     ("pool/main/w/wayland/libwayland-client0_1.23.1-3_amd64.deb", "d1607e1db1a7c5378a2e5c6ae7b20f64dc6acf134f953d84a7f5204b74339f33"),
     ("pool/main/w/wayland/libwayland-egl1_1.23.1-3_amd64.deb", "7c5c3429028b39b9432792db08cb218c43891df439ebc648b83ebee676a80ec5"),
@@ -340,7 +370,7 @@ pub fn build(arch: Arch) -> Result<()> {
     let mut base: BTreeMap<String, Node> = BTreeMap::new();
     unpack(&cache, &crate::debian::PACKAGES, &mut base)?;
     let mut deps: BTreeMap<String, Node> = BTreeMap::new();
-    unpack(&cache, &crate::wine::PACKAGES, &mut deps)?;
+    unpack(&cache, &WINE_DEPS, &mut deps)?;
     unpack(&cache, &PACKAGES, &mut deps)?;
     // Пути в trixie — `usr/lib/…` (usrmerge), как и у этих пакетов bookworm:
     // свежие версии ложатся поверх.
@@ -536,7 +566,12 @@ pub fn build(arch: Arch) -> Result<()> {
         # (13.11): с работающим RPC он вешал UI Automation (`com_event_handlers_cs`),\n\
         # и создание окна игры ждало его без конца. `nsiproxy.sys` снова включён\n\
         # (16.11): ядро отвечает netlink, SIOCGIF* и /proc/net.\n\
-        export WINEDLLOVERRIDES=\"mscoree,mshtml,tabtip.exe=${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}\"\n\
+        # `mscoree` (.NET Framework, 21.12 - Mono в системе больше нет):\n\
+        # выключен, пока в префиксе нет wine-mono; поставили его туда\n\
+        # (`wine msiexec /i wine-mono-…-x86.msi`) - программы .NET Framework\n\
+        # идут через него.\n\
+        M=mscoree,; [ -d \"$WINEPREFIX/drive_c/windows/mono\" ] && M=\n\
+        export WINEDLLOVERRIDES=\"${M}mshtml,tabtip.exe=${WINEDLLOVERRIDES:+;$WINEDLLOVERRIDES}\"\n\
         export WINEDEBUG=${WINEDEBUG:-fixme-all}\n\
         # Геймпады (24.11.2026): ядро показывает каждый как виртуальный\n\
         # геймпад Steam Input (28de:11ff, `/dev/input/eventN`), winebus делает\n\

@@ -172,11 +172,8 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
             .iter()
             .map(|(name, path)| (format!("bin/{name}"), path.clone()))
             .collect();
-        // Библиотеки классов Mono (фаза 60) — только вместе с самой `mono`:
-        // без рантайма они мёртвый груз в девять мегабайт.
         // Шрифты (фаза 61) — всегда, если подготовлены.
-        let with_mono = programs.iter().any(|(name, _)| *name == "mono");
-        extra.extend(crate::cbuild::foreign_files(with_mono).into_iter().map(|file| (file.image, file.host)));
+        extra.extend(crate::cbuild::foreign_files().into_iter().map(|file| (file.image, file.host)));
         // Проверочные программы Linux (фаза 71a) — в `/compat/linux/bin`.
         if !programs.is_empty() {
             match crate::cbuild::build_linux_programs(opts.arch) {

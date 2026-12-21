@@ -16,7 +16,7 @@
 //!
 //! # Network components (21.12)
 //!
-//! Proton, Wine, Chromium, OBS and VLC ([`ONLINE`]) are no longer on the
+//! Proton, Chromium, OBS and VLC ([`ONLINE`]) are no longer on the
 //! release ISO (it hit GitHub's 2 GiB limit): the release repository carries
 //! them (`components` catalogue, `osupdate::components`). A component whose
 //! files are missing on the medium but are all network packages is still
@@ -66,7 +66,6 @@ pub const CATALOG: [Component; 12] = [
             "sopwith-2.9.0.fpk",
             "netsurf-3.11.fpk",
             "llama-0.7.0.fpk",
-            "wine-11.fpk",
             "jbr-25.fpk",
             "rupor-1.9.50.fpk",
         ],
@@ -90,10 +89,9 @@ pub struct Online {
 const MIB: u64 = 1024 * 1024;
 
 /// The network packages (21.12), sizes of the fzc containers of 0.9.1292.
-pub const ONLINE: [Online; 5] = [
+pub const ONLINE: [Online; 4] = [
     Online { file: "linuxweb-150.fpk", id: "chromium", download: 152 * MIB },
     Online { file: "proton-11.fpk", id: "proton", download: 581 * MIB },
-    Online { file: "wine-11.fpk", id: "wine", download: 86 * MIB },
     Online { file: "obs-30.fpk", id: "obs", download: 245 * MIB },
     Online { file: "vlc-3.0.fpk", id: "vlc", download: 92 * MIB },
 ];

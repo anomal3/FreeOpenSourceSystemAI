@@ -34,7 +34,7 @@ group proton-gl proton-gl-run proton-keep
 group radv-soft-vk radv-debug proton-d3d
 group proton-hw14 proton-sound proton-sound-hda proton-winedevice proton-run
 # winapps-real wants exactly one prefix (~/.proton) and two shortcuts: away from
-# proton-run (~/.p32) and wine (~/.wine); proton-rupor adds Rupor after it.
+# proton-run (~/.p32); proton-rupor adds Rupor after it.
 group proton-gamepad winapps-real proton-rupor
 # Installers of Proton (tolerant): once per segment.
 group wayland-wine-monitors proton-mouse proton
@@ -52,13 +52,13 @@ apart update-resume update-ui
 # Strict «pkg: installed proton|chromium» on a disk without them.
 apart proton-prefix | iso-installed-pkgs wayland-wine-monitors proton-gl radv-soft-vk nvk-soft-vk proton-net proton-tmnf proton-hw14 proton-gamepad proton-cef proton-hw21
 apart chromium-ready | iso-installed-pkgs chromium-screenshare chromium-screenshare-pick chromium-desktop
-# winapps-real: one prefix only (proton-run makes ~/.p32, wine ~/.wine).
-noafter proton-hw14 wine | proton-gamepad
+# winapps-real: one prefix only (proton-run makes ~/.p32).
+noafter proton-hw14 | proton-gamepad
 # chromium-window counts desktop icons (5 / 4): no package that adds icons
 # (Wine shortcuts, tmnf, OBS, ...) before it (run 50237448549: after proton-tmnf).
-noafter iso-installed-pkgs wayland-wine-monitors proton-gl radv-soft-vk nvk-soft-vk proton-net proton-tmnf proton-hw14 proton-gamepad proton-cef proton-hw21 obs ai-agents vlc wine rupor-linux | chromium-window
+noafter iso-installed-pkgs wayland-wine-monitors proton-gl radv-soft-vk nvk-soft-vk proton-net proton-tmnf proton-hw14 proton-gamepad proton-cef proton-hw21 obs ai-agents vlc rupor-linux | chromium-window
 # Known bug (17.12, open): `pkg remove debian` loses the file removal after a
 # reboot; the next boot's `pkg install` of debian or of anything on it fails
 # with error -14 and waits out its step cap (run 50159771223: 25 min each).
 # These end with debian removed: no debian user after them in one segment.
-noafter linux-debian linux-net wayland wayland-flip chromium chromium-window chromium-media | linux-debian linux-net pkg-remove-reset wayland wayland-classic wayland-flip wayland-clipboard snip-wayland wayland-multihead wayland-wine-monitors proton-mouse chromium wine proton obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors ai-agents bluegent linux-args-links shell-flags ai-bun vlc proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-tmnf proton-perf proton-hw14 proton-tmnf-run proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run winapps-real proton-rupor proton-cef proton-hw21 rupor-linux proton-prefix proton-prefix-fetch chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop btrfs-churn chromium-ready
+noafter linux-debian linux-net wayland wayland-flip chromium chromium-window chromium-media | linux-debian linux-net pkg-remove-reset wayland wayland-classic wayland-flip wayland-clipboard snip-wayland wayland-multihead wayland-wine-monitors proton-mouse chromium proton obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors ai-agents bluegent linux-args-links shell-flags ai-bun vlc proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-tmnf proton-perf proton-hw14 proton-tmnf-run proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run winapps-real proton-rupor proton-cef proton-hw21 rupor-linux proton-prefix proton-prefix-fetch chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop btrfs-churn chromium-ready

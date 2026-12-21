@@ -726,12 +726,9 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                 }
             }
 
-            // Библиотеки классов Mono (фаза 60) — только вместе с самой `mono`,
-            // как и в образе RAM-диска. Источник — результат сборки, а не
+            // Шрифты (фаза 61): источник — результат сборки, а не
             // репозиторий, поэтому они не в `IMAGE_SHARE`.
-            // Шрифты (фаза 61) — тем же путём.
-            let with_mono = built.programs().any(|(name, _)| name == "mono");
-            for file in crate::cbuild::foreign_files(with_mono) {
+            for file in crate::cbuild::foreign_files() {
                 payload.push(read_payload(&file.medium, &file.host)?);
             }
 

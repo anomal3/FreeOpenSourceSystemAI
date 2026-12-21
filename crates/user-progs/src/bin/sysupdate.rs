@@ -213,7 +213,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "install" => exit(install(argument)),
         "driver" => exit(driver(argument, args.get(3))),
         "drivers" => exit(keep_catalogue(argument)),
-        // 21.12: network components (Proton, Wine, Chromium, OBS, VLC).
+        // 21.12: network components (Proton, Chromium, OBS, VLC).
         // 21.12: `components accept <id>` - the licence of a non-free one.
         "components" if argument == Some("accept") => exit(components_accept(args.get(3))),
         "components" => exit(components(argument)),
@@ -1835,7 +1835,7 @@ fn create_truncated(path: &str) -> i64 {
 
 // ── Сетевые компоненты (21.12) ───────────────────────────────────────────────
 //
-// Proton, Wine, Chromium, OBS и VLC больше не едут в ISO: их файлы лежат в
+// Proton, Chromium, OBS и VLC больше не едут в ISO: их файлы лежат в
 // репозитории обновлений рядом с индексом, а подписанный каталог `components`
 // (`osupdate::components`) говорит, какой файл качать и с каким SHA-256.
 // Установщик пишет выбранные в `/etc/components.cfg` (`want=proton obs`);
@@ -1982,17 +1982,41 @@ fn write_text(path: &str, text: &str) -> bool {
 }
 
 /// Имена из `want=` в `/etc/components.cfg`.
+///
+/// Заменённые компоненты прежних выпусков (21.12: `wine` -> `proton`,
+/// `comps::current_id`) читаются новым именем, и строка `want=` в файле
+/// переписывается: на установленной системе, где выбрали Wine, ставится Proton.
 fn wanted_ids() -> Vec<String> {
     let text = read_text(COMP_CONFIG, 8192).unwrap_or_default();
     let mut out: Vec<String> = Vec::new();
+    let mut renamed = false;
     for line in text.lines() {
         if let Some(list) = line.trim().strip_prefix("want=") {
             for id in list.split([' ', ',']).filter(|id| comps::valid_id(id)) {
-                if !out.iter().any(|have| have == id) {
-                    out.push(id.to_string());
+                let current = comps::current_id(id);
+                renamed |= current != id;
+                if !out.iter().any(|have| have == current) {
+                    out.push(current.to_string());
                 }
             }
         }
+    }
+    if renamed {
+        let mut fixed = String::new();
+        let mut written = false;
+        for line in text.lines() {
+            if line.trim().starts_with("want=") {
+                if !written {
+                    fixed.push_str(&format!("want={}\n", out.join(" ")));
+                    written = true;
+                }
+            } else {
+                fixed.push_str(line);
+                fixed.push('\n');
+            }
+        }
+        let ok = write_text(COMP_CONFIG, &fixed);
+        Line::to_log().str("sysupdate: компоненты: want= ").str(&out.join(" ")).str(if ok { " (wine -> proton)" } else { " (wine -> proton, не записано)" }).end();
     }
     out
 }

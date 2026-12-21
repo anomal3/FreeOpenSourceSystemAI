@@ -250,15 +250,6 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         } else {
             say!("пакет java пропущен: нет {} — собрать: cargo xtask thirdparty --only java", path.display());
         }
-        // Wine (фаза 71j) — тоже от `xtask thirdparty`.
-        let path = crate::wine::package_path();
-        if crate::components::off_medium(crate::wine::PACKAGE_FILE) {
-            say!("пакет wine не на носителе: сетевой компонент (FOSSAI_HEAVY_ONLINE=1)");
-        } else if path.is_file() {
-            samples.push((crate::wine::PACKAGE_FILE, fs::read(&path)?));
-        } else {
-            say!("пакет wine пропущен: нет {} — собрать: cargo xtask thirdparty --only wine", path.display());
-        }
         // Proton (12.11) — больше гигабайта, только с `FOSSAI_WITH_PROTON=1`.
         let path = crate::proton::package_path();
         if !crate::proton::enabled() {
@@ -341,7 +332,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
 /// Пакеты игр: только на установочный носитель, не в RAM-диск живой системы.
 /// Там же llama.cpp (фаза 70d) — по той же причине: десятки мегабайт.
 /// NetSurf (начато 03.11) — тоже: пять мегабайт, которые нужны не каждому.
-pub const GAMES: [&str; 15] = [
+pub const GAMES: [&str; 14] = [
     "freedoom-0.13.fpk",
     "sopwith-2.9.0.fpk",
     "netsurf-3.11.fpk",
@@ -349,7 +340,6 @@ pub const GAMES: [&str; 15] = [
     "debian-12.fpk",
     "linuxweb-150.fpk",
     "jbr-25.fpk",
-    "wine-11.fpk",
     crate::proton::PACKAGE_FILE,
     crate::tmnf::PACKAGE_FILE,
     crate::obs::PACKAGE_FILE,
@@ -850,8 +840,7 @@ fn update_root_bytes(programs: &[(&'static str, PathBuf)]) -> Result<u64> {
                 .len();
         }
     }
-    let with_mono = programs.iter().any(|(name, _)| *name == "mono");
-    for file in crate::cbuild::foreign_files(with_mono) {
+    for file in crate::cbuild::foreign_files() {
         content += fs::metadata(&file.host)
             .with_context(|| format!("не удалось узнать размер {}", file.host.display()))?
             .len();
@@ -1097,10 +1086,9 @@ fn build_root_image(
         }
     }
 
-    // Чужие файлы образа — библиотеки классов Mono (фаза 60), шрифты (фаза
-    // 61): тот же набор, что кладёт установщик, и тем же условием.
-    let with_mono = programs.iter().any(|(name, _)| *name == "mono");
-    for file in crate::cbuild::foreign_files(with_mono) {
+    // Чужие файлы образа — шрифты (фаза 61): тот же набор, что кладёт
+    // установщик.
+    for file in crate::cbuild::foreign_files() {
         let data = fs::read(&file.host).with_context(|| format!("не удалось прочитать {}", file.host.display()))?;
         fs_image
             .write_file_path(&mut disk, &file.image, &data, 0o644, 0, 0)
@@ -1195,7 +1183,7 @@ pub fn place_updates(
         .lookup(&mut dev, ext2::ROOT_INODE, "media")
         .map_err(|err| anyhow::anyhow!("не удалось прочитать корень образа: {err}"))?;
     if let Some((dir, _)) = media {
-        for name in [crate::debian::PACKAGE_FILE, crate::chromium::PACKAGE_FILE, crate::java::PACKAGE_FILE, crate::wine::PACKAGE_FILE, crate::proton::PACKAGE_FILE, crate::tmnf::PACKAGE_FILE, crate::obs::PACKAGE_FILE, crate::vlc::PACKAGE_FILE, crate::rupor::PACKAGE_FILE, crate::nodejs::PACKAGE_FILE, BIG_FILE_NAME] {
+        for name in [crate::debian::PACKAGE_FILE, crate::chromium::PACKAGE_FILE, crate::java::PACKAGE_FILE, crate::proton::PACKAGE_FILE, crate::tmnf::PACKAGE_FILE, crate::obs::PACKAGE_FILE, crate::vlc::PACKAGE_FILE, crate::rupor::PACKAGE_FILE, crate::nodejs::PACKAGE_FILE, BIG_FILE_NAME] {
             match fs.unlink(&mut dev, dir, name) {
                 Ok(()) => say!("стенд: /media/{name} убран, чтобы освободить место под обновления"),
                 Err(ext2::Error::NotFound) => {}

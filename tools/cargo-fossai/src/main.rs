@@ -2,7 +2,7 @@
 //!
 //! ```text
 //! cargo fossai new <name> [--sdk <path>]   a new Rust project from the template
-//! cargo fossai new <name> --lang cs [--runtime clr|mono]   a new C# project
+//! cargo fossai new <name> --lang cs     a new C# project (net10.0, /bin/dotnet)
 //! cargo fossai build [--release] [--arch x86_64|aarch64]
 //! cargo fossai pack  [--release] [--unsigned] [--key <file>] [-o <file.fpk>]
 //! cargo fossai run   [--launch]            how to start FossAi and install the package
@@ -17,9 +17,10 @@
 //! The keys of the system (`build/keys`) are never touched.
 //!
 //! A C# project (`type = "dotnet"` in `fossai.toml`) is built by the .NET SDK
-//! (`dotnet build`; for `runtime = "mono"` by `csc` when it is found) and packed as
-//! the assembly with its `.runtimeconfig.json`; the package starts it with
-//! `/bin/dotnet` (the own .NET runtime of the system) or `/bin/mono`.
+//! (`dotnet build`) and packed as the assembly with its `.runtimeconfig.json`;
+//! the package starts it with `/bin/dotnet` (the .NET runtime of the system).
+//! Mono (`runtime = "mono"`, .NET Framework 4.x) was removed on 21.12: such a
+//! program is retargeted to net10.0 or run as a Windows `.exe` through Proton.
 
 use std::env;
 use std::fs;
@@ -60,7 +61,7 @@ fn main() -> ExitCode {
 const USAGE: &str = "cargo fossai - FossAi SDK tool
 
   cargo fossai new <name> [--sdk <path-to-FossAi-tree>]
-  cargo fossai new <name> --lang cs [--runtime clr|mono]
+  cargo fossai new <name> --lang cs
   cargo fossai build [--release] [--arch x86_64|aarch64]
   cargo fossai pack  [--release] [--unsigned] [--key <file>] [-o <file.fpk>]
   cargo fossai run   [--launch]
@@ -142,7 +143,7 @@ fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
 // --- new ---------------------------------------------------------------------------
 
 fn new(args: &[String]) -> Res<()> {
-    let name = args.first().filter(|a| !a.starts_with('-')).ok_or("usage: cargo fossai new <name> [--lang rust|cs] [--runtime clr|mono] [--sdk <path>]")?;
+    let name = args.first().filter(|a| !a.starts_with('-')).ok_or("usage: cargo fossai new <name> [--lang rust|cs] [--sdk <path>]")?;
     if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') || name.is_empty() {
         return Err("the name may hold only letters, digits, '-' and '_'".into());
     }
@@ -334,9 +335,9 @@ fn build(args: &[String]) -> Res<PathBuf> {
 
 // --- C# projects ---------------------------------------------------------------------
 //
-// Two ways to run .NET in FossAi (docs/sdk/README.md, "Программа на C#"):
-//   clr  - the own runtime (`/bin/dotnet`, crates/clr-vm): net10.0-windows, WinForms;
-//   mono - Mono with WinForms (`/bin/mono`): a .NET Framework 4.x `.exe`.
+// .NET in FossAi (docs/sdk/README.md, "Программа на C#"): `runtime = "clr"`,
+// `/bin/dotnet`, net10.0-windows with WinForms. `runtime = "mono"` (Mono,
+// .NET Framework 4.x) was removed on 21.12 - see [`NO_MONO`].
 
 /// The project is C# if `fossai.toml` says `type = "dotnet"`.
 fn is_dotnet(project: &Path) -> bool {
@@ -354,17 +355,16 @@ fn identifier(name: &str) -> String {
 
 fn new_cs(name: &str, dir: &Path, args: &[String]) -> Res<()> {
     let runtime = option(args, "--runtime").unwrap_or("clr");
-    if runtime != "clr" && runtime != "mono" {
-        return Err(format!("unknown --runtime {runtime} (clr: the own .NET of FossAi, or mono)"));
+    if runtime == "mono" {
+        return Err(NO_MONO.into());
+    }
+    if runtime != "clr" {
+        return Err(format!("unknown --runtime {runtime} (clr: the .NET of FossAi, /bin/dotnet)"));
     }
     let ns = identifier(name);
     fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     let put = |path: &str, text: String| fs::write(dir.join(path), text).map_err(|e| format!("{path}: {e}"));
-    let (csproj, program, bin) = if runtime == "clr" {
-        (CSPROJ_CLR, PROGRAM_CLR, format!("{name}.dll"))
-    } else {
-        (CSPROJ_MONO, PROGRAM_MONO, format!("{name}.exe"))
-    };
+    let (csproj, program, bin) = (CSPROJ_CLR, PROGRAM_CLR, format!("{name}.dll"));
     put(&format!("{name}.csproj"), csproj.replace("{name}", name).replace("{ns}", &ns))?;
     put("Program.cs", program.replace("{name}", name).replace("{ns}", &ns))?;
     let mut manifest = format!(
@@ -372,7 +372,7 @@ fn new_cs(name: &str, dir: &Path, args: &[String]) -> Res<()> {
          name = \"{name}\"\nversion = \"0.1.0\"\nsummary = \"My first FossAi program in C#\"\ncaption = \"{name}\"\n\
          # What the program needs: net files windows devices jit (space separated)\n\
          permissions = \"windows\"\n\
-         # A .NET program: built by `dotnet build`, started by /bin/dotnet (runtime = \"clr\") or /bin/mono.\n\
+         # A .NET program: built by `dotnet build`, started by /bin/dotnet (runtime = \"clr\").\n\
          type = \"dotnet\"\nruntime = \"{runtime}\"\n\
          # The main assembly made by `cargo fossai build`.\nbin = \"{bin}\"\n"
     );
@@ -409,29 +409,6 @@ const CSPROJ_CLR: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
     <DebugType>none</DebugType>
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
-
-</Project>
-"#;
-
-/// A project for Mono: a .NET Framework 4.7.2 program, as `ports/mono/samples`.
-const CSPROJ_MONO: &str = r#"<Project Sdk="Microsoft.NET.Sdk">
-
-  <!-- Программа для Mono в FossAi (/bin/mono): .exe для .NET Framework 4.x.
-       Язык C# 5 - как у csc из .NET Framework (ports/mono/samples). -->
-  <PropertyGroup>
-    <OutputType>WinExe</OutputType>
-    <TargetFramework>net472</TargetFramework>
-    <LangVersion>5</LangVersion>
-    <AssemblyName>{name}</AssemblyName>
-    <RootNamespace>{ns}</RootNamespace>
-    <DebugType>none</DebugType>
-    <GenerateAssemblyInfo>false</GenerateAssemblyInfo>
-  </PropertyGroup>
-
-  <ItemGroup>
-    <Reference Include="System.Windows.Forms" />
-    <Reference Include="System.Drawing" />
-  </ItemGroup>
 
 </Project>
 "#;
@@ -502,67 +479,6 @@ internal sealed class MainForm : Form
 }
 "#;
 
-const PROGRAM_MONO: &str = r#"// {name}: a FossAi program in C# for Mono (WinForms, .NET Framework 4.x).
-//
-// Язык - C# 5 (без $"..." и ?.): тот же файл собирает и csc из .NET Framework,
-// и `dotnet build`. Для окна сообщения - MessageBox.Show("текст").
-
-using System;
-using System.Drawing;
-using System.Windows.Forms;
-
-namespace {ns}
-{
-    static class Program
-    {
-        [STAThread]
-        static void Main ()
-        {
-            Console.WriteLine ("{name}: start");
-            Application.Run (new MainForm ());
-        }
-    }
-
-    class MainForm : Form
-    {
-        readonly Label label;
-        readonly Button button;
-        int clicks;
-
-        public MainForm ()
-        {
-            Text = "{name}";
-            ClientSize = new Size (360, 140);
-
-            label = new Label ();
-            label.Text = "Hello from {name}";
-            label.Location = new Point (16, 16);
-            label.Size = new Size (320, 24);
-
-            button = new Button ();
-            button.Text = "Click me";
-            button.Location = new Point (16, 56);
-            button.Size = new Size (120, 32);
-            button.Click += delegate {
-                clicks++;
-                label.Text = "Clicked " + clicks + (clicks == 1 ? " time" : " times");
-                Console.WriteLine ("{name}: " + label.Text);
-                if (clicks == 3)
-                    MessageBox.Show ("Three clicks!", "{name}");
-            };
-            Controls.Add (label);
-            Controls.Add (button);
-        }
-
-        protected override void OnShown (EventArgs e)
-        {
-            base.OnShown (e);
-            Console.WriteLine ("{name}: shown");
-        }
-    }
-}
-"#;
-
 /// The runtimeconfig of the samples of the own runtime, for a build that made none.
 const RUNTIMECONFIG_CLR: &str = r#"{
   "runtimeOptions": {
@@ -587,12 +503,16 @@ const RUNTIMECONFIG_CLR: &str = r#"{
 "#;
 
 const NO_DOTNET: &str = "the .NET SDK is not installed (`dotnet` was not found in PATH). \
-Install the .NET SDK 10 or newer from https://dotnet.microsoft.com/download and run the command again \
-(a Mono project can also be built with csc/mcs, if it is in PATH)";
+Install the .NET SDK 10 or newer from https://dotnet.microsoft.com/download and run the command again";
+
+/// `runtime = "mono"` (21.12: Mono is no longer in FossAi).
+const NO_MONO: &str = "runtime = \"mono\" is not supported any more: FossAi has no Mono since 21.12. \
+Retarget the program to net10.0-windows (runtime = \"clr\", started by /bin/dotnet), \
+or run the .NET Framework .exe as a Windows program through Proton (wine-mono in its prefix)";
 
 /// What `build` of a C# project made.
 struct CsBuild {
-    /// `/bin/dotnet` or `/bin/mono`.
+    /// `/bin/dotnet`.
     launcher: &'static str,
     /// The main assembly (a name in the root of the package).
     main: String,
@@ -611,25 +531,12 @@ fn dotnet_major() -> Res<u32> {
     text.trim().split('.').next().and_then(|major| major.parse().ok()).ok_or_else(|| format!("cannot read the .NET SDK version `{}`", text.trim()))
 }
 
-/// csc of .NET Framework (Windows) or csc/mcs from PATH - for a Mono project.
-fn find_csc() -> Option<(PathBuf, bool)> {
-    if let Some(windir) = env::var_os("WINDIR").or_else(|| env::var_os("SystemRoot")) {
-        let path = PathBuf::from(windir).join(r"Microsoft.NET\Framework64\v4.0.30319\csc.exe");
-        if path.is_file() {
-            return Some((path, false));
-        }
-    }
-    for (name, mcs) in [("csc", false), ("mcs", true)] {
-        if Command::new(name).arg("-help").output().is_ok() {
-            return Some((PathBuf::from(name), mcs));
-        }
-    }
-    None
-}
-
 fn build_cs(project: &Path, args: &[String]) -> Res<CsBuild> {
     let manifest = fs::read_to_string(project.join("fossai.toml")).map_err(|e| format!("fossai.toml: {e}"))?;
     let runtime = field(&manifest, "runtime").unwrap_or_else(|| "clr".into());
+    if runtime == "mono" {
+        return Err(NO_MONO.into());
+    }
     let bin = field(&manifest, "bin").ok_or("fossai.toml has no `bin` (the main assembly, e.g. demo.dll)")?;
     let name = bin.rsplit_once('.').map_or(bin.as_str(), |(stem, _)| stem).to_string();
     // `--from <dir>` (10.12): the assembly is already built there - by Visual
@@ -651,28 +558,7 @@ fn build_cs(project: &Path, args: &[String]) -> Res<CsBuild> {
         .find(|p| p.extension().is_some_and(|x| x == "csproj"))
         .ok_or("no .csproj in the project folder")?;
 
-    let mut done = from.is_some();
-    if !done && runtime == "mono" {
-        // As ports/mono/samples/build.sh: the csc of .NET Framework; without it - dotnet build.
-        if let Some((csc, mcs)) = find_csc() {
-            let mut cmd = Command::new(&csc);
-            let exe = out.join(&bin);
-            if mcs {
-                cmd.arg("-target:winexe").arg(format!("-out:{}", exe.display())).args(["-r:System.Windows.Forms.dll", "-r:System.Drawing.dll"]);
-            } else {
-                cmd.args(["-nologo", "-optimize+", "-target:winexe"]).arg(format!("-out:{}", exe.display()));
-                cmd.args(["-r:System.Windows.Forms.dll", "-r:System.Drawing.dll"]);
-            }
-            cmd.arg("Program.cs").current_dir(project);
-            println!("cargo fossai: building {bin} with {} (Mono)", csc.display());
-            let status = cmd.status().map_err(|e| format!("cannot run {}: {e}", csc.display()))?;
-            if !status.success() {
-                return Err(format!("{} failed", csc.display()));
-            }
-            done = true;
-        }
-    }
-    if !done {
+    if from.is_none() {
         let major = dotnet_major()?;
         if runtime == "clr" && major < 10 {
             return Err(format!("the .NET SDK {major} is too old: the own runtime of FossAi needs a program for net10.0 (SDK 10 or newer)"));
@@ -693,12 +579,6 @@ fn build_cs(project: &Path, args: &[String]) -> Res<CsBuild> {
     let main_path = out.join(&bin);
     let main_data = fs::read(&main_path).map_err(|e| format!("{}: {e} (does AssemblyName in the .csproj match `bin` of fossai.toml?)", main_path.display()))?;
     let mut files = vec![Entry { path: bin.clone(), mode: 0o644, uid: 0, gid: 0, data: main_data }];
-    if runtime == "mono" {
-        // The libraries and settings of the program next to it; no symbols.
-        add_siblings(&mut files, &out, &bin, &["dll", "config"])?;
-        println!("cargo fossai: built {}", main_path.display());
-        return Ok(CsBuild { launcher: "/bin/mono", main: bin, files });
-    }
     let config_name = format!("{name}.runtimeconfig.json");
     let config = fs::read(out.join(&config_name)).unwrap_or_else(|_| RUNTIMECONFIG_CLR.as_bytes().to_vec());
     files.push(Entry { path: config_name, mode: 0o644, uid: 0, gid: 0, data: config });
@@ -916,7 +796,7 @@ fn run(args: &[String]) -> Res<()> {
     println!("       ssh -p 2222 roman@127.0.0.1 \"pkg install /tmp/{name}-{version}.fpk\"");
     if is_dotnet(&project) {
         println!("3. The program is in the Start menu as \"{name}\"; from the shell: the `start=` line of /var/lib/pkg/{name}.pkg");
-        println!("   (run /bin/dotnet /opt/{name}/<bin>.dll, or run /bin/mono /opt/{name}/<bin>.exe for Mono).");
+        println!("   (run /bin/dotnet /opt/{name}/<bin>.dll).");
     } else {
         println!("3. The program is in the Start menu as \"{name}\", or run /opt/{name}/bin/<bin>.");
     }

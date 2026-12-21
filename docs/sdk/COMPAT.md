@@ -49,7 +49,7 @@
 
 ## Программы на C# (.NET)
 
-Две среды, обе запускают программу из пакета (`start=/bin/dotnet ...` или `/bin/mono ...`):
+Одна среда - своя (`/bin/dotnet`), она запускает программу из пакета (`start=/bin/dotnet ...`):
 
 - **Своя среда** (`runtime = "clr"`, `crates/clr-vm`, `crates/clr-meta`): сборки, собранные обычным
   .NET SDK, выполняются без переделки. Цель - `net10.0` или `net10.0-windows`; для окон -
@@ -66,11 +66,16 @@
   форм - в пикселях как в коде (шаблон ставит `AutoScaleMode.None`). Сомневаетесь - соберите малый
   образец и запустите.
   Сеть и файлы вне каталога программы идут через `permissions` пакета (`net`, `files`).
-- **Mono** (`runtime = "mono"`, `ports/mono`): `.exe` для .NET Framework 4.x, WinForms
-  и `System.Drawing` на окнах стола, сокеты и HTTP (`net`); язык - тот, что понимает ваш
-  компилятор (шаблон держит C# 5, чтобы собирался и `csc` из .NET Framework). Первый
-  запуск дольше (JIT).
+- **Программы .NET Framework 4.x** (`.exe` под `net20`...`net48`). Mono в системе больше нет
+  (21.12; `runtime = "mono"` у `cargo fossai` - ошибка с подсказкой). Есть два пути:
+  пересоберите программу под `net10.0`/`net10.0-windows` (своя среда выше), или запускайте
+  `.exe` как программу Windows через Proton (`pkg install proton`, двойной щелчок по `.exe`,
+  в терминале `wine программа.exe`). Пакет Proton не везёт wine-mono: поставьте его в префикс
+  сами (`wine msiexec /i wine-mono-<версия>-x86.msi`, файл - с
+  [dl.winehq.org/wine/wine-mono](https://dl.winehq.org/wine/wine-mono/)); как только в
+  префиксе есть `C:\windows\mono`, `fossai-proton` включает `mscoree`, и программы .NET
+  Framework идут через wine-mono.
 
 Версия среды привязана к образу системы: сборка для своей среды работает на той системе,
-где есть `/bin/dotnet` (проверить: `pkg list`, `run /bin/dotnet`); Mono - там, где есть `/bin/mono`.
+где есть `/bin/dotnet` (проверить: `pkg list`, `run /bin/dotnet`).
 

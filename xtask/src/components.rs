@@ -1,5 +1,5 @@
 //! Сетевые компоненты (21.12, решение владельца): тяжёлые необязательные
-//! пакеты — Proton, Wine, Chromium, OBS, VLC — больше не едут в ISO.
+//! пакеты — Proton, Chromium, OBS, VLC — больше не едут в ISO.
 //!
 //! ISO 0.9.1292 — 2 047 868 928 байт, до предела ассета GitHub (2 ГиБ − 64 МиБ,
 //! проверка в `release-iso`) оставалось 32,5 МБ. Эти пакеты выкладываются
@@ -51,7 +51,6 @@ pub fn heavy() -> Vec<Heavy> {
     vec![
         Heavy { id: "chromium", title: "Chromium", file: crate::chromium::PACKAGE_FILE, path: crate::chromium::package_path() },
         Heavy { id: "proton", title: "Proton", file: crate::proton::PACKAGE_FILE, path: crate::proton::package_path() },
-        Heavy { id: "wine", title: "Wine", file: crate::wine::PACKAGE_FILE, path: crate::wine::package_path() },
         Heavy { id: "obs", title: "OBS Studio", file: crate::obs::PACKAGE_FILE, path: crate::obs::package_path() },
         Heavy { id: "vlc", title: "VLC", file: crate::vlc::PACKAGE_FILE, path: crate::vlc::package_path() },
     ]

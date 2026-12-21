@@ -43,8 +43,8 @@ Workflow `.github/workflows/scenarios.yml` прогоняет `cargo xtask test`
 
 ## Тяжёлые пакеты (`heavy-scenarios.txt`, `heavy.sh`)
 
-Debian, Chromium, Wine, Proton (+Trackmania), OBS, VLC, Rupor, Node.js, Java,
-OBSOS, Craft и Mono в облаке не собираются. Их сценарии пропускаются, если нет
+Debian, Chromium, Proton (+Trackmania), OBS, VLC, Rupor, Node.js, Java,
+OBSOS и Craft в облаке не собираются. Их сценарии пропускаются, если нет
 файлов группы; в Summary есть таблица «Пропущены».
 
 Чтобы они шли, владелец выкладывает готовые пакеты со своего ПК в выпуск

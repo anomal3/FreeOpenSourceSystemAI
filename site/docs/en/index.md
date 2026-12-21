@@ -84,7 +84,7 @@ FossAi is an operating system written in Rust starting from an empty folder: its
 
 -   **C# and WinForms**
 
-    Own .NET runtime and Mono; a C# SDK with templates for Visual Studio and Rider.
+    Own .NET runtime; a C# SDK with templates for Visual Studio and Rider.
 
     ![A C# program in FossAi](../assets/screens/sdk-cs.jpg)
 

@@ -109,7 +109,7 @@ pub fn handlers(path: &str, all: bool) -> Vec<Handler> {
         windows: false,
     });
     for launcher in super::panel::list_packages() {
-        if launcher.start.is_empty() || matches!(launcher.name.as_str(), "proton" | "debian" | "wine") {
+        if launcher.start.is_empty() || matches!(launcher.name.as_str(), "proton" | "debian") {
             continue;
         }
         let fits = !ext.is_empty() && launcher.opens.split(',').any(|known| known.trim().eq_ignore_ascii_case(&ext));

@@ -233,70 +233,12 @@ pub const C_PROGRAMS: [CProgram; 12] = [
 /// исходниками, а четверть мегабайта в `/bin` ради возможности заранее собрать
 /// их в байткод — цена без спроса.
 ///
-/// `mono` (фаза 58b) — рантайм Mono 6.14.1, собранный своим `configure` по
-/// рецепту `ports/mono/configure.sh`. Библиотеки классов к нему — [`MONO_BCL`]
-/// (фаза 60).
+/// `mono` (фаза 58b, рантайм Mono 6.14.1) снят 21.12: .NET — своим
+/// `/bin/dotnet`, программы .NET Framework — через Proton.
 ///
 /// `curl` (фаза 65d) — программа самого curl 8.23 поверх libcurl, mbedTLS и
 /// zlib, собранная его `configure`.
-pub const FOREIGN_PROGRAMS: [&str; 4] = ["lua", "mono", "curl", crate::sevenzip::PROGRAM];
-
-/// Библиотеки классов Mono, которые едут в образ рядом с `/bin/mono` (фаза 60):
-/// имя сборки и каталог в образе.
-///
-/// Сборки IL, одни на обе архитектуры, — начальный набор `monolite` из архива
-/// исходников 6.14.1, ровно под наш рантайм (почему не из пакета — в
-/// `ports/mono/bcl.sh`, он их и кладёт в [`mono_bcl_dir`]). Три сборки — то, без
-/// чего не работает консольная программа на C#; с фазы 61b — System.Drawing
-/// (её тот же сценарий собирает из исходников) и четыре сборки, без которых
-/// она не загружается (замыкание ссылок System.Configuration).
-///
-/// Раскладка — та же, что у установленной Mono на Linux, и она не выбор, а
-/// требование рантайма. `mscorlib` он ищет в `<prefix>/lib/mono/4.5`, prefix —
-/// `/usr` (`ports/mono/configure.sh`). Все остальные сборки со строгим именем —
-/// **только** в GAC: `lib/mono/gac/<имя>/<версия>__<токен>/`. Положенная рядом
-/// с mscorlib `System.dll` не находится вовсе: у настоящей установки файлы в
-/// `4.5` — ссылки в GAC, а не сами сборки.
-///
-/// Третье поле — имя 8.3 на установочном носителе (FAT), каталог там —
-/// [`crate::arch::PAYLOAD_MONO_LIB_DIR`]. Список обязан совпадать с `MONO_LIB`
-/// в `crates/installer/src/payload.rs`.
-pub const MONO_BCL: [(&str, &str, &str); 15] = [
-    ("mscorlib.dll", "usr/lib/mono/4.5", "MSCORLIB.DLL"),
-    // Фаза 66a: настройки рантайма — схемы адресов `WebRequest` и прочее.
-    // sysconfdir Mono — `/usr/lib` (`ports/mono/configure.sh`).
-    ("machine.config", "usr/lib/mono/4.5", "MACHINE.CFG"),
-    ("System.dll", "usr/lib/mono/gac/System/4.0.0.0__b77a5c561934e089", "SYSTEM.DLL"),
-    ("System.Core.dll", "usr/lib/mono/gac/System.Core/4.0.0.0__b77a5c561934e089", "SYSCORE.DLL"),
-    // Фаза 61b: замыкание ссылок System.Configuration — её типы System.dll
-    // грузит вместе с `System.Diagnostics.Switch` (см. `ports/mono/bcl.sh`).
-    ("System.Configuration.dll", "usr/lib/mono/gac/System.Configuration/4.0.0.0__b03f5f7f11d50a3a", "SYSCONF.DLL"),
-    ("System.Xml.dll", "usr/lib/mono/gac/System.Xml/4.0.0.0__b77a5c561934e089", "SYSXML.DLL"),
-    ("System.Security.dll", "usr/lib/mono/gac/System.Security/4.0.0.0__b03f5f7f11d50a3a", "SYSSEC.DLL"),
-    ("System.Numerics.dll", "usr/lib/mono/gac/System.Numerics/4.0.0.0__b77a5c561934e089", "SYSNUM.DLL"),
-    // Фаза 66a: на неё ссылается `HttpWebRequest` (поле поставщика TLS) — без
-    // неё не грузится и обычный HTTP.
-    ("Mono.Security.dll", "usr/lib/mono/gac/Mono.Security/4.0.0.0__0738eb9f132ed756", "MONOSEC.DLL"),
-    // Фаза 61b: собрана из исходников 6.14.1 (`ports/mono/bcl.sh`); ключ у неё
-    // другой — тот же, что у System.Drawing из .NET Framework.
-    ("System.Drawing.dll", "usr/lib/mono/gac/System.Drawing/4.0.0.0__b03f5f7f11d50a3a", "SYSDRAW.DLL"),
-    // Фаза 62: WinForms с драйвером окон FreeOS и то, на что она ссылается
-    // (System.Data — нет, см. `ports/mono/bcl.sh`).
-    ("System.Windows.Forms.dll", "usr/lib/mono/gac/System.Windows.Forms/4.0.0.0__b77a5c561934e089", "SYSWINF.DLL"),
-    ("Accessibility.dll", "usr/lib/mono/gac/Accessibility/4.0.0.0__b03f5f7f11d50a3a", "ACCESS.DLL"),
-    ("Mono.Posix.dll", "usr/lib/mono/gac/Mono.Posix/4.0.0.0__0738eb9f132ed756", "MONOPSX.DLL"),
-    ("Mono.WebBrowser.dll", "usr/lib/mono/gac/Mono.WebBrowser/4.0.0.0__0738eb9f132ed756", "MONOWEB.DLL"),
-    (
-        "System.Runtime.Serialization.Formatters.Soap.dll",
-        "usr/lib/mono/gac/System.Runtime.Serialization.Formatters.Soap/4.0.0.0__b03f5f7f11d50a3a",
-        "SYSSOAP.DLL",
-    ),
-];
-
-/// Куда `ports/mono/bcl.sh` кладёт библиотеки классов на машине сборки.
-pub fn mono_bcl_dir() -> PathBuf {
-    toolchain_dir().join("mono-bcl/4.5")
-}
+pub const FOREIGN_PROGRAMS: [&str; 3] = ["lua", "curl", crate::sevenzip::PROGRAM];
 
 /// Шрифты, которые едут в образ (фаза 61): имя, каталог в образе, имя 8.3 на
 /// носителе.
@@ -368,7 +310,7 @@ pub fn fonts_dir() -> PathBuf {
     toolchain_dir().join("fonts")
 }
 
-/// Чужой файл образа — не программа: библиотека классов Mono, шрифт.
+/// Чужой файл образа — не программа: шрифт.
 pub struct ForeignFile {
     /// Путь в образе, без ведущей косой.
     pub image: String,
@@ -378,26 +320,14 @@ pub struct ForeignFile {
     pub medium: String,
 }
 
-/// Чужие файлы образа: библиотеки классов Mono — только вместе с самой
-/// `mono` (без рантайма они мёртвый груз в девять мегабайт), и шрифты.
+/// Чужие файлы образа: шрифты.
 ///
-/// Каждая группа — все файлы или ни одного: без mscorlib Mono не запускает
-/// ничего, а половина набора падала бы на первой же ссылке на недостающую
-/// сборку — посреди работы, а не при запуске. Не подготовлены — пусто, как у
+/// Каждая группа — все файлы или ни одного. Не подготовлены — пусто, как у
 /// чужих программ: система обязана собираться и без них. Один список на всех,
 /// кто собирает образ (RAM-диск, установочный носитель, образ обновления), —
 /// по той же причине, по которой есть `arch::IMAGE_SHARE`.
-pub fn foreign_files(with_mono: bool) -> Vec<ForeignFile> {
+pub fn foreign_files() -> Vec<ForeignFile> {
     let mut out = Vec::new();
-    if with_mono {
-        out.extend(foreign_group(
-            &MONO_BCL,
-            &mono_bcl_dir(),
-            crate::arch::PAYLOAD_MONO_LIB_DIR,
-            "библиотеки классов Mono",
-            "sh ports/mono/bcl.sh",
-        ));
-    }
     out.extend(foreign_group(&FONTS, &fonts_dir(), crate::arch::PAYLOAD_FONTS_DIR, "шрифты", "cargo xtask thirdparty"));
     out.extend(foreign_group(&SYSTEM_FONTS, &system_fonts_dir(), crate::arch::PAYLOAD_FONTS_DIR, "шрифты системы", "assets/fonts"));
     out
