@@ -390,4 +390,53 @@ struct dmi_header { u8 type; u8 length; u16 handle; } __packed;
 static inline long kelvin_to_celsius(unsigned long t) { return (long)t - 273; }
 static inline unsigned long celsius_to_kelvin(long t) { return (unsigned long)(t + 273); }
 
+/* ---- brcmfmac (21.12) --------------------------------------------------------- */
+
+/* errno: "invalid exchange" - what brcmf_fil_cmd_data makes of an error of
+ * the firmware (fwil.c; the firmware's own BCME_* code goes to the log). */
+#ifndef EBADE
+#define EBADE 52
+#endif
+
+/* string.h of lib/string.c and string_helpers.c: the module parameters and
+ * the firmware's feature list (common.c, feature.c), the random-MAC and
+ * board-type parsing of pcie.c and cfg80211.c. Bodies: wdrv.c. */
+char *ldh_strsep(char **s, const char *ct);
+char *ldh_strreplace(char *s, char old, char new);
+char *ldh_skip_spaces(const char *s);
+char *ldh_strchrnul(const char *s, int c);
+char *ldh_strnstr(const char *s1, const char *s2, size_t len);
+#define strsep ldh_strsep
+#define strreplace ldh_strreplace
+#define skip_spaces ldh_skip_spaces
+#define strchrnul ldh_strchrnul
+#define strnstr ldh_strnstr
+
+#ifndef pci_err
+#define pci_err(pdev, fmt, ...) dev_err(&(pdev)->dev, fmt, ##__VA_ARGS__)
+#endif
+
+/* Platform data (common.c: the brcmfmac platform device of embedded boards):
+ * the host has no platform devices - the probe is never called. */
+static inline void *dev_get_platdata(const struct device *dev) { return dev->platform_data; }
+static inline int platform_driver_probe(struct platform_driver *drv, int (*probe)(struct platform_device *))
+{
+	(void)drv;
+	(void)probe;
+	return -ENODEV;
+}
+
+/* A number written to a debugfs file (core.c "reset"; no debugfs here). */
+static inline int kstrtou8_from_user(const char __user *s, size_t count, unsigned int base, u8 *res)
+{
+	char buf[8];
+
+	if (count > sizeof(buf) - 1)
+		count = sizeof(buf) - 1;
+	if (copy_from_user(buf, s, count))
+		return -EFAULT;
+	buf[count] = '\0';
+	return kstrtou8(buf, base, res);
+}
+
 #endif /* LDHOST_WDRV_H */

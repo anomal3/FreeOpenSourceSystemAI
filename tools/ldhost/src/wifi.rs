@@ -26,7 +26,7 @@ use ldhost_rt::abi::{
     WIFI_CMD_ADD_KEY, WIFI_CMD_AUTHORIZE, WIFI_CMD_CONNECT, WIFI_CMD_DEL_KEYS, WIFI_CMD_DISCONNECT,
     WIFI_CMD_POWER, WIFI_CMD_SCAN, WIFIDEV_DRIVER_ATH9K, WIFIDEV_DRIVER_ATH10K,
     WIFIDEV_DRIVER_ATH11K, WIFIDEV_DRIVER_BRCMFMAC, WIFIDEV_DRIVER_HWSIM, WIFIDEV_DRIVER_IWLWIFI,
-    WIFIDEV_DRIVER_MT76, WIFIDEV_DRIVER_RTW88, WIFIDEV_DRIVER_RTW89, WIFIRING_BYTES,
+    WIFIDEV_DRIVER_MT76, WIFIDEV_DRIVER_RTLWIFI, WIFIDEV_DRIVER_RTW88, WIFIDEV_DRIVER_RTW89, WIFIRING_BYTES,
     WIFIRING_CMD_HEAD_AT, WIFIRING_CMD_SLOTS, WIFIRING_CMD_TAIL_AT, WIFIRING_DATA_SLOTS,
     WIFIRING_DRIVER_AT, WIFIRING_EVT_HEAD_AT, WIFIRING_EVT_SLOTS, WIFIRING_EVT_TAIL_AT,
     WIFIRING_FLAGS_AT, WIFIRING_HEADER_BYTES, WIFIRING_MAC_AT, WIFIRING_MAGIC, WIFIRING_MAGIC_AT,
@@ -107,14 +107,18 @@ fn driver_id(driver: &str) -> Option<(u32, &'static str)> {
         "ath9k" => (WIFIDEV_DRIVER_ATH9K, "Qualcomm Atheros 802.11n (ath9k, Linux driver)"),
         "ath10k_pci" => (WIFIDEV_DRIVER_ATH10K, "Qualcomm Atheros 802.11ac (ath10k, Linux driver)"),
         "ath11k_pci" => (WIFIDEV_DRIVER_ATH11K, "Qualcomm 802.11ax (ath11k, Linux driver)"),
-        "rtw88_pci" | "rtw_8822be" | "rtw_8822ce" | "rtw_8821ce" | "rtw_8723de" => {
+        "brcmfmac" => (WIFIDEV_DRIVER_BRCMFMAC, "Broadcom FullMAC (brcmfmac, Linux driver)"),
+        // The PCI driver of a chip module is named after the module (21.12:
+        // rtw89_8851be, rtw89_8922ae, mt7925e, rtl8192ce ... had no ring
+        // name and the host left) - by the family's prefix.
+        d if d.starts_with("rtw_") || d.starts_with("rtw88") => {
             (WIFIDEV_DRIVER_RTW88, "Realtek 802.11ac (rtw88, Linux driver)")
         }
-        "rtw89_pci" | "rtw89_8852ae" | "rtw89_8852be" | "rtw89_8852ce" => {
-            (WIFIDEV_DRIVER_RTW89, "Realtek 802.11ax (rtw89, Linux driver)")
+        d if d.starts_with("rtw89") => (WIFIDEV_DRIVER_RTW89, "Realtek 802.11ax (rtw89, Linux driver)"),
+        d if d.starts_with("mt7") => (WIFIDEV_DRIVER_MT76, "MediaTek Wi-Fi (mt76, Linux driver)"),
+        d if d.starts_with("rtl8") || d == "rtl_pci" => {
+            (WIFIDEV_DRIVER_RTLWIFI, "Realtek 802.11n/ac (rtlwifi, Linux driver)")
         }
-        "mt7921e" | "mt7615e" | "mt7915e" => (WIFIDEV_DRIVER_MT76, "MediaTek Wi-Fi (mt76, Linux driver)"),
-        "brcmfmac" => (WIFIDEV_DRIVER_BRCMFMAC, "Broadcom FullMAC (brcmfmac, Linux driver)"),
         _ => return None,
     })
 }

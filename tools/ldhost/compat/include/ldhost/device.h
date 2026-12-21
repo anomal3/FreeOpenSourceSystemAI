@@ -57,6 +57,8 @@ struct device_driver {
 	bool suppress_bind_attrs;
 	const struct of_device_id *of_match_table;
 	const struct acpi_device_id *acpi_match_table;
+	/* sysfs "coredump" of the device (brcmfmac, 21.12): nobody calls it. */
+	void (*coredump)(struct device *dev);
 };
 
 struct device_type { const char *name; };

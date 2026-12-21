@@ -111,6 +111,16 @@
 #define CONFIG_RTL8192EE 1
 #define CONFIG_RTL8821AE 1
 
+/* brcmfmac (21.12): Broadcom FullMAC PCIe - BCM4350, 4356, 4358, 4359, 4364,
+ * 4365, 4366, 4371, 4377/4378/4387 (Apple), 43602. The PCIe bus with its
+ * msgbuf protocol only (no SDIO/USB: no BCDC, fwsignal); the vendor parts
+ * wcc/cyw/bca built in (fwvid.c without request_module); no BRCMDBG,
+ * BRCM_TRACING, OF, DMI, ACPI. */
+#define CONFIG_BRCMUTIL 1
+#define CONFIG_BRCMFMAC 1
+#define CONFIG_BRCMFMAC_PROTO_MSGBUF 1
+#define CONFIG_BRCMFMAC_PCIE 1
+
 /* ---- RCU (types.h has the read side; the callbacks wait for the turn) --------- */
 
 #undef call_rcu

@@ -82,11 +82,28 @@ void free_netdev(struct net_device *dev)
 	kfree(dev);
 }
 
+#ifdef LDH_WIFI
+int ldh_register_netdevice(struct net_device *dev);
+void ldh_unregister_netdevice(struct net_device *dev);
+#endif
+
 int register_netdev(struct net_device *dev)
 {
 	char *at = strchr(dev->name, '%');
 	int err;
 
+#ifdef LDH_WIFI
+	/* A wireless interface a fullmac driver registers itself (brcmfmac,
+	 * 21.12; mac80211 goes through register_netdevice): the netdev notifiers
+	 * must see it - cfg80211 links its wdev to the wiphy there, and the
+	 * Wi-Fi bridge finds it on the wiphy, not among the wired cards. */
+	if (dev->ieee80211_ptr) {
+		rtnl_lock();
+		err = ldh_register_netdevice(dev);
+		rtnl_unlock();
+		return err;
+	}
+#endif
 	if (at)
 		snprintf(dev->name, sizeof(dev->name), "eth%d", netdev_count);
 	if (dev->netdev_ops && dev->netdev_ops->ndo_init) {
@@ -108,6 +125,14 @@ int register_netdev(struct net_device *dev)
 
 void unregister_netdev(struct net_device *dev)
 {
+#ifdef LDH_WIFI
+	if (dev->ieee80211_ptr) {
+		rtnl_lock();
+		ldh_unregister_netdevice(dev);
+		rtnl_unlock();
+		return;
+	}
+#endif
 	if (dev->reg_state != NETREG_REGISTERED)
 		return;
 	dev_close(dev);

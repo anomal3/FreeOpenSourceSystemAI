@@ -2387,6 +2387,8 @@ pub const WIFIDEV_DRIVER_RTW89: u32 = 7;
 pub const WIFIDEV_DRIVER_MT76: u32 = 8;
 /// Driver id: `brcmfmac (linux)`.
 pub const WIFIDEV_DRIVER_BRCMFMAC: u32 = 9;
+/// Driver id: `rtlwifi (linux)` (21.12).
+pub const WIFIDEV_DRIVER_RTLWIFI: u32 = 10;
 /// Command: scan (see [`NETDEV_WIFI_REGISTER`] for the payloads).
 pub const WIFI_CMD_SCAN: u16 = 1;
 /// Command: authenticate and associate.

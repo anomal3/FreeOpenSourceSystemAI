@@ -69,6 +69,36 @@ use ldhost_rt::{
 
 ldhost_rt::entry!(main);
 
+/// After `probe`: many drivers finish in work items of the layer (21.12) -
+/// brcmfmac, iwlwifi and rtlwifi get their firmware through
+/// `request_firmware_nowait`, and only its callback registers the interface;
+/// ath10k and mt76 register their wiphy from a work. Turn the loop (work,
+/// timers, interrupts) until a wired interface or a Wi-Fi station is there,
+/// at most 30 s (the firmware is read from its package and booted). Nothing
+/// to wait for when probe registered it itself (e1000, hwsim).
+fn wait_for_interface(handle: usize) {
+    let start = uptime_ms();
+    let mut sleep = 0u32;
+    while wifi::find().is_none() && linux::NetDev::first().is_none() {
+        if uptime_ms().saturating_sub(start) >= 30_000 {
+            return;
+        }
+        let mut came = 0i64;
+        if sleep > 0 {
+            came = device_wait(handle, u64::from(sleep.min(100)));
+            if came < 0 {
+                sleep_ms(1);
+                came = 0;
+            }
+        }
+        sleep = linux::poll(came);
+    }
+    let waited = uptime_ms().saturating_sub(start);
+    if waited > 0 {
+        Line::new().str("ldhost: the interface came ").num(waited).str(" ms after probe").end();
+    }
+}
+
 /// The interface name the kernel gives a Linux driver: its id in the ring
 /// header (`NETDEV_DRIVER_*`, the kernel's table in `user/driver.rs` names it
 /// `<driver> (linux)`). Any other driver (13.12) goes by name:
@@ -313,6 +343,7 @@ fn main(args: Args) -> ! {
     if code < 0 {
         fail("the Linux driver did not take the device", i64::from(code));
     }
+    wait_for_interface(handle);
     // A wireless card: cfg80211 has its station interface now.
     if let Some(wdev) = wifi::find() {
         if linux::NetDev::first().is_none_or(|eth| eth.mac()[..3] != AIR_PREFIX) {

@@ -15,7 +15,10 @@
 //! `LICENCE.iwlwifi_firmware` - not in `wifi-iwlwifi`: that package is the
 //! native driver's (its list, `drives` and parser are `crates/iwlwifi`, which
 //! knows only the MVM cards); the host asks for them by the bare name, so they
-//! lie flat in `firmware/` ([`flat`]). A new driver adds its files and licence
+//! lie flat in `firmware/` ([`flat`]); and brcmfmac (21.12, `brcm/brcmfmac*-pcie.bin`:
+//! BCM4350, 4356, 43570, 4358, 43602, 4366, 4371) under `LICENCE.broadcom_bcm43xx`
+//! and `LICENCE.cypress` - Cypress's 4356/43570 images and CLM blobs lie under
+//! the `brcm/` names WHENCE links them to ([`flat`]). A new driver adds its files and licence
 //! to [`FILES`] (ath9k needs none).
 //! Same tag of linux-firmware as the other packages
 //! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
@@ -119,13 +122,38 @@ pub const FILES: &[(&str, u64, &str)] = &[
     ("intel/iwlwifi/iwlwifi-6000g2a-6.ucode", 677296, "9c435c7f413ff2ff1320604c68beb6e8239bb93522dc4b7c02c8cc94a393d88a"),
     ("intel/iwlwifi/iwlwifi-6000g2b-6.ucode", 679436, "49f2408828b9b8ea3818f487a7c0b736d13879d4fcd21cf1082d41e03fb00e4f"),
     ("intel/iwlwifi/iwlwifi-6050-5.ucode", 469780, "aff6b154449646db106b85c7a086ddae30913ebdc499228a9d0be8d523dfcac1"),
+    // brcmfmac (21.12): `brcm/brcmfmac<chip>-pcie.bin` of every PCIe chip of
+    // v6.12 that linux-firmware has (`brcmf_pcie_fwnames`: 4350 and its C2
+    // revision, 4358, 43602 - not its access-point image `.ap.bin` - 4366 B/C,
+    // 4371 under Broadcom's licence; 4356 and 43570 with their CLM blobs, which
+    // `BRCMF_FW_CLM_DEF` asks for, are Cypress's - linked by WHENCE). None for
+    // 4355, 4359, 4364, 4365, 43596 and Apple's 4377/4378/4387; no NVRAM
+    // `.txt` (the three of 4356 are for boards named by DMI, the host has none).
+    ("LICENSES/LICENCE.broadcom_bcm43xx", 4178, "b16056fc91b82a0e3e8de8f86c2dac98201aa9dc3cbd33e8d38f1b087fcec30d"),
+    ("LICENSES/LICENCE.cypress", 8914, "ae0db6cc4db33941148df0f67de53e76a77b1b5a46b3165edb7040aa2750015f"),
+    ("brcm/brcmfmac4350-pcie.bin", 626140, "5691d1e0ceb70baf18efb7a0ec6cb84feb9edd2d0700c525b42930c4e7e4b845"),
+    ("brcm/brcmfmac4350c2-pcie.bin", 623304, "423c2373faf403ce39c822312f8f4810e63f5b67ea62bfd60552af119591b115"),
+    ("brcm/brcmfmac4358-pcie.bin", 634361, "f04d8fdc0a0a301ccbbf543a2b470108c64ee341360f3450ed4fa9bbee04337c"),
+    ("brcm/brcmfmac43602-pcie.bin", 635449, "bf4cfc23ee952a3d82ef33a0f5f87853201c98f1bed034876a910f354f37862d"),
+    ("brcm/brcmfmac4366b-pcie.bin", 1105361, "ab4d5012393aed59dc76e27d6e11d1c8f821ab24c3005436dee8d799b6298224"),
+    ("brcm/brcmfmac4366c-pcie.bin", 1120971, "a250275c81c626de4379591d367624b7d9da99a665a946738e657217a9d9e53e"),
+    ("brcm/brcmfmac4371-pcie.bin", 623448, "ffb7180db84dfa77171ab920412f68bfc801b4c5d0f89252b9effdedafb3ff7c"),
+    ("cypress/cyfmac4356-pcie.bin", 616174, "ce4ed5a7389634c37c1920b0d70e12c4be17e43cc6f191800240c3aa02e20ca2"),
+    ("cypress/cyfmac4356-pcie.clm_blob", 5750, "8107aa3926c7a4ec35d8a0c508d5b563fa8b0b4a146aa912d6f3b2b4c06c1e4f"),
+    ("cypress/cyfmac43570-pcie.bin", 558388, "5aeb8c18d6eca4ad1df580fdd97bb7a0ce0a286c109cab81532aca768ef9a560"),
+    ("cypress/cyfmac43570-pcie.clm_blob", 5750, "3b170fa97e3f03f9527904abab70af3551874e2a0b4e5bb399285dc0c77732c8"),
 ];
 
 /// Where a file of [`FILES`] lies under `firmware/` of the package: as in
 /// linux-firmware, but Intel's `intel/iwlwifi/<name>` flat (21.12) - iwlwifi
-/// asks for `iwlwifi-<chip>-<api>.ucode` (WHENCE links it to the root).
-fn flat(name: &str) -> &str {
-    name.strip_prefix("intel/iwlwifi/").unwrap_or(name)
+/// asks for `iwlwifi-<chip>-<api>.ucode` (WHENCE links it to the root) - and
+/// Cypress's `cypress/cyfmac<chip>-pcie.*` under the `brcm/brcmfmac<chip>-pcie.*`
+/// WHENCE links it to (21.12: brcmfmac asks only for the `brcm/` name).
+fn flat(name: &str) -> String {
+    if let Some(rest) = name.strip_prefix("cypress/cyfmac") {
+        return format!("brcm/brcmfmac{rest}");
+    }
+    name.strip_prefix("intel/iwlwifi/").unwrap_or(name).to_string()
 }
 
 /// Names `WHENCE` makes links (`Link:`): the driver asks for the first, the
@@ -204,11 +232,11 @@ pub fn package() -> Result<Vec<u8>> {
     let dir = fetch()?;
     let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
     let mut builder = Builder::new(Kind::Package, PACKAGE, tag);
-    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, rtlwifi, mt76, ath10k, iwldvm, ...)");
+    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, rtlwifi, mt76, ath10k, iwldvm, brcmfmac, ...)");
     builder.field("caption", "Прошивки Wi-Fi (слой Linux)");
-    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89, rtlwifi), MediaTek (mt76), Qualcomm Atheros (ath10k), старых Intel (iwldvm: 100-6235) и других из linux-firmware для драйверов Linux в ldhost");
+    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89, rtlwifi), MediaTek (mt76), Qualcomm Atheros (ath10k), старых Intel (iwldvm: 100-6235), Broadcom (brcmfmac: BCM4350-4371, 43602) и других из linux-firmware для драйверов Linux в ldhost");
     builder.field("source", &format!("linux-firmware {tag}"));
-    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek AND LicenseRef-LICENSE.QualcommAtheros_ath10k AND LicenseRef-LICENCE.iwlwifi_firmware (all redistributable, see share/licenses/)");
+    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek AND LicenseRef-LICENSE.QualcommAtheros_ath10k AND LicenseRef-LICENCE.iwlwifi_firmware AND LicenseRef-LICENCE.broadcom_bcm43xx AND LicenseRef-LICENCE.cypress (all redistributable, see share/licenses/)");
     for (name, _, _) in FILES {
         let data = fs::read(dir.join(name)).with_context(|| format!("не удалось прочитать {name}"))?;
         let path = match name.strip_prefix("LICENSES/") {

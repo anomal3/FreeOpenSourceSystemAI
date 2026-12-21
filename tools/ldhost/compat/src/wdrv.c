@@ -220,3 +220,59 @@ size_t strlcat(char *dst, const char *src, size_t size)
 	}
 	return have + add;
 }
+
+/* ---- brcmfmac (21.12): string helpers (see wdrv.h) ------------------------------ */
+
+char *ldh_strsep(char **s, const char *ct)
+{
+	char *begin = *s, *end;
+
+	if (!begin)
+		return NULL;
+	for (end = begin; *end && !strchr(ct, *end); end++)
+		;
+	if (*end) {
+		*end++ = '\0';
+		*s = end;
+	} else {
+		*s = NULL;
+	}
+	return begin;
+}
+
+char *ldh_strreplace(char *s, char old, char new)
+{
+	for (; *s; ++s)
+		if (*s == old)
+			*s = new;
+	return s;
+}
+
+char *ldh_skip_spaces(const char *s)
+{
+	while (isspace(*s))
+		++s;
+	return (char *)s;
+}
+
+char *ldh_strchrnul(const char *s, int c)
+{
+	while (*s && *s != (char)c)
+		s++;
+	return (char *)s;
+}
+
+char *ldh_strnstr(const char *s1, const char *s2, size_t len)
+{
+	size_t l2 = strlen(s2);
+
+	if (!l2)
+		return (char *)s1;
+	while (len >= l2) {
+		len--;
+		if (!memcmp(s1, s2, l2))
+			return (char *)s1;
+		s1++;
+	}
+	return NULL;
+}

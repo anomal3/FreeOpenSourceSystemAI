@@ -81,6 +81,63 @@ struct Module {
     name: String,
     dir: PathBuf,
     sources: Vec<PathBuf>,
+    /// `-I` directories of the Makefile's `ccflags-y` besides `dir` (21.12).
+    includes: Vec<PathBuf>,
+}
+
+/// `-I` directories of `ccflags-y`/`subdir-ccflags-y` of a module's Makefile,
+/// `$(src)` being the module's directory (21.12, brcmfmac and brcmutil:
+/// `-I $(src)/../include` for `<brcmu_utils.h>`). Other flags of Kbuild
+/// (`-DDEBUG` of mac80211) are not taken; `$(src)` itself is always there.
+fn makefile_includes(makefile: &Path, dir: &Path) -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string(makefile) else {
+        return Vec::new();
+    };
+    let joined = text.replace("\\\r\n", " ").replace("\\\n", " ");
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for line in joined.lines() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        let Some((left, right)) = line.split_once(":=").or_else(|| line.split_once("+=")) else {
+            continue;
+        };
+        if !matches!(left.trim(), "ccflags-y" | "subdir-ccflags-y") {
+            continue;
+        }
+        let mut words = right.split_whitespace();
+        while let Some(word) = words.next() {
+            let path = match word.strip_prefix("-I") {
+                Some("") => words.next().unwrap_or(""),
+                Some(path) => path,
+                None => continue,
+            };
+            let Some(rest) = path.strip_prefix("$(src)") else {
+                continue;
+            };
+            let rest = rest.trim_matches('/');
+            if rest.is_empty() {
+                continue;
+            }
+            let full = dir.join(rest);
+            if !dirs.contains(&full) {
+                dirs.push(full);
+            }
+        }
+    }
+    dirs
+}
+
+/// The object of a module's source: `<module>-<stem>.o`; a source in a
+/// subdirectory gets it in the name (21.12: brcmfmac has `core.c` and
+/// `cyw/core.c`, `wcc/core.c`, `bca/core.c` - `brcmfmac-cyw_core.o`).
+fn object_of(out: &Path, module: &Module, source: &Path) -> PathBuf {
+    let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("x");
+    let name = match source.strip_prefix(&module.dir) {
+        Ok(rel) if rel.components().count() > 1 && rel.components().all(|c| matches!(c, std::path::Component::Normal(_))) => {
+            rel.with_extension("").to_string_lossy().replace(['/', '\\'], "_")
+        }
+        _ => stem.to_string(),
+    };
+    out.join(format!("{}-{name}.o", module.name))
 }
 
 /// `<module>-objs`/`<module>-y`/`<module>-$(CONFIG_X)` of a Kbuild Makefile.
@@ -192,10 +249,12 @@ fn modules() -> Result<Vec<Module>> {
         files.retain(|file| !dropped.iter().any(|d| format!("{}.c", d.trim_end_matches(".o")) == *file));
         files.extend(added.iter().map(|a| format!("{}.c", a.trim_end_matches(".o"))));
         let sources = files.into_iter().map(|file| dir.join(file)).collect();
+        let includes = makefile_includes(&dir.join("Makefile"), &dir);
         modules.push(Module {
             name: name.to_string(),
             dir,
             sources,
+            includes,
         });
     }
     Ok(modules)
@@ -309,8 +368,7 @@ pub fn pci_ids(arch: Arch, release: bool) -> Result<Vec<ModuleIds>> {
     for module in modules()? {
         let mut ids = Vec::new();
         for source in &module.sources {
-            let stem = source.file_stem().and_then(|s| s.to_str()).unwrap_or("x");
-            let object = out.join(format!("{}-{stem}.o", module.name));
+            let object = object_of(&out, &module, source);
             let bytes = std::fs::read(&object).with_context(|| format!("нет {} (сначала сборка)", object.display()))?;
             for table in elf_symbols(&bytes, PREFIX)? {
                 for entry in table.chunks_exact(ENTRY) {
@@ -401,6 +459,9 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
     newest_header(&host_dir().join("linux/include"), &mut newest);
     for module in &modules {
         newest_header(&module.dir, &mut newest);
+        for include in &module.includes {
+            newest_header(include, &mut newest);
+        }
     }
 
     let mut jobs = Vec::new();
@@ -439,12 +500,15 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
             let mut args = common.clone();
             args.push("-w".to_string());
             args.push(format!("-I{}", module.dir.display()));
+            for include in &module.includes {
+                args.push(format!("-I{}", include.display()));
+            }
             args.push(format!("-DKBUILD_MODNAME=\"{}\"", module.name));
             args.push(format!("-DKBUILD_BASENAME=\"{stem}\""));
             args.push(format!("-DLDH_MODULE={}", module.name));
             jobs.push(Job {
                 source: source.clone(),
-                object: out.join(format!("{}-{stem}.o", module.name)),
+                object: object_of(&out, module, source),
                 args,
             });
         }

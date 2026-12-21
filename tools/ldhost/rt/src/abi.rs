@@ -194,6 +194,7 @@ pub const WIFIDEV_DRIVER_RTW88: u32 = 6;
 pub const WIFIDEV_DRIVER_RTW89: u32 = 7;
 pub const WIFIDEV_DRIVER_MT76: u32 = 8;
 pub const WIFIDEV_DRIVER_BRCMFMAC: u32 = 9;
+pub const WIFIDEV_DRIVER_RTLWIFI: u32 = 10;
 
 // --- Errors (negative answers) --------------------------------------------------
 

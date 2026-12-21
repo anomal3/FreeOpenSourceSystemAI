@@ -109,3 +109,14 @@ rtl8723be drivers/net/wireless/realtek/rtlwifi/rtl8723be
 rtl8188ee drivers/net/wireless/realtek/rtlwifi/rtl8188ee
 rtl8192ee drivers/net/wireless/realtek/rtlwifi/rtl8192ee
 rtl8821ae drivers/net/wireless/realtek/rtlwifi/rtl8821ae
+# Broadcom FullMAC PCIe (21.12): brcmutil and brcmfmac - the firmware does
+# 802.11 itself, the driver talks to cfg80211 directly (no mac80211). The
+# PCIe bus with the msgbuf protocol only (no SDIO/USB: no bcdc.o,
+# fwsignal.o); CONFIG_BRCMFMAC brings the vendor parts wcc/cyw/bca built in,
+# as Kbuild does with CONFIG_BRCMFMAC=y. Chips BCM4350, 4356, 4358, 4359,
+# 4364, 4365, 4366, 4371, 4377/4378/4387 (Apple), 43602 (firmware:
+# brcm/brcmfmac*-pcie.* of linux-firmware, LICENCE.broadcom_bcm43xx).
+# <brcmu_*.h>: -I $(src)/../include of their Makefiles. brcmutil's Makefile
+# says `brcmutil-objs =` - the objects are listed.
+brcmutil drivers/net/wireless/broadcom/brcm80211/brcmutil utils.o d11.o
+brcmfmac drivers/net/wireless/broadcom/brcm80211/brcmfmac CONFIG_BRCMFMAC CONFIG_BRCMFMAC_PROTO_MSGBUF CONFIG_BRCMFMAC_PCIE

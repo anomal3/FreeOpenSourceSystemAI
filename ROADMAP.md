@@ -54,6 +54,7 @@
 - Qualcomm WCN7850 (ath12k): написан по Linux, нужен `LOG.TXT` с железа — [03.12](docs/roadmap/2026-12-03.md).
 - Wi-Fi Intel 9560 (P52) и gen2: код влит в рабочее дерево 11.12, на железе не запускался; на P52 снять LOG.TXT (строки `iwlwifi`), дальше NVM-секции, `LQ_CMD`, time events, ключи в прошивке (`IWLWIFI.FPK` в `/media` установщик кладёт с 18.12) - [11.12](docs/roadmap/2026-12-11.md).
 - Wi-Fi через драйвер-хост Linux: в QEMU (hwsim) WPA2+DHCP+ping проходят с 19.12, пакет `ldhost-wifi` на носителе; осталось - 9560 на P52 (`drvd linux 8086:a370`), открытая сеть/повтор/роуминг, SAE, вынуть сценарий из группы `wip` CI после 3 зелёных прогонов - [19.12](docs/roadmap/2026-12-19.md).
+- Wi-Fi ПК: сохранённая сеть подключается сама одновременно с `wifi connect` - попытки рвут друг друга (в `ldhost-wifi-hwsim` проходит третья, 1 мин 27 с вместо 33 с) - [21.12](docs/roadmap/2026-12-21.md).
 - P52 (13.12): кабель на ходу (DHCP при появлении линка, адрес снимается без кабеля) и Wi-Fi 9560 - прислать фото `wifi` и `wifi log` (теперь видно, где iwlwifi останавливается), при проблеме с кабелем - `nic` и `ip` - [13.12](docs/roadmap/2026-12-13.md).
 - Драйвер-хост Linux, дальше (этап 3 - `linux-compat` и настоящий `e1000` - сделан 11.12): следующие драйверы через слой (`e1000e`/`igb`: PTP, rxnfc, XDP-структуры; `r8169`: phylib из `drivers/net/phy`), порты ввода-вывода (сброс 8254x), `request_firmware`, MSI-X/порог адреса DMA/IOMMU, блочные и звук, Wi-Fi `mac80211` (`cfg80211`-мост к `wifi::pc`), видео; установщик не кладёт `LDHOST.FPK` в `/media` - [11.12](docs/roadmap/2026-12-11.md), [docs/LINUX_DRIVER_HOST.md](docs/LINUX_DRIVER_HOST.md) (разделы 6-7).
 - Realtek r8169 (прошивки PHY, DASH, jumbo, разгрузки) и HDA (headset mode, светодиоды mute, unsolicited, второй кодек) — [30.11](docs/roadmap/2026-11-30.md).
@@ -101,7 +102,7 @@
 
 Все записи по дням и индекс: [docs/roadmap/README.md](docs/roadmap/README.md). Свежие файлы:
 
-- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`
+- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) и brcmfmac (Broadcom FullMAC PCIe: BCM4350, 4356, 43602, 4366, 4371...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`; хост ждёт интерфейс после `probe`
 - [2026-12-20](docs/roadmap/2026-12-20.md): ath9k (Atheros 802.11n PCI) , rtw89 (Realtek Wi-Fi 6/6E/7 PCIe) и mt76 (MediaTek MT7921/MT7922/MT7925 PCIe) в драйвер-хосте Linux, пакет `ldhost-wifi`; пакет прошивок `ldhost-wifi-firmware` (rtw88, rtw89, mt76)
 - [2026-12-19](docs/roadmap/2026-12-19.md): запасной сервер обновлений - `update.fossai.blueboxproduction.ru` (GitHub первым), `game.*` - только баг-трекер
 - [2026-12-18](docs/roadmap/2026-12-18.md): `pkg remove` терялся при выключении (пропущенная фиксация btrfs в `sync`), остатки без пакета; btrfs при обрыве питания (тесты, `btrfs-powercut`), фиксация по концу сеанса (`persist`)
