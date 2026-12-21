@@ -19,6 +19,7 @@
 
 ### Выпуск, установщик, ISO
 - Выпуск 0.9.1288 собран и проверен, не опубликован: решить про старый сервер game.\* (машины 0.9.1251 берут индекс оттуда первым) и опубликовать; запас ISO до предела GitHub ~50 МБ, Chromium в ISO дважды - [19.12](docs/roadmap/2026-12-19.md), раздел «Сборка выпуска 0.9.1288».
+- Сетевые компоненты (Proton, Wine, Chromium, OBS, VLC больше не в ISO, ISO 0,63 ГиБ): при следующем выпуске выложить `components`, `components.sig` и `*.fzc` на GitHub и зеркало; проверить загрузку Proton на железе; подпись пакетов компонентов; DDK тем же каталогом - [21.12](docs/roadmap/2026-12-21.md), раздел «Сетевые компоненты».
 - Выпуск одного ISO (Live и установка в одном файле, окно выбора при загрузке, гибридный, для Ventoy/ВМ/флешки): план - [docs/ISO_PLAN.md](docs/ISO_PLAN.md), устройство - [docs/roadmap/2026-12-06.md](docs/roadmap/2026-12-06.md), раздел One ISO.
 - Проверить на ноутбуке Романа (ThinkPad P52) единый ISO: размер окна после подбора режима по EDID (было вдвое больше экрана) и экран «Подготовка FossAi к запуску» для Live; если снова не так - прислать \FREEOS\GOP.TXT с ESP флешки ([08.12](docs/roadmap/2026-12-08.md), [06.12](docs/roadmap/2026-12-06.md)).
 - Единый ISO на железе: Ventoy (обычный режим и Memdisk), Rufus в режиме DD, balenaEtcher, окно El Torito на настоящей прошивке, Live с CD и пакеты с CD (ATAPI в ядре, этап 5), живая система с флешки Ventoy; опция zstd вместо deflate - [06.12](docs/roadmap/2026-12-06.md).
@@ -102,7 +103,7 @@
 
 Все записи по дням и индекс: [docs/roadmap/README.md](docs/roadmap/README.md). Свежие файлы:
 
-- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) и brcmfmac (Broadcom FullMAC PCIe: BCM4350, 4356, 43602, 4366, 4371...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`; хост ждёт интерфейс после `probe`; выпуск 0.9.1292 (GitHub Latest + зеркало)
+- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) и brcmfmac (Broadcom FullMAC PCIe: BCM4350, 4356, 43602, 4366, 4371...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`; хост ждёт интерфейс после `probe`; выпуск 0.9.1292 (GitHub Latest + зеркало); сетевые компоненты (Proton, Wine, Chromium, OBS, VLC из интернета, ISO 0,63 ГиБ)
 - [2026-12-20](docs/roadmap/2026-12-20.md): ath9k (Atheros 802.11n PCI) , rtw89 (Realtek Wi-Fi 6/6E/7 PCIe) и mt76 (MediaTek MT7921/MT7922/MT7925 PCIe) в драйвер-хосте Linux, пакет `ldhost-wifi`; пакет прошивок `ldhost-wifi-firmware` (rtw88, rtw89, mt76)
 - [2026-12-19](docs/roadmap/2026-12-19.md): запасной сервер обновлений - `update.fossai.blueboxproduction.ru` (GitHub первым), `game.*` - только баг-трекер
 - [2026-12-18](docs/roadmap/2026-12-18.md): `pkg remove` терялся при выключении (пропущенная фиксация btrfs в `sync`), остатки без пакета; btrfs при обрыве питания (тесты, `btrfs-powercut`), фиксация по концу сеанса (`persist`)

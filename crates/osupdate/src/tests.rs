@@ -311,3 +311,72 @@ fn new_update_host_is_official() {
     let mixed = "server=https://update.fossai.blueboxproduction.ru/freeos/\nserver=http://192.168.1.5/repo/\n";
     assert!(!is_stock(mixed));
 }
+
+/// Каталог сетевых компонентов (21.12): что пишет сборщик, читает разбор; поиск
+/// по имени **и** архитектуре; у сжатого файла есть размер после разжатия.
+#[test]
+fn the_component_catalogue_finds_by_id_and_arch() {
+    use crate::components::{self, build::Offer};
+
+    let offer = |id, arch, file, unpacked, needs| Offer {
+        id,
+        arch,
+        package: id,
+        version: "11",
+        file,
+        size: 1000,
+        sha256: [0x33; 32],
+        unpacked,
+        needs,
+        title: "Proton",
+    };
+    let text = components::build::render(&[
+        offer("proton", "x86_64", "proton-11-x86_64.fzc", 4000, ""),
+        offer("ddk", "x86_64", "ddk-1-x86_64.fpk", 0, "proton"),
+        offer("proton", "aarch64", "proton-11-aarch64.fzc", 4000, ""),
+    ]);
+    let catalogue = components::Catalogue::parse(&text).expect("каталог разбирается");
+    let found = catalogue.find("proton", "x86_64").expect("компонент есть");
+    assert_eq!(found.file, "proton-11-x86_64.fzc");
+    assert!(found.packed());
+    assert_eq!(found.unpacked, 4000);
+    assert_eq!(found.name(), "Proton");
+    let ddk = catalogue.find("ddk", "x86_64").expect("второй");
+    assert!(!ddk.packed());
+    assert_eq!(ddk.needs().collect::<alloc::vec::Vec<_>>(), ["proton"]);
+    assert_eq!(catalogue.entries("x86_64").count(), 2);
+    assert_eq!(catalogue.find("proton", "riscv64").unwrap_err(), components::Error::NoComponent);
+    assert_eq!(catalogue.find("vlc", "x86_64").unwrap_err(), components::Error::NoComponent);
+}
+
+/// Путь в имени файла, плохое имя компонента и `.fzc` без размера после
+/// разжатия отвергаются; подпись каталога драйверов этот каталог не подписывает.
+#[test]
+fn a_bad_component_record_or_a_foreign_signature_is_refused() {
+    use crate::components;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    let record = |id: &str, file: &str, unpacked: &str| {
+        alloc::format!("format=1\n[component]\nid={id}\narch=x86_64\npackage=x\nversion=1\nfile={file}\nsize=1\nsha256={}\n{unpacked}", "00".repeat(32))
+    };
+    let path = record("x", "../os-keys", "");
+    let bad_id = record("X/../y", "x.fpk", "");
+    let no_unpacked = record("x", "x.fzc", "");
+    let good = record("x", "x.fzc", "unpacked=5\n");
+    for text in [&path, &bad_id, &no_unpacked] {
+        let catalogue = components::Catalogue::parse(text).expect("заголовок");
+        assert!(catalogue.entries("x86_64").next().is_none(), "{text}");
+    }
+    assert!(matches!(components::Catalogue::parse(&path).unwrap().find("x", "x86_64"), Err(components::Error::Field(_))));
+    assert_eq!(components::Catalogue::parse(&good).unwrap().find("x", "x86_64").unwrap().unpacked, 5);
+    assert!(components::valid_id("ldhost-ddk2"));
+    assert!(!components::valid_id("-x") && !components::valid_id("a b") && !components::valid_id(""));
+
+    let key = SigningKey::from_bytes(&[9u8; 32]);
+    let trusted = Trusted::parse(&alloc::format!("ed25519 {} working\n", crate::to_hex(&key.verifying_key().to_bytes())));
+    let as_drivers = key.sign(&drivers::digest(good.as_bytes())).to_bytes();
+    assert!(!trusted.verifies(&components::digest(good.as_bytes()), &as_drivers));
+    let own = key.sign(&components::digest(good.as_bytes())).to_bytes();
+    let parsed = index::parse_signature(&components::build::render_signature(&own)).expect("строка подписи");
+    assert!(trusted.verifies(&components::digest(good.as_bytes()), &parsed));
+}

@@ -13,6 +13,18 @@
 //!
 //! A package the catalog does not name is copied as before: a medium built
 //! with something new must not lose it silently.
+//!
+//! # Network components (21.12)
+//!
+//! Proton, Wine, Chromium, OBS and VLC ([`ONLINE`]) are no longer on the
+//! release ISO (it hit GitHub's 2 GiB limit): the release repository carries
+//! them (`components` catalogue, `osupdate::components`). A component whose
+//! files are missing on the medium but are all network packages is still
+//! offered; chosen, it goes to `online=` of `/etc/install.cfg` and `want=` of
+//! `/etc/components.cfg`, and the installed system downloads it in the
+//! background after the first-run setup (`sysupdate components`). A medium
+//! that still carries the package (an older ISO, an offline build with
+//! `FOSSAI_ISO_EMBED_HEAVY=1`) installs it from `/media` as before.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -64,6 +76,37 @@ pub const CATALOG: [Component; 12] = [
     },
 ];
 
+/// A package that may come from the network instead of the medium.
+pub struct Online {
+    /// Its file in `/media` (as in [`CATALOG`]).
+    pub file: &'static str,
+    /// The component of the catalogue `components` of the repository.
+    pub id: &'static str,
+    /// About how much is downloaded (the fzc container of the release),
+    /// bytes - for the screen only.
+    pub download: u64,
+}
+
+const MIB: u64 = 1024 * 1024;
+
+/// The network packages (21.12), sizes of the fzc containers of 0.9.1292.
+pub const ONLINE: [Online; 5] = [
+    Online { file: "linuxweb-150.fpk", id: "chromium", download: 152 * MIB },
+    Online { file: "proton-11.fpk", id: "proton", download: 581 * MIB },
+    Online { file: "wine-11.fpk", id: "wine", download: 86 * MIB },
+    Online { file: "obs-30.fpk", id: "obs", download: 245 * MIB },
+    Online { file: "vlc-3.0.fpk", id: "vlc", download: 92 * MIB },
+];
+
+fn online_of(file: &str) -> Option<&'static Online> {
+    ONLINE.iter().find(|online| online.file == file)
+}
+
+/// A file of the component the medium lacks and the network has.
+fn from_network(payload: &Payload, file: &str) -> Option<&'static Online> {
+    if payload.package(file).is_some() { None } else { online_of(file) }
+}
+
 /// Parts nobody chooses directly: they come with what needs them.
 const HIDDEN: [(&str, &[&str]); 2] = [("debian", &["debian-12.fpk"]), ("craftupd", &["craftupd.fpk"])];
 
@@ -106,16 +149,23 @@ pub fn minimal() -> Vec<bool> {
     CATALOG.iter().map(|c| c.required).collect()
 }
 
-/// Everything the medium has (the test bench's default: install as before).
+/// Everything the medium has (the text mode and the test bench: install as
+/// before, nothing from the network).
 #[must_use]
 pub fn everything(payload: &Payload) -> Vec<bool> {
+    CATALOG.iter().map(|c| c.required || on_medium(payload, c)).collect()
+}
+
+/// "Select all" of the wizard: also what comes from the network (21.12).
+#[must_use]
+pub fn all(payload: &Payload) -> Vec<bool> {
     CATALOG.iter().map(|c| c.required || available(payload, c)).collect()
 }
 
 /// Does the medium carry this component (all its own files; `sshd` is a
 /// program of the system and always there).
 #[must_use]
-pub fn available(payload: &Payload, component: &Component) -> bool {
+pub fn on_medium(payload: &Payload, component: &Component) -> bool {
     if component.files.is_empty() {
         return true;
     }
@@ -124,6 +174,53 @@ pub fn available(payload: &Payload, component: &Component) -> bool {
         return component.files.iter().any(|f| payload.package(f).is_some());
     }
     component.files.iter().all(|f| payload.package(f).is_some())
+}
+
+/// Can the component be chosen: on the medium, or its missing files come
+/// from the network (21.12).
+#[must_use]
+pub fn available(payload: &Payload, component: &Component) -> bool {
+    if on_medium(payload, component) {
+        return true;
+    }
+    if component.id == "extras" {
+        return component.files.iter().any(|f| from_network(payload, f).is_some());
+    }
+    component.files.iter().all(|f| payload.package(f).is_some() || online_of(f).is_some())
+}
+
+/// Bytes the component downloads after the installation (0 - all on the
+/// medium).
+#[must_use]
+pub fn download_of(payload: &Payload, component: &Component) -> u64 {
+    component.files.iter().filter_map(|f| from_network(payload, f)).map(|online| online.download).sum()
+}
+
+/// Network components of a choice, in the order of [`ONLINE`] (21.12).
+#[must_use]
+pub fn online_ids(payload: &Payload, choice: &[bool]) -> Vec<&'static str> {
+    let files = chosen_files(choice);
+    ONLINE
+        .iter()
+        .filter(|online| files.contains(&online.file) && payload.package(online.file).is_none())
+        .map(|online| online.id)
+        .collect()
+}
+
+/// `/etc/components.cfg` for the network components of a choice (`None` -
+/// there are none).
+#[must_use]
+pub fn components_cfg(payload: &Payload, choice: &[bool]) -> Option<String> {
+    let ids = online_ids(payload, choice);
+    if ids.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    out.push_str("# Network components (written by the FossAi installer): downloaded and installed\n");
+    out.push_str("# in the background after the first-run setup by `sysupdate components`, from the\n");
+    out.push_str("# repositories of /etc/update.cfg. Settings > Apps > Network components edits it.\n");
+    out.push_str(&alloc::format!("want={}\n", ids.join(" ")));
+    Some(out)
 }
 
 /// Package files of a component with everything it needs, in install order
@@ -251,6 +348,8 @@ pub fn install_cfg(edition: &str, choice: &[bool], payload: &Payload) -> String 
     out.push_str(&alloc::format!("components={}\n", ids.join(",")));
     let files: Vec<&str> = chosen_files(choice).into_iter().filter(|f| payload.package(f).is_some()).collect();
     out.push_str(&alloc::format!("packages={}\n", files.join(" ")));
+    // 21.12: what the first start downloads (`/etc/components.cfg`).
+    out.push_str(&alloc::format!("online={}\n", online_ids(payload, choice).join(",")));
     let sshd = index_of("sshd").is_some_and(|i| choice.get(i).copied().unwrap_or(false));
     out.push_str(&alloc::format!("sshd={}\n", u8::from(sshd)));
     out.push_str("installed=0\n");

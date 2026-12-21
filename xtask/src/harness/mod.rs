@@ -1277,7 +1277,7 @@ fn execute(
     let _host_repo = if scenario.host_repo {
         let root = paths::test_repo_dir(arch, built.release);
         Some((
-            start_host_repo(root.clone(), ports.repo, scenario.name == "update-resume")?,
+            start_host_repo(root.clone(), ports.repo, matches!(scenario.name, "update-resume" | "components-online"))?,
             start_host_tls_repo(root.clone(), ports.tls, tlskeys::trusted()?)?,
             start_host_tls_repo(root, ports.stranger, tlskeys::stranger()?)?,
         ))
@@ -3301,7 +3301,7 @@ fn start_host_repo(root: PathBuf, port: u16, stall_once: bool) -> Result<HostSer
             // as on the real server - half the body, then silence longer than
             // the guest's 30 s body timeout, then the connection is closed.
             if let Some(data) = body.as_deref() {
-                if start.is_none() && target.ends_with(".fpk") && data.len() > 1 << 20 && stall_once.swap(false, Ordering::Relaxed) {
+                if start.is_none() && (target.ends_with(".fpk") || target.ends_with(".fzc")) && data.len() > 1 << 20 && stall_once.swap(false, Ordering::Relaxed) {
                     let (response, _) = repo_answer(Some(data), None);
                     let half = data.len() / 2;
                     say!("стенд: сервер обновлений отдаёт {target} до {half} байт и замолкает (update-resume)");
@@ -4314,6 +4314,9 @@ fn prepare_repo(built: &build::Built) -> Result<()> {
     // настройках. Путь короткий (`/x/`) намеренно — он уезжает в гостя строкой
     // по серийной линии, а длинная строка на aarch64 теряет хвост.
     crate::repo::build_untrusted(&dir, NET_UPDATE_VERSION, arch, &dir.join("x"))?;
+    // Сетевые компоненты (21.12): пробный `demo` вместо Proton
+    // (`components-online`, `components-nonet`).
+    crate::components::build_stand(arch, &dir)?;
 
     // Файл под проверку объёмной загрузки. Полмегабайта, а не образ системы: по
     // TLS в отладочной сборке под эмуляцией семьдесят семь мегабайт означали бы

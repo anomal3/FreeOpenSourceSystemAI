@@ -95,6 +95,9 @@ pub enum Section {
     Explorer,
     Apps,
     Packages,
+    /// «Сетевые компоненты» (21.12): Proton, Wine, Chromium, OBS, VLC из
+    /// интернета (`ui::netcomp`, `sysupdate components`).
+    Components,
     Services,
     /// Программы по умолчанию (02.11, макет 16): какой открывать типы файлов.
     DefaultApps,
@@ -125,7 +128,7 @@ const NAV: [Section; 13] = [
 ];
 
 /// Все страницы — для поиска.
-const ALL: [Section; 33] = [
+const ALL: [Section; 34] = [
     Section::Home,
     Section::System,
     Section::Display,
@@ -152,6 +155,7 @@ const ALL: [Section; 33] = [
     Section::Explorer,
     Section::Apps,
     Section::Packages,
+    Section::Components,
     Section::Services,
     Section::DefaultApps,
     Section::Accounts,
@@ -191,6 +195,7 @@ impl Section {
             Section::Explorer => "Проводник",
             Section::Apps => "Приложения",
             Section::Packages => "Пакеты",
+            Section::Components => "Сетевые компоненты",
             Section::Services => "Службы",
             Section::DefaultApps => "Программы по умолчанию",
             Section::Accounts => "Учётные записи",
@@ -221,7 +226,7 @@ impl Section {
             Section::WifiKnown | Section::WifiProps => Some(Section::Wifi),
             Section::Wallpaper | Section::Colors | Section::Appearance | Section::LockScreen => Some(Section::Personal),
             Section::Start => Some(Section::Dock),
-            Section::Packages | Section::Services | Section::DefaultApps => Some(Section::Apps),
+            Section::Packages | Section::Components | Section::Services | Section::DefaultApps => Some(Section::Apps),
             _ => None,
         }
     }
@@ -260,6 +265,7 @@ impl Section {
             Section::Explorer => Fi::Folder,
             Section::Apps => Fi::Apps,
             Section::Packages => Fi::Package,
+            Section::Components => Fi::Download,
             Section::Services => Fi::Server,
             Section::DefaultApps => Fi::Apps,
             Section::Accounts => Fi::User,
@@ -322,6 +328,7 @@ impl Section {
             Section::Explorer => "Файловый менеджер",
             Section::Apps => "Пакеты и службы",
             Section::Packages => "Установленные .fpk в /opt",
+            Section::Components => "Proton, Chromium, Wine, OBS, VLC — из интернета",
             Section::Services => "Что запускает /bin/init",
             Section::DefaultApps => "Какой программой открывать файлы",
             Section::Accounts => "Кто может входить в систему",
@@ -361,6 +368,7 @@ impl Section {
             Section::Explorer => "проводник файлы папки files",
             Section::Apps => "приложения программы",
             Section::Packages => "пакеты fpk установить удалить pkg",
+            Section::Components => "сетевые компоненты скачать proton wine chromium obs vlc интернет загрузка докачка",
             Section::Services => "службы init services",
             Section::DefaultApps => "программы по умолчанию открыть с помощью тип файла расширение блокнот",
             Section::Accounts => "учётные записи пользователь uid root",
@@ -522,6 +530,10 @@ enum Deed {
     /// Спросить каталог драйверов сейчас (`drvd check`).
     DriversCheck,
     ChooseFile,
+    /// «Скачать» / «Повторить» сетевого компонента (21.12).
+    CompGet(String),
+    /// «Удалить» сетевого компонента (21.12).
+    CompRemove(String),
     Install(String),
     AskRemove(String),
     Remove(String),
@@ -1020,6 +1032,10 @@ impl SettingsView {
         // «Сеть» (11.12): связь, адрес и счётчики меняются сами - раз в
         // секунду. Адрес здесь не правят (13.12): это «Сетевые подключения».
         if self.page == Section::Network && crate::net::is_present() {
+            return true;
+        }
+        // «Сетевые компоненты» (21.12): проценты загрузки - раз в секунду.
+        if self.page == Section::Components {
             return true;
         }
         match self.displays.tick(crate::time::uptime_ms()) {
@@ -1855,6 +1871,18 @@ impl SettingsView {
                 self.action = 0;
                 self.report =
                     empty.then(|| Report::bad("файлов .fpk не нашлось ни в /media, ни дома".to_string()));
+            }
+            Deed::CompGet(id) => {
+                self.report = Some(match super::netcomp::add(&id) {
+                    Ok(()) => Report::ok(format!("{id}: скачивание идёт фоном, ход - на этой странице")),
+                    Err(err) => Report::bad(err),
+                });
+            }
+            Deed::CompRemove(id) => {
+                self.report = Some(match super::netcomp::remove(&id) {
+                    Ok(()) => Report::ok(format!("{id} удаляется")),
+                    Err(err) => Report::bad(err),
+                });
             }
             Deed::Install(path) => {
                 // Пакет с носителя — по имени: так `pkg` сам ставит и его

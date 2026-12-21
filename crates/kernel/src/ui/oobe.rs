@@ -455,6 +455,11 @@ impl Oobe {
                 if let Err(err) = start_packages() {
                     kprintln!("  oobe        : packages not started: {err}");
                 }
+                // 21.12: the network components chosen in the installer
+                // download meanwhile (installed after `firstpkgs`).
+                if let Err(err) = super::netcomp::start("first-run setup done") {
+                    kprintln!("  oobe        : network components not started: {err}");
+                }
             }
             return Outcome::Finished;
         }

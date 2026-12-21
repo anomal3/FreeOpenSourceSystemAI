@@ -226,7 +226,12 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         }
         // Chromium без окна (фаза 71h) — тоже от `xtask thirdparty`.
         let path = crate::chromium::package_path();
-        if path.is_file() {
+        // Сетевые компоненты (21.12): Proton, Wine, Chromium, OBS и VLC в
+        // режиме `FOSSAI_HEAVY_ONLINE=1` на носитель не едут - их скачивает
+        // установленная система (`xtask/src/components.rs`).
+        if crate::components::off_medium(crate::chromium::PACKAGE_FILE) {
+            say!("пакет chromium не на носителе: сетевой компонент (FOSSAI_HEAVY_ONLINE=1)");
+        } else if path.is_file() {
             samples.push((crate::chromium::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("пакет chromium пропущен: нет {} — собрать: cargo xtask thirdparty --only chromium", path.display());
@@ -247,7 +252,9 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         }
         // Wine (фаза 71j) — тоже от `xtask thirdparty`.
         let path = crate::wine::package_path();
-        if path.is_file() {
+        if crate::components::off_medium(crate::wine::PACKAGE_FILE) {
+            say!("пакет wine не на носителе: сетевой компонент (FOSSAI_HEAVY_ONLINE=1)");
+        } else if path.is_file() {
             samples.push((crate::wine::PACKAGE_FILE, fs::read(&path)?));
         } else {
             say!("пакет wine пропущен: нет {} — собрать: cargo xtask thirdparty --only wine", path.display());
@@ -256,6 +263,8 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         let path = crate::proton::package_path();
         if !crate::proton::enabled() {
             say!("пакет proton пропущен: FOSSAI_WITH_PROTON=1");
+        } else if crate::components::off_medium(crate::proton::PACKAGE_FILE) {
+            say!("пакет proton не на носителе: сетевой компонент (FOSSAI_HEAVY_ONLINE=1)");
         } else if path.is_file() {
             samples.push((crate::proton::PACKAGE_FILE, fs::read(&path)?));
             let game = crate::tmnf::package_path();
@@ -270,6 +279,8 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         let path = crate::obs::package_path();
         if !crate::obs::enabled() {
             say!("пакет obs пропущен: FOSSAI_WITH_OBS=1");
+        } else if crate::components::off_medium(crate::obs::PACKAGE_FILE) {
+            say!("пакет obs не на носителе: сетевой компонент (FOSSAI_HEAVY_ONLINE=1)");
         } else if path.is_file() {
             samples.push((crate::obs::PACKAGE_FILE, fs::read(&path)?));
         } else {
@@ -280,6 +291,8 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         let path = crate::vlc::package_path();
         if !crate::vlc::enabled() {
             say!("пакет vlc пропущен: FOSSAI_WITH_VLC=1");
+        } else if crate::components::off_medium(crate::vlc::PACKAGE_FILE) {
+            say!("пакет vlc не на носителе: сетевой компонент (FOSSAI_HEAVY_ONLINE=1)");
         } else if path.is_file() {
             samples.push((crate::vlc::PACKAGE_FILE, fs::read(&path)?));
         } else {

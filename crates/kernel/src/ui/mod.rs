@@ -58,6 +58,8 @@ pub mod lock;
 pub mod uac;
 /// First-run setup after the installation (29.11).
 pub mod oobe;
+// 21.12: network components (Proton, Wine, Chromium, OBS, VLC after the installation).
+pub mod netcomp;
 pub mod look;
 pub mod panel;
 pub mod powersheet;
@@ -859,6 +861,8 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
         desktop.setup_screen(false, true);
     } else {
         oobe::resume_packages(boot_flags);
+        // 21.12: what the installer left to the network (`/etc/components.cfg`).
+        netcomp::resume(boot_flags);
     }
 
     desktop.refresh_panel(&status_now());
@@ -6355,6 +6359,8 @@ fn section_named(name: &str) -> Option<Section> {
         "explorer" | "folders" => Section::Explorer,
         "apps" | "appsfeatures" | "startupapps" => Section::Apps,
         "packages" | "optionalfeatures" => Section::Packages,
+        // 21.12: network components (Proton, Wine, Chromium, OBS, VLC).
+        "components" | "network-components" => Section::Components,
         "services" => Section::Services,
         "defaultapps" => Section::DefaultApps,
         "accounts" | "yourinfo" | "otherusers" | "signinoptions" => Section::Accounts,

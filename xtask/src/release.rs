@@ -3,7 +3,8 @@
 //!
 //! Releases are ISO only; the raw `.img` stays an internal format of the test
 //! harness. The command sets the release flags (Proton, OBS, VLC, Chromium,
-//! Node.js, no Craft/OBSOS in the Live image), keeps Trackmania out, builds
+//! Node.js, no Craft/OBSOS in the Live image), keeps Trackmania out, leaves
+//! the heavy packages to the network (`components`, 21.12), builds
 //! the ISO, copies them to `build/release/`, prints sizes and SHA-256 and
 //! FAILS when a file is too big for a GitHub release asset (2 GiB limit,
 //! minus a margin). It publishes nothing.
@@ -37,6 +38,17 @@ fn release_env() {
                 std::env::set_var("FOSSAI_OBSOS_DIR", dir);
             }
         }
+        // Network components (21.12, the owner's decision): Proton, Wine,
+        // Chromium, OBS and VLC are not on the ISO any more - the release
+        // repository carries them (`cargo xtask repo -r`, `components`), the
+        // installed system downloads the chosen ones. FOSSAI_ISO_EMBED_HEAVY=1
+        // puts them back on the medium (an offline build); the ISO is then
+        // near GitHub's limit again.
+        if std::env::var("FOSSAI_ISO_EMBED_HEAVY").is_ok_and(|v| v == "1") {
+            std::env::remove_var("FOSSAI_HEAVY_ONLINE");
+        } else if std::env::var_os("FOSSAI_HEAVY_ONLINE").is_none() {
+            std::env::set_var("FOSSAI_HEAVY_ONLINE", "1");
+        }
         // Trackmania is test-only: never in a release.
         std::env::remove_var("FOSSAI_WITH_TMNF");
         // A synthetic big file is a test thing too.
@@ -60,6 +72,8 @@ pub fn release_iso(arch: Arch) -> Result<()> {
         "FOSSAI_WITH_NODE",
         "FOSSAI_LIVE_APPS",
         "FOSSAI_OBSOS_DIR",
+        "FOSSAI_HEAVY_ONLINE",
+        "FOSSAI_ISO_EMBED_HEAVY",
     ] {
         say!("release: {key}={}", std::env::var(key).unwrap_or_else(|_| String::from("(unset)")));
     }
@@ -98,6 +112,11 @@ pub fn release_iso(arch: Arch) -> Result<()> {
     }
     if !too_big.is_empty() {
         bail!("release ISO too big for a GitHub release asset:\n  {}", too_big.join("\n  "));
+    }
+    if crate::components::online() {
+        say!("network components (Proton, Wine, Chromium, OBS, VLC) are NOT on the ISO:");
+        say!("  cargo xtask repo -r -a {} puts components, components.sig and the .fzc files into build/repo -", arch.name());
+        say!("  publish them with the index (GitHub release and the mirror)");
     }
     say!("ok: every file is below the GitHub limit; nothing was published");
     Ok(())

@@ -134,6 +134,13 @@ pub fn sign_catalogue_with_stranger(catalogue: &[u8]) -> Result<[u8; 64]> {
     Ok(key.sign(&osupdate::drivers::digest(catalogue)).to_bytes())
 }
 
+/// Подписать каталог сетевых компонентов (21.12): ключ выпуска, своя приставка
+/// (`osupdate::components::DOMAIN`).
+pub fn sign_components(catalogue: &[u8]) -> Result<[u8; 64]> {
+    let key = release()?;
+    Ok(key.sign(&osupdate::components::digest(catalogue)).to_bytes())
+}
+
 /// Подписать готовый контейнер: посчитать, что подписывается, и вписать подпись.
 pub fn sign(container: &mut [u8], key: &SigningKey) {
     let digest = fpk::build::digest_of(container);

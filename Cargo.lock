@@ -1475,6 +1475,7 @@ dependencies = [
  "clr-vm",
  "devnames",
  "fpk",
+ "fzc",
  "http",
  "intel-nic",
  "libm",

@@ -20,6 +20,7 @@ mod ath12k;
 mod btrfsfix;
 mod build;
 mod cbuild;
+mod components;
 mod craft;
 mod clrcheck;
 mod numcheck;
@@ -559,6 +560,11 @@ struct RepoArgs {
     /// выложенный вместе с каталогом, предложил бы.
     #[arg(long)]
     drivers: bool,
+    /// Только каталог сетевых компонентов (21.12: `components`,
+    /// `components.sig` и сжатые пакеты Proton, Wine, Chromium, OBS, VLC),
+    /// без образов и индекса. Полная сборка репозитория кладёт его тоже.
+    #[arg(long)]
+    components: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1110,13 +1116,21 @@ fn real_main() -> Result<()> {
                 })?);
             }
             let builds: Vec<&build::Built> = builds.iter().collect();
-            if args.drivers {
+            let arches: Vec<Arch> = builds.iter().map(|built| built.arch).collect();
+            if args.components {
+                components::build(&arches, &dir)?;
+                say!();
+                say!("каталог компонентов собран: {}", dir.display());
+                say!("выложите components, components.sig и файлы .fzc рядом с index (GitHub и зеркало)");
+            } else if args.drivers {
                 repo::build_drivers(&builds, &dir)?;
                 say!();
                 say!("каталог драйверов собран: {}", dir.display());
                 say!("выложите drivers, drivers.sig и пакеты-драйверы рядом с index на сервере");
             } else {
                 let dir = repo::build(&builds, &version, &dir)?;
+                // Сетевые компоненты (21.12) - тем же репозиторием.
+                components::build(&arches, &dir)?;
                 say!();
                 say!("репозиторий собран: {}", dir.display());
                 say!("выложите этот каталог на сервер как есть; система читает index, index.sig и образ");

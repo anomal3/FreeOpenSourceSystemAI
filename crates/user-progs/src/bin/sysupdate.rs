@@ -10,6 +10,9 @@
 //!                            скачать драйвер устройства из каталога
 //!   sysupdate drivers [путь] скачать каталог драйверов, проверить подпись и
 //!                            положить в /var/cache/drivers/catalogue (03.12)
+//!   sysupdate components [--once]
+//!                            скачать и поставить сетевые компоненты из
+//!                            /etc/components.cfg (21.12, см. конец файла)
 //! ```
 //!
 //! # GitHub основным, докачка (14.12)
@@ -210,6 +213,8 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "install" => exit(install(argument)),
         "driver" => exit(driver(argument, args.get(3))),
         "drivers" => exit(keep_catalogue(argument)),
+        // 21.12: network components (Proton, Wine, Chromium, OBS, VLC).
+        "components" => exit(components(argument)),
         _ => {
             usage();
             exit(2);
@@ -222,6 +227,7 @@ fn usage() {
     println("               sysupdate apply [файл]");
     println("               sysupdate driver vvvv:dddd [путь в репозитории]");
     println("               sysupdate drivers [путь в репозитории]");
+    println("               sysupdate components [--once]");
     println("  check — есть ли обновление; install — скачать и установить;");
     println("  серверы перечислены в /etc/update.cfg или в умолчаниях образа");
 }
@@ -1033,7 +1039,7 @@ fn fetch_update(path: Option<&str>) -> Result<(), i64> {
             }
         }
         report("downloading", offer.version(), offer.size, "");
-        match download(&servers, &mirrors[..count], offer.file(), offer.size, &offer.sha256, &SYSTEM_TARGET, &mut trust, true) {
+        match download(&servers, &mirrors[..count], offer.file(), offer.size, &offer.sha256, &SYSTEM_TARGET, &mut trust, Tell::Update) {
             Ok(()) => {
                 Line::new()
                     .str("sysupdate: скачано и проверено: FossAi ")
@@ -1084,6 +1090,27 @@ const DRIVER_TARGET: Target = Target {
     want: "/var/cache/drivers/driver.fpk.want",
 };
 
+/// Кому сообщать ход загрузки.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tell {
+    /// Никому (драйвер: качает служба, не человек).
+    Quiet,
+    /// Ядру для «Параметров › Обновление системы» (`UPDATE_REPORT`).
+    Update,
+    /// Файлу состояния сетевых компонентов (21.12, `components`).
+    Component,
+}
+
+impl Tell {
+    fn progress(self, done: u64, total: u64) {
+        match self {
+            Self::Quiet => {}
+            Self::Update => report_bytes(done, total),
+            Self::Component => component_progress(done, total),
+        }
+    }
+}
+
 /// Чем кончилась загрузка, если не удалась.
 enum Failure {
     /// Дальше пробовать бессмысленно: место на диске кончилось, файл не
@@ -1125,7 +1152,7 @@ fn download(
     sha256: &[u8; 32],
     target: &Target,
     trust: &mut Option<http::Trust<'static>>,
-    tell: bool,
+    tell: Tell,
 ) -> Result<(), Failure> {
     match download_once(servers, mirrors, file, size, sha256, target, trust, tell) {
         Ok(()) => Ok(()),
@@ -1168,7 +1195,7 @@ fn download_once(
     sha256: &[u8; 32],
     target: &Target,
     trust: &mut Option<http::Trust<'static>>,
-    tell: bool,
+    tell: Tell,
 ) -> Result<(), Once> {
     let mut want = Text::new();
     let noted = want.push("file=")
@@ -1281,9 +1308,7 @@ fn download_once(
                             .num(mib(size))
                             .str(" МБ)"),
                     );
-                    if tell {
-                        report_bytes(have, size);
-                    }
+                    tell.progress(have, size);
                 }
                 true
             })
@@ -1400,9 +1425,7 @@ fn download_once(
             .str(" байт, ")
             .str(servers.list[mirrors[next]].base.as_str())
             .end();
-        if tell {
-            report_bytes(have, size);
-        }
+        tell.progress(have, size);
         sleep_ms(wait);
     }
     println("");
@@ -1561,7 +1584,7 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
         let _ = user_progs::mkdir(CACHE_DIR, 0o755);
         let _ = user_progs::mkdir(CACHE_DRIVERS, 0o755);
         // Пакет — у того же репозитория, что отдал подписанный каталог.
-        if download(&servers, &[index], found.file, found.size, &found.sha256, &DRIVER_TARGET, &mut trust, false).is_err() {
+        if download(&servers, &[index], found.file, found.size, &found.sha256, &DRIVER_TARGET, &mut trust, Tell::Quiet).is_err() {
             continue;
         }
         Line::new()
@@ -1780,4 +1803,713 @@ fn installed_version() -> Option<Version> {
 /// загрузка, и она нам не нужна.
 fn create_truncated(path: &str) -> i64 {
     user_progs::open_write(path, true, true)
+}
+
+// ── Сетевые компоненты (21.12) ───────────────────────────────────────────────
+//
+// Proton, Wine, Chromium, OBS и VLC больше не едут в ISO: их файлы лежат в
+// репозитории обновлений рядом с индексом, а подписанный каталог `components`
+// (`osupdate::components`) говорит, какой файл качать и с каким SHA-256.
+// Установщик пишет выбранные в `/etc/components.cfg` (`want=proton obs`);
+// ядро после первой настройки и на каждой загрузке, пока есть что ставить,
+// запускает `sysupdate components` (`ui::netcomp`). Он же — «Скачать» и
+// «Повторить» в «Параметрах › Приложения › Сетевые компоненты».
+//
+// Ход работы — в `/var/lib/components/status` (строка на компонент, поля
+// `ключ=значение` через табуляцию; читают «Параметры»), уведомлениями на столе
+// (начало, каждые 25 %, готово, ошибка, «нет сети») и строками в журнале.
+// Загрузка — тем же `download`, что у образа системы: со всех репозиториев
+// `update.cfg`, с докачкой `Range` после обрыва и после перезагрузки
+// (`download.part` + записка `download.want`). Файл `.fzc` разжимается в пакет
+// (`fzc::Reader`, crc32 каждого куска), зависимости пакета (`requires=`, корень
+// Debian) ставятся с носителя первыми, сам пакет — `pkg install`. Нет сети —
+// состояние «ждёт сеть» и опрос раз в 3 с; сервер не ответил — повтор через
+// 1, 2, 4… 30 мин.
+//
+// Механизм общий: SDK драйверов (DDK) станет ещё одной записью каталога.
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use osupdate::components as comps;
+
+const COMP_DIR: &str = "/var/cache/components";
+const COMP_CATALOGUE: &str = "/var/cache/components/catalogue";
+const COMP_PACKAGE: &str = "/var/cache/components/package.fpk";
+const COMP_TARGET: Target = Target {
+    file: "/var/cache/components/download",
+    part: "/var/cache/components/download.part",
+    want: "/var/cache/components/download.want",
+};
+const COMP_STATE_DIR: &str = "/var/lib/components";
+const COMP_STATUS: &str = "/var/lib/components/status";
+const COMP_CONFIG: &str = "/etc/components.cfg";
+
+const COMPONENT_FILES: SignedFiles = SignedFiles {
+    what: "каталога компонентов",
+    file: comps::FILE,
+    signature: comps::SIGNATURE_FILE,
+    digest: comps::digest,
+};
+
+/// Один компонент очереди и его состояние.
+struct Comp {
+    id: String,
+    /// `queued`, `network`, `downloading`, `unpacking`, `waiting`,
+    /// `installing`, `installed`, `retry`, `failed`.
+    state: &'static str,
+    done: u64,
+    total: u64,
+    title: String,
+    package: String,
+    version: String,
+    note: String,
+    /// Сдались до следующего запуска (нет в каталоге, `pkg` отказал).
+    given_up: bool,
+}
+
+struct Daemon {
+    list: Vec<Comp>,
+    /// Какой компонент сейчас качается (для хода загрузки).
+    current: usize,
+    /// Последний сообщённый процент (файл состояния и уведомления).
+    shown: u64,
+    /// Ступень уведомлений: 25, 50, 75 %.
+    quarter: u64,
+}
+
+static mut DAEMON: Option<Daemon> = None;
+
+fn daemon() -> Option<&'static mut Daemon> {
+    // SAFETY: программа однопоточная; служба одна на процесс. Ссылка берётся
+    // на одно действие и не держится через вызовы (ход загрузки пишет сюда же
+    // из `download`).
+    unsafe { (*core::ptr::addr_of_mut!(DAEMON)).as_mut() }
+}
+
+/// Служба этого процесса (заведена в начале `components`).
+fn dm() -> &'static mut Daemon {
+    daemon().expect("sysupdate: служба компонентов не заведена")
+}
+
+/// Ход загрузки компонента: файл состояния на каждый процент, уведомление
+/// каждые 25 %.
+fn component_progress(done: u64, total: u64) {
+    let Some(d) = daemon() else { return };
+    let percent = if total == 0 { 100 } else { done.min(total) * 100 / total };
+    if percent == d.shown {
+        return;
+    }
+    d.shown = percent;
+    let index = d.current;
+    if let Some(comp) = d.list.get_mut(index) {
+        comp.state = "downloading";
+        comp.done = done;
+        comp.total = total;
+    }
+    save_status(&d.list);
+    if percent / 25 > d.quarter && percent < 100 {
+        d.quarter = percent / 25;
+        if let Some(comp) = d.list.get(index) {
+            notify(&format!("Скачивается {}: {percent} %", comp.title), &format!("{} из {} МБ. Можно работать — это идёт фоном.", mib(done), mib(total)));
+        }
+    }
+}
+
+fn notify(title: &str, body: &str) {
+    let _ = user_progs::notify_post_as("Сетевые компоненты", title, body);
+    Line::new().str("sysupdate: компоненты: ").str(title).str(" — ").str(body).end();
+}
+
+/// Прочитать небольшой текстовый файл целиком.
+fn read_text(path: &str, limit: usize) -> Option<String> {
+    let fd = open(path);
+    if fd < 0 {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        let got = read(fd, &mut chunk);
+        if got <= 0 || out.len() >= limit {
+            break;
+        }
+        out.extend_from_slice(&chunk[..got as usize]);
+    }
+    close(fd);
+    String::from_utf8(out).ok()
+}
+
+fn write_text(path: &str, text: &str) -> bool {
+    let fd = create_truncated(path);
+    if fd < 0 {
+        return false;
+    }
+    let ok = user_progs::write(fd, text.as_bytes()) == text.len() as i64;
+    close(fd);
+    ok
+}
+
+/// Имена из `want=` в `/etc/components.cfg`.
+fn wanted_ids() -> Vec<String> {
+    let text = read_text(COMP_CONFIG, 8192).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        if let Some(list) = line.trim().strip_prefix("want=") {
+            for id in list.split([' ', ',']).filter(|id| comps::valid_id(id)) {
+                if !out.iter().any(|have| have == id) {
+                    out.push(id.to_string());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Состояние прошлого запуска: версия и имя пакета установленных.
+fn load_status() -> Vec<(String, String, String, String)> {
+    let text = read_text(COMP_STATUS, 16384).unwrap_or_default();
+    text.lines()
+        .filter_map(|line| {
+            let field = |key: &str| line.split('\t').find_map(|f| f.strip_prefix(key)).map(ToString::to_string);
+            Some((field("id=")?, field("package=").unwrap_or_default(), field("version=").unwrap_or_default(), field("title=").unwrap_or_default()))
+        })
+        .collect()
+}
+
+fn clean(text: &str) -> String {
+    text.chars().map(|c| if c == '\t' || c == '\n' || c == '\r' { ' ' } else { c }).collect()
+}
+
+fn save_status(list: &[Comp]) {
+    let mut text = String::new();
+    for comp in list {
+        text.push_str(&format!(
+            "id={}\tstate={}\tdone={}\ttotal={}\ttitle={}\tpackage={}\tversion={}\tnote={}\n",
+            comp.id,
+            comp.state,
+            comp.done,
+            comp.total,
+            clean(&comp.title),
+            comp.package,
+            clean(&comp.version),
+            clean(&comp.note)
+        ));
+    }
+    let _ = write_text(COMP_STATUS, &text);
+}
+
+/// Стоит ли пакет (`/var/lib/pkg/<имя>.pkg`).
+fn package_installed(package: &str) -> bool {
+    let mut info = user_abi::Stat::default();
+    !package.is_empty() && user_progs::stat(&format!("/var/lib/pkg/{package}.pkg"), &mut info) == 0
+}
+
+/// Есть ли у машины адрес.
+fn net_up() -> bool {
+    let mut info = user_abi::NetInfo::default();
+    user_progs::netinfo(&mut info) >= 0 && info.address != 0
+}
+
+/// Идёт ли ещё установка программ с носителя (задача ядра `firstpkgs`):
+/// пакеты компонентов стоят на корне Debian, который ставит она.
+fn first_packages_running() -> bool {
+    let mut buffer = alloc::vec![0u8; 64 * 1024];
+    let got = user_progs::tasks(&mut buffer);
+    if got <= 0 {
+        return false;
+    }
+    let text = core::str::from_utf8(&buffer[..(got as usize).min(buffer.len())]).unwrap_or("");
+    text.lines().any(|line| {
+        let mut fields = line.split('\t');
+        let (_, name, state) = (fields.next(), fields.next(), fields.next().unwrap_or(""));
+        name == Some("firstpkgs") && !state.contains("finish") && !state.contains("exit") && !state.contains("dead")
+    })
+}
+
+/// Источник байт контейнера `fzc` — файл на диске.
+struct FileSource(i64);
+
+impl fzc::Source for FileSource {
+    fn read_exact_at(&mut self, offset: u64, buf: &mut [u8]) -> fzc::Result<()> {
+        let mut done = 0usize;
+        while done < buf.len() {
+            let got = user_progs::read_at(self.0, offset + done as u64, &mut buf[done..]);
+            if got <= 0 {
+                return Err(fzc::Error::Io);
+            }
+            done += got as usize;
+        }
+        Ok(())
+    }
+}
+
+/// Разжать `from` (`fzc`) в `to`; ход — в состояние компонента.
+fn unpack(from: &str, to: &str, unpacked: u64, index: usize) -> Result<(), &'static str> {
+    let fd = open(from);
+    if fd < 0 {
+        return Err("Скачанный файл не открывается");
+    }
+    let mut source = FileSource(fd);
+    let mut reader = match fzc::Reader::open(&mut source, 1) {
+        Ok(reader) => reader,
+        Err(_) => {
+            close(fd);
+            return Err("Скачанный файл - не контейнер fzc");
+        }
+    };
+    if reader.size() != unpacked {
+        close(fd);
+        return Err("Размер пакета не совпал с каталогом");
+    }
+    if let Some(free) = free_bytes(to) {
+        if free < unpacked + 1024 * 1024 {
+            close(fd);
+            return Err("Не хватает места на диске, чтобы разжать пакет");
+        }
+    }
+    let out = create_truncated(to);
+    if out < 0 {
+        close(fd);
+        return Err("Не удалось записать пакет на диск (/var)");
+    }
+    let mut chunk = alloc::vec![0u8; reader.chunk_size() as usize];
+    let mut at = 0u64;
+    let mut shown = u64::MAX;
+    let mut result = Ok(());
+    while at < unpacked {
+        let got = match reader.read_at(&mut source, at, &mut chunk) {
+            Ok(got) if got > 0 => got,
+            _ => {
+                result = Err("Скачанный файл испорчен (crc32 куска не сошёлся)");
+                break;
+            }
+        };
+        if user_progs::write(out, &chunk[..got]) != got as i64 {
+            result = Err("Запись пакета на диск не удалась - хватает ли места?");
+            break;
+        }
+        at += got as u64;
+        let percent = at * 100 / unpacked.max(1);
+        if percent != shown {
+            shown = percent;
+            if let Some(d) = daemon() {
+                if let Some(comp) = d.list.get_mut(index) {
+                    comp.state = "unpacking";
+                    comp.done = at;
+                    comp.total = unpacked;
+                }
+                save_status(&d.list);
+            }
+        }
+    }
+    close(out);
+    close(fd);
+    if result.is_err() {
+        let _ = user_progs::remove(to);
+    }
+    result
+}
+
+/// Зависимости пакета (`requires=`), которых ещё нет, — с носителя первыми:
+/// `pkg` пакету вне носителя их не ставит.
+fn install_requirements(path: &str) -> Result<(), String> {
+    let fd = open(path);
+    if fd < 0 {
+        return Err(String::from("пакет не открывается"));
+    }
+    let mut head = [0u8; fpk::HEADER_SIZE];
+    let header = (user_progs::read_at(fd, 0, &mut head) == fpk::HEADER_SIZE as i64).then(|| fpk::Header::parse(&head).ok()).flatten();
+    let Some(header) = header else {
+        close(fd);
+        return Err(String::from("это не пакет .fpk"));
+    };
+    let len = (header.manifest_len as usize).min(fpk::MAX_MANIFEST);
+    let mut manifest_bytes = alloc::vec![0u8; len];
+    let got = user_progs::read_at(fd, header.manifest_offset(), &mut manifest_bytes);
+    close(fd);
+    if got != len as i64 {
+        return Err(String::from("манифест пакета обрезан"));
+    }
+    let Ok(manifest) = fpk::Manifest::parse(&header, &manifest_bytes) else {
+        return Err(String::from("манифест пакета не разбирается"));
+    };
+    for required in manifest.requires() {
+        if package_installed(required) {
+            continue;
+        }
+        Line::new().str("sysupdate: компоненты: сначала ").str(required).str(" с носителя").end();
+        let code = user_progs::wait(user_progs::spawn(&format!("/bin/pkg install {required}")));
+        if code != 0 {
+            return Err(format!("нужен пакет {required}, его нет на носителе (pkg: {code})"));
+        }
+    }
+    Ok(())
+}
+
+/// Чем кончилась попытка поставить компонент.
+enum Outcome {
+    Installed,
+    /// Повторить позже (сеть, сервер).
+    Retry,
+    /// Не повторять до следующего запуска.
+    GiveUp,
+}
+
+/// Скачать, разжать и поставить один компонент.
+fn process(
+    index: usize,
+    catalogue: &comps::Catalogue<'_>,
+    servers: &Servers,
+    trust: &mut Option<http::Trust<'static>>,
+    depth: u32,
+) -> Outcome {
+    let id = dm().list[index].id.clone();
+    let entry = match catalogue.find(&id, ARCH) {
+        Ok(entry) => entry,
+        Err(err) => {
+            let comp = &mut dm().list[index];
+            comp.state = "failed";
+            comp.note = String::from(if err == comps::Error::NoComponent { "Нет в каталоге репозитория" } else { "Запись каталога испорчена" });
+            comp.given_up = true;
+            save_status(&dm().list);
+            Line::to_log().str("sysupdate: компоненты: ").str(&id).str(": ").str(err.text()).end();
+            return Outcome::GiveUp;
+        }
+    };
+    {
+        let comp = &mut dm().list[index];
+        comp.title = entry.name().to_string();
+        comp.package = entry.package.to_string();
+        comp.version = entry.version.to_string();
+        comp.total = entry.size;
+    }
+    if package_installed(entry.package) {
+        let comp = &mut dm().list[index];
+        comp.state = "installed";
+        comp.note = String::new();
+        save_status(&dm().list);
+        return Outcome::Installed;
+    }
+    // Компоненты, которые ставятся раньше (DDK на ldhost и т. п.).
+    if depth < 3 {
+        let needs: Vec<String> = entry.needs().map(ToString::to_string).collect();
+        for need in needs {
+            let at = match dm().list.iter().position(|comp| comp.id == need) {
+                Some(at) => at,
+                None => {
+                    dm().list.push(new_comp(&need));
+                    dm().list.len() - 1
+                }
+            };
+            if dm().list[at].state == "installed" {
+                continue;
+            }
+            match process(at, catalogue, servers, trust, depth + 1) {
+                Outcome::Installed => {}
+                other => {
+                    let comp = &mut dm().list[index];
+                    comp.state = if matches!(other, Outcome::Retry) { "retry" } else { "failed" };
+                    comp.note = format!("Сначала нужен компонент {need}");
+                    save_status(&dm().list);
+                    return other;
+                }
+            }
+        }
+    }
+
+    let title = dm().list[index].title.clone();
+    let _ = user_progs::mkdir(CACHE_DIR, 0o755);
+    let _ = user_progs::mkdir(COMP_DIR, 0o755);
+    dm().current = index;
+    dm().shown = u64::MAX;
+    dm().quarter = 0;
+    dm().list[index].state = "downloading";
+    dm().list[index].note = String::new();
+    save_status(&dm().list);
+    notify(&format!("Скачивается {title}"), &format!("{} МБ из интернета. Можно работать — это идёт фоном.", mib(entry.size)));
+    let mirrors: Vec<usize> = (0..servers.len).collect();
+    match download(servers, &mirrors, entry.file, entry.size, &entry.sha256, &COMP_TARGET, trust, Tell::Component) {
+        Ok(()) => {}
+        Err(Failure::Mirrors(why) | Failure::Fatal(why)) => {
+            let comp = &mut dm().list[index];
+            comp.state = "retry";
+            comp.note = why.to_string();
+            save_status(&dm().list);
+            notify(&format!("{title} не скачался"), &format!("{why}. Повторю позже сам; можно и в «Параметрах»."));
+            return Outcome::Retry;
+        }
+    }
+    Line::new().str("sysupdate: скачано и проверено: ").str(entry.file).end();
+
+    if entry.packed() {
+        Line::new().str("sysupdate: компоненты: разжимаю ").str(entry.file).str(" (").num(mib(entry.unpacked)).str(" МБ)").end();
+        if let Err(why) = unpack(COMP_TARGET.file, COMP_PACKAGE, entry.unpacked, index) {
+            let _ = user_progs::remove(COMP_TARGET.file);
+            let comp = &mut dm().list[index];
+            comp.state = "retry";
+            comp.note = why.to_string();
+            save_status(&dm().list);
+            Line::to_log().str("sysupdate: компоненты: ").str(&id).str(": ").str(why).end();
+            return Outcome::Retry;
+        }
+        let _ = user_progs::remove(COMP_TARGET.file);
+    } else {
+        let _ = user_progs::remove(COMP_PACKAGE);
+        if user_progs::rename(COMP_TARGET.file, COMP_PACKAGE) < 0 {
+            dm().list[index].state = "retry";
+            dm().list[index].note = String::from("Не удалось переложить пакет (/var)");
+            save_status(&dm().list);
+            return Outcome::Retry;
+        }
+    }
+
+    // Пакеты с носителя (корень Debian) ставит задача ядра `firstpkgs`.
+    let mut said = false;
+    while first_packages_running() {
+        if !said {
+            said = true;
+            dm().list[index].state = "waiting";
+            dm().list[index].note = String::from("Ждёт установки программ с носителя");
+            save_status(&dm().list);
+            println("sysupdate: компоненты: жду, пока поставятся программы с носителя");
+        }
+        sleep_ms(3_000);
+    }
+
+    dm().list[index].state = "installing";
+    dm().list[index].note = String::new();
+    save_status(&dm().list);
+    if let Err(why) = install_requirements(COMP_PACKAGE) {
+        let comp = &mut dm().list[index];
+        comp.state = "failed";
+        comp.note = why.clone();
+        comp.given_up = true;
+        save_status(&dm().list);
+        notify(&format!("{title} не установлен"), &why);
+        return Outcome::GiveUp;
+    }
+    Line::new().str("sysupdate: компоненты: pkg install ").str(&id).end();
+    let code = user_progs::wait(user_progs::spawn(&format!("/bin/pkg install {COMP_PACKAGE}")));
+    let _ = user_progs::remove(COMP_PACKAGE);
+    if code != 0 || !package_installed(entry.package) {
+        let comp = &mut dm().list[index];
+        comp.state = "failed";
+        comp.note = format!("pkg install: код {code}");
+        comp.given_up = true;
+        save_status(&dm().list);
+        notify(&format!("{title} не установлен"), "pkg install отказал; подробности - в журнале. «Повторить» - в «Параметрах».");
+        return Outcome::GiveUp;
+    }
+    let comp = &mut dm().list[index];
+    comp.state = "installed";
+    comp.done = comp.total;
+    comp.note = String::new();
+    save_status(&dm().list);
+    Line::new().str("sysupdate: компонент установлен: ").str(&id).str(" ").str(entry.version).end();
+    notify(&format!("{title} установлен"), "Программа в меню «Пуск».");
+    Outcome::Installed
+}
+
+fn new_comp(id: &str) -> Comp {
+    Comp {
+        id: id.to_string(),
+        state: "queued",
+        done: 0,
+        total: 0,
+        title: id.to_string(),
+        package: id.to_string(),
+        version: String::new(),
+        note: String::new(),
+        given_up: false,
+    }
+}
+
+/// Сложить список заново по `want=`: новые — в очередь, известные — со своим
+/// состоянием, снятые — из списка.
+fn refresh() {
+    let wanted = wanted_ids();
+    let old = core::mem::take(&mut dm().list);
+    let previous = load_status();
+    for id in wanted {
+        if let Some(comp) = old.iter().position(|comp| comp.id == id) {
+            let mut comp = old_comp(&old[comp]);
+            if comp.state == "installed" && !package_installed(&comp.package) {
+                // Удалили (pkg remove) - снова в очередь.
+                comp.state = "queued";
+            }
+            dm().list.push(comp);
+            continue;
+        }
+        let mut comp = new_comp(&id);
+        if let Some((_, package, version, title)) = previous.iter().find(|(have, ..)| *have == id) {
+            if !package.is_empty() {
+                comp.package = package.clone();
+            }
+            comp.version = version.clone();
+            if !title.is_empty() {
+                comp.title = title.clone();
+            }
+        }
+        if package_installed(&comp.package) {
+            comp.state = "installed";
+        }
+        dm().list.push(comp);
+    }
+}
+
+fn old_comp(comp: &Comp) -> Comp {
+    Comp {
+        id: comp.id.clone(),
+        state: comp.state,
+        done: comp.done,
+        total: comp.total,
+        title: comp.title.clone(),
+        package: comp.package.clone(),
+        version: comp.version.clone(),
+        note: comp.note.clone(),
+        given_up: comp.given_up,
+    }
+}
+
+/// Подписанный каталог компонентов с первого репозитория, который его отдал.
+fn fetch_components(servers: &Servers, trusted: &Trusted, trust: &mut Option<http::Trust<'static>>) -> Option<String> {
+    for index in 0..servers.len {
+        let Some(text) = signed_text(&servers.list[index], &COMPONENT_FILES, trusted, trust) else {
+            continue;
+        };
+        if let Err(err) = comps::Catalogue::parse(text) {
+            Line::to_log().str("sysupdate: ").str(err.text()).end();
+            continue;
+        }
+        let _ = write_text(COMP_CATALOGUE, text);
+        return Some(text.to_string());
+    }
+    None
+}
+
+/// Пауза перед новым кругом после отказа: 1, 2, 4… 30 минут; сеть пропала и
+/// появилась — круг сразу.
+fn pause(minutes: u64) {
+    let mut left = minutes * 60;
+    let had_net = net_up();
+    while left > 0 {
+        sleep_ms(3_000);
+        left = left.saturating_sub(3);
+        if !had_net && net_up() {
+            return;
+        }
+    }
+}
+
+/// `components [--once]`: скачать и поставить всё из `/etc/components.cfg`.
+///
+/// Код возврата: 0 — всё стоит (или ставить нечего), 1 — с `--once`: не всё
+/// получилось, 2 — что-то не ставится вовсе (нет в каталоге, отказ `pkg`).
+fn components(argument: Option<&str>) -> i64 {
+    if uid() != 0 {
+        println("sysupdate: ставить компоненты может только root");
+        return 1;
+    }
+    // Разжатие держит индекс контейнера и кусок по 256 КиБ, манифест пакета
+    // бывает в мегабайт.
+    let _ = user_progs::heap_size(16 * 1024 * 1024);
+    let once = argument == Some("--once");
+    let _ = user_progs::mkdir(CACHE_DIR, 0o755);
+    let _ = user_progs::mkdir(COMP_DIR, 0o755);
+    let _ = user_progs::mkdir("/var/lib", 0o755);
+    let _ = user_progs::mkdir(COMP_STATE_DIR, 0o755);
+    // SAFETY: программа однопоточная, служба одна.
+    unsafe {
+        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0 });
+    }
+    let mut delay = 1u64;
+    let mut said_offline = false;
+    // На загрузке адрес DHCP приходит через секунды: «нет сети» говорится
+    // человеку, только если её нет дольше 20 с.
+    let mut offline_since: Option<u64> = None;
+    let mut installed_now = 0u32;
+    loop {
+        refresh();
+        save_status(&dm().list);
+        let pending: Vec<usize> = (0..dm().list.len()).filter(|&i| dm().list[i].state != "installed" && !dm().list[i].given_up).collect();
+        if pending.is_empty() {
+            let failed = dm().list.iter().filter(|comp| comp.given_up).count();
+            Line::new()
+                .str("sysupdate: компоненты: готово (установлено сейчас: ")
+                .num(u64::from(installed_now))
+                .str(", не ставится: ")
+                .num(failed as u64)
+                .str(")")
+                .end();
+            return if failed > 0 { 2 } else { 0 };
+        }
+        if !net_up() {
+            for &i in &pending {
+                dm().list[i].state = "network";
+                dm().list[i].note = String::from("Ждёт подключения к сети");
+            }
+            save_status(&dm().list);
+            let since = *offline_since.get_or_insert_with(user_progs::uptime_ms);
+            if !said_offline && user_progs::uptime_ms().saturating_sub(since) >= 20_000 {
+                said_offline = true;
+                let names: Vec<&str> = pending.iter().map(|&i| dm().list[i].title.as_str()).collect();
+                notify("Нет сети", &format!("{} скачается, когда появится подключение к интернету.", names.join(", ")));
+                println("sysupdate: компоненты: нет сети — жду подключения");
+            }
+            if once {
+                return 1;
+            }
+            sleep_ms(3_000);
+            continue;
+        }
+        offline_since = None;
+        if said_offline {
+            said_offline = false;
+            println("sysupdate: компоненты: сеть появилась");
+        }
+
+        let Some((servers, mut trust)) = prepare(None) else { return 1 };
+        let Some(trusted) = trusted_keys() else { return 1 };
+        let Some(text) = fetch_components(&servers, &trusted, &mut trust) else {
+            for &i in &pending {
+                dm().list[i].state = "retry";
+                dm().list[i].note = String::from("Сервер компонентов не ответил");
+            }
+            save_status(&dm().list);
+            println("sysupdate: компоненты: ни один репозиторий не отдал каталог компонентов");
+            if once {
+                return 1;
+            }
+            Line::new().str("sysupdate: компоненты: повтор через ").num(delay).str(" мин").end();
+            pause(delay);
+            delay = (delay * 2).min(30);
+            continue;
+        };
+        let Ok(catalogue) = comps::Catalogue::parse(&text) else { return 1 };
+        let mut retry = false;
+        for i in pending {
+            if dm().list[i].state == "installed" {
+                continue;
+            }
+            match process(i, &catalogue, &servers, &mut trust, 0) {
+                Outcome::Installed => installed_now += 1,
+                Outcome::Retry => retry = true,
+                Outcome::GiveUp => {}
+            }
+        }
+        if retry {
+            if once {
+                return 1;
+            }
+            Line::new().str("sysupdate: компоненты: повтор через ").num(delay).str(" мин").end();
+            pause(delay);
+            delay = (delay * 2).min(30);
+        } else {
+            delay = 1;
+        }
+    }
 }

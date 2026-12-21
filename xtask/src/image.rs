@@ -198,7 +198,7 @@ fn packable(file: &Payload) -> bool {
 }
 
 /// Cut `data` into chunks and deflate them on all cores.
-fn compress_parallel(data: &[u8], level: u8) -> Vec<u8> {
+pub(crate) fn compress_parallel(data: &[u8], level: u8) -> Vec<u8> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let chunk = fzc::DEFAULT_CHUNK as usize;
     let count = data.len().div_ceil(chunk);
@@ -587,6 +587,10 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     if esp == "TMNF.FPK" && (!crate::tmnf::enabled() || std::env::var("FOSSAI_LIVE_NO_GAME").is_ok_and(|v| v == "1")) {
                         continue;
                     }
+                    // Сетевые компоненты (21.12): Proton скачивается после установки.
+                    if esp == "PROTON.FPK" && crate::components::online() {
+                        continue;
+                    }
                     if path.is_file() {
                         payload.push(read_payload(&format!("{}/{esp}", arch::PAYLOAD_PKG_DIR), &path)?);
                     } else {
@@ -596,7 +600,7 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
             }
             // OBS Studio (23.11, Роман: «и Proton, и OBS на флешке») — с
             // `FOSSAI_WITH_OBS=1`; ядро ставит его следом за Proton.
-            if built.release && crate::obs::enabled() {
+            if built.release && crate::obs::enabled() && !crate::components::online() {
                 let path = crate::obs::package_path();
                 if path.is_file() {
                     payload.push(read_payload(&format!("{}/OBS.FPK", arch::PAYLOAD_PKG_DIR), &path)?);
@@ -606,7 +610,7 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
             }
             // VLC (24.11) — с `FOSSAI_WITH_VLC=1`; ядро ставит его следом за OBS.
             // Он на bash корня Debian: без Proton корень едет сам.
-            if built.release && crate::vlc::enabled() {
+            if built.release && crate::vlc::enabled() && !crate::components::online() {
                 let debian = format!("{}/DEBIAN.FPK", arch::PAYLOAD_PKG_DIR);
                 let path = crate::debian::package_path();
                 if !payload.iter().any(|item| item.path == debian) && path.is_file() {
@@ -621,7 +625,7 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
             }
             // Chromium (26.11) — с `FOSSAI_WITH_CHROMIUM=1`; тоже на корне Debian,
             // ставится в `/opt/chromium` после него (`LIVE_ORDER` в usb/storage.rs).
-            if built.release && crate::chromium::enabled() {
+            if built.release && crate::chromium::enabled() && !crate::components::online() {
                 let debian = format!("{}/DEBIAN.FPK", arch::PAYLOAD_PKG_DIR);
                 let path = crate::debian::package_path();
                 if !payload.iter().any(|item| item.path == debian) && path.is_file() {

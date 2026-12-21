@@ -158,6 +158,8 @@ struct St {
     choice: Vec<bool>,
     comp_focus: usize,
     sizes: Vec<u64>,
+    /// Bytes each component downloads after the installation (21.12).
+    downloads: Vec<u64>,
     available: Vec<bool>,
     total: u64,
     debian: u64,
@@ -281,6 +283,7 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
 
     let available: Vec<bool> = CATALOG.iter().map(|c| components::available(&payload, c)).collect();
     let sizes: Vec<u64> = CATALOG.iter().map(|c| components::size_of(&payload, c)).collect();
+    let downloads: Vec<u64> = CATALOG.iter().map(|c| components::download_of(&payload, c)).collect();
     let views = disks.iter().map(View::read).collect();
     let mut st = St {
         page: Page::Language,
@@ -308,6 +311,7 @@ pub fn run(display: &mut Display, payload: Payload, disks: Vec<Disk>) -> Option<
         choice: Vec::new(),
         comp_focus: 0,
         sizes,
+        downloads,
         available,
         total: 0,
         debian: components::hidden_size(&payload, "debian"),
@@ -931,7 +935,7 @@ fn activate(st: &mut St, ctl: Ctl, payload: &Payload) {
             let choice = match preset {
                 0 => components::recommended(),
                 1 => components::minimal(),
-                _ => components::everything(payload),
+                _ => components::all(payload),
             };
             st.set_choice(choice, payload);
             logln!("[setup] components: {}", chosen_ids(st));
@@ -985,6 +989,16 @@ fn next(st: &mut St) {
         Page::Components => {
             if st.disk_index().is_some_and(|disk| st.plans.get(disk).is_some_and(Result::is_ok)) {
                 logln!("[setup] components: {}", chosen_ids(st));
+                // 21.12: the chosen ones the medium lacks come from the network.
+                let online: Vec<&str> = CATALOG
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| st.choice.get(*i).copied().unwrap_or(false) && st.downloads.get(*i).copied().unwrap_or(0) > 0)
+                    .map(|(_, c)| c.id)
+                    .collect();
+                if !online.is_empty() {
+                    logln!("[setup] from the internet after the installation: {}", online.join(","));
+                }
                 go(st, Page::Ready);
             }
         }
@@ -1078,6 +1092,11 @@ fn perform(display: &mut Display, st: &mut St, payload: &mut Payload, pointers: 
         logln!("[setup] install.cfg: {line}");
     }
     let mut extra: Vec<(&str, String)> = vec![("etc/install.cfg", install_cfg)];
+    // 21.12: what the installed system downloads after the first-run setup.
+    if let Some(cfg) = components::components_cfg(payload, &st.choice) {
+        logln!("[setup] components.cfg: {}", cfg.lines().find(|line| line.starts_with("want=")).unwrap_or(""));
+        extra.push(("etc/components.cfg", cfg));
+    }
     let sshd = components::index_of("sshd").is_some_and(|i| st.choice.get(i).copied().unwrap_or(false));
     if !sshd {
         // `/bin/sshd` reads it first and ends with 0 (29.11): the service list
@@ -1819,6 +1838,9 @@ fn page_components(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
             Some((w.comp_required, P.acc_ink, P.acctint))
         } else if !have {
             Some((w.comp_missing, P.ink4, P.hover2))
+        } else if st.downloads[i] > 0 && st.sizes[i] == 0 {
+            // 21.12: downloaded after the installation.
+            Some((w.comp_online, P.acc_ink, P.acctint))
         } else if c.recommended {
             Some((w.comp_recommended, P.ok_ink, P.okbg))
         } else {
@@ -1831,7 +1853,12 @@ fn page_components(ui: &mut Ui, st: &St, w: &Wiz, client: Rect) {
             ui.text_centered(Role::Caption, pill, text, ink);
         }
         let size = st.sizes[i];
-        if size > 0 {
+        if st.downloads[i] > 0 {
+            // A bundle partly on the medium (extras: Wine from the network).
+            let mut text = if size > 0 { format!("{} + ", size_text(size, ru)) } else { String::new() };
+            text.push_str(&format!("~{}", size_text(st.downloads[i], ru)));
+            ui.text_right(Role::Caption, r.right() - ui.u(10), r.y + ui.u(8), &text, P.ink3);
+        } else if size > 0 {
             ui.text_right(Role::Caption, r.right() - ui.u(10), r.y + ui.u(8), &size_text(size, ru), P.ink3);
         }
         // Description: as many caption lines as the card holds.

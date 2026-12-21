@@ -3207,6 +3207,14 @@ fn ui_status(argument: &str) {
         }
         return;
     }
+    // Network components (21.12): `ui components [status|start|add <id>|remove <id>]`.
+    if let Some(words) = argument.trim().strip_prefix("components") {
+        match ui::netcomp::command(words) {
+            Ok(what) => sprintln!("  ui components: {what}"),
+            Err(why) => sprintln!("  ui components: FAILED {why}"),
+        }
+        return;
+    }
     // First-run setup (29.11): `ui oobe [all]`.
     if let Some(words) = argument.trim().strip_prefix("oobe") {
         match ui::oobe_command(words) {

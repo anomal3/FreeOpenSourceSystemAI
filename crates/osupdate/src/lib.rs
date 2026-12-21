@@ -30,6 +30,7 @@
 #[cfg(feature = "build")]
 extern crate alloc;
 
+pub mod components;
 pub mod drivers;
 pub mod index;
 pub mod keys;

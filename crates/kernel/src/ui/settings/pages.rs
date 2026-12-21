@@ -65,6 +65,7 @@ impl SettingsView {
             Section::Explorer => explorer(pass, x, y, w),
             Section::Apps => self.apps(pass, x, y, w),
             Section::Packages => self.packages_page(pass, x, y, w),
+            Section::Components => self.components_page(pass, x, y, w),
             Section::Services => services(pass, x, y, w),
             Section::DefaultApps => default_apps(pass, x, y, w),
             Section::Accounts => self.accounts(pass, x, y, w),
@@ -612,10 +613,67 @@ impl SettingsView {
             _ => String::from(Section::Packages.blurb()),
         };
         let mut y = row(pass, x, y, w, Some(Fi::Package), "Пакеты", &count, Ctl::Nav, Some(Deed::Open(Section::Packages)));
+        y = nav_row(pass, x, y, w, Section::Components);
         y = nav_row(pass, x, y, w, Section::Services);
         y = nav_row(pass, x, y, w, Section::DefaultApps);
         y = pass.group(x, y, w, "Установка");
         row(pass, x, y, w, Some(Fi::Download), "Установить пакет из файла", ".fpk раскладывается в /opt/<имя>, запись — в /var/lib/pkg", Ctl::Button("Обзор…", Weight::Primary), Some(Deed::ChooseFile));
+    }
+
+    /// «Сетевые компоненты» (21.12): что из тяжёлых пакетов стоит, что
+    /// качается и сколько, что ждёт сеть; «Скачать», «Повторить», «Удалить».
+    fn components_page(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
+        use super::super::netcomp;
+        let wanted = netcomp::wanted();
+        let states = netcomp::states();
+        let running = netcomp::running();
+        let mut y = pass.group(x, y, w, "Скачиваются из интернета");
+        // Known first, then whatever else `want=` names (DDK and others).
+        let mut ids: Vec<(String, String, String)> = netcomp::KNOWN
+            .iter()
+            .map(|k| (k.id.to_string(), k.title.to_string(), format!("{} · загрузка ~{} МБ", k.about, k.mib)))
+            .collect();
+        for id in wanted.iter().chain(states.iter().map(|s| &s.id)) {
+            if !ids.iter().any(|(have, ..)| have == id) {
+                ids.push((id.clone(), id.clone(), String::new()));
+            }
+        }
+        for (id, title, about) in ids {
+            let state = states.iter().find(|s| s.id == id);
+            let package = state.map_or(id.as_str(), |s| if s.package.is_empty() { id.as_str() } else { s.package.as_str() });
+            let installed = netcomp::installed(package);
+            let want = wanted.iter().any(|have| *have == id);
+            let title = state.map_or(title.clone(), |s| if s.title.is_empty() || s.title == s.id { title.clone() } else { s.title.clone() });
+            let (desc, ctl, deed) = if installed {
+                let version = state.map(|s| s.version.clone()).unwrap_or_default();
+                let desc = if version.is_empty() { String::from("Установлен") } else { format!("Установлен · версия {version}") };
+                (desc, Ctl::Button("Удалить", Weight::Normal), Some(Deed::CompRemove(id.clone())))
+            } else if want {
+                let desc = match state {
+                    Some(s) if s.state != "installed" => netcomp::describe(s),
+                    _ if running => String::from("В очереди"),
+                    _ => String::from("Ещё не скачан"),
+                };
+                let busy = running && state.is_some_and(|s| !matches!(s.state.as_str(), "failed" | "retry" | "installed"));
+                if busy {
+                    (desc, Ctl::Chip("ИДЁТ", Tone::Accent), None)
+                } else {
+                    (desc, Ctl::Button("Повторить", Weight::Primary), Some(Deed::CompGet(id.clone())))
+                }
+            } else {
+                let desc = if about.is_empty() { String::from("Не установлен") } else { about };
+                (desc, Ctl::Button("Скачать", Weight::Primary), Some(Deed::CompGet(id.clone())))
+            };
+            y = row(pass, x, y, w, Some(Fi::Download), &title, &desc, ctl, deed);
+        }
+        y = pass.group(x, y, w, "Как это работает");
+        y = pass.note(
+            x,
+            y,
+            w,
+            "Компоненты качаются фоном с GitHub и зеркала обновлений, с докачкой после обрыва и перезагрузки; без сети ждут подключения. Подпись каталога и SHA-256 файла проверяются, пакет ставит pkg install.",
+        );
+        let _ = y;
     }
 
     fn packages_page(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
