@@ -4620,6 +4620,7 @@ impl Compositor {
                     App::OpenWith => alloc::string::String::from("выбор программы"),
                     App::Hung => alloc::string::String::from("программа не отвечает"),
                     App::DeleteAsk => alloc::string::String::from("удаление"),
+                    App::TabCloseAsk => alloc::string::String::from("закрытие вкладки"),
                     App::SharePick => alloc::string::String::from("демонстрация экрана"),
                     App::Program(task, _) => alloc::format!("задача #{task}"),
                 },
@@ -5546,6 +5547,12 @@ impl Compositor {
             }
     }
 
+    /// Все окна терминала (21.12: мигание курсора, фокус).
+    #[must_use]
+    pub fn terminal_apps(&self) -> Vec<App> {
+        self.windows.iter().filter(|window| window.app.is_terminal() && !window.minimized).map(|window| window.app).collect()
+    }
+
     /// Сессии всех вкладок всех окон терминала.
     #[must_use]
     pub fn terminal_sessions(&self) -> Vec<usize> {
@@ -5581,14 +5588,15 @@ impl Compositor {
         (window.app.is_terminal() && window.strip_contains(x, y)).then_some(window.app)
     }
 
-    /// Окна терминала уходят со стола: их вкладки - тоже (оболочки сессий,
-    /// кроме первой, которая живёт всегда, просят закрыться).
+    /// Окна терминала уходят со стола: их вкладки - тоже (оболочки сессий
+    /// просят закрыться). Первая вкладка (её оболочка живёт всегда) с 21.12
+    /// тоже: её программы завершаются, а новое окно получает чистый экран и
+    /// свежее приглашение, а не вывод программы, оставшейся от прежнего.
     fn forget_terminal(window: &Window) {
         if window.app.is_terminal() {
-            for &session in window.tab_sessions() {
-                if session != 0 {
-                    super::request_tab(super::TabRequest::Close(session));
-                }
+            let sessions: Vec<usize> = if window.tab_sessions().is_empty() { alloc::vec![window.active_session()] } else { window.tab_sessions().to_vec() };
+            for session in sessions {
+                super::request_tab(super::TabRequest::Close(session));
             }
         }
     }
@@ -8055,7 +8063,7 @@ fn uncovered(from: Rect, to: Rect) -> impl Iterator<Item = Rect> {
 
 /// Затемняет ли окно стол под собой: диалоги, которые ждут ответа (макет 18).
 fn dims(app: App) -> bool {
-    matches!(app, App::OpenWith | App::Hung | App::DeleteAsk | App::SharePick | App::Shutdown | App::Restart)
+    matches!(app, App::OpenWith | App::Hung | App::DeleteAsk | App::TabCloseAsk | App::SharePick | App::Shutdown | App::Restart)
 }
 
 /// Во сколько раз подложка подсмотра меньше стола (20.11).

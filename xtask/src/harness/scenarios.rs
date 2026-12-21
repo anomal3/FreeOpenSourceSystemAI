@@ -1025,6 +1025,7 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
     match name {
         // 14.12: the script is placed anew every run.
         "linux-args-links" => &["var/tmp/fx-linux.js"],
+        "term-tui" => &["var/tmp/term-tui.sh", "var/tmp/term-tui.txt"],
         // 21.12: the first boot after the installation - nothing of drvd's
         // memory, no edu installed.
         "drvd-firstboot-nonet" => &[
@@ -1116,6 +1117,8 @@ pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
     match name {
         // 14.12: the Node script of `linux-args-links` (bugs 28-30).
         "linux-args-links" => &[("var/tmp/fx-linux.js", FX_LINUX_JS)],
+        // 21.12: the guest side of `term-tui`.
+        "term-tui" => &[("var/tmp/term-tui.sh", TERM_TUI_SH), ("var/tmp/term-tui.txt", "term-tui text file\n")],
         // GitHub Releases — первым: сценарий проверяет запасной канал. Дальше
         // — серверы эталона образа, чтобы сценарии дальше по цепочке находили
         // свои (файл остаётся на диске).
@@ -1129,6 +1132,49 @@ pub fn placed_on_state(name: &str) -> &'static [(&'static str, &'static str)] {
         _ => &[],
     }
 }
+
+/// Guest script of `term-tui` (21.12), placed as /var/tmp/term-tui.sh.
+const TERM_TUI_SH: &str = r##"#!/bin/bash
+# term-tui (21.12): TUI symbols from a Linux program, the utilities agents
+# call through /bin/sh, the cursor after a program that hid it, tabs.
+case "$1" in
+hello)
+    echo "tui: hello $2 from $0" ;;
+glyphs)
+    printf '%s\n' '❯ Claude Code  ✻ Думает… (5.3s · esc to interrupt)'
+    printf '%s\n' '· ✢ ✳ ✶ ✻ ✽   ⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏   █▉▊▋▌▍▎▏ ░▒▓'
+    printf '%s\n' '⎿  ⏺ Bash(ps aux)   ⏵⏵ accept edits on   ⏸ plan mode'
+    printf '%s\n' '✓ ✔ ✗ ✘ ☐ ☑ ☒ ★ ◆ ◇ ⋮ • ← ↑ → ↓ ↵ ⇧ ⏎ ⌘ ⌥ ╭─╮ ╰─╯'
+    printf '\342\235\257 by octal bytes\n'
+    echo "tui: glyphs printed" ;;
+tools)
+    for t in awk mawk grep egrep ps top free pgrep pkill uptime watch diff cmp less file which xargs find sed head tail sort uniq wc cut tr git ssh curl tar unzip rg python3 perl gawk; do
+        if command -v "$t" >/dev/null 2>&1; then echo "tui: have $t"; else echo "tui: missing $t"; fi
+    done
+    echo "tui: awk -> $(echo a b | awk '{print $2}')"
+    echo "tui: grep -> $(printf 'x\nyes\n' | grep -c yes)"
+    d=$(mktemp -d); echo 1 > "$d/a"; echo 2 > "$d/b"
+    diff "$d/a" "$d/b" > /dev/null; echo "tui: diff -> $?"
+    rm -rf "$d"
+    echo "tui: file -> $(file -b /bin/bash 2>&1 | cut -c1-40)"
+    echo "tui: which -> $(which bash)"
+    ps aux | head -5
+    n=$(ps aux | wc -l)
+    if [ "$n" -gt 2 ]; then echo "tui: ps aux ok ($n lines)"; else echo "tui: ps aux FAILED ($n lines)"; fi
+    echo "tui: ps self -> $(ps -o comm= -p $$)"
+    echo "tui: uptime -> $(uptime 2>&1 | cut -c1-60)"
+    echo "tui: tools done" ;;
+hide)
+    printf '\033[?25l\033[4 q'
+    echo "tui: cursor hidden, dying"
+    kill -SEGV $$ ;;
+loop)
+    printf '\033]0;test\007'
+    while :; do echo "tui-loop tick"; sleep 1; done ;;
+count)
+    echo "tui: loop processes $(pgrep -fc 'term-tui.sh loop')" ;;
+esac
+"##;
 
 /// Node script of `linux-args-links` (14.12), placed as /var/tmp/fx-linux.js.
 const FX_LINUX_JS: &str = r##"// linux-args-links (14.12): bugs 28-30 of docs/roadmap/2026-12-14.md.
@@ -16800,6 +16846,158 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("bluegent-03-bash-c"),
             Step::Line("bluegent --version"),
             Step::AwaitOneOf(BLUEGENT_VERSION, 300_000),
+            Step::Line("exit"),
+            Step::Await("finishing the session", 30_000),
+        ],
+    },
+    // 21.12: the terminal and TUI AI agents (docs/roadmap/2026-12-21.md,
+    // «Терминал: символы TUI-агентов и awk»).
+    Scenario {
+        name: "term-tui",
+        about: "Терминал и TUI ИИ-агентов (21.12): знаки Claude Code/Ink и CLI (`❯`, спиннеры `·✢✳✶✻✽` и Брайля, полосы `█▉…░▒▓`, `⎿⏺⏵⏸`, стрелки, `☐☑☒★◆`) рисуются (запасные глифы из JetBrains Mono/DejaVu, ни одного «no glyph»), широкие знаки - две ячейки; awk, grep, procps (`ps aux` по /proc слоя Linux), diff, less, file, which пакета nodejs; курсор виден снова после программы, спрятавшей его (`CSI ?25l`) и упавшей, DECSCUSR; вкладка с программой Linux закрывается крестиком через «Закрыть вкладку?» (SIGHUP/SIGKILL, вторая вкладка жива); закрытое окно терминала с работающей программой - новое окно чистое, процесс снят; оболочка: сценарий с `#!` по полному и относительному пути, `ls -l` и `cat` с несколькими путями. Сценарий гостя - /var/tmp/term-tui.sh (кладёт стенд).",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4G",
+        extra: &["-cpu", "max", "-smp", "2"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            // Glyphs drawn by the kernel shell itself.
+            Step::Line("term glyphs"),
+            Step::Await("term: glyph test: ", 30_000),
+            Step::Expect(" symbols, 0 without a glyph"),
+            Step::Line("term wide"),
+            Step::Await("term: '中文 한국 😀 ✅ ❗|' is 19 cells", 15_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Wait(1_500),
+            Step::Shot("01-glyphs"),
+            Step::Line("pkg install debian"),
+            Step::AwaitOneOf(&["pkg: installed debian 12", "pkg: updated debian 12", "is already installed", "pkg: no package 'debian'"], 900_000),
+            Step::Absent("pkg: no package 'debian'"),
+            // A clean install of the package the bench placed (an update over
+            // the one of a previous run is not what is checked here).
+            Step::Line("pkg remove nodejs"),
+            Step::Await(PROMPT, 600_000),
+            Step::Line("pkg install /var/tmp/nodejs-24.fpk"),
+            Step::AwaitOneOf(&["pkg: installed nodejs 24, ", "pkg: updated nodejs 24", "pkg: cannot"], 1_800_000),
+            Step::Expect("pkg: installed nodejs 24, "),
+            Step::Await(PROMPT, 120_000),
+            Step::Wait(3_000),
+            // The same symbols from a Linux program; then the utilities.
+            Step::Line("bash /var/tmp/term-tui.sh glyphs"),
+            Step::Await("tui: glyphs printed", 120_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Wait(1_500),
+            Step::Shot("02-glyphs-linux"),
+            Step::Line("term status"),
+            Step::Await("term: fallback fonts: ", 15_000),
+            Step::Absent("terminal    : no glyph for U+"),
+            Step::Line("bash /var/tmp/term-tui.sh tools"),
+            Step::Await("tui: tools done", 300_000),
+            Step::Expect("tui: have awk"),
+            Step::Expect("tui: have grep"),
+            Step::Expect("tui: have ps"),
+            Step::Expect("tui: have diff"),
+            Step::Expect("tui: have less"),
+            Step::Expect("tui: have file"),
+            Step::Expect("tui: have which"),
+            Step::Expect("tui: awk -> b"),
+            Step::Expect("tui: grep -> 1"),
+            Step::Expect("tui: diff -> 1"),
+            Step::Expect("tui: file -> ELF"),
+            Step::Expect("tui: which -> /"),
+            Step::Expect("tui: ps self -> bash"),
+            Step::Expect("tui: ps aux ok"),
+            Step::Await(PROMPT, 15_000),
+            Step::Shot("03-tools"),
+            // The native shell: a `#!` script by its full and relative path,
+            // several paths to `ls -l` and `cat`.
+            Step::Line("/var/tmp/term-tui.sh hello full"),
+            Step::Await("tui: hello full from /var/tmp/term-tui.sh", 60_000),
+            Step::Line("cd /var/tmp"),
+            Step::Line("./term-tui.sh hello relative"),
+            Step::Await("tui: hello relative from ", 60_000),
+            Step::Line("cd ~"),
+            Step::Line("ls -l /var/tmp/term-tui.sh /bin"),
+            Step::Await("  /bin:", 15_000),
+            Step::Line("cat /var/tmp/term-tui.txt /var/tmp/term-tui.txt"),
+            Step::Await("term-tui text file", 15_000),
+            Step::Await(PROMPT, 15_000),
+            // A program hides the cursor, sets its shape and dies: the
+            // prompt shows it again.
+            Step::Line("bash /var/tmp/term-tui.sh hide"),
+            Step::Await("CSI 4 SP q (cursor Underline)", 60_000),
+            Step::Await("terminal    : cursor shown again at the prompt (a program left it hidden)", 60_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Line("echo cursor-here"),
+            Step::Await("  cursor-here", 15_000),
+            Step::Wait(300),
+            Step::Shot("04-cursor-back"),
+            // Two tabs; a Linux program with its own title in the first; its
+            // cross asks, then the tab goes with the program, the second lives.
+            Step::Key("ctrl-shift-t"),
+            Step::Await("terminal    : tab 2 opened", 15_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Key("ctrl-tab"),
+            Step::Wait(1_000),
+            Step::Line("bash /var/tmp/term-tui.sh loop"),
+            Step::Await("terminal    : tab 1 title 'test'", 60_000),
+            Step::Await("tui-loop tick", 30_000),
+            Step::Wait(2_000),
+            Step::Shot("05-two-tabs"),
+            Step::Aim(Aim::TabClose("Terminal", 0, 2)),
+            Step::Click,
+            Step::Await("desktop     : opened 'Close tab' for tab 1", 15_000),
+            Step::Wait(1_000),
+            Step::Shot("06-close-tab-ask"),
+            Step::Key("ret"),
+            Step::Await("terminal    : closing tab 1 with its programs", 15_000),
+            Step::Await("terminal    : ending tab 1: ", 15_000),
+            Step::Await("terminal    : tab 1 closed", 15_000),
+            Step::Await("terminal    : tab 1: 0 process(es) left", 15_000),
+            Step::Line("echo still-alive"),
+            Step::Await("  still-alive", 15_000),
+            Step::Line("bash /var/tmp/term-tui.sh count"),
+            Step::Await("tui: loop processes 0", 60_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Wait(1_000),
+            Step::Shot("07-tab-closed"),
+            // The whole window closed with a program printing every second:
+            // the program ends, the new window is clean.
+            Step::Line("bash /var/tmp/term-tui.sh loop"),
+            Step::Await("tui-loop tick", 30_000),
+            Step::Wait(2_000),
+            Step::Aim(Aim::Close("Terminal")),
+            Step::Click,
+            Step::Await("terminal    : ending tab 2: ", 15_000),
+            Step::Await("terminal    : tab 2: 0 process(es) left", 15_000),
+            Step::Wait(3_000),
+            Step::Line("ui open terminal"),
+            Step::Await("desktop     : opened 'Terminal'", 15_000),
+            Step::Await(PROMPT, 15_000),
+            Step::Wait(3_000),
+            Step::Shot("08-new-window-clean"),
+            Step::Line("bash /var/tmp/term-tui.sh count"),
+            Step::Await("tui: loop processes 0", 60_000),
+            Step::Absent("KERNEL PANIC"),
             Step::Line("exit"),
             Step::Await("finishing the session", 30_000),
         ],

@@ -80,6 +80,8 @@ pub mod transfer;
 /// Палитра и размеры. См. [`paint`] — переехала оттуда же и по той же причине.
 pub mod theme;
 pub mod typeface;
+/// Ширина знака в ячейках терминала, как `wcwidth` Linux (21.12).
+pub mod wcwidth;
 pub mod widget;
 /// Word steps of text editing (29.11): Ctrl+arrows, Ctrl+Backspace/Delete.
 pub mod words;

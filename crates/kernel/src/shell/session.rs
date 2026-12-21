@@ -93,17 +93,100 @@ pub fn open() {
     }
 }
 
-/// Закрыть вкладку `session`: её программа снимается, оболочка уходит.
+/// Закрыть вкладку `session` (21.12, как в Windows Terminal): программы
+/// вкладки получают SIGHUP (родная программа переднего плана — просьбу о
+/// снятии), через [`HUP_GRACE_MS`] оставшиеся — SIGKILL ([`tick`]); вкладка
+/// уходит из окна сразу, не дожидаясь их (прежде она ждала конца оболочки, и
+/// вкладка с программой, не отвечающей на снятие, не закрывалась). Последняя
+/// вкладка окна закрывает окно. Первая вкладка (её оболочка разбирает ввод
+/// стола и живёт всегда) тоже закрывается: оболочка остаётся без окна, а
+/// новое окно терминала получает чистый экран и свежее приглашение.
 pub fn close(session: usize) {
-    if session == 0 || !alive(session) {
+    if session >= MAX_SESSIONS || (session != 0 && !alive(session)) {
         return;
     }
-    CLOSING[session].store(true, Ordering::Release);
-    if let Some(task) = crate::tty::foreground_of(session) {
-        let _ = crate::user::request_kill(task);
+    // Окно, ушедшее с последней вкладкой, просит закрыть её ещё раз
+    // (`forget_terminal`): второй раз — ничего.
+    let now = crate::time::uptime_ms();
+    let before = CLOSED_AT[session].swap(now.max(1), Ordering::AcqRel);
+    if before != 0 && now.saturating_sub(before) < 3_000 {
+        return;
     }
+    if session != 0 {
+        CLOSING[session].store(true, Ordering::Release);
+    }
+    end_programs(session);
+    crate::ui::remove_tab(session);
     SEQ[session].fetch_add(1, Ordering::Release);
     sched::wake_input();
+}
+
+/// Когда вкладку закрывали последний раз (мс), см. [`close`].
+static CLOSED_AT: [AtomicU64; MAX_SESSIONS] = [const { AtomicU64::new(0) }; MAX_SESSIONS];
+
+/// Сколько программы вкладки ждут после SIGHUP, мс.
+pub const HUP_GRACE_MS: u64 = 1_500;
+
+/// Вкладки, чьи программы снимаются: срок, вкладка, шаг (0 — пора SIGKILL,
+/// 1 — пора сказать, сколько осталось).
+static ENDING: SpinLock<alloc::vec::Vec<(u64, usize, u8)>> = SpinLock::new(alloc::vec::Vec::new());
+
+/// SIGHUP процессам Linux вкладки, просьба о снятии родной программе
+/// переднего плана.
+fn end_programs(session: usize) {
+    let foreground = crate::tty::foreground_of(session);
+    #[cfg(target_arch = "x86_64")]
+    let pids = crate::user::tab_linux_processes(session);
+    #[cfg(not(target_arch = "x86_64"))]
+    let pids: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+    if foreground.is_none() && pids.is_empty() {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    for pid in &pids {
+        crate::linux::signal::send_to_process(*pid, 1, false);
+    }
+    if let Some(task) = foreground {
+        if !pids.contains(&task.as_u32()) {
+            let _ = crate::user::request_kill(task);
+        }
+    }
+    crate::kprintln!("  terminal    : ending tab {}: {} Linux process(es) got SIGHUP", session + 1, pids.len());
+    ENDING.lock().push((crate::time::uptime_ms() + HUP_GRACE_MS, session, 0));
+}
+
+/// Шаг снятия программ закрытых вкладок (зовут циклы первой оболочки):
+/// не кончившиеся за [`HUP_GRACE_MS`] получают SIGKILL, ещё через секунду —
+/// строка журнала, сколько осталось.
+pub fn tick() {
+    let now = crate::time::uptime_ms();
+    let due: alloc::vec::Vec<(usize, u8)> = {
+        let mut ending = ENDING.lock();
+        let due = ending.iter().filter(|(at, _, _)| *at <= now).map(|(_, session, step)| (*session, *step)).collect();
+        ending.retain(|(at, _, _)| *at > now);
+        due
+    };
+    for (session, step) in due {
+        #[cfg(target_arch = "x86_64")]
+        let left = crate::user::tab_linux_processes(session);
+        #[cfg(not(target_arch = "x86_64"))]
+        let left: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        if step == 0 {
+            if !left.is_empty() {
+                #[cfg(target_arch = "x86_64")]
+                for pid in &left {
+                    crate::linux::signal::send_to_process(*pid, 9, false);
+                }
+                crate::kprintln!("  terminal    : tab {}: {} process(es) did not end on SIGHUP, SIGKILL", session + 1, left.len());
+            }
+            if let Some(task) = crate::tty::foreground_of(session) {
+                let _ = crate::user::request_kill(task);
+            }
+            ENDING.lock().push((now + 1_000, session, 1));
+        } else {
+            crate::kprintln!("  terminal    : tab {}: {} process(es) left", session + 1, left.len());
+        }
+    }
 }
 
 /// Закрыть все вкладки, кроме первой (сеанс кончается).

@@ -63,13 +63,72 @@ pub fn draw(surface: &mut Surface, cell: Rect, ch: char, color: Color) -> bool {
         draw_arms(surface, cell, arms, color);
         return true;
     }
+    if matches!(ch as u32, 0x2800..=0x28FF) {
+        braille(surface, cell, ch as u32 - 0x2800, color);
+        return true;
+    }
     block(surface, cell, ch, color)
 }
 
 /// Рисуется ли знак здесь, а не шрифтом.
 #[must_use]
 pub fn covers(ch: char) -> bool {
-    arms(ch).is_some() || matches!(ch as u32, 0x2580..=0x259F)
+    arms(ch).is_some() || matches!(ch as u32, 0x2580..=0x259F | 0x2800..=0x28FF)
+}
+
+/// Знак, которым рисуется `ch`, если своего глифа у него нет ни в одном
+/// шрифте системы (21.12, TUI ИИ-агентов): `⎿` Claude Code — угол `└`,
+/// `⏺` — `●`, кнопки плеера `⏵⏸⏹` — треугольник, `‖`, квадрат, эмодзи-знаки
+/// `✅❌❗➕` — их простые родственники. Заменяется только рисунок: в сетке
+/// и в выделенном тексте остаётся настоящий знак.
+#[must_use]
+pub fn substitute(ch: char) -> char {
+    match ch {
+        '\u{23BE}' => '┌',
+        '\u{23BF}' => '└',
+        '\u{23F4}' => '◀',
+        '\u{23F5}' => '▶',
+        '\u{23F6}' => '▲',
+        '\u{23F7}' => '▼',
+        '\u{23F8}' => '‖',
+        '\u{23F9}' => '■',
+        '\u{23FA}' => '●',
+        '\u{23E9}' | '\u{23ED}' => '»',
+        '\u{23EA}' | '\u{23EE}' => '«',
+        '\u{23EF}' => '▶',
+        '\u{2705}' => '✔',
+        '\u{274C}' | '\u{274E}' => '✘',
+        '\u{2753}' | '\u{2754}' => '?',
+        '\u{2755}' | '\u{2757}' => '!',
+        '\u{2795}' => '+',
+        '\u{2796}' => '−',
+        '\u{2797}' => '÷',
+        '\u{2728}' => '✦',
+        // Часы и песочные часы (`⌛⏳⏰⏱⏲⌚`) — циферблат.
+        '\u{231A}' | '\u{231B}' | '\u{23F0}'..='\u{23F3}' => '◷',
+        '\u{27B0}' | '\u{27BF}' => '∞',
+        other => other,
+    }
+}
+
+/// Шрифт Брайля `U+2800–U+28FF` (21.12): точки 2×4 по битам знака — так
+/// рисуют спиннеры `⠋⠙⠹⠸…` npm, cargo, ora. Точки квадратные, по сетке
+/// ячейки: в моноширинных шрифтах системы этого блока нет (он есть только в
+/// пропорциональном DejaVu Sans, и там точки уже ячейки).
+fn braille(surface: &mut Surface, cell: Rect, bits: u32, color: Color) {
+    // Порядок битов Unicode: 1,2,3 - левый столбец сверху, 4,5,6 - правый,
+    // 7 и 8 - нижний ряд слева и справа.
+    const PLACE: [(u32, u32); 8] = [(0, 0), (0, 1), (0, 2), (1, 0), (1, 1), (1, 2), (0, 3), (1, 3)];
+    let dot = (cell.w / 4).max(1).min((cell.h / 8).max(1) + 1);
+    for (bit, (col, row)) in PLACE.iter().enumerate() {
+        if bits & (1 << bit) == 0 {
+            continue;
+        }
+        let cx = cell.x + (cell.w * (1 + 2 * col) / 4) as i32;
+        let cy = cell.y + (cell.h * (1 + 2 * row) / 8) as i32;
+        let half = (dot / 2) as i32;
+        draw::blend_rect(surface, Rect::new(cx - half, cy - half, dot, dot), color, 255);
+    }
 }
 
 /// Плечи знака из блока линий.

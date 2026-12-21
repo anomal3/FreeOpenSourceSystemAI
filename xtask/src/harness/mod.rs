@@ -4678,7 +4678,7 @@ fn prepare_drives(
             // linux-args-links, shell-flags (14.12): Node.js and its ssh from
             // `build/pkg` on the state partition - the bench disk is installed
             // without FOSSAI_WITH_NODE, and these need no new image.
-            if matches!(scenario.name, "linux-args-links" | "shell-flags") {
+            if matches!(scenario.name, "linux-args-links" | "shell-flags" | "term-tui") {
                 let path = paths::build_dir().join("pkg").join(crate::nodejs::PACKAGE_FILE);
                 if path.is_file() {
                     let bytes = std::fs::read(&path).with_context(|| format!("{}: не читается", path.display()))?;

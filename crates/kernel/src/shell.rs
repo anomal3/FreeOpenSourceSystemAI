@@ -461,6 +461,11 @@ fn run(primary: bool) {
         if primary && ui::select_scroll_pending() {
             ui::select_scroll_tick();
         }
+        // Курсор мигает, программы закрытых вкладок снимаются (21.12).
+        if primary {
+            ui::terminal_tick();
+            session::tick();
+        }
         if primary {
             for request in ui::take_tab_requests() {
                 match request {
@@ -472,6 +477,9 @@ fn run(primary: bool) {
         // The terminal window was opened anew (25.11: there is none at boot):
         // its grid is empty, the prompt goes there again.
         if primary && ui::take_reprompt() {
+            // Новое окно — новая сессия (21.12): недонабранная в прежнем
+            // окне строка в приглашение не переезжает.
+            editor.clear();
             show_prompt(&mut editor);
         }
 
@@ -1681,6 +1689,10 @@ fn run_builtin(line: &str) -> bool {
         "irq" => interrupt_wakes(argument),
         "beep" => beep(argument),
         "mic" => mic(argument),
+        // 21.12: `term glyphs` - the symbols of TUI agents drawn in the
+        // terminal and which of them have no glyph; `term wide` - double
+        // cells of wide characters.
+        "term" => term_command(argument),
         "clear" => {
             ui::clear_shell();
             if !ui::is_active() {
@@ -1695,20 +1707,33 @@ fn run_builtin(line: &str) -> bool {
                 sprintln!("  ls: unknown option -{bad} (known: -l, -a, -h)");
                 return false;
             }
-            let Some(path) = human_path(if rest.is_empty() { "." } else { rest }) else {
-                return false;
-            };
-            if flags.contains('l') {
-                list_long(&path);
-            } else {
-                list(&path);
+            // 21.12: several paths, as coreutils (`ls -l /a /b` was one
+            // path «/a /b»); a directory among several gets its name above.
+            let names = if rest.is_empty() { alloc::vec![String::from(".")] } else { path_names(rest) };
+            let many = names.len() > 1;
+            for name in &names {
+                let Some(path) = human_path(name) else {
+                    continue;
+                };
+                let directory = matches!(fs::resolve_as(user::session::credentials(), &path, Access::NONE), Some(Ok(node)) if node.metadata().kind == NodeKind::Directory);
+                if many && directory {
+                    sprintln!("  {name}:");
+                }
+                if flags.contains('l') {
+                    list_long(&path);
+                } else {
+                    list(&path);
+                }
             }
         }
         "stat" => {
             if argument.is_empty() {
-                sprintln!("  usage: stat <path>");
-            } else if let Some(path) = human_path(argument) {
-                stat(&path);
+                sprintln!("  usage: stat <path>...");
+            }
+            for name in path_names(argument) {
+                if let Some(path) = human_path(&name) {
+                    stat(&path);
+                }
             }
         }
         // `sum <путь>` — длина и CRC-32 файла (20.11: сверка файлов exFAT-диска
@@ -1839,14 +1864,35 @@ fn run_builtin(line: &str) -> bool {
             }
             _ => sprintln!("  exfat: fast path {} (usage: exfatcache on|off)", if fs::exfatfs::fast() { "on" } else { "off" }),
         },
-        "cp" => match argument.split_once(' ') {
-            Some((from, to)) if !to.trim().is_empty() => {
-                if let (Some(from), Some(to)) = (human_path(from.trim()), human_path(to.trim())) {
-                    copy(&from, &to);
+        // 21.12: `cp a b`, `cp a b c dir/` (into a directory), paths in
+        // quotes with spaces.
+        "cp" => {
+            let names = shell_words(argument);
+            match names.split_last() {
+                Some((to, from)) if !from.is_empty() => {
+                    let Some(target) = human_path(to) else {
+                        return false;
+                    };
+                    let into = matches!(fs::resolve_as(user::session::credentials(), &target, Access::NONE), Some(Ok(node)) if node.metadata().kind == NodeKind::Directory);
+                    if from.len() > 1 && !into {
+                        sprintln!("  cp: target '{to}' is not a directory");
+                        return false;
+                    }
+                    for name in from {
+                        let Some(source) = human_path(name) else {
+                            continue;
+                        };
+                        let dest = if into {
+                            alloc::format!("{}/{}", target.trim_end_matches('/'), source.rsplit('/').next().unwrap_or(&source))
+                        } else {
+                            target.clone()
+                        };
+                        copy(&source, &dest);
+                    }
                 }
+                _ => sprintln!("  usage: cp <from>... <to>"),
             }
-            _ => sprintln!("  usage: cp <from> <to>"),
-        },
+        }
         // `winapps` (21.11) — программы Windows, найденные в префиксах Wine
         // (то, что показывают «Пуск» и стол); `winapps assume-proton` —
         // считать пакет `proton` стоящим (стенд, живая система без `/opt`).
@@ -1906,9 +1952,12 @@ fn run_builtin(line: &str) -> bool {
         },
         "cat" => {
             if argument.is_empty() {
-                sprintln!("  usage: cat <path>");
-            } else if let Some(path) = human_path(argument) {
-                show(&path);
+                sprintln!("  usage: cat <path>...");
+            }
+            for name in path_names(argument) {
+                if let Some(path) = human_path(&name) {
+                    show(&path);
+                }
             }
         }
         // `echo текст > путь` — единственное перенаправление, какое здесь
@@ -2139,11 +2188,24 @@ fn flags_and_names(argument: &str) -> (String, alloc::vec::Vec<String>) {
     if rest.is_empty() {
         return (flags, alloc::vec::Vec::new());
     }
-    if flags.is_empty() && !rest.contains('"') {
-        return (flags, alloc::vec![String::from(rest)]);
+    (flags, path_names(rest))
+}
+
+/// Paths of a command line (21.12, as coreutils): words, `"…"` and `'…'`
+/// keep spaces. The whole line without quotes that names an existing file
+/// stays one path (`ls /home/roman/My Videos`, as before).
+fn path_names(rest: &str) -> alloc::vec::Vec<String> {
+    let rest = rest.trim();
+    if rest.is_empty() {
+        return alloc::vec::Vec::new();
     }
-    let names = shell_words(rest).into_iter().filter(|word| !word.is_empty()).collect();
-    (flags, names)
+    if !rest.contains(['"', '\'']) && rest.contains(char::is_whitespace) {
+        let whole = human_path(rest).is_some_and(|path| fs::resolve_as(user::session::credentials(), &path, Access::NONE).is_some_and(|found| found.is_ok()));
+        if whole {
+            return alloc::vec![String::from(rest)];
+        }
+    }
+    shell_words(rest).into_iter().filter(|word| !word.is_empty()).collect()
 }
 
 /// Words of a line as sh splits them (14.12): whitespace between words,
@@ -2154,9 +2216,15 @@ fn shell_words(line: &str) -> alloc::vec::Vec<String> {
     let mut word = String::new();
     let mut in_word = false;
     let mut quoted = false;
+    let mut single = false;
     let mut chars = line.chars().peekable();
     while let Some(ch) = chars.next() {
         match ch {
+            '\'' if !quoted => {
+                single = !single;
+                in_word = true;
+            }
+            ch if single => word.push(ch),
             '"' => {
                 quoted = !quoted;
                 in_word = true;
@@ -2323,7 +2391,16 @@ fn remove_tree(cred: crate::vfs::perm::Credentials, path: &str, depth: usize) ->
 /// Linux — это bash корня Debian (`/opt/debian/bin/bash`): у ядра `#!`
 /// разбирает только `execve` слоя Linux, а не запуск из оболочки.
 fn find_program(name: &str) -> Option<String> {
-    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+    // По пути (21.12): `/opt/bluegent/bin/bluegent`, `./x.sh`, `~/bin/y` —
+    // так же, как по имени: ELF сам, `#!` — своим интерпретатором. Прежде
+    // имя с `/` не искалось вовсе («unknown command»).
+    if name.contains('/') {
+        let cred = user::session::credentials();
+        let path = human_path(name)?;
+        let is_file = matches!(fs::resolve_as(cred, &path, Access::NONE), Some(Ok(node)) if node.metadata().kind == NodeKind::File);
+        return is_file.then(|| with_interpreter(path));
+    }
+    if name.is_empty() || name.starts_with('.') {
         return None;
     }
     // `7z` и `7za` — привычные имена 7-Zip; программа в образе одна, `7zz`
@@ -2355,21 +2432,35 @@ fn find_program(name: &str) -> Option<String> {
         .chain(core::iter::once(debian_usr))
         .chain(core::iter::once(local))
         .find(|path| exists(path))?;
+    Some(with_interpreter(path))
+}
+
+/// Начало командной строки для файла программы `path`: сам файл (ELF) или
+/// `интерпретатор файл` для сценария с `#!` (`/bin/sh` и `/bin/bash` — bash
+/// корня Debian).
+fn with_interpreter(path: String) -> String {
+    let cred = user::session::credentials();
+    let exists = |path: &str| fs::resolve_as(cred, path, Access::NONE).is_some_and(|result| result.is_ok());
     let head = match fs::read(&path, 128) {
         Some(Ok((bytes, _))) => bytes,
-        _ => return Some(path),
+        _ => return path,
     };
     let Some(first) = head.strip_prefix(b"#!") else {
-        return Some(path);
+        return path;
     };
     let first = core::str::from_utf8(first.split(|&b| b == b'\n').next().unwrap_or(&[])).unwrap_or("").trim();
     let interp = first.split_whitespace().next().unwrap_or("");
     let interp = match interp {
-        "/bin/bash" | "/bin/sh" | "/usr/bin/bash" if exists("/opt/debian/bin/bash") => String::from("/opt/debian/bin/bash"),
-        "" => return Some(path),
+        "/bin/bash" | "/bin/sh" | "/usr/bin/bash" | "/usr/bin/sh" if exists("/opt/debian/bin/bash") => String::from("/opt/debian/bin/bash"),
+        // `#!/usr/bin/env node` and the like: the program by name.
+        "/usr/bin/env" => match first.split_whitespace().nth(1).and_then(find_program) {
+            Some(found) => found,
+            None => String::from(interp),
+        },
+        "" => return path,
         other => String::from(other),
     };
-    Some(alloc::format!("{interp} {path}"))
+    alloc::format!("{interp} {path}")
 }
 
 /// Канарейка стека ядра: показать состояние и — по отдельному слову —
@@ -4147,6 +4238,10 @@ fn foreground(id: sched::TaskId, label: &str) {
         if primary && ui::select_scroll_pending() {
             ui::select_scroll_tick();
         }
+        if primary {
+            ui::terminal_tick();
+            session::tick();
+        }
         if ui::animating() || now.saturating_sub(status_at) >= STATUS_PERIOD_MS {
             status_at = now;
             if primary {
@@ -4803,7 +4898,41 @@ fn show_history() {
 
 /// Напечатать приглашение `пользователь@fossai:каталог$` и уже набранное,
 /// как в bash, и сказать редактору, где начинается ввод.
+/// `term glyphs | wide | status` (21.12).
+fn term_command(argument: &str) {
+    match argument.trim() {
+        "glyphs" => {
+            ui::glyphs::load();
+            let mut total = 0usize;
+            let mut missing = String::new();
+            for (name, line) in ui::glyphs::TEST_LINES {
+                sprintln!("  {name:<10}{line}");
+                for ch in line.chars().filter(|ch| *ch != ' ') {
+                    total += 1;
+                    if !ui::glyphs::covered(ch) {
+                        missing.push_str(&alloc::format!(" U+{:04X}", ch as u32));
+                    }
+                }
+            }
+            let count = missing.split_whitespace().count();
+            sprintln!("  term: glyph test: {total} symbols, {count} without a glyph{}", if count == 0 { String::new() } else { alloc::format!(":{missing}") });
+            sprintln!("  term: {}", ui::glyphs::summary());
+        }
+        "wide" => {
+            let text = "中文 한국 😀 ✅ ❗|";
+            let cells: u32 = text.chars().map(mini_ui::wcwidth::width).sum();
+            sprintln!("  wide      {text}");
+            sprintln!("  term: '{text}' is {cells} cells ({} characters)", text.chars().count());
+        }
+        "" | "status" => sprintln!("  term: {}", ui::glyphs::summary()),
+        other => sprintln!("  term: unknown '{other}' (glyphs, wide, status)"),
+    }
+}
+
 fn show_prompt(editor: &mut LineEditor) {
+    // Режимы, брошенные программой (21.12): спрятанный курсор, второй
+    // экран, форма курсора — до приглашения.
+    ui::term_reset_modes();
     let user = user::session::with_name(|name| if name.is_empty() || name == "?" { String::from("root") } else { String::from(name) });
     let dir = cwd();
     let home = ui::context::home_dir();

@@ -23,7 +23,7 @@ base iso-install
 group write persist
 # ai-bun runs the agents ai-agents put into ~/.local/bin by npm (no install);
 # bluegent, linux-args-links, shell-flags share nodejs + debian (tolerant).
-group ai-agents bluegent linux-args-links shell-flags ai-bun
+group ai-agents bluegent linux-args-links shell-flags ai-bun term-tui
 # proton-tmnf-run has no install step: the tmnf package + prefix of proton-tmnf;
 # proton-perf has none either (Proton from tmnf's requires).
 group proton-tmnf proton-perf proton-tmnf-run

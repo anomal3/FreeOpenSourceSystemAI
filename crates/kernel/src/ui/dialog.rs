@@ -55,6 +55,9 @@ pub enum Dialog {
     /// «Удалить «имя»?» (макет 18) — в корзину; `forever` — безвозвратно
     /// («Очистить корзину?», 21.11: тем же окном, а не строкой в меню).
     Delete { question: String, forever: bool },
+    /// «Закрыть вкладку?» (21.12): во вкладке терминала идёт программа;
+    /// `question` — какая.
+    CloseTab { question: String },
     /// «Что показать?» (28.11, демонстрация экрана): мониторы и окна
     /// карточками с миниатюрами, флажок указателя ([`super::sharepick`]).
     SharePick(super::sharepick::SharePick),
@@ -138,7 +141,7 @@ impl DialogView {
         let focus = match dialog {
             // «Подождать» — по умолчанию: Enter по привычке не убивает программу.
             Dialog::Power { .. } | Dialog::NotResponding { .. } => 1,
-            Dialog::About(_) | Dialog::OpenWith(_) | Dialog::Delete { .. } | Dialog::SharePick(_) => 0,
+            Dialog::About(_) | Dialog::OpenWith(_) | Dialog::Delete { .. } | Dialog::CloseTab { .. } | Dialog::SharePick(_) => 0,
         };
         Self { dialog, focus, answer: None }
     }
@@ -147,14 +150,14 @@ impl DialogView {
     const fn count(&self) -> usize {
         match self.dialog {
             Dialog::About(_) => 1,
-            Dialog::Power { .. } | Dialog::OpenWith(_) | Dialog::NotResponding { .. } | Dialog::Delete { .. } | Dialog::SharePick(_) => 2,
+            Dialog::Power { .. } | Dialog::OpenWith(_) | Dialog::NotResponding { .. } | Dialog::Delete { .. } | Dialog::CloseTab { .. } | Dialog::SharePick(_) => 2,
         }
     }
 
     /// Ответ кнопки с этим номером.
     const fn answer_at(&self, index: usize) -> Answer {
         match (&self.dialog, index) {
-            (Dialog::Power { .. } | Dialog::NotResponding { .. } | Dialog::Delete { .. } | Dialog::SharePick(_), 0) => Answer::Confirm,
+            (Dialog::Power { .. } | Dialog::NotResponding { .. } | Dialog::Delete { .. } | Dialog::CloseTab { .. } | Dialog::SharePick(_), 0) => Answer::Confirm,
             (Dialog::OpenWith(_), 0) => Answer::Open,
             _ => Answer::Close,
         }
@@ -189,6 +192,10 @@ impl DialogView {
             ],
             Dialog::Delete { forever: true, .. } => [
                 Some((Answer::Confirm, Weight::Danger, "Удалить навсегда")),
+                Some((Answer::Close, Weight::Normal, "Отмена")),
+            ],
+            Dialog::CloseTab { .. } => [
+                Some((Answer::Confirm, Weight::Danger, "Закрыть")),
                 Some((Answer::Close, Weight::Normal, "Отмена")),
             ],
             Dialog::SharePick(_) => [
@@ -360,7 +367,7 @@ impl DialogView {
         let (icon, tone) = match self.dialog {
             Dialog::About(_) | Dialog::OpenWith(_) | Dialog::SharePick(_) => (Icon::Info, Tone::Accent),
             Dialog::Power { .. } => (Icon::Power, Tone::Bad),
-            Dialog::NotResponding { .. } => (Icon::Info, Tone::Warn),
+            Dialog::NotResponding { .. } | Dialog::CloseTab { .. } => (Icon::Info, Tone::Warn),
             Dialog::Delete { forever: false, .. } => (Icon::Close, Tone::Accent),
             Dialog::Delete { forever: true, .. } => (Icon::Close, Tone::Bad),
         };
@@ -370,7 +377,7 @@ impl DialogView {
         let themed = match self.dialog {
             Dialog::About(_) | Dialog::OpenWith(_) | Dialog::SharePick(_) => "dlg-info",
             Dialog::Power { .. } => "power",
-            Dialog::NotResponding { .. } => "dlg-warning",
+            Dialog::NotResponding { .. } | Dialog::CloseTab { .. } => "dlg-warning",
             Dialog::Delete { forever: false, .. } => "dlg-question",
             Dialog::Delete { forever: true, .. } => "dlg-warning",
         };
@@ -399,6 +406,12 @@ impl DialogView {
                     "Файл будет перемещён в корзину. Его можно будет восстановить, пока корзина не очищена."
                 };
                 paragraph(ctx, s, Role::Body, x, &mut y, width, text, p.ink3);
+            }
+            Dialog::CloseTab { question } => {
+                let p = ctx.palette;
+                paint::text(ctx, s, Role::Heading, x, y, "Закрыть вкладку?", p.ink);
+                y += line(ctx, Role::Heading) + ctx.px(8) as i32;
+                paragraph(ctx, s, Role::Body, x, &mut y, width, question, p.ink3);
             }
             Dialog::NotResponding { name, seconds } => {
                 let p = ctx.palette;

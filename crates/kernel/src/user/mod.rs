@@ -887,6 +887,9 @@ pub struct Program {
     /// «Завершить» в «Программа не отвечает» снимает игру под Wine вместе с
     /// `wineserver` и служебными процессами префикса.
     pub linux_job: u32,
+    /// `argv` of the Linux program, NUL-joined, at most 4 KiB (21.12:
+    /// `/proc/<pid>/cmdline` for `ps aux`, `pgrep -f`).
+    pub linux_cmdline: Vec<u8>,
     /// Процесс снят сигналом (фаза 71d): `wait4` родителя узнаёт номер
     /// сигнала, а не код выхода.
     pub linux_signal: Option<u8>,
@@ -4283,6 +4286,7 @@ fn run(
             linux_pid: sched::current().as_u32(),
             linux_ppid: 0,
             linux_job: 0,
+            linux_cmdline: joined_args(args.iter().map(|arg| arg.as_bytes())),
             linux_signal: None,
             linux_dirs: Vec::new(),
             linux_actions: [LinuxAction::default(); 65],
@@ -5073,6 +5077,7 @@ impl Program {
             linux_pid: 0,
             linux_ppid: self.linux_pid,
             linux_job: self.job(),
+            linux_cmdline: self.linux_cmdline.clone(),
             linux_signal: None,
             linux_dirs: self.linux_dirs.clone(),
             linux_actions: self.linux_actions,
@@ -5304,6 +5309,7 @@ pub fn exec(frame: &mut arch::TrapFrame, path: &str, args: &[&[u8]], env: &[&[u8
         program.jit = JitStats::default();
         program.jit_allowed = jit_allowed;
         program.linux_exit = None;
+        program.linux_cmdline = joined_args(args.iter().copied());
         // Обработчики — адреса в старой памяти; «пропускать» остаётся.
         const SIG_IGN: usize = 1;
         for action in &mut program.linux_actions {
@@ -6791,6 +6797,96 @@ pub fn linux_processes() -> Vec<u32> {
             (program.linux && !program.ending && program.linux_pid != 0).then_some(program.linux_pid)
         })
         .collect()
+}
+
+/// `argv` NUL-joined for `/proc/<pid>/cmdline`, at most 4 KiB (21.12).
+fn joined_args<'a>(args: impl Iterator<Item = &'a [u8]>) -> Vec<u8> {
+    let mut out = Vec::new();
+    for arg in args {
+        if out.len() + arg.len() + 1 > 4096 {
+            break;
+        }
+        out.extend_from_slice(arg);
+        out.push(0);
+    }
+    out
+}
+
+/// Linux processes started from the terminal tab `session` (21.12: closing
+/// the tab or its window ends them): pids of live processes whose task
+/// belongs to the tab and was not started from the desktop.
+#[must_use]
+pub fn tab_linux_processes(session: usize) -> Vec<u32> {
+    live_processes()
+        .into_iter()
+        .filter_map(|(slot, process)| {
+            let (owner, detached) = sched::session_of_slot(slot);
+            if owner != session || detached {
+                return None;
+            }
+            let program = process.lock();
+            (program.linux && !program.ending && program.linux_pid != 0).then_some(program.linux_pid)
+        })
+        .collect()
+}
+
+/// What `/proc/<pid>/…` of the Linux layer shows about a process (21.12:
+/// `ps aux`, `pgrep`, `top` of procps read every process there).
+pub struct LinuxProcInfo {
+    pub pid: u32,
+    pub ppid: u32,
+    pub pgrp: u32,
+    pub uid: u32,
+    pub gid: u32,
+    pub threads: usize,
+    /// Program path as Linux sees it.
+    pub path: alloc::string::String,
+    /// `argv` joined with NUL bytes (empty - not known).
+    pub cmdline: Vec<u8>,
+    /// Pages of its private memory regions (an estimate of RSS).
+    pub pages: usize,
+    /// Sleeping (`S`) rather than running (`R`).
+    pub sleeping: bool,
+}
+
+/// Every live Linux process (21.12, `/proc/<pid>`). `only` - just that pid.
+#[must_use]
+pub fn linux_proc_info(only: Option<u32>) -> Vec<LinuxProcInfo> {
+    let table: Vec<(usize, Arc<Mutex<Program>>)> = {
+        let table = PROGRAMS.lock();
+        table.iter().enumerate().filter_map(|(slot, entry)| entry.as_ref().map(|p| (slot, Arc::clone(p)))).collect()
+    };
+    let mut out: Vec<(LinuxProcInfo, Arc<Mutex<Program>>)> = Vec::new();
+    for (slot, process) in table {
+        if let Some((info, _)) = out.iter_mut().find(|(_, known)| Arc::ptr_eq(known, &process)) {
+            info.threads += 1;
+            continue;
+        }
+        let state = sched::id_of_slot(slot).and_then(sched::lookup).map(|(_, state)| state);
+        if state.is_none() || state == Some(sched::TaskState::Finished) {
+            continue;
+        }
+        let info = {
+            let program = process.lock();
+            if !program.linux || program.ending || program.linux_pid == 0 || only.is_some_and(|pid| pid != program.linux_pid) {
+                continue;
+            }
+            LinuxProcInfo {
+                pid: program.linux_pid,
+                ppid: program.linux_ppid,
+                pgrp: program.job(),
+                uid: program.cred.uid,
+                gid: program.cred.gid,
+                threads: 1,
+                path: alloc::string::String::from(crate::linux_path::shown(&program.path)),
+                cmdline: program.linux_cmdline.clone(),
+                pages: program.mappings.iter().map(|region| region.pages).sum(),
+                sleeping: !matches!(state, Some(sched::TaskState::Running | sched::TaskState::Ready)),
+            }
+        };
+        out.push((info, process));
+    }
+    out.into_iter().map(|(info, _)| info).collect()
 }
 
 /// Native programs alive now that a graceful shutdown stops: task and path.

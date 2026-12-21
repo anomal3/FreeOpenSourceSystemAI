@@ -81,11 +81,19 @@ struct Parser {
     other: bool,
     /// Cursor saved by `ESC 7` / `CSI s` (and by the alternate screen).
     saved: Option<(u32, u32)>,
+    /// Промежуточный пробел (`CSI n SP q` — DECSCUSR, форма курсора, 21.12).
+    space: bool,
+    /// Текст команды OSC (21.12: `OSC 0;заголовок BEL` — подпись вкладки).
+    osc: [u8; OSC_MAX],
+    osc_len: usize,
 }
+
+/// Сколько байт команды OSC запоминается (заголовок длиннее обрезается).
+const OSC_MAX: usize = 160;
 
 impl Parser {
     const fn new() -> Self {
-        Self { state: State::Ground, params: [0; MAX_PARAMS], count: 0, private: false, other: false, saved: None }
+        Self { state: State::Ground, params: [0; MAX_PARAMS], count: 0, private: false, other: false, saved: None, space: false, osc: [0; OSC_MAX], osc_len: 0 }
     }
 
     fn reset(&mut self) {
@@ -94,6 +102,8 @@ impl Parser {
         self.count = 0;
         self.private = false;
         self.other = false;
+        self.space = false;
+        self.osc_len = 0;
     }
 
     /// Параметр по номеру; `default`, если его не было или он ноль.
@@ -112,6 +122,14 @@ impl Parser {
 /// одной вкладки, не должна доедать вывод другой.
 static PARSER: [SpinLock<Parser>; crate::sched::MAX_SESSIONS] =
     [const { SpinLock::new(Parser::new()) }; crate::sched::MAX_SESSIONS];
+
+/// Забыть недоразобранную последовательность вкладки (21.12: окно
+/// терминала открыто заново — новая сессия).
+pub fn reset(session: usize) {
+    let mut parser = PARSER[session.min(crate::sched::MAX_SESSIONS - 1)].lock();
+    parser.reset();
+    parser.saved = None;
+}
 
 /// Сколько последовательностей уже названо в журнале.
 static LOGGED: AtomicU64 = AtomicU64::new(0);
@@ -181,6 +199,8 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                 parser.count = 0;
                 parser.private = false;
                 parser.other = false;
+                parser.space = false;
+                parser.osc_len = 0;
             }
             State::Escape => match byte {
                 b'[' => parser.state = State::Csi,
@@ -219,12 +239,22 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
             },
             State::EscapeArg => parser.reset(),
             State::Osc => match byte {
-                0x07 => parser.reset(),
+                0x07 => {
+                    osc(session, window.as_deref_mut(), &parser);
+                    parser.reset();
+                }
                 0x1B => parser.state = State::OscEscape,
-                _ => {}
+                _ => {
+                    if parser.osc_len < OSC_MAX {
+                        let at = parser.osc_len;
+                        parser.osc[at] = byte;
+                        parser.osc_len += 1;
+                    }
+                }
             },
             State::OscEscape => {
                 if byte == b'\\' {
+                    osc(session, window.as_deref_mut(), &parser);
                     parser.reset();
                 } else {
                     parser.state = State::Osc;
@@ -254,6 +284,7 @@ fn feed_piece(session: usize, mut window: Option<&mut Window>, text: &str) {
                     }
                     b'?' => parser.private = true,
                     b'<' | b'=' | b'>' => parser.other = true,
+                    b' ' => parser.space = true,
                     // Промежуточные байты спецификации: их содержимое нас не
                     // касается, но доесть последовательность до финального
                     // байта обязательно.
@@ -283,6 +314,31 @@ fn apply(session: usize, window: Option<&mut Window>, parser: &mut Parser, final
     // `CSI > …`, `CSI < …`, `CSI = …` (secondary attributes, keyboard
     // protocols, xterm modifiers): not ours, swallowed (29.11).
     if parser.other {
+        return;
+    }
+    // DECSCUSR (21.12): `CSI n SP q` - 0/1 мигающий блок, 2 блок, 3/4
+    // подчёркивание, 5/6 черта; нечётные мигают. Программы (vim, Claude
+    // Code в режиме ввода) задают так форму курсора.
+    if parser.space {
+        if final_byte == b'q' && !parser.private {
+            use mini_ui::text::CursorShape;
+            let n = parser.params[0];
+            let (shape, blinks) = match n {
+                0 | 1 => (CursorShape::Block, true),
+                2 => (CursorShape::Block, false),
+                3 => (CursorShape::Underline, true),
+                4 => (CursorShape::Underline, false),
+                5 => (CursorShape::Bar, true),
+                _ => (CursorShape::Bar, false),
+            };
+            if let Some(window) = window {
+                window.term_edit(|grid, surface| {
+                    grid.set_cursor_style(surface, shape, blinks);
+                });
+            }
+            // Not through `log`: its first 32 lines go to the start-up of TUIs.
+            kprintln!("  term        : CSI {n} SP q (cursor {shape:?}{})", if blinks { ", blinking" } else { "" });
+        }
         return;
     }
     // Queries of TUIs (29.11: crossterm, Ink) - the answer goes into the
@@ -434,6 +490,29 @@ fn apply(session: usize, window: Option<&mut Window>, parser: &mut Parser, final
         }
         // Всё остальное проглочено: см. заголовок модуля.
         _ => {}
+    }
+}
+
+/// Команда OSC закончилась (21.12): `0;текст` и `2;текст` — заголовок,
+/// он становится подписью вкладки (как в Windows Terminal), пока программа
+/// идёт. Остальные (`133` — метки оболочки, `8` — ссылки) проглатываются.
+fn osc(session: usize, window: Option<&mut Window>, parser: &Parser) {
+    let text = &parser.osc[..parser.osc_len];
+    let Some(title) = text.strip_prefix(b"0;").or_else(|| text.strip_prefix(b"2;")) else {
+        return;
+    };
+    let title = alloc::string::String::from_utf8_lossy(title);
+    let title: alloc::string::String = title.chars().filter(|ch| !ch.is_control()).take(60).collect();
+    let fresh = super::set_program_title(session, &title);
+    if let Some(window) = window {
+        if window.has_tabs() {
+            window.set_tab_title(session, &title);
+        }
+    }
+    // Программы ставят заголовок часто (спиннер в заголовке): в журнал —
+    // только новый.
+    if fresh {
+        kprintln!("  terminal    : tab {} title '{title}' (OSC {})", session + 1, text[0] as char);
     }
 }
 

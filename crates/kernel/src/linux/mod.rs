@@ -618,6 +618,10 @@ unsafe fn dispatch(number: usize, args: [usize; 6], frame: &mut crate::arch::Tra
             nr::FSTAT => fstat(a0, a1),
             // 25.11: a dma-buf answers its size to SEEK_END (Mesa llvmpipe
             // sizes the mmap of an imported dma-buf so).
+            // 21.12: a pipe, socket or terminal has no place - `ESPIPE`, as in
+            // Linux; grep 3.8 took `EINVAL` for an error of its input
+            // («(standard input): Invalid argument», `… | grep` found nothing).
+            nr::LSEEK if unseekable(a0) => -e::ESPIPE,
             nr::LSEEK => drm::dmabuf_seek(a0, a1 as i64, a2).unwrap_or_else(|| errno(native(SYS_SEEK, a0, a1, a2))),
             nr::MMAP => mmap(a0, a1, a2, a3, a4, args[5]),
             nr::MPROTECT => mprotect(a0, a1, a2),

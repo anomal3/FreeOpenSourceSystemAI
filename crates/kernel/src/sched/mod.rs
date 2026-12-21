@@ -1668,6 +1668,16 @@ pub fn session() -> usize {
     usize::from(SESSION[current_slot()].load(Ordering::Relaxed)).min(MAX_SESSIONS - 1)
 }
 
+/// Вкладка терминала задачи в слоте `slot` и запущена ли она без терминала
+/// (21.12: закрытие вкладки завершает её программы, и только их).
+#[must_use]
+pub fn session_of_slot(slot: usize) -> (usize, bool) {
+    if slot >= MAX_TASKS {
+        return (0, true);
+    }
+    (usize::from(SESSION[slot].load(Ordering::Relaxed)).min(MAX_SESSIONS - 1), DETACHED[slot].load(Ordering::Relaxed))
+}
+
 /// Отнести текущую задачу к сессии `session` (задача оболочки вкладки — при
 /// старте).
 pub fn set_session(session: usize) {

@@ -128,6 +128,66 @@ impl Node for TextNode {
     }
 }
 
+/// `/proc/<номер>` и `/proc/<номер>/<файл>` процесса Linux, не своего
+/// (21.12): номер и остаток пути (пустой — сам каталог).
+fn other_pid(path: &str) -> Option<(u32, &str)> {
+    let rest = path.strip_prefix("/proc/")?;
+    let (number, rest) = rest.split_once('/').unwrap_or((rest, ""));
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let pid = number.parse::<u32>().ok()?;
+    let own = crate::user::with_current(|program| program.linux_pid).unwrap_or(0);
+    if pid == own {
+        return None;
+    }
+    if rest.is_empty() && crate::user::linux_proc_info(Some(pid)).is_empty() {
+        return None;
+    }
+    Some((pid, rest))
+}
+
+/// Файл `/proc/<pid>/…` процесса по сведениям таблицы (21.12): поля, которые
+/// читают procps (`ps aux`, `pgrep -f`, `top`) и libuv; времени ЦП и старта
+/// ядро не считает — нули.
+fn process_file(info: &crate::user::LinuxProcInfo, rest: &str) -> Option<String> {
+    let name = info.path.rsplit('/').next().unwrap_or(&info.path);
+    let short: String = name.chars().take(15).collect();
+    let state = if info.sleeping { 'S' } else { 'R' };
+    let pages = info.pages;
+    let (pid, ppid, pgrp, uid, gid, threads) = (info.pid, info.ppid, info.pgrp, info.uid, info.gid, info.threads);
+    match rest {
+        "stat" => {
+            let vsize = pages * crate::mm::PAGE_SIZE;
+            let mut line = format!(
+                "{pid} ({short}) {state} {ppid} {pgrp} {pgrp} 0 -1 0 0 0 0 0 0 0 0 0 20 0 {threads} 0 0 {vsize} 0"
+            );
+            for _ in 25..=52 {
+                line.push_str(" 0");
+            }
+            line.push('\n');
+            Some(line)
+        }
+        "status" => Some(format!(
+            "Name:\t{short}\nState:\t{state} ({})\nTgid:\t{pid}\nPid:\t{pid}\nPPid:\t{ppid}\n\
+             Uid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{gid}\t{gid}\t{gid}\t{gid}\n\
+             VmSize:\t{} kB\nVmRSS:\t0 kB\nThreads:\t{threads}\n",
+            if info.sleeping { "sleeping" } else { "running" },
+            pages * 4
+        )),
+        // Resident pages are not counted (most of `pages` is reserved, not
+        // backed): 0, not «99.9 %MEM».
+        "statm" => Some(format!("{pages} 0 0 0 0 {pages} 0\n")),
+        "cmdline" => Some(if info.cmdline.is_empty() {
+            format!("{}\0", info.path)
+        } else {
+            String::from_utf8_lossy(&info.cmdline).into_owned()
+        }),
+        "comm" => Some(format!("{short}\n")),
+        _ => None,
+    }
+}
+
 /// `/proc/<свой номер>/…` — то же, что `/proc/self/…`.
 fn self_relative(path: &str) -> Option<&str> {
     if let Some(rest) = path.strip_prefix("/proc/self/") {
@@ -195,13 +255,41 @@ fn directory(path: &str) -> Option<Vec<(String, NodeKind)>> {
     let file = |name: &str| (String::from(name), NodeKind::File);
     let dir = |name: &str| (String::from(name), NodeKind::Directory);
     match path {
-        "/proc" => Some(alloc::vec![dir("self"), dir("net"), file("cpuinfo"), file("meminfo"), file("mounts"), file("version"), file("stat")]),
+        // Каталоги процессов (21.12): `ps aux`, `pgrep`, `top` procps
+        // перечисляют `/proc` и читают `/proc/<pid>/stat`, `status`,
+        // `cmdline` каждого процесса Linux.
+        "/proc" => {
+            let mut names = alloc::vec![
+                dir("self"),
+                dir("net"),
+                file("cpuinfo"),
+                file("meminfo"),
+                file("mounts"),
+                file("version"),
+                file("stat"),
+                file("uptime"),
+                file("loadavg")
+            ];
+            for info in crate::user::linux_proc_info(None) {
+                names.push((format!("{}", info.pid), NodeKind::Directory));
+            }
+            Some(names)
+        }
+        _ if other_pid(path).is_some_and(|(_, rest)| rest.is_empty()) => Some(alloc::vec![
+            file("status"),
+            file("stat"),
+            file("statm"),
+            file("cmdline"),
+            file("comm"),
+            dir("task")
+        ]),
         "/proc/self" | "/proc/thread-self" => Some(alloc::vec![
             file("maps"),
             file("status"),
             file("stat"),
             file("cmdline"),
             file("comm"),
+            file("statm"),
             file("exe"),
             dir("fd"),
             dir("task")
@@ -272,7 +360,20 @@ fn text(path: &str) -> Option<String> {
         return Some(text);
     }
     let cpus = crate::smp::online().max(1);
+    // Чужой процесс (21.12): то же, что `/proc/self`, по таблице процессов.
+    if let Some((pid, rest)) = other_pid(path) {
+        let info = crate::user::linux_proc_info(Some(pid)).into_iter().next()?;
+        return process_file(&info, rest);
+    }
     if let Some(rest) = self_relative(path) {
+        if rest == "statm" || rest == "cmdline" || rest == "stat" || rest == "status" {
+            let pid = crate::user::with_current(|program| program.linux_pid)?;
+            if let Some(info) = crate::user::linux_proc_info(Some(pid)).into_iter().next() {
+                if let Some(text) = process_file(&info, rest) {
+                    return Some(text);
+                }
+            }
+        }
         let (pid, name, maps, uid, gid) = crate::user::with_current(|program| {
             let shown = String::from(crate::linux_path::shown(&program.path));
             (program.linux_pid, shown, program.linux_maps(), program_cred(program).0, program_cred(program).1)
@@ -358,6 +459,18 @@ fn text(path: &str) -> Option<String> {
         "/etc/passwd" | "/etc/group" => Some(accounts_text(path == "/etc/group")),
         "/proc/mounts" => Some(mounts_text()),
         "/proc/version" => Some(String::from("Linux version 6.1.0-fossai (FossAi) #1 SMP\n")),
+        // `uptime`, `top`, `w` и время старта в `ps` (21.12).
+        "/proc/uptime" => {
+            let ms = crate::time::uptime_ms();
+            let idle: u64 = (0..cpus).map(|cpu| crate::sched::idle_ms(cpu)).sum();
+            Some(format!("{}.{:02} {}.{:02}\n", ms / 1000, ms % 1000 / 10, idle / 1000, idle % 1000 / 10))
+        }
+        "/proc/loadavg" => {
+            let all = crate::user::linux_proc_info(None);
+            let last = all.iter().map(|info| info.pid).max().unwrap_or(1);
+            Some(format!("0.00 0.00 0.00 1/{} {last}\n", all.len().max(1)))
+        }
+        "/proc/sys/kernel/pid_max" => Some(String::from("4194304\n")),
         "/proc/sys/kernel/osrelease" => Some(String::from("6.1.0-fossai\n")),
         // Пределы `inotify` (31.10): `fsnotifier` Rider читает предел
         // наблюдений первым делом и без файла выходит с кодом 2. Числа — как у

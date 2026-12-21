@@ -80,6 +80,9 @@ pub enum App {
     Hung,
     /// «Удаление файла» (02.11, макет 18): в корзину или отмена.
     DeleteAsk,
+    /// «Закрытие вкладки» (21.12): во вкладке идёт программа — закрыть
+    /// вкладку вместе с ней или отмена.
+    TabCloseAsk,
     /// «Демонстрация экрана» (28.11): что показать программе, которая
     /// просит экран (портал ScreenCast, [`super::sharepick`]).
     SharePick,
@@ -154,6 +157,7 @@ impl App {
             App::OpenWith => "Открыть с помощью",
             App::Hung => "Программа не отвечает",
             App::DeleteAsk => "Удаление файла",
+            App::TabCloseAsk => "Закрытие вкладки",
             App::SharePick => "Демонстрация экрана",
             // Запас, а не подпись: у окна программы есть собственное имя, и
             // берут его из окна ([`Window::caption`]), а не отсюда. Сюда
@@ -211,7 +215,7 @@ impl App {
             App::Shutdown | App::Restart => Icon::Power,
             App::OpenWith => Icon::File,
             App::Hung => Icon::Info,
-            App::DeleteAsk => Icon::Close,
+            App::DeleteAsk | App::TabCloseAsk => Icon::Close,
             App::SharePick => Icon::Display,
             App::Program(..) => Icon::Package,
         }
@@ -231,6 +235,7 @@ impl App {
             App::OpenWith => "Open with",
             App::Hung => "Not responding",
             App::DeleteAsk => "Delete",
+            App::TabCloseAsk => "Close tab",
             App::SharePick => "Share screen",
             // Имя программы в журнал печатает не это: оно приезжает из окна, а
             // здесь стоит родовое слово — на случай, когда окна уже нет.
@@ -250,6 +255,7 @@ impl App {
             App::OpenWith => "выбрать программу для файла",
             App::Hung => "программа не отвечает",
             App::DeleteAsk => "удалить в корзину",
+            App::TabCloseAsk => "закрыть вкладку с программой",
             App::SharePick => "выбрать экран или окно для показа",
             // В меню запуска окна программ не попадают: их открывает сама
             // программа, а не человек со стола. Строка здесь затем, что разбор
@@ -2509,6 +2515,33 @@ impl Window {
         };
         grid.set_cursor(&mut self.surface, visible);
         self.damage = self.damage.union(&grid.take_damage());
+    }
+
+    /// Шаг мигания курсора и фокус окна (21.12): в фокусе курсор мигает,
+    /// без фокуса — контур. `true` — картинка поменялась.
+    pub fn term_cursor_tick(&mut self, focused: bool, blink: bool) -> bool {
+        let Content::Text(grid) = &mut self.content else {
+            return false;
+        };
+        let mut changed = grid.set_focus(&mut self.surface, focused);
+        if blink {
+            changed |= grid.blink(&mut self.surface);
+        }
+        self.damage = self.damage.union(&grid.take_damage());
+        changed
+    }
+
+    /// Вернуть терминалу режимы, которые программа могла бросить (21.12:
+    /// Ink прячет курсор `CSI ?25l` и, снятая по ^C, его не возвращает):
+    /// курсор виден и прежней формы, второй экран и область прокрутки сняты,
+    /// цвета — окна. Ответ — что было не так ([`mini_ui::text::RESET_*`]).
+    pub fn term_reset_modes(&mut self) -> u8 {
+        let Content::Text(grid) = &mut self.content else {
+            return 0;
+        };
+        let changed = grid.reset_modes(&mut self.surface);
+        self.damage = self.damage.union(&grid.take_damage());
+        changed
     }
 
     /// Насколько экранная высота `y` ушла за верх (больше нуля) или низ

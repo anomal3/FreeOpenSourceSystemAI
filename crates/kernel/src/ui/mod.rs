@@ -73,6 +73,8 @@ pub mod snip;
 pub mod sounds;
 pub mod flight;
 pub mod framegap;
+/// Запасные глифы терминала из TrueType системы (21.12).
+pub mod glyphs;
 pub mod gesture;
 pub mod home;
 pub mod keyboard;
@@ -810,6 +812,8 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
     let choice = theme::scale_choice();
     let scale = theme::geometry_scale_for(choice, screen.width(), screen.height());
     load_font_pack(scale);
+    // Знаки, которых нет в растровом начертании терминала (21.12: `❯`).
+    glyphs::load();
     APPLIED_SCALE.store(scale.pct(), Ordering::Relaxed);
     // Буфер кадра — условие работы стола, а не украшение: без него собирать
     // картинку негде. Не хватило памяти — система работает в серийной линии,
@@ -1173,6 +1177,38 @@ fn request_tab(request: TabRequest) {
     crate::sched::wake_input();
 }
 
+/// Вкладка, закрыть которую спрашивает окно «Закрытие вкладки» (21.12).
+static TAB_CLOSE_ASKED: SpinLock<Option<usize>> = SpinLock::new(None);
+
+/// Крестик вкладки, Ctrl+Shift+W, «Закрыть вкладку» (21.12, как в Windows
+/// Terminal): во вкладке идёт программа — сначала вопрос «Закрыть вкладку?
+/// Будет завершена работающая программа …»; нет — закрыть сразу. Закрывает
+/// [`crate::shell::session::close`]: SIGHUP программам вкладки, через 1,5 с
+/// SIGKILL оставшимся, вкладка уходит сразу.
+fn ask_close_tab(desktop: &mut Compositor, session: usize) {
+    let running = crate::tty::foreground_of(session);
+    let linux = crate::user::tab_linux_processes(session);
+    if running.is_none() && linux.is_empty() {
+        request_tab(TabRequest::Close(session));
+        return;
+    }
+    let name = running
+        .and_then(|task| crate::user::path_of_task(task.as_u32()))
+        .map(|path| String::from(path.rsplit('/').next().unwrap_or(&path)))
+        .unwrap_or_else(|| String::from("программа"));
+    *TAB_CLOSE_ASKED.lock() = Some(session);
+    let _ = desktop.close(App::TabCloseAsk);
+    let rect = layout(desktop, App::TabCloseAsk);
+    let question = alloc::format!("Будет завершена работающая программа «{name}»{}.", if linux.len() > 1 { alloc::format!(" и ещё процессов: {}", linux.len() - 1) } else { String::new() });
+    if let Some(window) = Window::dialog(App::TabCloseAsk, rect, desktop.scale(), Dialog::CloseTab { question }) {
+        desktop.push(window);
+        kprintln!("  desktop     : opened '{}' for tab {} ({name}, {} process(es))", App::TabCloseAsk.title(), session + 1, linux.len());
+        log_focus(desktop);
+    } else {
+        request_tab(TabRequest::Close(session));
+    }
+}
+
 /// В какое окно терминала встанет новая вкладка (20.11: окон бывает
 /// несколько - «+» нажимают в одном из них). `None` - в ближайшее.
 static NEW_TAB_IN: SpinLock<Option<App>> = SpinLock::new(None);
@@ -1374,7 +1410,7 @@ fn layout_local(desktop: &Compositor, app: App, area: Rect) -> Rect {
         // с двумя кнопками, и окно размером с терминал выглядело бы как ещё одна
         // программа, а не как «система ждёт от вас ответа».
         // «Программа не отвечает» и «Удаление файла» — по макету 18.
-        App::Hung | App::DeleteAsk | App::SharePick => {
+        App::Hung | App::DeleteAsk | App::TabCloseAsk | App::SharePick => {
             let scale = desktop.scale();
             let w = (480u32 * scale).min(width);
             let h = (230u32 * scale).min(work);
@@ -1436,7 +1472,7 @@ fn build(desktop: &Compositor, app: App) -> Option<Window> {
         }
         // Окну выбора программы нужен файл — его строит [`choose_program`].
         // «Демонстрация экрана» строит [`sharepick`] по просьбе портала.
-        App::OpenWith | App::Hung | App::DeleteAsk | App::SharePick => None,
+        App::OpenWith | App::Hung | App::DeleteAsk | App::TabCloseAsk | App::SharePick => None,
         // Окно программы строится не здесь, и построить его столу нечем: ему
         // нужны кадры, которые выдаёт [`crate::user`]. Сюда приходят с меню и с
         // панели задач, а там окно программы к этому времени уже существует —
@@ -1697,7 +1733,7 @@ pub fn remove_tab(session: usize) {
                     }
                 }
                 kprintln!("  terminal    : tab {} closed", session + 1);
-            } else if window.tab_sessions().len() == 1 && session != 0 {
+            } else if window.tab_sessions().len() <= 1 {
                 if let Some(app) = app {
                     desktop.close(app);
                     kprintln!("  terminal    : tab {} closed with its window", session + 1);
@@ -1944,7 +1980,7 @@ fn tab_action(desktop: &mut Compositor, action: context::Action) {
                 kprintln!("  terminal    : renaming tab {}", session + 1);
             }
         }
-        context::Action::TabClose => request_tab(TabRequest::Close(session)),
+        context::Action::TabClose => ask_close_tab(desktop, session),
         context::Action::TabCloseOthers => {
             let others: alloc::vec::Vec<usize> =
                 desktop.find(app).map(|window| window.tab_sessions().iter().copied().filter(|item| *item != session).collect()).unwrap_or_default();
@@ -5093,7 +5129,7 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
             // Нажатая вкладка - видимой; дальше её можно тянуть: вдоль
             // полосы, прочь из неё (новое окно) или на полосу другого окна.
             Hit::Tab(session) => press_tab(desktop, app, session, y),
-            Hit::TabClose(session) => request_tab(TabRequest::Close(session)),
+            Hit::TabClose(session) => ask_close_tab(desktop, session),
             Hit::TabNew => request_new_tab(app),
             Hit::Title => {
                 desktop.set_drag(app);
@@ -5203,6 +5239,20 @@ fn answer_dialog(desktop: &mut Compositor, app: App, answer: Answer) {
     // «Демонстрация экрана» (28.11): ответ ждёт портал ScreenCast.
     if app == App::SharePick {
         sharepick::answer(desktop, answer == Answer::Confirm);
+        return;
+    }
+    if app == App::TabCloseAsk {
+        if desktop.close(app) {
+            kprintln!("  desktop     : closed '{}'", app.title());
+        }
+        if let Some(session) = TAB_CLOSE_ASKED.lock().take() {
+            if answer == Answer::Confirm {
+                kprintln!("  terminal    : closing tab {} with its programs", session + 1);
+                request_tab(TabRequest::Close(session));
+            } else {
+                kprintln!("  terminal    : closing tab {} cancelled", session + 1);
+            }
+        }
         return;
     }
     if app == App::DeleteAsk {
@@ -5366,7 +5416,8 @@ fn terminal_key(desktop: &mut Compositor, event: KeyEvent) -> bool {
     }
     if ctrl && shift && event.code == KeyCode::W {
         if window.tab_sessions().len() > 1 {
-            request_tab(TabRequest::Close(window.active_session()));
+            let session = window.active_session();
+            ask_close_tab(desktop, session);
         }
         return true;
     }
@@ -5638,13 +5689,13 @@ fn route(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Option<K
     // Диалог разбирает клавиши раньше остальных окон: набирать в нём нечего, а
     // ответ закрывает окно, и закрыть его может только стол.
     if let Some(app) = desktop.focused_app() {
-        if app == App::About || app == App::OpenWith || app == App::Hung || app == App::DeleteAsk || app == App::SharePick || app.confirms_power().is_some() {
+        if app == App::About || app == App::OpenWith || app == App::Hung || app == App::DeleteAsk || app == App::TabCloseAsk || app == App::SharePick || app.confirms_power().is_some() {
             if event.pressed {
                 // `Y` и `N` у вопроса о питании остались с тех пор, когда кнопок
                 // не было: на них стоит стенд, а человеку они не мешают.
                 let answer = match event.code {
-                    KeyCode::Y if app.confirms_power().is_some() || app == App::DeleteAsk => Some(Answer::Confirm),
-                    KeyCode::N if app.confirms_power().is_some() || app == App::DeleteAsk => Some(Answer::Close),
+                    KeyCode::Y if app.confirms_power().is_some() || app == App::DeleteAsk || app == App::TabCloseAsk => Some(Answer::Confirm),
+                    KeyCode::N if app.confirms_power().is_some() || app == App::DeleteAsk || app == App::TabCloseAsk => Some(Answer::Close),
                     code => desktop.focused_mut().and_then(|window| {
                         window.handle_key(code);
                         window.take_answer()
@@ -6657,6 +6708,10 @@ fn launch(desktop: &mut Compositor, app: App) {
         // first tab waits at a prompt printed long ago (or never shown: no
         // console window at boot, 25.11) - it prints the prompt again.
         if app == App::Terminal {
+            // Чистая сессия (21.12): вывод, отложенный для прежнего окна, и
+            // недоразобранная последовательность — не сюда.
+            DEFERRED[0].lock().clear();
+            term::reset(0);
             REPROMPT.store(true, Ordering::Relaxed);
             crate::sched::wake_input();
         }
@@ -8375,10 +8430,77 @@ pub fn minimize_window(task: u32, slot: u32) -> Result<(), WindowError> {
     .unwrap_or_else(|| Err(unavailable()))
 }
 
+/// Заголовок вкладки, заданный программой (`OSC 0;…`/`OSC 2;…`, 21.12):
+/// держится, пока программа идёт, и уходит вместе с ней.
+static PROGRAM_TITLE: [SpinLock<Option<String>>; crate::sched::MAX_SESSIONS] =
+    [const { SpinLock::new(None) }; crate::sched::MAX_SESSIONS];
+
+/// Запомнить заголовок программы вкладки `session`. `true` — он новый.
+pub fn set_program_title(session: usize, title: &str) -> bool {
+    let mut slot = PROGRAM_TITLE[session.min(crate::sched::MAX_SESSIONS - 1)].lock();
+    if slot.as_deref() == Some(title) {
+        return false;
+    }
+    *slot = Some(String::from(title));
+    true
+}
+
+/// Как часто мигает курсор терминала, мс (как у Windows).
+const BLINK_PERIOD_MS: u64 = 530;
+static BLINK_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Шаг терминала (21.12), его зовут циклы первой оболочки: запасные шрифты,
+/// если их не было при подъёме стола, фокус окон терминала (без фокуса —
+/// курсор контуром) и мигание курсора в окне с фокусом.
+pub fn terminal_tick() {
+    glyphs::load();
+    let now = crate::time::uptime_ms();
+    if now.saturating_sub(BLINK_AT.load(Ordering::Relaxed)) < BLINK_PERIOD_MS || crate::power::screen_is_off() {
+        return;
+    }
+    BLINK_AT.store(now, Ordering::Relaxed);
+    with_desktop(|desktop| {
+        let focused = desktop.focused_app();
+        let mut changed = false;
+        for app in desktop.terminal_apps() {
+            if let Some(window) = desktop.find(app) {
+                let mine = focused == Some(app);
+                changed |= window.term_cursor_tick(mine, mine);
+            }
+        }
+        if changed {
+            desktop.present();
+        }
+    });
+}
+
+/// Перед приглашением (21.12): вернуть терминалу вкладки режимы, которые
+/// оставила программа — спрятанный курсор (Ink прячет его `CSI ?25l`, и
+/// снятая по ^C программа его не возвращала: в строке ввода курсора не было
+/// видно), форму курсора, второй экран, область прокрутки, цвета.
+pub fn term_reset_modes() {
+    let session = crate::sched::session();
+    with_session_window(session, |window| {
+        let changed = window.with_session(session, Window::term_reset_modes);
+        if changed & mini_ui::text::RESET_CURSOR != 0 {
+            kprintln!("  terminal    : cursor shown again at the prompt (a program left it hidden)");
+        }
+        if changed & !mini_ui::text::RESET_CURSOR != 0 {
+            kprintln!("  terminal    : modes reset at the prompt ({changed:#x}: shape/alternate/region)");
+        }
+    });
+}
+
 /// Подпись окна терминала: `Some` — что в нём сейчас выполняется (терминал
 /// T4), `None` — обычная. Видна в заголовке и на кнопке панели задач.
 pub fn shell_status(status: Option<&str>) {
     let session = crate::sched::session();
+    // Заголовок, заданный программой (`OSC 0`), — пока она идёт (21.12).
+    let titled = if status.is_some() { PROGRAM_TITLE[session].lock().clone() } else { None };
+    if status.is_none() {
+        *PROGRAM_TITLE[session].lock() = None;
+    }
+    let status = titled.as_deref().or(status);
     with_desktop(|desktop| {
         // Окно, в котором вкладка этой оболочки (20.11: их бывает несколько).
         let app = desktop.terminal_app_of(session);

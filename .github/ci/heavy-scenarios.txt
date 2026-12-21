@@ -8,7 +8,7 @@
 # release, see .github/ci/README.md) runs, and its env switch (FOSSAI_WITH_*)
 # is set for the run; otherwise its scenarios are passed to `--skip`.
 debian   | build/toolchain/games/debian-12.fpk | - | linux-debian linux-net wayland wayland-classic wayland-flip wayland-clipboard snip-wayland wayland-multihead btrfs-churn
-node     | build/toolchain/games/debian-12.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_NODE | linux-args-links shell-flags ai-agents bluegent ai-bun
+node     | build/toolchain/games/debian-12.fpk,build/toolchain/games/nodejs-24.fpk | FOSSAI_WITH_NODE | linux-args-links shell-flags ai-agents bluegent ai-bun term-tui
 chromium | build/toolchain/games/debian-12.fpk,build/toolchain/games/linuxweb-150.fpk | - | chromium chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop chromium-ready
 wine     | build/toolchain/games/debian-12.fpk,build/toolchain/games/wine-11.fpk | - | wine
 proton   | build/toolchain/games/debian-12.fpk,build/toolchain/games/proton-11.fpk | FOSSAI_WITH_PROTON | proton proton-mouse proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-perf proton-hw14 proton-hw21 proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run proton-rupor proton-prefix-fetch proton-close winapps-real wayland-wine-monitors

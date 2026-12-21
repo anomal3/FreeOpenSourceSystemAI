@@ -150,6 +150,9 @@ pub enum Aim {
     /// номер слева с нуля и сколько вкладок в полосе - ширина вкладки
     /// зависит от их числа (как `Window::strip_layout`).
     Tab(&'static str, i32, i32),
+    /// Крестик той же вкладки (21.12): 16×16 у правого края вкладки с
+    /// отступом 6 (`Window::strip_layout`).
+    TabClose(&'static str, i32, i32),
     /// Кнопка окна на панели задач - место из строки `desktop     : button of
     /// '<имя>' at` (её печатает стол, когда уносят вкладку в новое окно).
     Button(&'static str),
@@ -591,6 +594,15 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
             let room = right - (8 + 28 + 4) * scale;
             let tab = (room / count.max(1)).min(200 * scale).max(60 * scale);
             (rect.x + 8 * scale + index * (tab + 2 * scale) + tab / 3, rect.y + TITLE_H * scale / 2 + 2 * scale)
+        }
+        Aim::TabClose(title, index, count) => {
+            let rect = window(log, title)?;
+            let scale = ui_scale(log)?;
+            let right = rect.w - 3 * TITLE_BTN * scale - 8 * scale;
+            let room = right - (8 + 28 + 4) * scale;
+            let tab = (room / count.max(1)).min(200 * scale).max(60 * scale);
+            let left = rect.x + 8 * scale + index * (tab + 2 * scale);
+            (left + tab - (6 + 8) * scale, rect.y + TITLE_H * scale / 2 + 2 * scale)
         }
         Aim::Button(title) => {
             let marker = format!("button of '{title}' at ");

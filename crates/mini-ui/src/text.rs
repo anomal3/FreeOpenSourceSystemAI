@@ -16,11 +16,62 @@
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::boxdraw;
 use crate::font;
 use crate::typeface::{self, Face};
+use crate::wcwidth;
 use crate::{Color, Rect, Surface};
+
+/// Вторая ячейка широкого знака (21.12): иероглиф и эмодзи занимают две
+/// ячейки, как у `wcwidth` Linux; во второй лежит этот знак, рисует её
+/// первая. Управляющие знаки в ячейки не попадают (см. `write_char`), так
+/// что с напечатанным его не спутать.
+const WIDE_TAIL: char = '\0';
+
+/// Запасной рисовальщик знака, которого нет в растровом начертании сетки
+/// (21.12): ядро растеризует его из TrueType системы (`DejaVu Sans Mono`,
+/// `DejaVu Sans`) в ячейку. Аргументы: поверхность, место (одна или две
+/// ячейки), расстояние от верха ячейки до базовой линии сетки, знак, цвет.
+/// `false` — знака нет и там: сетка рисует пустую рамку, а не `?`.
+pub type GlyphFallback = fn(&mut Surface, Rect, u32, char, Color) -> bool;
+
+/// [`GlyphFallback`] как число; ноль — не задан.
+static FALLBACK: AtomicUsize = AtomicUsize::new(0);
+
+/// Задать запасной рисовальщик знаков сетки (ядро — при подъёме стола).
+pub fn set_glyph_fallback(fallback: GlyphFallback) {
+    FALLBACK.store(fallback as usize, Ordering::Release);
+}
+
+fn glyph_fallback() -> Option<GlyphFallback> {
+    let raw = FALLBACK.load(Ordering::Acquire);
+    // SAFETY: в `FALLBACK` кладётся только `GlyphFallback` (см.
+    // [`set_glyph_fallback`]), и функции ядра не выгружаются.
+    (raw != 0).then(|| unsafe { core::mem::transmute::<usize, GlyphFallback>(raw) })
+}
+
+/// [`TextGrid::reset_modes`]: курсор был спрятан.
+pub const RESET_CURSOR: u8 = 1;
+/// … форма курсора была не та.
+pub const RESET_SHAPE: u8 = 2;
+/// … программа осталась на втором экране.
+pub const RESET_ALTERNATE: u8 = 4;
+/// … осталась область прокрутки.
+pub const RESET_REGION: u8 = 8;
+
+/// Форма курсора (21.12, DECSCUSR `CSI n SP q`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CursorShape {
+    /// Заливка ячейки, знак под ней — цветом фона (как в Windows Terminal
+    /// «Заполненный блок»). Умолчание.
+    Block,
+    /// Черта под ячейкой.
+    Underline,
+    /// Вертикальная черта у левого края.
+    Bar,
+}
 
 /// Размер глифа в таблице шрифта.
 pub const GLYPH_W: u32 = font::GLYPH_W;
@@ -398,6 +449,16 @@ pub struct TextGrid {
     cursor_drawn: bool,
     /// Показывать ли курсор вообще.
     cursor_enabled: bool,
+    /// Форма курсора и мигает ли он (DECSCUSR, 21.12).
+    cursor_shape: CursorShape,
+    cursor_blinks: bool,
+    /// Окно в фокусе: курсор залит и мигает; без фокуса — контур.
+    focused: bool,
+    /// Фаза мигания «погашен» (только в фокусе).
+    blink_off: bool,
+    /// Сколько шагов мигания курсор ещё горит ровно после вывода или
+    /// движения: набирающий видит, где он, а не пропуск.
+    blink_hold: u8,
     /// Что изменилось с прошлого [`TextGrid::take_damage`].
     damage: Rect,
     /// Строки, ушедшие за верхний край (терминал T5): колесо и Shift+PgUp
@@ -516,6 +577,11 @@ impl TextGrid {
             bg,
             cursor_drawn: false,
             cursor_enabled: false,
+            cursor_shape: CursorShape::Block,
+            cursor_blinks: true,
+            focused: true,
+            blink_off: false,
+            blink_hold: 0,
             damage: Rect::EMPTY,
             scrollback: VecDeque::new(),
             scrolled: 0,
@@ -599,11 +665,39 @@ impl TextGrid {
         for row in from..to.min(self.rows) {
             let line = self.line_of_row(row);
             for col in 0..self.cols {
-                let (ch, attr) = self.cell_at(line, col);
-                let selected = self.is_selected(line, col);
-                self.paint_cell(surface, col, row, ch, attr, selected);
+                // Вторую ячейку широкого знака рисует первая (вместе с ней).
+                if self.cell_at(line, col).0 == WIDE_TAIL && col > 0 && self.is_wide_head(line, col - 1) {
+                    continue;
+                }
+                self.paint_at(surface, line, row, col);
             }
         }
+    }
+
+    /// Первая ли это ячейка широкого знака (за ней — [`WIDE_TAIL`]).
+    fn is_wide_head(&self, line: u64, col: u32) -> bool {
+        col + 1 < self.cols && self.cell_at(line, col + 1).0 == WIDE_TAIL && wcwidth::width(self.cell_at(line, col).0) == 2
+    }
+
+    /// Нарисовать ячейку `col` сквозной строки `line`, видимую в строке
+    /// экрана `row`: широкий знак — на две ячейки, его вторая половина —
+    /// перерисовкой первой.
+    fn paint_at(&mut self, surface: &mut Surface, line: u64, row: u32, col: u32) {
+        let (ch, attr) = self.cell_at(line, col);
+        if ch == WIDE_TAIL {
+            if col > 0 && self.is_wide_head(line, col - 1) {
+                let (head, head_attr) = self.cell_at(line, col - 1);
+                let selected = self.is_selected(line, col - 1);
+                self.paint_cell(surface, col - 1, row, head, head_attr, selected, 2);
+            } else {
+                let selected = self.is_selected(line, col);
+                self.paint_cell(surface, col, row, ' ', attr, selected, 1);
+            }
+            return;
+        }
+        let span = if self.is_wide_head(line, col) { 2 } else { 1 };
+        let selected = self.is_selected(line, col);
+        self.paint_cell(surface, col, row, ch, attr, selected, span);
     }
 
     /// Сквозной номер строки, которая видна в строке экрана `row`.
@@ -744,7 +838,10 @@ impl TextGrid {
             let last = if line == to.0 { to.1.min(self.cols) } else { self.cols };
             let start = text.len();
             for col in first..last {
-                text.push(self.cell_at(line, col).0);
+                let ch = self.cell_at(line, col).0;
+                if ch != WIDE_TAIL {
+                    text.push(ch);
+                }
             }
             let trimmed = text[start..].trim_end().len();
             text.truncate(start + trimmed);
@@ -1286,6 +1383,7 @@ impl TextGrid {
     pub fn move_to(&mut self, surface: &mut Surface, row: u32, col: u32) {
         let had_cursor = self.cursor_drawn;
         self.erase_cursor(surface);
+        self.wake_cursor();
         self.row = row.min(self.rows - 1);
         self.col = col.min(self.cols - 1);
         if had_cursor || self.cursor_enabled {
@@ -1375,16 +1473,104 @@ impl TextGrid {
     pub fn set_cursor(&mut self, surface: &mut Surface, visible: bool) {
         self.cursor_enabled = visible;
         if visible {
+            self.blink_off = false;
             self.draw_cursor(surface);
         } else {
             self.erase_cursor(surface);
         }
     }
 
-    /// Курсор — подчёркивание под текущей ячейкой.
-    ///
-    /// Подчёркивание, а не заливка ячейки: блок скрыл бы символ под собой, а
-    /// курсор стоит именно там, где только что напечатан символ.
+    /// Вернуть режимы, брошенные программой (21.12, см. ядро
+    /// `Window::term_reset_modes`). Ответ — биты `RESET_*` того, что было
+    /// не по умолчанию.
+    pub fn reset_modes(&mut self, surface: &mut Surface) -> u8 {
+        let mut changed = 0;
+        if self.alternate.is_some() {
+            self.set_alternate(surface, false);
+            changed |= RESET_ALTERNATE;
+        }
+        if self.region.take().is_some() {
+            changed |= RESET_REGION;
+        }
+        self.attr = Attr::DEFAULT;
+        if self.set_cursor_style(surface, CursorShape::Block, true) {
+            changed |= RESET_SHAPE;
+        }
+        if !self.cursor_enabled {
+            self.set_cursor(surface, true);
+            changed |= RESET_CURSOR;
+        }
+        changed
+    }
+
+    /// Показан ли курсор (не спрятан программой `CSI ?25l`).
+    #[must_use]
+    pub const fn cursor_visible(&self) -> bool {
+        self.cursor_enabled
+    }
+
+    /// Форма курсора и мигает ли он.
+    #[must_use]
+    pub const fn cursor_style(&self) -> (CursorShape, bool) {
+        (self.cursor_shape, self.cursor_blinks)
+    }
+
+    /// Задать форму курсора (DECSCUSR). `true` — что-то поменялось.
+    pub fn set_cursor_style(&mut self, surface: &mut Surface, shape: CursorShape, blinks: bool) -> bool {
+        if self.cursor_shape == shape && self.cursor_blinks == blinks {
+            return false;
+        }
+        self.erase_cursor(surface);
+        self.cursor_shape = shape;
+        self.cursor_blinks = blinks;
+        self.blink_off = false;
+        self.draw_cursor(surface);
+        true
+    }
+
+    /// Окно получило или потеряло фокус: в фокусе курсор залит и мигает,
+    /// без фокуса — контур (как в Windows Terminal). `true` — перерисован.
+    pub fn set_focus(&mut self, surface: &mut Surface, focused: bool) -> bool {
+        if self.focused == focused {
+            return false;
+        }
+        self.erase_cursor(surface);
+        self.focused = focused;
+        self.blink_off = false;
+        self.draw_cursor(surface);
+        true
+    }
+
+    /// Шаг мигания (раз в ~0,5 с, его зовёт стол): курсор гаснет и
+    /// загорается, пока окно в фокусе. Сразу после вывода или движения он
+    /// горит ровно ([`Self::blink_hold`]). `true` — картинка поменялась.
+    pub fn blink(&mut self, surface: &mut Surface) -> bool {
+        let can = self.cursor_enabled && self.focused && self.cursor_blinks && !self.hidden && self.view == 0;
+        if !can || self.blink_hold > 0 {
+            self.blink_hold = self.blink_hold.saturating_sub(1);
+            if self.blink_off {
+                self.blink_off = false;
+                self.draw_cursor(surface);
+                return true;
+            }
+            return false;
+        }
+        self.erase_cursor(surface);
+        self.blink_off = !self.blink_off;
+        self.draw_cursor(surface);
+        true
+    }
+
+    /// Курсор только что сдвинулся или под ним что-то напечатали: гореть.
+    fn wake_cursor(&mut self) {
+        self.blink_off = false;
+        self.blink_hold = 1;
+    }
+
+    /// Курсор: в фокусе — залитая ячейка (знак под ней цветом фона), черта
+    /// снизу или слева (DECSCUSR); без фокуса — контур ячейки. До 21.12 он
+    /// был чертой в точку-две под ячейкой, и на снимке Романа в строке ввода
+    /// его было не найти.
     fn draw_cursor(&mut self, surface: &mut Surface) {
         if !self.cursor_enabled
             || self.cursor_drawn
@@ -1395,16 +1581,43 @@ impl TextGrid {
         {
             return;
         }
-        let cell = self.cell_rect(self.col, self.row);
-        // Толщина подчёркивания растёт вместе с кеглем: на строке в 25 точек
-        // черта в одну точку теряется, на строке в 17 черта в две — жирна.
-        let thick = (self.cell.1 / 12).max(1);
-        let line = Rect::new(cell.x, cell.bottom() - thick as i32, cell.w, thick);
+        if self.focused && self.blink_off {
+            return;
+        }
+        let line = self.scrolled + u64::from(self.row);
+        let span = if self.is_wide_head(line, self.col) { 2 } else { 1 };
+        let mut cell = self.cell_rect(self.col, self.row);
+        cell.w *= span;
         // Цвет — текста этой ячейки, а не окна: курсор в поле редактора на
         // синем фоне цветом темы был бы тёмной чертой на тёмном.
-        let (ink, _) = self.colors(self.attrs[(self.row * self.cols + self.col) as usize]);
-        surface.fill(line, ink);
-        self.mark(line);
+        let index = (self.row * self.cols + self.col) as usize;
+        let (ink, back) = self.colors(self.attrs[index]);
+        let thin = (self.cell.1 / 16).max(1);
+        if !self.focused {
+            surface.fill(Rect::new(cell.x, cell.y, cell.w, thin), ink);
+            surface.fill(Rect::new(cell.x, cell.bottom() - thin as i32, cell.w, thin), ink);
+            surface.fill(Rect::new(cell.x, cell.y, thin, cell.h), ink);
+            surface.fill(Rect::new(cell.right() - thin as i32, cell.y, thin, cell.h), ink);
+        } else {
+            match self.cursor_shape {
+                CursorShape::Block => {
+                    surface.fill(cell, ink);
+                    let ch = self.cells[index];
+                    if ch != ' ' && ch != WIDE_TAIL {
+                        self.paint_glyph(surface, cell, ch, back);
+                    }
+                }
+                CursorShape::Underline => {
+                    let thick = (self.cell.1 / 8).max(2);
+                    surface.fill(Rect::new(cell.x, cell.bottom() - thick as i32, cell.w, thick), ink);
+                }
+                CursorShape::Bar => {
+                    let thick = (self.cell.0 / 6).max(2);
+                    surface.fill(Rect::new(cell.x, cell.y, thick, cell.h), ink);
+                }
+            }
+        }
+        self.mark(cell);
         self.cursor_drawn = true;
     }
 
@@ -1426,36 +1639,67 @@ impl TextGrid {
     /// Нарисовать ячейку живого экрана. Пока вид поднят, живой экран не
     /// виден, и рисовать его некуда: он перерисуется целиком, когда вид
     /// опустят.
-    fn draw_cell(&mut self, surface: &mut Surface, col: u32, row: u32, ch: char) {
+    fn draw_cell(&mut self, surface: &mut Surface, col: u32, row: u32, _ch: char) {
         if self.view > 0 || self.hidden {
             return;
         }
-        let attr = self.attrs[(row * self.cols + col) as usize];
-        let selected = self.selection.is_some() && self.is_selected(self.scrolled + u64::from(row), col);
-        self.paint_cell(surface, col, row, ch, attr, selected);
+        self.paint_at(surface, self.scrolled + u64::from(row), row, col);
     }
 
     /// Нарисовать ячейку в строке экрана `row` знаком и цветом, какие даны;
-    /// выделенная — с обменом текста и фона.
-    fn paint_cell(&mut self, surface: &mut Surface, col: u32, row: u32, ch: char, attr: Attr, selected: bool) {
-        let cell = self.cell_rect(col, row);
+    /// выделенная — с обменом текста и фона. `span` — сколько ячеек знак
+    /// занимает (широкий — две).
+    #[allow(clippy::too_many_arguments)]
+    fn paint_cell(&mut self, surface: &mut Surface, col: u32, row: u32, ch: char, attr: Attr, selected: bool, span: u32) {
+        let mut cell = self.cell_rect(col, row);
+        cell.w *= span;
         let (fg, bg) = self.colors(attr);
         let (fg, bg) = if selected { (bg, fg) } else { (fg, bg) };
         // Фон заливается всегда, а не только под непробельным знаком: ячейка
         // рисуется поверх прежней, и остаток старого глифа иначе просвечивал бы
         // сквозь новый — сглаженный знак не закрывает собой всю ячейку.
         surface.fill(cell, bg);
-        // Буфер даёт эта функция, а не `String`: рисующий текст принимает
-        // строку, и заводить её на каждую ячейку значило бы выделение памяти на
-        // каждый напечатанный знак.
-        // Псевдографика — прямоугольниками от края до края, а не глифом: иначе
-        // рамка из строк выходит пунктиром (см. [`boxdraw`]).
-        if (ch as u32) < 0x2500 || !boxdraw::draw(surface, cell, ch, fg) {
-            let mut buffer = [0u8; 4];
-            let text = ch.encode_utf8(&mut buffer);
-            typeface::draw(surface, self.face, cell.x, cell.y, text, fg, 255);
+        if ch != ' ' {
+            self.paint_glyph(surface, cell, ch, fg);
         }
         self.mark(cell);
+    }
+
+    /// Положить знак в ячейку (фон уже залит): псевдографика и Брайль —
+    /// прямоугольниками (см. [`boxdraw`]), знак начертания — им, остальное —
+    /// запасным шрифтом ([`set_glyph_fallback`]), а не знаком вопроса (21.12:
+    /// `❯` Claude Code рисовался `?`). Нет и там — пустая рамка.
+    fn paint_glyph(&self, surface: &mut Surface, cell: Rect, ch: char, fg: Color) {
+        let ch = boxdraw::substitute(ch);
+        if (ch as u32) >= 0x2500 && boxdraw::draw(surface, Rect::new(cell.x, cell.y, self.cell.0, cell.h), ch, fg) {
+            return;
+        }
+        // `✓✗○` есть в наборе генератора, но не в JetBrains Mono: в таблице у
+        // них рамка `.notdef` (видно на снимке `term-tui`) — их рисует
+        // запасной шрифт.
+        if self.face.has(ch) && !matches!(ch, '✓' | '✗' | '○') {
+            // Широкий знак из начертания (такого почти нет) — посередине.
+            let x = cell.x + (cell.w.saturating_sub(self.cell.0) / 2) as i32;
+            let mut buffer = [0u8; 4];
+            typeface::draw(surface, self.face, x, cell.y, ch.encode_utf8(&mut buffer), fg, 255);
+            return;
+        }
+        if let Some(fallback) = glyph_fallback() {
+            if fallback(surface, cell, u32::from(self.face.ascent), ch, fg) {
+                return;
+            }
+            // Пустая рамка: знак есть, глифа нет (в журнале ядра - раз на
+            // знак).
+            let t = (self.cell.1 / 16).max(1);
+            let inner = Rect::new(cell.x + 1, cell.y + (cell.h / 6) as i32, cell.w.saturating_sub(2), cell.h - cell.h / 3);
+            surface.fill(Rect::new(inner.x, inner.y, inner.w, t), fg);
+            surface.fill(Rect::new(inner.x, inner.bottom() - t as i32, inner.w, t), fg);
+            surface.fill(Rect::new(inner.x, inner.y, t, inner.h), fg);
+            surface.fill(Rect::new(inner.right() - t as i32, inner.y, t, inner.h), fg);
+            return;
+        }
+        let mut buffer = [0u8; 4];
+        typeface::draw(surface, self.face, cell.x, cell.y, ch.encode_utf8(&mut buffer), fg, 255);
     }
 
     fn put_cell(&mut self, surface: &mut Surface, col: u32, row: u32, ch: char) {
@@ -1464,6 +1708,21 @@ impl TextGrid {
         // символом, изменилась ровно так же, как ячейка с новым символом.
         if self.cells[index] == ch && self.attrs[index] == self.attr {
             return;
+        }
+        // Запись поверх половины широкого знака разрушает его целиком: вторая
+        // половина без первой (и первая без второй) — пробел, как в xterm.
+        let old = self.cells[index];
+        if old == WIDE_TAIL && ch != WIDE_TAIL && col > 0 && self.cells[index - 1] != WIDE_TAIL {
+            self.cells[index - 1] = ' ';
+            self.cells[index] = ch;
+            self.attrs[index] = self.attr;
+            self.draw_cell(surface, col - 1, row, ' ');
+        }
+        if col + 1 < self.cols && self.cells[index + 1] == WIDE_TAIL && old != WIDE_TAIL {
+            self.cells[index + 1] = ' ';
+            self.cells[index] = ch;
+            self.attrs[index] = self.attr;
+            self.draw_cell(surface, col + 1, row, ' ');
         }
         self.cells[index] = ch;
         self.attrs[index] = self.attr;
@@ -1556,6 +1815,7 @@ impl TextGrid {
     pub fn write_str(&mut self, surface: &mut Surface, text: &str) {
         let had_cursor = self.cursor_drawn;
         self.erase_cursor(surface);
+        self.wake_cursor();
         for ch in text.chars() {
             self.write_char(surface, ch);
         }
@@ -1591,6 +1851,19 @@ impl TextGrid {
             }
             _ => {}
         }
+        // Ширина как у `wcwidth` (21.12): комбинирующие знаки и селекторы
+        // вариантов ячейки не занимают (их не хранить — иначе они сдвигают
+        // строку против того, как её считает программа), широкие — две.
+        let width = wcwidth::width(ch);
+        if width == 0 {
+            return;
+        }
+        // Широкому знаку нужны две ячейки: последней в строке не хватает —
+        // он переносится целиком (её — пробелом), как в xterm.
+        if width == 2 && self.cols >= 2 && self.col + 1 == self.cols {
+            self.put_cell(surface, self.col, self.row, ' ');
+            self.col += 1;
+        }
         // Перенос по правому краю: строка длиннее сетки продолжается снизу и
         // может утащить за собой прокрутку, поэтому проверка идёт до вывода.
         if self.col >= self.cols {
@@ -1606,6 +1879,11 @@ impl TextGrid {
         let ch = if (ch as u32) < 0x20 || ch == '\u{7F}' { '?' } else { ch };
         self.put_cell(surface, self.col, self.row, ch);
         self.col += 1;
+        if width == 2 && self.cols >= 2 {
+            // Вторая половина; её запись перерисовывает первую на две ячейки.
+            self.put_cell(surface, self.col, self.row, WIDE_TAIL);
+            self.col += 1;
+        }
     }
 }
 
@@ -1729,5 +2007,44 @@ mod reflow_tests {
         grid.set_alternate(&mut surface, false);
         assert_eq!(screen(&grid), ["$ top", "", ""]);
         assert_eq!(grid.cursor_at(), (0, 5));
+    }
+
+    /// 21.12: wide characters take two cells (as wcwidth), combining marks
+    /// none; writing over half of a wide one breaks it to blanks.
+    #[test]
+    fn wide_characters_take_two_cells() {
+        let (mut grid, mut surface) = grid(10, 3);
+        grid.write_str(&mut surface, "a中b\u{301}❯");
+        assert_eq!(grid.cursor_at(), (0, 5));
+        assert_eq!(grid.cells[1], '中');
+        assert_eq!(grid.cells[2], WIDE_TAIL);
+        assert_eq!(grid.cells[3], 'b');
+        assert_eq!(grid.cells[4], '❯');
+        grid.select(&mut surface, (0, 0), (0, 4));
+        assert_eq!(grid.selected_text(), "a中b❯");
+        // Over the second half: the first goes too.
+        grid.move_to(&mut surface, 0, 2);
+        grid.write_str(&mut surface, "x");
+        assert_eq!(&grid.cells[0..4], &['a', ' ', 'x', 'b']);
+        // A wide one at the last column wraps whole.
+        grid.move_to(&mut surface, 1, 9);
+        grid.write_str(&mut surface, "中");
+        assert_eq!(grid.cursor_at(), (2, 2));
+        assert_eq!(grid.cells[20], '中');
+    }
+
+    /// 21.12: the cursor a program hid comes back with the modes.
+    #[test]
+    fn reset_modes_shows_the_cursor() {
+        let (mut grid, mut surface) = grid(10, 3);
+        grid.set_cursor(&mut surface, true);
+        grid.set_cursor(&mut surface, false);
+        grid.set_cursor_style(&mut surface, CursorShape::Bar, false);
+        grid.set_alternate(&mut surface, true);
+        let changed = grid.reset_modes(&mut surface);
+        assert_eq!(changed, RESET_CURSOR | RESET_SHAPE | RESET_ALTERNATE);
+        assert!(grid.cursor_visible());
+        assert_eq!(grid.cursor_style(), (CursorShape::Block, true));
+        assert_eq!(grid.reset_modes(&mut surface), 0);
     }
 }
