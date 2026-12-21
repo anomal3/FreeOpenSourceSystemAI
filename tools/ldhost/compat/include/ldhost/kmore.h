@@ -34,6 +34,9 @@
 #define CONFIG_MAC80211_HWSIM 1
 #define CONFIG_IWLWIFI 1
 #define CONFIG_IWLMVM 1
+/* iwldvm (21.12): the older Intel cards (100 ... 6235) - cfg/1000-6000.c, their
+ * ids in pcie/drv.c and the DVM op mode; no LEDs, no debugfs. */
+#define CONFIG_IWLDVM 1
 #define CONFIG_RTW88_CORE 1
 #define CONFIG_RTW88_PCI 1
 #define CONFIG_RTW88_8822B 1

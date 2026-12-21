@@ -377,4 +377,17 @@ struct dmi_header { u8 type; u8 length; u16 handle; } __packed;
 	__ad_a > __ad_b ? __ad_a - __ad_b : __ad_b - __ad_a; })
 #endif
 
+/* ---- iwldvm (21.12) ----------------------------------------------------------- */
+
+/* byteorder: the replay counter of the GTK rekey data (dvm/mac80211.c). */
+#ifndef be64_to_cpup
+#define be64_to_cpup(p) be64_to_cpu(*(p))
+#endif
+
+/* units.h: whole degrees, rounded as Linux does (DIV_ROUND_CLOSEST of
+ * ABSOLUTE_ZERO_MILLICELSIUS -273150 by 1000 = -273); the temperature and
+ * the CT-kill threshold of the 5x50/6x50 cards (dvm/devices.c). */
+static inline long kelvin_to_celsius(unsigned long t) { return (long)t - 273; }
+static inline unsigned long celsius_to_kelvin(long t) { return (unsigned long)(t + 273); }
+
 #endif /* LDHOST_WDRV_H */

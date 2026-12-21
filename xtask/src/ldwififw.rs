@@ -9,7 +9,14 @@
 //! ath10k (`ath10k/*`, 21.12: QCA6174 hw3.x, QCA9377, QCA988X) under
 //! `LICENSE.QualcommAtheros_ath10k`, rtlwifi (`rtlwifi/*`, 21.12: RTL8188EE,
 //! RTL8192CE/DE/EE/SE, RTL8723AE/BE, RTL8821AE/8812AE) under
-//! `LICENCE.rtlwifi_firmware.txt` (names WHENCE only links: [`LINKS`]); a new driver adds its files and licence to [`FILES`] (ath9k needs none).
+//! `LICENCE.rtlwifi_firmware.txt` (names WHENCE only links: [`LINKS`]), and
+//! the older Intel cards of iwldvm (`intel/iwlwifi/iwlwifi-<chip>-<api>.ucode`,
+//! 21.12: 100/105/135, 1000, 2000/2030, 5000/5150, 6000/6005/6030/6050) under
+//! `LICENCE.iwlwifi_firmware` - not in `wifi-iwlwifi`: that package is the
+//! native driver's (its list, `drives` and parser are `crates/iwlwifi`, which
+//! knows only the MVM cards); the host asks for them by the bare name, so they
+//! lie flat in `firmware/` ([`flat`]). A new driver adds its files and licence
+//! to [`FILES`] (ath9k needs none).
 //! Same tag of linux-firmware as the other packages
 //! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
 //! SHA-256; only files `WHENCE` marks redistributable.
@@ -95,7 +102,31 @@ pub const FILES: &[(&str, u64, &str)] = &[
     ("rtlwifi/rtl8821aefw.bin", 28984, "025c13f2e7f7526e1f932049bed2146467318f547ffa8481804ecfd911cda695"),
     ("rtlwifi/rtl8821aefw_29.bin", 28348, "11e7ea00504fa2fa6f5216bb59403c4f2f20eec5b676c0add0695db3b0c4a335"),
     ("rtlwifi/rtl8821aefw_wowlan.bin", 19858, "df6fe0f14f6c7755da351b8d02282dde1c190133c118a5ca9627b6fd87dfd5da"),
+    // iwldvm (21.12): of each `fw_name_pre` of cfg/1000.c 2000.c 5000.c 6000.c
+    // the newest API between `ucode_api_max` and `ucode_api_min` that
+    // linux-firmware has (the driver asks from max down): 6000 asks 6..4 -
+    // only -4 exists; 6000g2a/6000g2b (6005/6030/6035) -6, 6050 -5, 5150 -2.
+    ("LICENSES/LICENCE.iwlwifi_firmware", 2046, "16d5040c7cf851fc693b7542e20870935b99802533ea1bfd231c377a2305e5c5"),
+    ("intel/iwlwifi/iwlwifi-100-5.ucode", 337572, "cba50730d97bf3bebfc8b66c47f2eb20d1a26472beccbc47171d1ff01586f240"),
+    ("intel/iwlwifi/iwlwifi-1000-5.ucode", 337520, "8e5fae67b9b84d90fd806fb907707af0ede479351848547fbe8cdf1d74005f2b"),
+    ("intel/iwlwifi/iwlwifi-105-6.ucode", 689680, "1cb5c90756de33f044ebf82e0a9295f73534577d6b011be3b79df98412880487"),
+    ("intel/iwlwifi/iwlwifi-135-6.ucode", 701228, "db87dd4a4307bf5b553de80dd135598319fc6c8133dac8cc8d1673e9c27f5ee1"),
+    ("intel/iwlwifi/iwlwifi-2000-6.ucode", 695876, "f026eed05503e1fe752bebcd1e0a03aed79d0da757ae69d7dea82295036f1f82"),
+    ("intel/iwlwifi/iwlwifi-2030-6.ucode", 707392, "8d84a8cbdaa1fd12917a8b65a08d4ba59fae1d578444389fcf5982193e3e8b9d"),
+    ("intel/iwlwifi/iwlwifi-5000-5.ucode", 340696, "da259ae4b436f4d166aad2139f23694c2737e25288095140a1809d60fe676247"),
+    ("intel/iwlwifi/iwlwifi-5150-2.ucode", 337400, "590d631088ad606a59318ba123dc744a02366d9dad84196ee5b078ca286ba749"),
+    ("intel/iwlwifi/iwlwifi-6000-4.ucode", 454608, "5babe59eda1022a45b2ae0460e13302eff0b3575b776e86fa68e50dfce62f94f"),
+    ("intel/iwlwifi/iwlwifi-6000g2a-6.ucode", 677296, "9c435c7f413ff2ff1320604c68beb6e8239bb93522dc4b7c02c8cc94a393d88a"),
+    ("intel/iwlwifi/iwlwifi-6000g2b-6.ucode", 679436, "49f2408828b9b8ea3818f487a7c0b736d13879d4fcd21cf1082d41e03fb00e4f"),
+    ("intel/iwlwifi/iwlwifi-6050-5.ucode", 469780, "aff6b154449646db106b85c7a086ddae30913ebdc499228a9d0be8d523dfcac1"),
 ];
+
+/// Where a file of [`FILES`] lies under `firmware/` of the package: as in
+/// linux-firmware, but Intel's `intel/iwlwifi/<name>` flat (21.12) - iwlwifi
+/// asks for `iwlwifi-<chip>-<api>.ucode` (WHENCE links it to the root).
+fn flat(name: &str) -> &str {
+    name.strip_prefix("intel/iwlwifi/").unwrap_or(name)
+}
 
 /// Names `WHENCE` makes links (`Link:`): the driver asks for the first, the
 /// package carries a copy of the second (a file of [`FILES`]) under it.
@@ -173,16 +204,16 @@ pub fn package() -> Result<Vec<u8>> {
     let dir = fetch()?;
     let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
     let mut builder = Builder::new(Kind::Package, PACKAGE, tag);
-    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, rtlwifi, mt76, ath10k, ...)");
+    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, rtlwifi, mt76, ath10k, iwldvm, ...)");
     builder.field("caption", "Прошивки Wi-Fi (слой Linux)");
-    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89, rtlwifi), MediaTek (mt76), Qualcomm Atheros (ath10k) и других из linux-firmware для драйверов Linux в ldhost");
+    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89, rtlwifi), MediaTek (mt76), Qualcomm Atheros (ath10k), старых Intel (iwldvm: 100-6235) и других из linux-firmware для драйверов Linux в ldhost");
     builder.field("source", &format!("linux-firmware {tag}"));
-    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek AND LicenseRef-LICENSE.QualcommAtheros_ath10k (all redistributable, see share/licenses/)");
+    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek AND LicenseRef-LICENSE.QualcommAtheros_ath10k AND LicenseRef-LICENCE.iwlwifi_firmware (all redistributable, see share/licenses/)");
     for (name, _, _) in FILES {
         let data = fs::read(dir.join(name)).with_context(|| format!("не удалось прочитать {name}"))?;
         let path = match name.strip_prefix("LICENSES/") {
             Some(licence) => format!("share/licenses/{licence}"),
-            None => format!("firmware/{name}"),
+            None => format!("firmware/{}", flat(name)),
         };
         builder.file(&Entry { path, mode: 0o644, uid: 0, gid: 0, data });
     }

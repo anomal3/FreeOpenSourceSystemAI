@@ -16,9 +16,16 @@ mac80211_hwsim drivers/net/wireless/virtual
 # the MVM op mode (iwlmvm: 7260 ... AX211, the 9560 of the ThinkPad P52). The
 # op mode's directory is mvm/, its headers are found from iwlwifi/ (as
 # `subdir-ccflags-y += -I $(src)/../` of its Makefile), so its objects are
-# named from there.
-iwlwifi drivers/net/wireless/intel/iwlwifi CONFIG_IWLMVM
+# named from there. CONFIG_IWLDVM (21.12) adds the configs of the older cards
+# (cfg/1000.c 2000.c 5000.c 6000.c) and their ids in pcie/drv.c.
+iwlwifi drivers/net/wireless/intel/iwlwifi CONFIG_IWLMVM CONFIG_IWLDVM
 iwlmvm drivers/net/wireless/intel/iwlwifi mvm/fw.o mvm/mac80211.o mvm/nvm.o mvm/ops.o mvm/phy-ctxt.o mvm/mac-ctxt.o mvm/utils.o mvm/rx.o mvm/rxmq.o mvm/tx.o mvm/binding.o mvm/quota.o mvm/sta.o mvm/sf.o mvm/scan.o mvm/time-event.o mvm/rs.o mvm/rs-fw.o mvm/power.o mvm/coex.o mvm/tt.o mvm/offloading.o mvm/tdls.o mvm/ftm-responder.o mvm/ftm-initiator.o mvm/rfi.o mvm/mld-key.o mvm/mld-mac.o mvm/link.o mvm/mld-sta.o mvm/mld-mac80211.o mvm/ptp.o mvm/time-sync.o
+# The DVM op mode (21.12, iwldvm): Wireless/Centrino 100/105/130/135, 1000/1030,
+# 2000/2030/2200/2230, 5100/5150/5300/5350, 6000/6005/6030/6035/6050/6150,
+# 6200/6205/6230/6235 (firmware: iwlwifi-<chip>-<api>.ucode of linux-firmware,
+# LICENCE.iwlwifi_firmware). dvm/ like mvm/ above; no led.o (no
+# CONFIG_IWLWIFI_LEDS), no debugfs.o.
+iwldvm drivers/net/wireless/intel/iwlwifi dvm/main.o dvm/rs.o dvm/mac80211.o dvm/ucode.o dvm/tx.o dvm/lib.o dvm/calib.o dvm/tt.o dvm/sta.o dvm/rx.o dvm/eeprom.o dvm/power.o dvm/scan.o dvm/rxon.o dvm/devices.o
 # Realtek 802.11ac PCIe (13.12): rtw88 core, its PCIe bus and the chips
 # RTL8822BE, RTL8822CE, RTL8821CE, RTL8723DE (firmware: rtw88/*.bin of
 # linux-firmware, licence LICENCE.rtlwifi_firmware.txt).

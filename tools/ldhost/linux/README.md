@@ -222,3 +222,43 @@ Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_ATH10K`, `CON
 | `rtl8821ae` | `-objs` | RTL8821AE (`8821`), RTL8812AE (`8812`) | сборка |
 
 Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_RTL_CARDS`, `RTLWIFI`, `RTLWIFI_PCI`, `RTLBTCOEXIST`, `RTL8192C_COMMON`, `RTL8192D_COMMON`, `RTL8723_COMMON`, `RTL8192CE`, `RTL8192SE`, `RTL8192DE`, `RTL8723AE`, `RTL8723BE`, `RTL8188EE`, `RTL8192EE`, `RTL8821AE`; выключены `RTLWIFI_DEBUG`, `RTLWIFI_USB`. Чего не хватило слою - `../compat/include/ldhost/wdrv.h` (раздел rtlwifi: `local_save_flags`, `abs_diff`). Строки стоят после rtw88: id, который объявят оба, достанется rtw88 (первый зарегистрированный драйвер). Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`, `rtlwifi/*`, `LICENCE.rtlwifi_firmware.txt`; `rtl8192eefw.bin` - ссылка WHENCE на `rtl8192eu_nic.bin`, список `LINKS`).
+
+## Wi-Fi: Intel iwldvm (21.12)
+
+Собирается только в Wi-Fi-хост (`MODULES.wifi`, `FOSSAI_LDHOST_WIFI=1`). Каталог `drivers/net/wireless/intel/iwlwifi/dvm` - без изменений из `linux-6.12` (24 файла: скопированы из `build/linux-src`, там концы строк CRLF - приведены к LF; SHA-256 сверены с тегом v6.12 на github.com/torvalds/linux): `Makefile`, все `.c`, кроме `led.c` (`CONFIG_IWLWIFI_LEDS`) и `debugfs.c` (`CONFIG_IWLWIFI_DEBUGFS`), и все `.h`. Остальной `iwlwifi` (`cfg/1000.c 2000.c 5000.c 6000.c`, таблица `pcie/drv.c`) уже лежал - его включает `CONFIG_IWLDVM`.
+
+| Модуль | Сборка | Карты (PCI id `8086:`) | Проверено |
+|---|---|---|---|
+| `iwlwifi` | `CONFIG_IWLMVM CONFIG_IWLDVM` (+ `cfg/1000.o 2000.o 5000.o 6000.o`) | все из `iwl_hw_card_ids` | `ldhost-wifi-hwsim` (без Intel) |
+| `iwldvm` | объекты `dvm/*.o` в строке (`main rs mac80211 ucode tx lib calib tt sta rx eeprom power scan rxon devices`) | 5100 (`4232 4237`), 5300 (`4235 4236`), 5350 (`423a 423b`), 5150 (`423c 423d`), 6200/6300 (`422b 422c 4238 4239`), 6205 (`0082 0085`), 1030 (`008a 008b`), 6230 (`0090 0091`), 6250 (`0087 0089`), 6150 (`0885 0886`), 1000 (`0083 0084`), 100 (`08ae 08af`), 130 (`0896 0897`), 2200 (`0890 0891`), 2230 (`0887 0888`), 6235 (`088e 088f`), 105 (`0894 0895`), 135 (`0892 0893`) | сборка |
+
+Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_IWLDVM`; выключены `IWLWIFI_LEDS`, `IWLWIFI_DEBUGFS`. Чего не хватило слою - `../compat/include/ldhost/wdrv.h` (раздел iwldvm: `be64_to_cpup`, `kelvin_to_celsius`/`celsius_to_kelvin`). Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`, `intel/iwlwifi/iwlwifi-*.ucode` в `firmware/` без каталога, `LICENCE.iwlwifi_firmware`).
+
+SHA-256 (v6.12):
+
+```text
+7101ef57b4fc80494ef265908dd4bf2ae84d124e4797886bbe32018137413ab0  drivers/net/wireless/intel/iwlwifi/dvm/Makefile
+3ece9b50b4afcdfc56c87a692169731f3990b7dec5afad89d46845c87ebc0f71  drivers/net/wireless/intel/iwlwifi/dvm/agn.h
+a8287623f2c6e18228fa81f62e3e2567d81a65328d8ae08f5441d85faffa2514  drivers/net/wireless/intel/iwlwifi/dvm/calib.c
+156931a85aeefcf76cc64435d023a24ce1ea3efc9f35ccb6988ca8a442650778  drivers/net/wireless/intel/iwlwifi/dvm/calib.h
+1983bad32c455a6146fb48a83af79b24122e96576e6aee4643734c295ab81858  drivers/net/wireless/intel/iwlwifi/dvm/commands.h
+0a6bda3495ef9adecdb7f1da39449c872f7e533c8dd73a1130052f47242c0f82  drivers/net/wireless/intel/iwlwifi/dvm/dev.h
+4e9edc5d594b8df2cf97332f352c3d7743e99ca2ad17e05c582b60fb8f967af5  drivers/net/wireless/intel/iwlwifi/dvm/devices.c
+7c2bb2e7161b1bd80546658875509e0fdb69370b2a565dd6446bb61110a353ca  drivers/net/wireless/intel/iwlwifi/dvm/eeprom.c
+b2a475ebb64a846b352725b34cc26bac97abc72ce2e108ee0971d88fb7c36d97  drivers/net/wireless/intel/iwlwifi/dvm/led.h
+e3d5efb07ec3445864d82a16f88a479d85a440cba9f57ae7a577efd5df1a0368  drivers/net/wireless/intel/iwlwifi/dvm/lib.c
+a9e09b7899eafad77a53024d4340e20f729eee698566d7b8722908bba2a3711e  drivers/net/wireless/intel/iwlwifi/dvm/mac80211.c
+05ea058993ba1f8d2fa0deb4d90194198b2a171fe668f4b12f96fe1705975d28  drivers/net/wireless/intel/iwlwifi/dvm/main.c
+992764942e9691ca6268980721b300c22acce465e32d021bbb05b0a0c4b6e953  drivers/net/wireless/intel/iwlwifi/dvm/power.c
+b7a1d55226b503b0afa66307d43306f93ca109eea8d6f09fe68e581a60d85aac  drivers/net/wireless/intel/iwlwifi/dvm/power.h
+fd745ed7c63f575f6085ac7f8e4e87ee2cdaa150d4201468748c020604a6f1bc  drivers/net/wireless/intel/iwlwifi/dvm/rs.c
+d711c94e0f2fceb196eca46d3d4b3b1b2cda79a67295d254892b657e573a0a03  drivers/net/wireless/intel/iwlwifi/dvm/rs.h
+2e46bc0c9de0f255936583f1917672dff6cdc9341cda11eb8cbe7b96404f570b  drivers/net/wireless/intel/iwlwifi/dvm/rx.c
+d9378963115678839f8dc6da4c6b2c4486826cf8212824e4b3be9ba783f61a18  drivers/net/wireless/intel/iwlwifi/dvm/rxon.c
+bb4d457076be2d3d533c018d827d64218338d8131bb9aa4a824280773321d47d  drivers/net/wireless/intel/iwlwifi/dvm/scan.c
+5bc45e3db5b5e8075dd179678195896d497e95b83f14e73f85f5f819a682c0f0  drivers/net/wireless/intel/iwlwifi/dvm/sta.c
+5372e9d1dd447df352b78000fe6d22d360faaaac446369deabb0d942908159c3  drivers/net/wireless/intel/iwlwifi/dvm/tt.c
+75209913b9f3aae2f766c4c8c8cf03a003149f52ddc23ec7c61c63d3bea7dc1c  drivers/net/wireless/intel/iwlwifi/dvm/tt.h
+1fc54cccef0e2fa70cc20763a080fc5dafb59caf38bd87fe5573bd5ef5a0162a  drivers/net/wireless/intel/iwlwifi/dvm/tx.c
+87990f8854c61745ace4a3e3a8a14bd057c9432acc7efd60e900a0a143c05576  drivers/net/wireless/intel/iwlwifi/dvm/ucode.c
+```
