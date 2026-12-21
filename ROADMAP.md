@@ -94,6 +94,7 @@
 ### Другие платформы
 - aarch64: образы сейчас не собираются; окружение, отсчёт в экране паники — [30.11](docs/roadmap/2026-11-30.md).
 - Телефон (Redmi 9C, MediaTek): [docs/PHONE.md](docs/PHONE.md), [docs/PHONE_PORTING.md](docs/PHONE_PORTING.md).
+- **Android-приложения (APK) на ARM** — только aarch64 (телефон, Raspberry Pi), родные ARM-APK без перевода x86: контейнер AOSP по образцу Waydroid — Binder (и ashmem/memfd, dma-buf) в ядре FossAi, пользовательская часть Android через слой Linux, SurfaceFlinger → окна композитора FossAi, GPU через Mesa (Panfrost на Mali телефона), HAL звука/ввода/сети/датчиков на наши драйверы, установка `.apk` двойным щелчком (`pm install`) и значки в «Пуске», microG вместо Google Play Services. Зависит от: сборки aarch64, Binder в ядре, Mesa на телефоне. Оценка: месяцы. Решение владельца 21.12, исполнителя пока нет.
 
 ### Мосты через слой Linux (заменить на родное)
 Правило «всё системное — родное» - [AGENTS.md](AGENTS.md), пункт 7. Строка = мост, чем заменить, ссылка.
