@@ -49,6 +49,7 @@ mod block;
 mod config;
 mod console;
 mod devices;
+mod devmode;
 mod display;
 mod fs;
 mod guard;

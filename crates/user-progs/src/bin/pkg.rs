@@ -372,7 +372,10 @@ fn install_file(path: &str) -> i64 {
     // Без IOMMU драйвер с DMA пишет в любую память машины, то есть такой пакет
     // равен ядру по силе, и верить ему можно ровно настолько, насколько
     // верят тому, кто подписал систему: ключи те же, `/os-keys`.
-    if rights.contains(Rights::DEVICES) && !signed_by_trusted(fd, &header, manifest.text().as_bytes()) {
+    // 21.12: a package `ddk-*` made by `ddk run` on this machine is signed by
+    // the developer key the person allowed (`ddk devmode on`, `/etc/ddk.cfg`).
+    let developer = signed_by_developer(fd, &header, manifest.text().as_bytes(), name);
+    if rights.contains(Rights::DEVICES) && !developer && !signed_by_trusted(fd, &header, manifest.text().as_bytes()) {
         Line::new()
             .str("pkg: ")
             .str(name)
@@ -384,7 +387,13 @@ fn install_file(path: &str) -> i64 {
     // Подписанный пакет (браузер OBSOS, драйверы) обязан сходиться с ключом
     // системы: подпись есть, а не сходится — пакет подменён по дороге или
     // подписан чужим, ставить нельзя. Неподписанный ставится, но вслух.
-    if header.is_signed() {
+    if developer {
+        Line::new()
+            .str("pkg: ")
+            .str(name)
+            .str(" is signed by the driver developer key of this machine (driver developer mode, /etc/ddk.cfg)")
+            .end();
+    } else if header.is_signed() {
         if !signed_by_trusted(fd, &header, manifest.text().as_bytes()) {
             Line::new()
                 .str("pkg: ")
@@ -1313,6 +1322,40 @@ fn keep<'a>(name: &str, buffer: &'a mut [u8]) -> Option<&'a str> {
 /// Подписывается заголовок и манифест (`fpk::signed_digest`); нагрузка входит
 /// в подпись через свои SHA-256, записанные в манифесте, — их сверяет разбор
 /// при чтении файлов.
+/// The driver developer mode (21.12, `ddk devmode on`): the kernel wrote
+/// `/etc/ddk.cfg` (`devmode=1`, `key=<64 hex>`) after the person confirmed it
+/// on the screen. That key signs only packages `ddk-*` built on this machine by
+/// `ddk run`; it is made on this machine and trusted only here.
+fn signed_by_developer(fd: i64, header: &Header, manifest: &[u8], name: &str) -> bool {
+    if !name.starts_with("ddk-") || header.signature_algorithm != fpk::SIGNATURE_ED25519 {
+        return false;
+    }
+    let cfg = open("/etc/ddk.cfg");
+    if cfg < 0 {
+        return false;
+    }
+    let mut text = [0u8; 512];
+    let got = read(cfg, &mut text);
+    close(cfg);
+    let Ok(text) = core::str::from_utf8(&text[..got.max(0) as usize]) else {
+        return false;
+    };
+    let field = |key: &str| text.lines().map(str::trim).find_map(|l| l.strip_prefix(key).and_then(|r| r.strip_prefix('=')));
+    if field("devmode") != Some("1") {
+        return false;
+    }
+    let Some(key) = field("key").and_then(osupdate::from_hex::<32>) else {
+        return false;
+    };
+    let mut head = [0u8; fpk::HEADER_SIZE];
+    if read_at(fd, 0, &mut head) != fpk::HEADER_SIZE as i64 {
+        return false;
+    }
+    let digest = fpk::signed_digest(&head, manifest);
+    let signature = &header.signature[..usize::from(header.signature_len).min(header.signature.len())];
+    osupdate::keys::verifies(&digest, signature, &[key])
+}
+
 fn signed_by_trusted(fd: i64, header: &Header, manifest: &[u8]) -> bool {
     if header.signature_algorithm != fpk::SIGNATURE_ED25519 {
         return false;

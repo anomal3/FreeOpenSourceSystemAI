@@ -83,6 +83,8 @@ struct Module {
     sources: Vec<PathBuf>,
     /// `-I` directories of the Makefile's `ccflags-y` besides `dir` (21.12).
     includes: Vec<PathBuf>,
+    /// `-include` of every source: `contrib/<module>/ddk_shim.h` (21.12, DDK).
+    forced: Option<PathBuf>,
 }
 
 /// `-I` directories of `ccflags-y`/`subdir-ccflags-y` of a module's Makefile,
@@ -200,6 +202,11 @@ fn modules() -> Result<Vec<Module>> {
     let linux = host_dir().join("linux");
     let list = linux.join("MODULES");
     let mut text = std::fs::read_to_string(&list).with_context(|| format!("нет {}", list.display()))?;
+    // 21.12: drivers sent by people (`ddk submit`, `cargo xtask ddk-import`).
+    if let Ok(contrib) = std::fs::read_to_string(linux.join("MODULES.contrib")) {
+        text.push('\n');
+        text.push_str(&contrib);
+    }
     if let Some(mode) = wifi_mode() {
         let wifi = std::fs::read_to_string(linux.join("MODULES.wifi")).context("нет MODULES.wifi")?;
         for line in wifi.lines() {
@@ -248,13 +255,31 @@ fn modules() -> Result<Vec<Module>> {
         };
         files.retain(|file| !dropped.iter().any(|d| format!("{}.c", d.trim_end_matches(".o")) == *file));
         files.extend(added.iter().map(|a| format!("{}.c", a.trim_end_matches(".o"))));
-        let sources = files.into_iter().map(|file| dir.join(file)).collect();
-        let includes = makefile_includes(&dir.join("Makefile"), &dir);
+        let mut sources: Vec<PathBuf> = files.into_iter().map(|file| dir.join(file)).collect();
+        let mut includes = makefile_includes(&dir.join("Makefile"), &dir);
+        // 21.12: what a driver sent with `ddk submit` brought besides the
+        // sources of Linux - `tools/ldhost/contrib/<module>/`: the shim is
+        // compiled with the module, `include/` is searched, `ddk_shim.h` is
+        // included into every file of the module (as `ddk build` does).
+        let mut forced = None;
+        let contrib = host_dir().join("contrib").join(name);
+        if contrib.is_dir() {
+            if contrib.join("ddk_shim.c").is_file() {
+                sources.push(contrib.join("ddk_shim.c"));
+            }
+            if contrib.join("include").is_dir() {
+                includes.push(contrib.join("include"));
+            }
+            if contrib.join("ddk_shim.h").is_file() {
+                forced = Some(contrib.join("ddk_shim.h"));
+            }
+        }
         modules.push(Module {
             name: name.to_string(),
             dir,
             sources,
             includes,
+            forced,
         });
     }
     Ok(modules)
@@ -327,6 +352,23 @@ fn common_flags(arch: Arch, release: bool) -> Vec<String> {
     flags.push(format!("-I{}", linux.display()));
     flags.push(format!("-I{}", linux.join("uapi").display()));
     flags
+}
+
+/// The flags a driver of Linux is compiled with on the machine itself (21.12,
+/// DDK): [`common_flags`] of the release build without the include paths of
+/// this tree (the DDK has its own: `/opt/ddk/host/include/...`), and without
+/// `LDH_WIFI` - the layer's own sources need it, a driver does not.
+pub fn device_flags(arch: Arch) -> Vec<String> {
+    common_flags(arch, true)
+        .into_iter()
+        .filter(|flag| !flag.starts_with("-I") && flag != "-DLDH_WIFI=1")
+        .collect()
+}
+
+/// Where the objects of the variant this thread builds lie (21.12, DDK; see
+/// [`with_wifi`]).
+pub fn objects_dir(arch: Arch, release: bool) -> PathBuf {
+    out_dir(arch, release)
 }
 
 /// Where the objects and the archive for `arch` go.
@@ -502,6 +544,10 @@ pub fn build(arch: Arch, release: bool) -> Result<PathBuf> {
             args.push(format!("-I{}", module.dir.display()));
             for include in &module.includes {
                 args.push(format!("-I{}", include.display()));
+            }
+            if let Some(forced) = &module.forced {
+                args.push("-include".to_string());
+                args.push(forced.display().to_string());
             }
             args.push(format!("-DKBUILD_MODNAME=\"{}\"", module.name));
             args.push(format!("-DKBUILD_BASENAME=\"{stem}\""));

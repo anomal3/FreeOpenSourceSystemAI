@@ -111,7 +111,15 @@ fn answer(yes: bool) {
 }
 
 /// What the card says the command does.
-fn describe(command: &str) -> &'static str {
+fn describe(command: &str) -> alloc::borrow::Cow<'static, str> {
+    // 21.12: the DDK's driver developer mode and «send the driver».
+    if let Some(text) = crate::devmode::describe(command) {
+        return alloc::borrow::Cow::Owned(text);
+    }
+    alloc::borrow::Cow::Borrowed(describe_network(command))
+}
+
+fn describe_network(command: &str) -> &'static str {
     let mut words = command.split_whitespace().skip(1);
     match words.next().unwrap_or("") {
         "enable" | "on" => "Включить сетевой адаптер",
@@ -232,7 +240,7 @@ impl Prompt {
         };
         put(s, Role::Caption, line(16, 20), "Контроль учётных записей", p.ink4);
         put(s, Role::Heading, line(40, 34), "Разрешить это действие?", p.ink);
-        put(s, Role::Body, line(86, 24), describe(&self.command), p.ink);
+        put(s, Role::Body, line(86, 24), &describe(&self.command), p.ink);
         put(s, Role::Caption, line(112, 20), "Нужны права администратора.", p.ink4);
         if self.password {
             let field = line(146, 38);

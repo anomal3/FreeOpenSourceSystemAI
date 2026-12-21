@@ -1474,6 +1474,7 @@ dependencies = [
  "calendar",
  "clr-vm",
  "devnames",
+ "ed25519-dalek",
  "fpk",
  "fzc",
  "http",

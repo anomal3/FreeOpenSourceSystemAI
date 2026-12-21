@@ -37,12 +37,14 @@ pub struct Known {
 }
 
 /// Тяжёлые пакеты, ушедшие из ISO (порядок страницы).
-pub const KNOWN: [Known; 5] = [
+pub const KNOWN: [Known; 6] = [
     Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Proton и Wine)", mib: 581 },
     Known { id: "chromium", title: "Chromium", about: "Браузер Chromium из Debian", mib: 152 },
     Known { id: "wine", title: "Wine", about: "Программы Windows без Proton", mib: 86 },
     Known { id: "obs", title: "OBS Studio", about: "Запись экрана и трансляции", mib: 245 },
     Known { id: "vlc", title: "VLC", about: "Проигрыватель видео и музыки", mib: 92 },
+    // 21.12: the DDK - build, run and test a driver of Linux on this machine.
+    Known { id: "ddk", title: "Набор для драйверов (DDK)", about: "Драйверы Linux на C: сборка, проверка и отправка разработчикам", mib: 86 },
 ];
 
 /// Задача службы, пока она идёт.

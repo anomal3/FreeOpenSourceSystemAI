@@ -11,7 +11,10 @@ publish = false
 user-abi = { path = "../user-abi" }
 # Разбор контейнера `.fpk` — тот же код, которым его собирает `xtask` и читает
 # ядро. Разбирается без кучи, поэтому годится и здесь.
-fpk = { path = "../fpk" }
+fpk = { path = "../fpk", features = ["build"] }
+# `ddk` (21.12) signs the packages of driver developers with the key of the
+# machine (`ddk devmode on`); the same crate verifies them in `pkg`.
+ed25519-dalek = { version = "2", default-features = false }
 # fzc containers of the network components (sysupdate components, 21.12).
 fzc = { path = "../fzc" }
 # Разбор сообщений HTTP: голова запроса и ответа, путь в запросе. Тот же крейт

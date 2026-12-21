@@ -195,9 +195,18 @@ pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
             let data = packed(heavy.id, &heavy.path, &bytes)?;
             records.push(record(heavy.id, heavy.title, arch, &bytes, Some(data), dir)?);
         }
+        // 21.12: the DDK (`crate::ddk`) - built here: it carries objects of
+        // this very build of the driver host.
+        let ddk = crate::ddk::build(arch)?;
+        let bytes = fs::read(&ddk).with_context(|| format!("не удалось прочитать {}", ddk.display()))?;
+        let data = packed(crate::ddk::PACKAGE, &ddk, &bytes)?;
+        records.push(record(crate::ddk::PACKAGE, DDK_TITLE, arch, &bytes, Some(data), dir)?);
     }
     write_catalogue(&records, dir)
 }
+
+/// Имя DDK в каталоге (для человека).
+const DDK_TITLE: &str = "Набор для драйверов (DDK)";
 
 /// Пробный компонент стенда: `demo` 1.0, около 3 МиБ (половина — текст,
 /// половина — плохо сжимаемое), чтобы файл `fzc` был больше мегабайта и
@@ -225,11 +234,17 @@ fn demo_package() -> Vec<u8> {
     demo.finish()
 }
 
-/// Каталог компонентов стенда: `demo` (сжатый `fzc`).
-pub fn build_stand(arch: Arch, dir: &Path) -> Result<()> {
+/// Каталог компонентов стенда: `demo` (сжатый `fzc`); с `ddk` - ещё DDK
+/// этой сборки (сценарии `ddk-*`, 21.12).
+pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
     let bytes = demo_package();
     let data = crate::image::compress_parallel(&bytes, 6);
-    let records = vec![record("demo", "Пробный компонент", arch, &bytes, Some(data), dir)?];
+    let mut records = vec![record("demo", "Пробный компонент", arch, &bytes, Some(data), dir)?];
+    if let Some(ddk) = ddk {
+        let bytes = fs::read(ddk).with_context(|| format!("не удалось прочитать {}", ddk.display()))?;
+        let data = packed(crate::ddk::PACKAGE, ddk, &bytes)?;
+        records.push(record(crate::ddk::PACKAGE, DDK_TITLE, arch, &bytes, Some(data), dir)?);
+    }
     write_catalogue(&records, dir)
 }

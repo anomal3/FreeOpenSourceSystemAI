@@ -462,6 +462,12 @@ static u8 *read_whole(const char *path, size_t *len)
 	return buf;
 }
 
+/* A host linked by the DDK on the machine (21.12) names the firmware
+ * directory of its own package (/opt/ddk-<driver>/firmware/) in the table it
+ * generates (`ddk build`, modules.c); looked at first. Weak: other hosts have
+ * none. */
+extern const char *const ldh_firmware_dir_extra __attribute__((weak));
+
 int request_firmware(const struct firmware **fw, const char *name, struct device *dev)
 {
 	char path[192];
@@ -470,12 +476,18 @@ int request_firmware(const struct firmware **fw, const char *name, struct device
 	*fw = NULL;
 	if (!name || !*name || strstr(name, ".."))
 		return -EINVAL;
-	for (i = 0; firmware_dirs[i]; i++) {
+	for (i = -1; i < 0 || firmware_dirs[i]; i++) {
 		struct firmware *f;
 		size_t len = 0;
 		u8 *data;
 
-		snprintf(path, sizeof(path), "%s%s", firmware_dirs[i], name);
+		if (i < 0) {
+			if (!&ldh_firmware_dir_extra || !ldh_firmware_dir_extra)
+				continue;
+			snprintf(path, sizeof(path), "%s%s", ldh_firmware_dir_extra, name);
+		} else {
+			snprintf(path, sizeof(path), "%s%s", firmware_dirs[i], name);
+		}
 		data = read_whole(path, &len);
 		if (!data)
 			continue;

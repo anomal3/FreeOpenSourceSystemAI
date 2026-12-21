@@ -432,7 +432,7 @@ pub const USER_PROGRAMS: [&str; 73] = [
 /// установочный носитель не попадают.
 // `ldhost` (11.12), the Linux driver host, is not here: it is GPL-2.0-only and is
 // built apart, see [`build_ldhost`].
-pub const PACKAGED_PROGRAMS: [&str; 3] = ["greet", "edudrv", "ath12kfw"];
+pub const PACKAGED_PROGRAMS: [&str; 4] = ["greet", "edudrv", "ath12kfw", "ddk"];
 
 /// Собрать программы, исполняющиеся вне ядра.
 ///
@@ -571,6 +571,65 @@ pub fn build_ldhost(arch: Arch, release: bool) -> Result<PathBuf> {
     cmd.env("LDHOST_LINUX_LIB", crate::ldhost_c::build(arch, release)?);
     util::run(&mut cmd, &format!("cargo build (ldhost, {triple})"))?;
     ldhost_program(arch, release)
+}
+
+/// The wired host linked once more with `--reproduce` of lld (21.12, DDK):
+/// the archive of every input of the link - the Rust objects of the host and
+/// its runtime, `compiler_builtins`, the linker script, the C archive - and
+/// the command line (`response.txt`). The DDK takes the Rust part from it and
+/// links the host again on the machine with the objects of a new driver
+/// (`crate::ddk`). Release only, its own target directory (other RUSTFLAGS:
+/// the main host must not rebuild); the binary is removed first, so cargo
+/// links (and lld writes the archive) every time.
+pub fn build_ldhost_reproduce(arch: Arch, tar: &Path) -> Result<()> {
+    let triple = user_triple(arch);
+    let script = paths::workspace_root().join("tools/ldhost/rt/ldhost.ld");
+    let target_dir = paths::target_dir().join("ldhost-ddk");
+    let binary = target_dir.join(triple).join(paths::profile_dir_name(true)).join("ldhost");
+    let _ = std::fs::remove_file(&binary);
+    let _ = std::fs::remove_file(tar);
+    // A missing binary is only copied again from `deps/`: forget the bin
+    // unit (not `ldhost-rt`), so cargo compiles and links it anew.
+    let profile = target_dir.join(triple).join(paths::profile_dir_name(true));
+    // The new layout of cargo: `build/<package>/<hash>/{fingerprint,out}`.
+    let _ = std::fs::remove_dir_all(profile.join("build").join("ldhost"));
+    for dir in [profile.join(".fingerprint"), profile.join("deps")] {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with("ldhost-") && !name.starts_with("ldhost-rt") && !name.starts_with("ldhost_rt") {
+                let path = entry.path();
+                let _ = if path.is_dir() { std::fs::remove_dir_all(&path) } else { std::fs::remove_file(&path) };
+            }
+        }
+    }
+    if let Some(parent) = tar.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut cmd = cargo();
+    cmd.arg("build")
+        .arg("--manifest-path")
+        .arg(ldhost_manifest())
+        .arg("--bin")
+        .arg("ldhost")
+        .arg("--target")
+        .arg(triple)
+        .arg("--target-dir")
+        .arg(&target_dir)
+        .arg("-Zbuild-std=core,alloc,compiler_builtins")
+        .arg("-Zbuild-std-features=compiler-builtins-mem")
+        .arg("--release");
+    let flags = format!(
+        "{} -C link-arg=--reproduce={}",
+        program_rustflags(arch, &script, "ldhost_rt_entry"),
+        tar.display().to_string().replace('\\', "/")
+    );
+    cmd.env("RUSTFLAGS", flags);
+    cmd.env("LDHOST_LINUX_LIB", crate::ldhost_c::with_wifi(None, || crate::ldhost_c::build(arch, true))?);
+    util::run(&mut cmd, &format!("cargo build (ldhost для DDK, {triple})"))?;
+    if !tar.is_file() {
+        bail!("lld не записал {}", tar.display());
+    }
+    Ok(())
 }
 
 /// The built Linux driver host (`build_ldhost`).

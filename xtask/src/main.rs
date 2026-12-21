@@ -22,6 +22,8 @@ mod build;
 mod cbuild;
 mod components;
 mod craft;
+mod ddk;
+mod ddk_import;
 mod clrcheck;
 mod numcheck;
 mod diskfile;
@@ -161,6 +163,13 @@ enum Command {
     /// Fetch the Qualcomm WCN7850 Wi-Fi firmware (linux-firmware, fixed
     /// revision, SHA-256) for the driver package `wifi-ath12k`.
     Ath12kFirmware,
+    /// DDK (21.12): пакет `ddk-<версия>.fpk` - компилятор (clang/lld Debian
+    /// 12), заголовки и готовые объекты драйвер-хоста Linux, шаблоны и
+    /// утилита `ddk`: драйвер собирается и проверяется на самой машине.
+    Ddk(DdkArgs),
+    /// Принять драйвер, присланный `ddk submit` (`.fbr` или номер на
+    /// трекере): подпись, лицензия, раскладка в `tools/ldhost`.
+    DdkImport(DdkImportArgs),
     /// Intel Wi-Fi: принести прошивки из linux-firmware (закреплённая
     /// ревизия, SHA-256), разобрать каждую и собрать пакет `wifi-iwlwifi`.
     Iwlwifi,
@@ -531,6 +540,25 @@ struct TestArgs {
     /// exit without running anything (CI build job).
     #[arg(long, conflicts_with = "dry_run")]
     build_only: bool,
+}
+
+#[derive(Args, Debug)]
+struct DdkArgs {
+    /// Целевая архитектура (DDK есть только у x86-64: компилятор - из Debian).
+    #[arg(long, short = 'a', value_enum, default_value = "x86_64")]
+    arch: Arch,
+}
+
+#[derive(Args, Debug)]
+struct DdkImportArgs {
+    /// Файл `.fbr` от `ddk submit` или номер присланного драйвера на трекере.
+    source: String,
+    /// Адрес трекера для номера (по умолчанию - боевой).
+    #[arg(long)]
+    tracker: Option<String>,
+    /// Только проверить и показать, что легло бы куда, ничего не записывая.
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args, Debug)]
@@ -1055,6 +1083,15 @@ fn real_main() -> Result<()> {
             if !ath12k::fetch()? {
                 anyhow::bail!("the ath12k firmware did not download");
             }
+        }
+
+        Command::Ddk(args) => {
+            let path = ddk::build(args.arch)?;
+            say!("DDK собран: {}", path.display());
+        }
+
+        Command::DdkImport(args) => {
+            ddk::import(&args.source, args.tracker.as_deref(), args.dry_run)?;
         }
 
         Command::Iwlwifi => {

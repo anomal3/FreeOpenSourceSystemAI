@@ -1975,6 +1975,13 @@ fn run_builtin(line: &str) -> bool {
             }
         }
         "whoami" => whoami(),
+        // 21.12, the DDK: the driver developer mode and the person's consent
+        // (both asked on the screen first, `ui::uac`, `user::syscall`).
+        "devmode" | "consent" => {
+            for line in crate::devmode::command(&alloc::format!("{command} {argument}"), user::session::credentials().uid) {
+                sprintln!("  {line}");
+            }
+        }
         "run" => {
             if argument.is_empty() {
                 sprintln!("  usage: run [-b] <path> [args]");

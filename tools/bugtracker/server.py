@@ -77,6 +77,14 @@ FBR_HEAD = 16
 UPLOAD_RATE = [(3600, 20), (86400, 100)]
 UPLOAD_DAILY_CAP = 500
 KEYS_FILE = os.environ.get("FREEOS_BUGS_KEYS", "/etc/freeos-bugs.keys")
+# Drivers sent by `ddk submit` (21.12, the DDK): a .fbr of the same format,
+# bigger - the sources of the driver are inside.
+MAX_SUBMIT = 8 * 1024 * 1024
+MAX_SUBMIT_INFLATE = 32 * 1024 * 1024
+SUBMIT_RATE = [(3600, 10), (86400, 30)]
+SUBMIT_DAILY_CAP = 300
+E_BAD_SUBMIT = "Файл повреждён или не является присланным драйвером FossAi"
+E_LICENSE = "Лицензия: каждый .c/.h драйвера должен нести SPDX-License-Identifier с GPL-2.0 (или MIT/BSD/ISC)"
 E_BAD_FILE = "Файл повреждён или не является отчётом FossAi"
 E_DUP_FILE = "Такой отчёт уже есть"
 E_RATE_FILE = "Слишком много загрузок, повторите позже"
@@ -112,6 +120,20 @@ CREATE INDEX IF NOT EXISTS reports_received ON reports(received);
 CREATE TABLE IF NOT EXISTS uploads (
     nonce TEXT PRIMARY KEY,
     at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS submissions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    received INTEGER NOT NULL,
+    nonce TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    pci TEXT NOT NULL,
+    os_version TEXT,
+    files INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    test TEXT,
+    meta TEXT NOT NULL,
+    issue TEXT,
+    source TEXT
 );
 """
 # Columns added after the first release (30.11): ALTER TABLE when missing.
@@ -257,6 +279,52 @@ class Store:
             with open(os.path.join(self.dumps, f"{rid}.txt"), "w", encoding="utf-8") as f:
                 f.write(dump)
         return rid, sig, new_group, False
+
+    def add_submission(self, nonce, meta, size, body, source):
+        """A driver sent by `ddk submit`; None - this file came before."""
+        now = int(time.time())
+        with self.lock:
+            cur = self.db.cursor()
+            if cur.execute("SELECT 1 FROM submissions WHERE nonce=?", (nonce,)).fetchone():
+                return None
+            cur.execute(
+                "INSERT INTO submissions(received, nonce, name, pci, os_version, files, size, test, meta, source) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (now, nonce, meta["name"], meta["pci"], meta["os"], len(meta["sizes"]), size, test_line(meta),
+                 json.dumps(meta, ensure_ascii=False), source),
+            )
+            sid = cur.lastrowid
+            self.db.commit()
+        folder = os.path.join(self.data, "submissions")
+        os.makedirs(folder, exist_ok=True)
+        with open(os.path.join(folder, f"{sid}.fbr"), "wb") as f:
+            f.write(body)
+        return sid
+
+    def submissions(self, limit=200):
+        with self.lock:
+            rows = self.db.execute("SELECT id, received, name, pci, os_version, files, size, test, issue, source FROM submissions ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
+        return [dict(r) for r in rows]
+
+    def submission(self, sid):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM submissions WHERE id=?", (sid,)).fetchone()
+        if row is None:
+            return None
+        out = dict(row)
+        out["meta"] = load_json(out["meta"]) or {}
+        return out
+
+    def submission_file(self, sid):
+        try:
+            with open(os.path.join(self.data, "submissions", f"{int(sid)}.fbr"), "rb") as f:
+                return f.read()
+        except OSError:
+            return None
+
+    def set_submission_issue(self, sid, url):
+        with self.lock:
+            self.db.execute("UPDATE submissions SET issue=? WHERE id=?", (url, sid))
+            self.db.commit()
 
     def nonce_seen(self, nonce):
         with self.lock:
@@ -478,10 +546,10 @@ def load_keys(path=None):
     return {k: v for k, v in keys.items() if len(v) >= 16}
 
 
-def parse_fbr(body, keys):
+def parse_fbr(body, keys, max_body=MAX_UPLOAD, max_inflate=MAX_INFLATE):
     """The JSON object inside a report file, or None for any defect (the
     caller says one thing: the file is damaged)."""
-    if len(body) < FBR_HEAD + 32 or len(body) > MAX_UPLOAD or body[:4] != b"FBR1":
+    if len(body) < FBR_HEAD + 32 or len(body) > max_body or body[:4] != b"FBR1":
         return None
     version, flags = body[4], body[5]
     if version != 1 or not flags & 1 or flags & ~1:
@@ -489,7 +557,7 @@ def parse_fbr(body, keys):
     key_id = int.from_bytes(body[6:8], "little")
     raw = int.from_bytes(body[8:12], "little")
     packed = int.from_bytes(body[12:16], "little")
-    if len(body) != FBR_HEAD + packed + 32 or raw == 0 or raw > MAX_INFLATE:
+    if len(body) != FBR_HEAD + packed + 32 or raw == 0 or raw > max_inflate:
         return None
     key = keys.get(key_id)
     if key is None:
@@ -500,7 +568,7 @@ def parse_fbr(body, keys):
     # The tag is good, so the file is ours; the cap still protects against a bomb.
     z = zlib.decompressobj()
     try:
-        data = z.decompress(body[FBR_HEAD:-32], MAX_INFLATE + 1)
+        data = z.decompress(body[FBR_HEAD:-32], max_inflate + 1)
     except zlib.error:
         return None
     if len(data) != raw or z.unconsumed_tail or not z.eof:
@@ -566,6 +634,98 @@ def validate_file(body, keys):
     report["test"] = False
     report["source"] = "file"
     return nonce, report
+
+
+# ── Drivers sent by people (21.12, the DDK) ──────────────────────────────────
+#
+# `ddk submit` on a FossAi machine: the sources of a driver of Linux (or one
+# written from a DDK template) that was built, run and tested there, the
+# module lines, the PCI ids, the device census (ids, classes, drivers only),
+# the logs of `ddk run`/`ddk test`, the FossAi version and the licence of
+# every file. The same .fbr container as a report file; the client checks the
+# licence, and so does this server. `cargo xtask ddk-import <id>` takes it into
+# the tree (it downloads /api/driver-submissions/<id>/file).
+
+GPL2_IDS = ("GPL-2.0", "GPL-2.0-only", "GPL-2.0-or-later", "GPL-2.0+")
+PERMISSIVE_IDS = ("MIT", "BSD-2-Clause", "BSD-3-Clause", "ISC", "BSD-3-Clause-Clear", "X11", "Zlib")
+SPDX = re.compile(r"SPDX-License-Identifier:\s*(.+)")
+
+
+def license_ok(expression):
+    """GPL-2.0 in any form, or only licences GPL-2.0 takes in (the same rule
+    as `ddk submit` and `xtask ddk-import`)."""
+    expression = expression.strip().removesuffix("*/").strip()
+    ids = [w for w in re.split(r"[\s()]+", expression) if w and w not in ("OR", "AND", "WITH", "or", "and")
+           and not w.endswith("-note") and not w.endswith("-exception")]
+    return bool(ids) and (any(i in GPL2_IDS for i in ids) or all(i in PERMISSIVE_IDS for i in ids))
+
+
+def file_license(data):
+    head = data[:2048].decode("utf-8", "replace").splitlines()[:12]
+    for line in head:
+        m = SPDX.search(line)
+        if m:
+            return m.group(1).strip().removesuffix("*/").strip()
+    return None
+
+
+def validate_submission(obj):
+    """(nonce, meta, files) or (None, error). `files` is {path: bytes}."""
+    import base64
+    if obj.get("kind") != "driver-submission":
+        return None, E_BAD_SUBMIT
+    nonce = obj.get("nonce")
+    if not (isinstance(nonce, str) and re.fullmatch(r"[0-9a-f]{32}", nonce)):
+        return None, E_BAD_SUBMIT
+    name = obj.get("name")
+    if not (isinstance(name, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,23}", name)):
+        return None, E_BAD_SUBMIT
+    pci = obj.get("pci")
+    if not (isinstance(pci, str) and re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{4}( [0-9a-f]{4}:[0-9a-f]{4}){0,15}", pci)):
+        return None, E_BAD_SUBMIT
+    raw = obj.get("files")
+    if not isinstance(raw, dict) or not raw or len(raw) > 2000:
+        return None, E_BAD_SUBMIT
+    files, bad = {}, []
+    for path, text in raw.items():
+        if not isinstance(path, str) or not isinstance(text, str) or ".." in path or path.startswith("/") or "\\" in path or len(path) > 300:
+            return None, E_BAD_SUBMIT
+        try:
+            data = base64.b64decode(text, validate=True)
+        except ValueError:
+            return None, E_BAD_SUBMIT
+        if path.endswith((".c", ".h")):
+            lic = file_license(data)
+            if lic is None or not license_ok(lic):
+                bad.append(f"{path}: {lic or 'нет SPDX'}")
+        files[path] = data
+    if bad:
+        return None, E_LICENSE + ": " + "; ".join(bad[:10])
+    text = lambda key, limit: (obj.get(key) if isinstance(obj.get(key), str) else "")[:limit]
+    os_info = obj.get("os") if isinstance(obj.get("os"), dict) else {}
+    meta = {
+        "name": name, "pci": pci,
+        "claims": text("claims", 2000),
+        "modules": text("modules", 4000),
+        "config": text("config", 8000),
+        "driver_kind": text("driver_kind", 16),
+        "wifi": obj.get("wifi") is True,
+        "os": str(os_info.get("version", ""))[:120],
+        "ddk": text("ddk", 16), "linux": text("linux", 32),
+        "census": scrub(text("census", 64 * 1024)),
+        "test": scrub(text("test", MAX_TEXT)),
+        "run_log": scrub(text("run_log", MAX_TEXT)),
+        "licenses": {f: file_license(d) for f, d in files.items() if f.endswith((".c", ".h"))},
+        "sizes": {f: len(d) for f, d in files.items()},
+    }
+    return (nonce, meta, files), None
+
+
+def test_line(meta):
+    for line in (meta.get("test") or "").splitlines():
+        if line.startswith("ddk test: ") and " passed" in line:
+            return line[len("ddk test: "):]
+    return "—"
 
 
 # ── Demo reports ─────────────────────────────────────────────────────────────
@@ -1225,6 +1385,43 @@ class GitHub:
             print(f"github: {method} {path}: {err}", flush=True)
         return None
 
+    def driver_submitted(self, sid):
+        """An issue for a driver sent by `ddk submit` (21.12): what came, the
+        test, how to take it in. In a thread of its own - the answer to the
+        machine does not wait for GitHub."""
+        if not self.enabled:
+            print(f"github: off, driver submission #{sid} stays only in the tracker", flush=True)
+            return
+        threading.Thread(target=self._driver_issue, args=(sid,), daemon=True, name="github-driver").start()
+
+    def _driver_issue(self, sid):
+        sub = self.store.submission(sid)
+        if not sub or sub.get("issue") or not self.budget("issue"):
+            return
+        meta = sub["meta"]
+        body = (
+            f"**Присланный драйвер** из FossAi (`ddk submit`): [{PUBLIC_URL}driver-submissions/{sid}]({PUBLIC_URL}driver-submissions/{sid})\n\n"
+            "| | |\n|---|---|\n"
+            f"| Драйвер | `{meta.get('name')}` |\n| Карты | `{meta.get('pci')}` |\n| Таблица драйвера | `{meta.get('claims', '')[:200]}` |\n"
+            f"| FossAi | {meta.get('os', '')} |\n| Linux | {meta.get('linux', '')} |\n| Файлов | {len(meta.get('sizes', {}))} |\n"
+            f"| ddk test | {test_line(meta)} |\n\n"
+            "### Модули\n" + fence(meta.get("modules"), 4000)
+            + "\n### ddk test\n" + fence("\n".join((meta.get("test") or "").splitlines()[:40]), 8000)
+            + f"\n### Принять\n```\ncargo xtask ddk-import {sid}\n```\n"
+            "Проверяет подпись и лицензию, раскладывает исходники в `tools/ldhost/linux`, шимы в `tools/ldhost/contrib/`, строки в `MODULES.contrib`.\n"
+            "\n---\n_Создано автоматически баг-трекером FossAi._\n"
+        )
+        answer = self.call("POST", "/issues", {
+            "title": f"[driver] {meta.get('name')} ({meta.get('pci')})",
+            "body": body[:60000],
+            "labels": ["driver-submission"],
+        })
+        url = answer.get("html_url") if answer else None
+        if url:
+            self.spent["issue"].append(time.time())
+            self.store.set_submission_issue(sid, url)
+            print(f"github: driver submission #{sid} -> {url}", flush=True)
+
     @staticmethod
     def facts(r):
         hw = hw_brief(load_json(r.get("hardware")))
@@ -1392,7 +1589,7 @@ ts[i].textContent=v;}
 (function(){
 var box=document.getElementById('up'),file=document.getElementById('file'),btn=document.getElementById('attach'),hero=document.getElementById('hero');
 if(!box||!file||!btn)return;
-var MAX=256*1024;
+var MAX=8*1024*1024;
 function show(cls,text,pct){box.className='on '+cls;box.textContent='';var t=document.createElement('div');t.textContent=text;box.appendChild(t);
 if(pct!==undefined){var b=document.createElement('div');b.className='bar2';var i=document.createElement('i');i.style.width=pct+'%';b.appendChild(i);box.appendChild(b);}}
 function send(f){
@@ -1403,7 +1600,8 @@ var x=new XMLHttpRequest();x.open('POST','/bugs/api/upload');x.setRequestHeader(
 x.upload.onprogress=function(e){if(e.lengthComputable)show('info','Загрузка «'+f.name+'»…',Math.round(100*e.loaded/e.total));};
 x.onerror=function(){btn.disabled=false;show('err','Нет связи с сервером, попробуйте позже');};
 x.onload=function(){btn.disabled=false;var j={};try{j=JSON.parse(x.responseText)}catch(e){}
-if(x.status===201){show('ok','Отчёт принят, спасибо');setTimeout(function(){if(location.pathname==='/bugs/')location.reload();else location.href='/bugs/';},1500);}
+if(x.status===201&&j.kind==='driver-submission'){show('ok','Драйвер принят, спасибо');setTimeout(function(){location.href=j.url||'/bugs/driver-submissions';},1500);}
+else if(x.status===201){show('ok','Отчёт принят, спасибо');setTimeout(function(){if(location.pathname==='/bugs/')location.reload();else location.href='/bugs/';},1500);}
 else if(x.status===409||j.duplicate){show('info',j.error||'Такой отчёт уже есть');}
 else{show('err',j.error||('Ошибка сервера '+x.status));}};
 x.send(f);}
@@ -1478,6 +1676,7 @@ def page(title, body, hero=""):
         f"<a class=brand href='/bugs/' aria-label='FossAi, отчёты об ошибках: на главную'>{LOGO}<b>FossAi</b><span>Отчёты об ошибках</span></a>"
         "<nav class=links aria-label='Ссылки проекта'>"
         "<a href='/bugs/drivers'>Драйверы</a>"
+        "<a href='/bugs/driver-submissions'>Присланные драйверы</a>"
         f"<a href='{REPO}' rel='noopener noreferrer'>GitHub</a>"
         f"<a href='{REPO}/blob/HEAD/ROADMAP.md' rel='noopener noreferrer'>Roadmap</a>"
         f"<a href='{REPO}/releases' rel='noopener noreferrer'>Скачать</a></nav></div></header>"
@@ -1697,6 +1896,55 @@ def render_drivers(store):
     return page("Драйверы", "".join(out))
 
 
+def render_submissions(store):
+    """/driver-submissions: drivers sent with `ddk submit`, newest first, and
+    the button to upload a file that `ddk submit` left on a Desktop."""
+    rows = store.submissions()
+    hero = (
+        "<div class=hero id=hero><div class=txt><h1>Присланные драйверы</h1>"
+        "<p>Драйверы, которые собрали и проверили прямо в FossAi набором для драйверов (DDK, <code>ddk submit</code>): "
+        "исходники драйвера Linux или свой по шаблону, журналы <code>ddk run</code> и <code>ddk test</code>, id карт и перепись устройств без личных данных. "
+        "Разработчики включают их в сборку командой <code>cargo xtask ddk-import</code>.</p>"
+        "<details><summary>Без сети</summary><p><code>ddk submit</code> без сети кладёт файл <code>FossAi-driver-*.fbr</code> на рабочий стол: "
+        "перенесите его на любой компьютер и прикрепите здесь.</p></details></div>"
+        f"<div class=cta><button class=btn id=attach type=button>{UPLOAD_ICON}Загрузить файл</button>"
+        "<span class=hint>файл .fbr от ddk submit, до 8 МБ</span>"
+        "<input id=file type=file accept='.fbr' hidden></div></div>"
+        "<div id=up role=status aria-live=polite></div>"
+    )
+    body = ("<section>" + (table(
+        ["#", "Когда", "Драйвер", "Карты", "FossAi", "Файлов", "ddk test", "GitHub"],
+        [[f"<a href='./driver-submissions/{r['id']}'>#{r['id']}</a>", f"<time data-ts='{r['received']}'>{tm(r['received'])}</time>",
+          f"<b>{esc(r['name'])}</b>" + (" " + FILE_BADGE if r.get("source") == "file" else ""), f"<code>{esc(r['pci'])}</code>",
+          esc(r.get("os_version") or ""), esc(r["files"]), esc(r.get("test") or ""),
+          f"<a href='{esc(r['issue'])}' rel='noopener noreferrer'>issue</a>" if r.get("issue") else "—"] for r in rows])
+        if rows else "<p class=muted>Пока ничего не прислали.</p>") + "</section>")
+    return page("Присланные драйверы — FossAi", body, hero)
+
+
+def render_submission(sub):
+    meta = sub["meta"]
+    lic = meta.get("licenses") or {}
+    files = sorted((meta.get("sizes") or {}).items())
+    out = [
+        "<p class=back><a href='../driver-submissions'>← к присланным драйверам</a></p>",
+        f"<h2 class=t>Драйвер {esc(meta.get('name'))} <code>{esc(meta.get('pci'))}</code></h2>",
+        dl([("Получен", f"<time data-ts='{sub['received']}'>{tm(sub['received'])}</time>"), ("FossAi", esc(meta.get("os"))),
+            ("Linux", esc(meta.get("linux"))), ("DDK", esc(meta.get("ddk"))), ("Таблица драйвера", f"<code>{esc(meta.get('claims'))}</code>"),
+            ("Wi-Fi", "да" if meta.get("wifi") else "нет"), ("ddk test", esc(test_line(meta))),
+            ("Файл", f"<a href='../api/driver-submissions/{sub['id']}/file'>FossAi-driver-{esc(meta.get('name'))}-{sub['id']}.fbr</a>"),
+            ("GitHub", f"<a href='{esc(sub['issue'])}' rel='noopener noreferrer'>{esc(sub['issue'])}</a>" if sub.get("issue") else "—"),
+            ("Принять", f"<code>cargo xtask ddk-import {sub['id']}</code>")]),
+        "<section><h3>Модули</h3><pre>" + esc(meta.get("modules")) + "</pre></section>",
+        "<section><h3>Файлы</h3>" + table(["Файл", "Байт", "Лицензия"], [[f"<code>{esc(f)}</code>", esc(n), esc(lic.get(f) or "")] for f, n in files]) + "</section>",
+        "<section><h3>ddk test</h3><pre>" + esc(meta.get("test")) + "</pre></section>",
+        "<section><h3>ddk run</h3><pre>" + esc(meta.get("run_log")) + "</pre></section>",
+        "<section><h3>Устройства машины</h3><pre>" + esc(meta.get("census")) + "</pre></section>",
+        "<section><h3>driver.cfg</h3><pre>" + esc(meta.get("config")) + "</pre></section>",
+    ]
+    return page(f"Драйвер {meta.get('name')} — FossAi", "".join(out))
+
+
 def origin_badge(origin):
     return f"<span class='{ORIGIN_CSS.get(origin, '')}'>{esc(ORIGIN_TITLES.get(origin, origin))}</span>" if origin else ""
 
@@ -1904,6 +2152,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urllib.parse.urlsplit(self.path).path
         if path in ("/api/upload", "/api/upload/"):
             return self.upload()
+        if path in ("/api/driver-submit", "/api/driver-submit/"):
+            return self.driver_submit()
         if path not in ("/api/report", "/api/report/"):
             return self.json(404, {"error": "not found"})
         try:
@@ -1934,9 +2184,42 @@ class Handler(BaseHTTPRequestHandler):
         self.server.github.submit(rid, report["kind"])
         self.json(201, {"id": rid, "group": sig, "url": f"{PUBLIC_URL}r/{rid}"})
 
+    def driver_submit(self, body=None, source=None):
+        """A driver from `ddk submit` (the raw .fbr) or uploaded by a person
+        (`upload`, source 'file')."""
+        srv = self.server
+        if body is None:
+            try:
+                length = int(self.headers.get("Content-Length", "-1"))
+            except ValueError:
+                length = -1
+            if length < 0:
+                return self.json(411, {"error": "Content-Length required"})
+            if length > MAX_SUBMIT:
+                return self.json(413, {"error": E_BIG_FILE})
+            if not srv.submit_limiter.allow(self.client()):
+                return self.json(429, {"error": E_RATE_FILE})
+            body = self.rfile.read(length)
+        obj = parse_fbr(body, load_keys(srv.keys_file), MAX_SUBMIT, MAX_SUBMIT_INFLATE)
+        if obj is None:
+            return self.json(400, {"error": E_BAD_FILE if source == "file" else E_BAD_SUBMIT})
+        got, err = validate_submission(obj)
+        if err:
+            return self.json(400, {"error": err})
+        if not srv.submit_global.allow("*"):
+            return self.json(429, {"error": E_RATE_FILE})
+        nonce, meta, files = got
+        sid = srv.store.add_submission(nonce, meta, len(body), body, source)
+        if sid is None:
+            return self.json(409, {"error": "Этот драйвер уже прислан", "duplicate": True})
+        print(f"driver submission #{sid}: {meta['name']} {meta['pci']}, {len(files)} files, test {test_line(meta)}", flush=True)
+        srv.github.driver_submitted(sid)
+        self.json(201, {"id": sid, "kind": "driver-submission", "url": f"{PUBLIC_URL}driver-submissions/{sid}"})
+
     def upload(self):
         """A .fbr report file (the raw body, or the first file of a multipart
-        form); goes the same way as a report the client sent."""
+        form); goes the same way as a report the client sent. A driver from
+        `ddk submit` (21.12) goes to `driver_submit`."""
         srv = self.server
         try:
             length = int(self.headers.get("Content-Length", "-1"))
@@ -1944,7 +2227,7 @@ class Handler(BaseHTTPRequestHandler):
             length = -1
         if length < 0:
             return self.json(411, {"error": "Content-Length required"})
-        if length > MAX_UPLOAD + 1024:
+        if length > MAX_SUBMIT + 1024:
             return self.json(413, {"error": E_BIG_FILE})
         if not srv.upload_limiter.allow(self.client()) or not srv.upload_global.allow("*"):
             return self.json(429, {"error": E_RATE_FILE})
@@ -1952,6 +2235,8 @@ class Handler(BaseHTTPRequestHandler):
         ctype = self.headers.get("Content-Type", "")
         if ctype.lower().startswith("multipart/form-data"):
             body = multipart_file(body, ctype)
+        if body is not None and (len(body) > MAX_UPLOAD or re.search(rb'"kind"\s*:\s*"driver-submission"', zlib_peek(body))):
+            return self.driver_submit(body, "file")
         if body is None or len(body) > MAX_UPLOAD:
             return self.json(400, {"error": E_BAD_FILE})
         nonce, report = validate_file(body, load_keys(srv.keys_file))
@@ -1989,6 +2274,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, render_index(store, demo, kind, offset))
         if path in ("/drivers", "/drivers/"):
             return self.send(200, render_drivers(store))
+        if path in ("/driver-submissions", "/driver-submissions/"):
+            return self.send(200, render_submissions(store))
+        m = re.fullmatch(r"/driver-submissions/(\d+)", path)
+        if m:
+            sub = store.submission(int(m.group(1)))
+            return self.send(200, render_submission(sub)) if sub else self.not_found("Нет такого присланного драйвера")
+        if path == "/api/driver-submissions":
+            return self.json(200, store.submissions())
+        m = re.fullmatch(r"/api/driver-submissions/(\d+)/file", path)
+        if m:
+            data = store.submission_file(m.group(1))
+            if data is None:
+                return self.send(404, "no file", "text/plain; charset=utf-8")
+            return self.send(200, data, "application/octet-stream",
+                             {"Content-Disposition": f"attachment; filename=FossAi-driver-{m.group(1)}.fbr"})
         if path == "/app.js":
             # An external file: the front nginx allows scripts only from 'self'.
             return self.send(200, JS, "application/javascript; charset=utf-8")
@@ -2036,6 +2336,16 @@ class Handler(BaseHTTPRequestHandler):
         return self.not_found("Такой страницы нет")
 
 
+def zlib_peek(body):
+    """The first inflated bytes of a .fbr (the kind of the file), or b''."""
+    if len(body) < FBR_HEAD + 32 or body[:4] != b"FBR1":
+        return b""
+    try:
+        return zlib.decompressobj().decompress(body[FBR_HEAD:-32], 4096)
+    except zlib.error:
+        return b""
+
+
 def multipart_file(body, ctype):
     """The bytes of the first file part of a multipart/form-data body, or None."""
     m = re.search(r'boundary="?([^";]+)"?', ctype)
@@ -2057,6 +2367,8 @@ def make_server(host, port, data, demo_dir=None, github=None):
     server.limiter = Limiter()
     server.upload_limiter = Limiter(UPLOAD_RATE)
     server.upload_global = Limiter([(86400, UPLOAD_DAILY_CAP)])
+    server.submit_limiter = Limiter(SUBMIT_RATE)
+    server.submit_global = Limiter([(86400, SUBMIT_DAILY_CAP)])
     server.keys_file = None
     server.demo = Demo(demo_dir or os.path.join(HERE, "demo"))
     server.github = github or GitHub(server.store)

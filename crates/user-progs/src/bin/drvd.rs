@@ -259,6 +259,20 @@ fn prepare_dirs() {
     let _ = chmod(ASK_DIR, 0o1777);
     let _ = mkdir("/var/cache", 0o755);
     let _ = mkdir("/var/cache/drivers", 0o755);
+    // 21.12: `ddk run` leaves its developer package here (pkg checks the
+    // signature of the developer key, the mode must be on).
+    let _ = mkdir("/var/spool", 0o755);
+    let _ = mkdir(DEV_SPOOL, 0o1777);
+    let _ = chmod(DEV_SPOOL, 0o1777);
+}
+
+/// Where `ddk run` puts its package (21.12).
+const DEV_SPOOL: &str = "/var/spool/ddk";
+
+/// The driver developer mode of the DDK (21.12): `/etc/ddk.cfg`, written by
+/// the kernel after the person confirmed `ddk devmode on` on the screen.
+fn devmode_on() -> bool {
+    read_text("/etc/ddk.cfg", 1024).is_some_and(|text| text.lines().any(|line| line.trim() == "devmode=1"))
 }
 
 // ---------------------------------------------------------------------------
@@ -936,6 +950,10 @@ impl Book {
                 }
             }
             "linux" | "native" => choose_driver(&argument, verb == "linux"),
+            // 21.12, the DDK: `ddk run` / `ddk stop` (the package name keeps
+            // its dashes: only the first one separates the verb).
+            "devrun" => self.dev_run(&name[7..]),
+            "devstop" => self.dev_stop(&name[8..]),
             "remove" => self.remove_package(&argument),
             "check" => {
                 println("drvd: asked to check the driver catalogue");
@@ -957,6 +975,80 @@ impl Book {
                     && found.state != "not-needed"
             })
             .map(|found| found.place)
+    }
+
+    /// `ddk run` (21.12): install the developer package `/var/spool/ddk/<name>.fpk`
+    /// (`pkg` checks the developer key) and give it the cards it drives,
+    /// stopping whatever drove them.
+    fn dev_run(&mut self, name: &str) {
+        if !name.starts_with("ddk-") || !fpk::is_safe_component(name) {
+            println(&format!("drvd: '{name}' is not a developer package (ddk-*)"));
+            return;
+        }
+        if !devmode_on() {
+            println(&format!("drvd: {name}: the driver developer mode is off; not installing it (ddk devmode on)"));
+            return;
+        }
+        let file = format!("{DEV_SPOOL}/{name}.fpk");
+        println(&format!("drvd: developer package {file}: installing it (driver developer mode)"));
+        let code = wait(spawn(&format!("/bin/pkg install {file}")));
+        if code != 0 {
+            println(&format!("drvd: pkg refused the developer package {name} ({code})"));
+            return;
+        }
+        let Some(ids) = package_drives(name) else {
+            println(&format!("drvd: {name} installed, but names no device"));
+            return;
+        };
+        for id in &ids {
+            let Some((vendor, device)) = parse_drive(id) else { continue };
+            let mut places: Vec<String> = self.entries.iter().filter(|e| e.vendor == vendor && e.device == device).map(|e| e.place.clone()).collect();
+            if places.is_empty() {
+                places.extend(census().into_iter().filter(|f| f.vendor == vendor && f.device == device).map(|f| f.place));
+            }
+            if places.is_empty() {
+                println(&format!("drvd: {name}: there is no {id} on the bus"));
+                continue;
+            }
+            for place in places {
+                let at = self.entry(&place, vendor, device);
+                if self.entries[at].state == State::Running {
+                    println(&format!("drvd: {id}: stopping {} for the developer package {name}", self.entries[at].program()));
+                    self.stop_driver(at);
+                    // The kernel lets the card go when the program is gone.
+                    sleep_ms(500);
+                }
+                self.entries[at].stops.clear();
+                match installed(vendor, device).filter(|found| found.package == name) {
+                    Some(found) => self.start(at, found),
+                    None => println(&format!("drvd: {name}: installed, but not chosen for {id}")),
+                }
+            }
+        }
+    }
+
+    /// `ddk stop` (21.12): remove the developer package; its cards go back to
+    /// the driver they would have without it.
+    fn dev_stop(&mut self, name: &str) {
+        if !name.starts_with("ddk-") || !fpk::is_safe_component(name) {
+            return;
+        }
+        let ids = package_drives(name).unwrap_or_default();
+        for at in 0..self.entries.len() {
+            if self.entries[at].package == name {
+                self.stop_driver(at);
+            }
+        }
+        let code = wait(spawn(&format!("/bin/pkg remove {name}")));
+        println(&format!("drvd: developer package {name} removed ({code})"));
+        sleep_ms(500);
+        for id in &ids {
+            let Some((vendor, device)) = parse_drive(id) else { continue };
+            let places: Vec<String> = self.entries.iter().filter(|e| e.vendor == vendor && e.device == device).map(|e| e.place.clone()).collect();
+            for place in places {
+                self.serve(&place, vendor, device, Why::Asked);
+            }
+        }
     }
 
     /// Убрать пакет-драйвер по просьбе человека.
@@ -1313,8 +1405,16 @@ fn registry_files() -> Vec<String> {
 }
 
 /// Установленный пакет, который обслуживает устройство.
+///
+/// 21.12: a developer package `ddk-*` (`ddk run`, the DDK) goes first while
+/// the driver developer mode is on (`/etc/ddk.cfg devmode=1`) and is never
+/// started when it is off.
 fn installed(vendor: u16, device: u16) -> Option<Found> {
-    registry_files().into_iter().find_map(|file| {
+    let mut files = registry_files();
+    let developer = devmode_on();
+    files.retain(|file| developer || !file.starts_with("ddk-"));
+    files.sort_by_key(|file| !file.starts_with("ddk-"));
+    files.into_iter().find_map(|file| {
         let name = file.strip_suffix(".pkg")?.to_string();
         with_registry(&file, |manifest| {
             if !manifest.drives().any(|drive| drive == Some((vendor, device))) {

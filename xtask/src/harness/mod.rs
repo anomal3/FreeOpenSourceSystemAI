@@ -3757,6 +3757,40 @@ fn start_host_site() -> Result<(HostServer, u16)> {
                 )
                 .into_bytes()
             }
+            // ddk-e1000 (21.12): the bug tracker's `/api/driver-submit`
+            // (`tools/bugtracker/server.py`) on the bench - the file is kept
+            // in build/test/ddk-submit and checked at once by the import of
+            // xtask (`ddk::check_submission`); the answer says what it found.
+            "/bugs/api/driver-submit" => {
+                let start = find(&head, b"\r\n\r\n").map_or(head.len(), |at| at + 4);
+                let length = text
+                    .lines()
+                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                    .unwrap_or(0)
+                    .min(16 << 20);
+                let mut body = head[start..].to_vec();
+                while body.len() < length {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => body.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                let dir = paths::test_dir().join("ddk-submit");
+                let _ = std::fs::create_dir_all(&dir);
+                let file = dir.join("last.fbr");
+                let _ = std::fs::write(&file, &body);
+                let (status, json) = match crate::ddk::check_submission(&body) {
+                    Ok(summary) => {
+                        say!("             трекер стенда: присланный драйвер принят: {summary}");
+                        ("201 Created", format!("{{\"id\":1,\"url\":\"http://10.0.2.2/bugs/driver-submissions/1\",\"import\":\"ok: {}\"}}", summary.replace('"', "'")))
+                    }
+                    Err(err) => {
+                        say!("             трекер стенда: присланный драйвер отвергнут: {err:#}");
+                        ("400 Bad Request", format!("{{\"error\":\"{}\"}}", format!("{err:#}").replace('"', "'")))
+                    }
+                };
+                format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{json}", json.len()).into_bytes()
+            }
             // Three seconds of 440 Hz, 48 kHz 16-bit stereo, for `media.html`.
             "/tone.wav" => {
                 let rate = 48_000u32;
@@ -4305,7 +4339,7 @@ fn prepare_installed_disk(arch: Arch, release: bool) -> Result<PathBuf> {
 /// `/media`. Иначе сценарий зависел бы от того, шёл ли перед ним `update`:
 /// после него система работает под `0.2`, и предложенная `0.2` была бы отвергнута
 /// запретом отката — то есть проверка сети утонула бы в проверке версий.
-fn prepare_repo(built: &build::Built) -> Result<()> {
+fn prepare_repo(built: &build::Built, ddk: bool) -> Result<()> {
     let (arch, release) = (built.arch, built.release);
     let dir = paths::test_repo_dir(arch, release);
     crate::repo::build(&[built], NET_UPDATE_VERSION, &dir)?;
@@ -4316,7 +4350,9 @@ fn prepare_repo(built: &build::Built) -> Result<()> {
     crate::repo::build_untrusted(&dir, NET_UPDATE_VERSION, arch, &dir.join("x"))?;
     // Сетевые компоненты (21.12): пробный `demo` вместо Proton
     // (`components-online`, `components-nonet`).
-    crate::components::build_stand(arch, &dir)?;
+    // 21.12: `ddk-*` - the DDK of this build as a component too.
+    let ddk = if ddk { Some(crate::ddk::build_with(arch, release)?) } else { None };
+    crate::components::build_stand(arch, &dir, ddk.as_deref())?;
 
     // Файл под проверку объёмной загрузки. Полмегабайта, а не образ системы: по
     // TLS в отладочной сборке под эмуляцией семьдесят семь мегабайт означали бы
@@ -4692,6 +4728,28 @@ fn prepare_drives(
                 }
                 fs.finish()?;
             }
+            // ddk-e1000 (21.12): the sources of e1000 of Linux v6.12 as an AI
+            // agent would have fetched them (`fetch-linux.js`) - the same files
+            // as `tools/ldhost/linux`, in `/var/tmp/ddk-linux`.
+            if scenario.name == "ddk-e1000" {
+                let linux = paths::workspace_root().join("tools/ldhost/linux");
+                let rel = "drivers/net/ethernet/intel/e1000";
+                let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                fs.create_dir_path(&format!("var/tmp/ddk-linux/{rel}"), 0o755, 0, 0)?;
+                let mut count = 0;
+                for entry in std::fs::read_dir(linux.join(rel))?.flatten() {
+                    if entry.path().is_file() {
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        let bytes = std::fs::read(entry.path())?;
+                        let target = format!("var/tmp/ddk-linux/{rel}/{name}");
+                        let _ = fs.remove_path(&target);
+                        fs.write_file_path(&target, &bytes, 0o644, 0, 0)?;
+                        count += 1;
+                    }
+                }
+                fs.finish()?;
+                say!("стенд: гостю положены исходники e1000 Linux v6.12 в /var/tmp/ddk-linux ({count} файлов)");
+            }
             // ldhost-* (11.12, 13.12): the Linux driver host `ldhost-net` and
             // its firmware on the medium. The installer puts them into `/media`
             // too (samples); placed here as well so that a disk installed by
@@ -4775,7 +4833,7 @@ fn prepare_drives(
             // есть проверяется заодно и главное правило фазы: правка в `/etc`
             // читается **раньше** эталона, приехавшего с образом.
             if scenario.host_repo {
-                prepare_repo(built)?;
+                prepare_repo(built, scenario.name.starts_with("ddk-"))?;
                 place_update_config(&disk, ports)?;
             }
             if scenario.name == "proton-net" {

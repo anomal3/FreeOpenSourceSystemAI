@@ -1943,7 +1943,16 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     let open_window = text.trim().starts_with("ui open ")
         || text.trim().starts_with("ui deskicons")
         || crate::net::adapter::is_read_only(text);
-    if !super::credentials().is_root() && !open_window && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
+    // 21.12, the DDK: `devmode on` and `consent` are the person's to say, for
+    // root too (a program does not switch the mode on for itself); the mode
+    // opens `dmesg` and `ping` to a session that is not root.
+    if crate::devmode::needs_consent(text) {
+        match crate::ui::uac::gate(crate::sched::current().as_u32(), text.trim()) {
+            crate::ui::uac::Verdict::Run => {}
+            crate::ui::uac::Verdict::Wait => return ERR_AGAIN,
+            crate::ui::uac::Verdict::Refused => return ERR_PERMISSION,
+        }
+    } else if !super::credentials().is_root() && !open_window && !crate::devmode::opens(text) && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
         // 04.12: a change of the network adapter is asked of the person at the
         // desktop (`ui::uac`); everything else stays root's.
         if !crate::net::adapter::is_change(text) {

@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -295,7 +296,14 @@ def main():
         st, ans2 = upload(base, head + hmac.new(KEY, head, hashlib.sha256).digest())
         check(st == 400, "refused: declared inflated size over 2 MiB")
         st, ans2 = upload(base, b"A" * (server.MAX_UPLOAD + 2048))
-        check(st == 413, "oversize body: 413")
+        check(st == 400, "a body over a report but under a driver submission: not a file (400)")
+        import http.client
+        conn = http.client.HTTPConnection(*urllib.parse.urlsplit(base).netloc.split(":"))
+        conn.putrequest("POST", "/api/upload")
+        conn.putheader("Content-Length", str(server.MAX_SUBMIT + 2048))
+        conn.endheaders()
+        check(conn.getresponse().status == 413, "oversize body: 413")
+        conn.close()
         st, ans2 = upload(base, b"A" * (server.MAX_UPLOAD + 1))
         check(st == 400 and ans2["error"] == bad, "just over 256 KiB: refused")
         # Multipart as the browser form would send it.
@@ -331,6 +339,50 @@ def main():
         check(st == 400, "no key list: nothing accepted")
         st, js = get(base, "/app.js")
         check("/bugs/api/upload" in js and "dragenter" in js and "Такой отчёт уже есть" in js, "app.js: upload with drag and drop")
+
+        # Drivers sent by `ddk submit` (21.12).
+        import base64
+        up.keys_file = keyfile
+        up.upload_global = server.Limiter([(86400, 1000)])
+        up.upload_limiter = server.Limiter([(3600, 1000)])
+        CALLS.clear()
+        up.github = server.GitHub(up.store, token="test-token", repo="anomal3/FreeOpenSourceSystemAI", api=gh_url)
+        src = b"// SPDX-License-Identifier: GPL-2.0-only\nint x;\n"
+        sub = {"kind": "driver-submission", "format": 1, "name": "e1000", "pci": "8086:100e", "claims": "8086:100e",
+               "modules": "e1000 drivers/net/ethernet/intel/e1000", "os": {"version": "FossAi 0.9.1299"}, "ddk": "1.0",
+               "linux": "v6.12", "census": "pci\t0000:00:04.0\t8086:100e\t0200\te1000 (linux)\trunning",
+               "test": "ddk test: ok   probe\nddk test: 7 of 7 passed\n", "run_log": "ldhost: e1000 eth0 up\n",
+               "licenses": {}, "files": {"linux/drivers/net/ethernet/intel/e1000/e1000_main.c": base64.b64encode(src).decode(),
+                                         "NOTES.md": base64.b64encode(b"notes").decode()}}
+
+        def submit(data):
+            req = urllib.request.Request(base + "/api/driver-submit", data=data, headers={"Content-Type": "application/octet-stream"}, method="POST")
+            try:
+                with urllib.request.urlopen(req) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as err:
+                return err.code, json.loads(err.read())
+        st, ans = submit(make_fbr(sub))
+        check(st == 201 and ans["kind"] == "driver-submission" and "/driver-submissions/" in ans["url"], "driver submission accepted")
+        sid = ans["id"]
+        st, page = get(base, "/driver-submissions")
+        check(st == 200 and "e1000" in page and "8086:100e" in page and "7 of 7 passed" in page, "submissions page lists it")
+        st, page = get(base, f"/driver-submissions/{sid}")
+        check(st == 200 and "cargo xtask ddk-import" in page and "GPL-2.0-only" in page and "e1000_main.c" in page, "submission page: files, licence, import")
+        req = urllib.request.urlopen(base + f"/api/driver-submissions/{sid}/file")
+        check(req.read()[:4] == b"FBR1", "the file downloads for ddk-import")
+        wait_calls(1)
+        check(any(c[0].endswith("/issues") and c[1]["title"] == "[driver] e1000 (8086:100e)" and "ddk-import" in c[1]["body"] for c in CALLS), "a GitHub issue for the driver")
+        bad = dict(sub, files={"src/x.c": base64.b64encode(b"int y;\n").decode()})
+        st, ans = submit(make_fbr(bad))
+        check(st == 400 and "SPDX" in ans["error"], "a source without SPDX is refused")
+        prop = dict(sub, files={"src/x.c": base64.b64encode(b"/* SPDX-License-Identifier: Proprietary */\n").decode()})
+        st, ans = submit(make_fbr(prop))
+        check(st == 400 and "Лицензия" in ans["error"], "a proprietary licence is refused")
+        st, ans = upload(base, make_fbr(dict(sub, name="e1000x")))
+        check(st == 201 and ans["kind"] == "driver-submission", "the upload button takes a driver file too")
+        st, ans = submit(b"FBR1junk")
+        check(st == 400, "junk refused")
         up.shutdown()
     finally:
         shutil.rmtree(data, ignore_errors=True)
