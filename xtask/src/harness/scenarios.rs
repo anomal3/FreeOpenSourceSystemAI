@@ -16362,6 +16362,11 @@ pub const ALL: &[Scenario] = &[
             Step::Await("root        : ext2 at LBA", BOOT),
             Step::Await(PROMPT, 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
+            // 21.12: alone (not after wayland-wine-monitors) the install takes
+            // 12 min, the screen went off at 300 s and the saver swallowed the
+            // start of the next typed line.
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
             Step::Line("pkg install proton"),
             // В цепочке установленной системы пакет мог поставить сценарий,
             // прошедший раньше (wayland-wine-monitors идёт перед proton).
