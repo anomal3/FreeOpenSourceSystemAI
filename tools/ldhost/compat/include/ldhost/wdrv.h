@@ -6,6 +6,8 @@
  * consumers (the host has neither: "no such line / cell"), off_t, small skb
  * helpers. Then what Realtek rtw89 adds (20.12): value-returning
  * *_replace_bits, guid_t, ACPI _DSM ("no ACPI method in the host").
+ * Then mt76 (20.12): kthread, page_pool; and Qualcomm Atheros ath10k
+ * (21.12): kfifo, ACPI objects (WRDD), SMBIOS walk ("no tables"), strlcat.
  * Bodies: wdrv.c.
  */
 #ifndef LDHOST_WDRV_H
@@ -265,5 +267,100 @@ struct property { char *name; int length; void *value; struct property *next; };
 #define SENSOR_DEVICE_ATTR_RO(_name, _func, _index) \
 	struct sensor_device_attribute sensor_dev_attr_##_name = \
 		{ .dev_attr = { .attr = { .name = #_name, .mode = 0444 } }, .index = (_index) }
+
+/* ---- ath10k (21.12) ----------------------------------------------------------- */
+
+/* errno.h: the two ath10k returns the layer had not. */
+#ifndef ENOSR
+#define ENOSR 63
+#endif
+#ifndef ECOMM
+#define ECOMM 70
+#endif
+#ifndef ENOMEDIUM
+#define ENOMEDIUM 123
+#endif
+
+#define isascii(c) ((unsigned char)(c) <= 0x7f)
+size_t strlcat(char *dst, const char *src, size_t size);
+#define UUID_STRING_LEN 36
+
+/* kfifo.h, the typed form (DECLARE_KFIFO_PTR + kfifo_alloc): a ring of
+ * 2^n records, `in`/`out` run freely and are masked; one reader and one
+ * writer (here: one thread anyway). kfifo_put/kfifo_get copy one record and
+ * say whether they could. */
+#define DECLARE_KFIFO_PTR(name, type) struct { type *buf; unsigned int in, out, mask; } name
+#define INIT_KFIFO(fifo) do { (fifo).in = (fifo).out = 0; } while (0)
+#define kfifo_alloc(fifo, size, gfp) ({ \
+	typeof(fifo) __kf = (fifo); \
+	unsigned long __kn = roundup_pow_of_two(size); \
+	__kf->in = __kf->out = 0; \
+	__kf->buf = kmalloc_array(__kn, sizeof(*__kf->buf), gfp); \
+	__kf->mask = __kf->buf ? __kn - 1 : 0; \
+	__kf->buf ? 0 : -ENOMEM; })
+#define kfifo_free(fifo) do { kfree((fifo)->buf); (fifo)->buf = NULL; (fifo)->mask = 0; (fifo)->in = (fifo)->out = 0; } while (0)
+#define kfifo_len(fifo) ((fifo)->in - (fifo)->out)
+#define kfifo_size(fifo) ((fifo)->mask + 1)
+#define kfifo_is_empty(fifo) ((fifo)->in == (fifo)->out)
+#define kfifo_is_full(fifo) (kfifo_len(fifo) > (fifo)->mask)
+#define kfifo_reset(fifo) do { (fifo)->in = (fifo)->out = 0; } while (0)
+#define kfifo_put(fifo, val) ({ \
+	typeof(fifo) __kf = (fifo); \
+	int __kok = __kf->buf && !kfifo_is_full(__kf); \
+	if (__kok) { __kf->buf[__kf->in & __kf->mask] = (val); __kf->in++; } \
+	__kok; })
+#define kfifo_get(fifo, ptr) ({ \
+	typeof(fifo) __kf = (fifo); \
+	int __kok = !kfifo_is_empty(__kf); \
+	if (__kok) { *(ptr) = __kf->buf[__kf->out & __kf->mask]; __kf->out++; } \
+	__kok; })
+
+/* leds-gpio: the LED on a GPIO of the card's own chip (ath10k drives it
+ * through the firmware; without CONFIG_ATH10K_LEDS only the field exists). */
+struct gpio_led {
+	const char *name;
+	const char *default_trigger;
+	unsigned gpio;
+	unsigned active_low : 1;
+	unsigned retain_state_suspended : 1;
+	unsigned panic_indicator : 1;
+	unsigned default_state : 2;
+	unsigned retain_state_shutdown : 1;
+	struct gpio_desc *gpiod;
+};
+
+/* Device tree: no node, no strings. */
+#define of_property_read_string_index(np, name, index, out) (-EINVAL)
+#define of_property_read_u8(np, name, v) (-EINVAL)
+#define of_property_read_u8_array(np, name, v, n) (-EINVAL)
+/* property.h: no firmware node gives a MAC address (the card's OTP does). */
+#define device_get_mac_address(dev, addr) (-ENODEV)
+
+/* skbuff.h: a copy with at least `headroom` bytes in front (ath10k's
+ * high-latency path, SDIO/USB - not taken on PCIe). */
+#define skb_realloc_headroom(skb, headroom) \
+	skb_copy_expand(skb, max_t(int, headroom, skb_headroom(skb)), skb_tailroom(skb), GFP_ATOMIC)
+
+/* ACPI objects (ath10k reads the regulatory domain from the WRDD method of
+ * the laptop): ACPI_HANDLE is NULL in the host, the driver stops before
+ * these, and they would answer "not found". */
+typedef u64 acpi_size;
+typedef u32 acpi_status;
+typedef char *acpi_string;
+struct acpi_buffer { acpi_size length; void *pointer; };
+#define ACPI_ALLOCATE_BUFFER ((acpi_size)-1)
+#define AE_OK ((acpi_status)0x0000)
+#define AE_NOT_FOUND ((acpi_status)0x0005)
+#define ACPI_SUCCESS(s) ((s) == AE_OK)
+#define ACPI_FAILURE(s) ((s) != AE_OK)
+static inline acpi_status acpi_get_handle(acpi_handle parent, acpi_string path, acpi_handle *ret)
+{ return AE_NOT_FOUND; }
+static inline acpi_status acpi_evaluate_object(acpi_handle h, acpi_string path, void *args, struct acpi_buffer *ret)
+{ return AE_NOT_FOUND; }
+
+/* SMBIOS: the host walks no tables (ath10k looks for a board-data variant
+ * name in an OEM structure; without it the plain board data is used). */
+struct dmi_header { u8 type; u8 length; u16 handle; } __packed;
+#define dmi_walk(decode, data) (-ENXIO)
 
 #endif /* LDHOST_WDRV_H */

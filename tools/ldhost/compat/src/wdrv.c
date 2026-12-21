@@ -201,3 +201,22 @@ struct page *page_pool_alloc_frag(struct page_pool *pool, unsigned int *offset, 
 	get_page(page);
 	return page;
 }
+
+/* ---- ath10k (21.12) ----------------------------------------------------------- */
+
+/* Append `src` to the string in `dst` of `size` bytes; the length it tried. */
+size_t strlcat(char *dst, const char *src, size_t size)
+{
+	size_t have = strnlen(dst, size);
+	size_t add = strlen(src);
+
+	if (have == size)
+		return size + add;
+	if (add >= size - have) {
+		memcpy(dst + have, src, size - have - 1);
+		dst[size - 1] = '\0';
+	} else {
+		memcpy(dst + have, src, add + 1);
+	}
+	return have + add;
+}

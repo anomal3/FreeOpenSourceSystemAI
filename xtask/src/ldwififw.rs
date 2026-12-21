@@ -5,8 +5,9 @@
 //! native driver). Here: what the other Wi-Fi modules of `linux/MODULES.wifi`
 //! name with `MODULE_FIRMWARE` - rtw88 (`rtw88/*`) and rtw89 (`rtw89/*`, 20.12),
 //! both under `LICENCE.rtlwifi_firmware.txt`, and mt76 (`mediatek/*`, 20.12:
-//! mt7921e - MT7921/MT7920/MT7922, mt7925e - MT7925) under `LICENCE.mediatek`;
-//! a new driver adds its files and licence to [`FILES`] (ath9k needs none).
+//! mt7921e - MT7921/MT7920/MT7922, mt7925e - MT7925) under `LICENCE.mediatek`,
+//! ath10k (`ath10k/*`, 21.12: QCA6174 hw3.x, QCA9377, QCA988X) under
+//! `LICENSE.QualcommAtheros_ath10k`; a new driver adds its files and licence to [`FILES`] (ath9k needs none).
 //! Same tag of linux-firmware as the other packages
 //! (`iwlwifi::ids::LINUX_FIRMWARE_TAG`), every file checked by size and
 //! SHA-256; only files `WHENCE` marks redistributable.
@@ -58,6 +59,21 @@ pub const FILES: &[(&str, u64, &str)] = &[
     ("mediatek/WIFI_RAM_CODE_MT7922_1.bin", 1233748, "ae4dab06cc1849682e254fe97183ed093c51382baca9b3f8a00fd6809ab71884"),
     ("mediatek/mt7925/WIFI_MT7925_PATCH_MCU_1_1_hdr.bin", 188192, "67ff85f1a39d1a100a51abd8e2a26edd2f198d7052514b6b8981948b231e5016"),
     ("mediatek/mt7925/WIFI_RAM_CODE_MT7925_1_1.bin", 1390712, "329c0e27f780550789e4eba47452731b1723f69f9e67f525d0e50bf3cd2978ac"),
+    // ath10k (21.12): the firmware v6.12 asks for first (firmware-6 .. -2 down,
+    // board-2.bin, then board.bin) of the laptop chips QCA6174 hw3.x and
+    // QCA9377, and QCA988X; the notices travel with their firmware (WHENCE).
+    ("LICENSES/LICENSE.QualcommAtheros_ath10k", 2713, "337a55102138d7baa143ee4a4c6c91693e0113fece35d380b2a12109e8c23b3f"),
+    ("ath10k/QCA6174/hw3.0/board-2.bin", 740076, "66e83dde1c9af535df1fcd17c72971a96a263357300e921b358d35a353227d60"),
+    ("ath10k/QCA6174/hw3.0/board.bin", 8124, "1a8d225818b46986fc4f615594fbe448fa820618590d6902c8f844bb37cda667"),
+    ("ath10k/QCA6174/hw3.0/firmware-6.bin", 706360, "04d3bad5efa3f9fbe3ba53fd3e25fa9b0585ed227eea8111303b4e08861f979d"),
+    ("ath10k/QCA6174/hw3.0/notice_ath10k_firmware-6.txt", 53425, "8ce5c6ea0542bf4aac31fc3ae16a39792ad22d0eae4543063fac56fb3380f021"),
+    ("ath10k/QCA9377/hw1.0/board-2.bin", 304308, "0fdcc7838f478da81704de88f7b33e28862110c6d5decf7818543f8e37e6cd98"),
+    ("ath10k/QCA9377/hw1.0/board.bin", 8124, "127d35d82edb46278f30c448cbca664d755ff0d5fed57b649959cdbc4208c768"),
+    ("ath10k/QCA9377/hw1.0/firmware-6.bin", 751436, "8f8b002fccfe81d42238f27dd1f56d189604f180bd4772c7c8e75ae1fef16f01"),
+    ("ath10k/QCA9377/hw1.0/notice_ath10k_firmware-6.txt", 53425, "8ce5c6ea0542bf4aac31fc3ae16a39792ad22d0eae4543063fac56fb3380f021"),
+    ("ath10k/QCA988X/hw2.0/board.bin", 2116, "5b5b380333c2dd3b6ce67f30e2f7008f4020bf594970d3b464fd8d4a80fcd880"),
+    ("ath10k/QCA988X/hw2.0/firmware-5.bin", 249044, "15867031c87f1d7408c1b25fb6419077a1b97de208f2aa58c3266b60e1f8daa2"),
+    ("ath10k/QCA988X/hw2.0/notice_ath10k_firmware-5.txt", 15441, "98c0dc5559c1bf5934a29683fdc032e0df834c7197c38bcadd58aafb1a3ee443"),
 ];
 
 /// File name of the package (version = the linux-firmware tag).
@@ -129,11 +145,11 @@ pub fn package() -> Result<Vec<u8>> {
     let dir = fetch()?;
     let tag = iwlwifi::ids::LINUX_FIRMWARE_TAG;
     let mut builder = Builder::new(Kind::Package, PACKAGE, tag);
-    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, mt76, ...)");
+    builder.field("summary", "Firmware of Wi-Fi cards for the drivers of Linux in the driver host (rtw88, rtw89, mt76, ath10k, ...)");
     builder.field("caption", "Прошивки Wi-Fi (слой Linux)");
-    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89), MediaTek (mt76) и других из linux-firmware для драйверов Linux в ldhost");
+    builder.field("about", "микропрограммы Wi-Fi-карт Realtek (rtw88, rtw89), MediaTek (mt76), Qualcomm Atheros (ath10k) и других из linux-firmware для драйверов Linux в ldhost");
     builder.field("source", &format!("linux-firmware {tag}"));
-    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek (both redistributable, see share/licenses/)");
+    builder.field("license", "LicenseRef-LICENCE.rtlwifi_firmware AND LicenseRef-LICENCE.mediatek AND LicenseRef-LICENSE.QualcommAtheros_ath10k (all redistributable, see share/licenses/)");
     for (name, _, _) in FILES {
         let data = fs::read(dir.join(name)).with_context(|| format!("не удалось прочитать {name}"))?;
         let path = match name.strip_prefix("LICENSES/") {

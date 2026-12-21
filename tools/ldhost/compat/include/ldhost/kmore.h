@@ -82,6 +82,13 @@
 #define CONFIG_MT7921E 1
 #define CONFIG_MT7925_COMMON 1
 #define CONFIG_MT7925E 1
+/* ath10k (21.12): Qualcomm Atheros 802.11ac PCIe - QCA988x, QCA6174,
+ * QCA9377, QCA99x0/QCA9984/QCA9888; copy engine (CE) of the PCI bus only:
+ * no AHB, SDIO, USB, SNOC/QMI, no debugfs, tracing, testmode, spectral,
+ * thermal, LEDs, devcoredump, no WoWLAN (no CONFIG_PM). */
+#define CONFIG_ATH10K 1
+#define CONFIG_ATH10K_CE 1
+#define CONFIG_ATH10K_PCI 1
 
 /* ---- RCU (types.h has the read side; the callbacks wait for the turn) --------- */
 

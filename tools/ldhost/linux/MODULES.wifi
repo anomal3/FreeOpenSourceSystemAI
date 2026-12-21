@@ -73,3 +73,10 @@ mt7921_common drivers/net/wireless/mediatek/mt76/mt7921 mac.o mcu.o main.o init.
 mt7921e drivers/net/wireless/mediatek/mt76/mt7921 pci.o pci_mac.o pci_mcu.o
 mt7925_common drivers/net/wireless/mediatek/mt76/mt7925 mac.o mcu.o main.o init.o debugfs.o
 mt7925e drivers/net/wireless/mediatek/mt76/mt7925 pci.o pci_mac.o pci_mcu.o
+# Qualcomm Atheros 802.11ac PCIe (21.12): ath10k core with the copy engine
+# (CONFIG_ATH10K_CE: ce.o) - no debugfs, tracing, testmode, spectral, thermal,
+# LEDs, devcoredump, WoWLAN - and its PCI bus (no AHB). Chips QCA988x,
+# QCA6174, QCA9377, QCA99x0, QCA9984, QCA9888 (firmware: ath10k/* of
+# linux-firmware, LICENCE.atheros_firmware). Needs the shared ath above.
+ath10k_core drivers/net/wireless/ath/ath10k CONFIG_ATH10K_CE
+ath10k_pci drivers/net/wireless/ath/ath10k

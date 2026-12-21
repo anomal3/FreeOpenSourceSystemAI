@@ -192,3 +192,14 @@ Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_RTW89_CORE`, 
 | `mt7925_common`, `mt7925e` | `mt7925-common-y`, `mt7925e-y` | MT7925 (`14c3:7925`, `14c3:0717`) | сборка |
 
 Имена Kbuild с дефисом не идентификаторы C - объекты перечислены в строках `MODULES.wifi`. Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_MT76_CORE`, `MT76_CONNAC_LIB`, `MT792x_LIB`, `MT7921_COMMON`, `MT7921E`, `MT7925_COMMON`, `MT7925E`; выключены LEDS, WED, TESTMODE, ACPI, HWMON. Чего не хватало слою - `../compat/include/ldhost/wdrv.h` (раздел mt76: kthread, page_pool, USB/SDIO и дерево устройств «нет»), `../compat/src/wdrv.c`, `../compat/include/ldhost/time.h` (`schedule()`, `wake_up_process()`). Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`, `mediatek/*`, `LICENCE.mediatek`).
+
+## Wi-Fi: Qualcomm Atheros ath10k (21.12)
+
+Собираются только в Wi-Fi-хост (`MODULES.wifi`, `FOSSAI_LDHOST_WIFI=1`). Каталог `drivers/net/wireless/ath/ath10k` - без изменений из `linux-6.12` (скопирован из `build/linux-src`, 45 файлов): `Kconfig`, `Makefile`, собираемые `.c` (`mac debug core htc htt htt_rx htt_tx txrx wmi wmi-tlv bmi hw p2p swap ce pci`) и заголовки, кроме шин, которые не берутся (`sdio.h`, `usb.h`, `snoc.h`, `qmi*.h`); `ahb.h` нужен `pci.h` (без `CONFIG_ATH10K_AHB` - заглушки). Не взяты: `ahb.c`, `sdio.c`, `usb.c`, `snoc.c`, `qmi*.c`, `debugfs_sta.c`, `spectral.c`, `testmode.c`, `thermal.c`, `leds.c`, `coredump.c`, `wow.c`, `trace.c`. Общая библиотека `ath` - та же, что у ath9k.
+
+| Модуль | Сборка | Чипы (PCI id) | Проверено |
+|---|---|---|---|
+| `ath10k_core` | `ath10k_core-y` + `CONFIG_ATH10K_CE` (`ce.o`) | - | сборка |
+| `ath10k_pci` | `ath10k_pci-y` (`pci.o`) | QCA988x (`168c:003c`, `0777:11ac` Ubiquiti), QCA6174/QCA6164 (`168c:003e`, `168c:0041`), QCA9377 (`168c:0042`), QCA99x0 (`168c:0040`), QCA9888 (`168c:0056`), QCA9984 (`168c:0046`), QCA9887 (`168c:0050`) | сборка |
+
+Kconfig сборки (`../compat/include/ldhost/kmore.h`): `CONFIG_ATH10K`, `CONFIG_ATH10K_CE`, `CONFIG_ATH10K_PCI`; выключены AHB, SDIO, USB, SNOC, DEBUG/DEBUGFS, TRACING, `NL80211_TESTMODE`, SPECTRAL, THERMAL, LEDS, `DEV_COREDUMP`, `PM` (WoWLAN). Чего не хватило слою - `../compat/include/ldhost/wdrv.h` (раздел ath10k), `../compat/src/wdrv.c` (`strlcat`). Прошивки - пакет `ldhost-wifi-firmware` (`xtask/src/ldwififw.rs`, `ath10k/*`, `LICENSE.QualcommAtheros_ath10k`).
