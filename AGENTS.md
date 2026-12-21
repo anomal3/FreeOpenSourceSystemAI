@@ -121,6 +121,7 @@
 - Свой .NET-рантайм и Mono, C# и WinForms — `crates/{clr-meta,clr-vm}`, `ports/mono`, `tools/dotnet`.
 - Браузер OBSOS на Servo — `ports/servo`, отдельный репозиторий [anomal3/OBSOS](https://github.com/anomal3/OBSOS).
 - Своя libc и порты (7-Zip, SDL2, NetSurf, mbedTLS, Rust std) — `libc`, `ports`, `crates/freeos-cc`.
+- **OBSOS 0.2.2 на Servo 0.9** (21.12): источник `J:\ObsosBrowser` на `ports/servo/OBSOS_REV` (`snapshot-obsos.ps1 -Rev …`), mozjs_sys по `Cargo.lock` OBSOS (`mozjs/prepare.sh <версия>`), версия пакета из `build/linux/servo-browser-<арх>.version` (`package.rs` `obsos_version`), `release-iso` без `obsos-webrtc-out`, `pread`/`pwrite` в libc; сценарий `obsos-about`, [21.12](docs/roadmap/2026-12-21.md).
 - **Сайт fossai-os.github.io** (MkDocs Material, ru/en; SDK-документация и снимки копирует `sync.py`; workflow Pages) - `site/`, `site/README.md`, [docs/roadmap/2026-12-10.md](docs/roadmap/2026-12-10.md).
 
 ## Известные проблемы

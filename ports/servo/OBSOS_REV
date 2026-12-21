@@ -1,9 +1,12 @@
-410ea1caccad6e868c975e130aaca9076cb8e7bf
-# OBSOS main 410ea1c (anomal3/OBSOS, 28.11.2026; v0.1.1 f29cb49 + the calls branch
-# feat/freeos-webrtc fast-forwarded): obsos-media - own servo-media backend
-# without GStreamer (str0m WebRTC, Opus, OpenH264 with nasm, TURN client),
-# getDisplayMedia/addTrack in Servo, Platform::media_devices - on FossAi
-# speakers SYS_SOUND, microphone SOUND_MIC_*, screen SYS_SCREENCAP.
-# The stick image 0.9 (28.11) carries the FossAi build of this tree
-# (build\obsos-webrtc-out via FOSSAI_OBSOS_DIR). Snapshot: powershell -File
-# ports\servo\snapshot-obsos.ps1 (build/obsos-src, .obsos-source head 410ea1c).
+078e577ed667ce875d00023f13fd45d54970586d
+# OBSOS main 078e577 (anomal3/OBSOS, 11.12.2026): OBSOS 0.2.2 on Servo 0.9.0
+# (mozjs_sys 153.8.0-0). Contains the former calls branch feat/freeos-webrtc
+# (410ea1c: obsos-media - str0m WebRTC, Opus, OpenH264, TURN client;
+# freeos speakers SYS_SOUND, microphone SOUND_MIC_*, screen SYS_SCREENCAP)
+# and the freeos edits of Servo crates (patches/README.md: fonts, HTTP/1.1,
+# SQLite without WAL, navigator.platform). Source on the PC since 21.12.2026:
+# J:\ObsosBrowser. Snapshot for the image (committed tree of this revision):
+#   powershell -File ports\servo\snapshot-obsos.ps1 -Rev 078e577ed667ce875d00023f13fd45d54970586d
+# then ports/servo/builder/build-servoprobe.sh in fossai-builder ->
+# build/linux/servo-browser-<arch> -> package obsos-<version>.fpk.
+# Before 21.12: 410ea1c (v0.1.1 + calls, Servo 0.8, build\obsos-webrtc-out).

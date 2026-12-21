@@ -20944,7 +20944,7 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
             // jsprobe, NOTICE.md (авторство, N8) и, если собрана, depsprobe.
-            Step::Await("pkg: installed obsos 0.1, ", 120_000),
+            Step::Await("pkg: installed obsos ", 120_000),
             Step::Line("run /opt/obsos/bin/jsprobe"),
             Step::Await("jsprobe: engine", 60_000),
             Step::Await("jsprobe: runtime", 60_000),
@@ -20990,7 +20990,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 120_000),
+            Step::Await("pkg: installed obsos ", 120_000),
             // Каталог для файла базы SQLite — корень живой системы только
             // для чтения, домашний каталог пишется.
             Step::Line("run /opt/obsos/bin/depsprobe /home/roman"),
@@ -21049,7 +21049,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             Step::Line("run /opt/obsos/bin/servoprobe /home/roman"),
             Step::Await("servoprobe: start", 60_000),
             Step::Await("servoprobe: ok swgl context", 60_000),
@@ -21098,7 +21098,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             Step::Line("run /opt/obsos/bin/obsos"),
             Step::Await("desktop     : opened 'OBSOS (BETA) — Браузер' for ", 120_000),
             Step::Await("browser: load status Complete", 120_000),
@@ -21189,7 +21189,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             Step::Line("run /opt/obsos/bin/obsos"),
             Step::Await("desktop     : opened 'OBSOS (BETA) — Браузер' for ", 120_000),
             Step::Await("browser: load status Complete", 120_000),
@@ -21310,7 +21310,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await(PROMPT, BOOT),
             Step::AwaitAny("ramvol      : ", 60_000),
             Step::AwaitAny("live pkg    : installing /usb", 120_000),
-            Step::AwaitAny("pkg: installed obsos 0.1, ", 300_000),
+            Step::AwaitAny("pkg: installed obsos ", 300_000),
             Step::AwaitAny("dhcp: lease ", 60_000),
             // Ярлык «Браузер» на столе появляется сам, когда пакет встал
             // (четверо системных + он).
@@ -21396,7 +21396,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             Step::Line("run /opt/obsos/bin/obsos https://web.pynop.online/"),
             Step::Await("desktop     : opened 'OBSOS (BETA) — Браузер' for ", 120_000),
             Step::Await("browser: url https://web.pynop.online/", 60_000),
@@ -21490,7 +21490,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             Step::Line("mkdir /home/roman/.config"),
             Step::Wait(500),
             Step::Line("mkdir /home/roman/.config/obsos"),
@@ -21574,7 +21574,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             // Local storage first: a fresh counter, then the same page after a restart.
             Step::Line("run /opt/obsos/bin/obsos http://10.0.2.2:{site}/storage.html#reset"),
             Step::Await("desktop     : opened 'OBSOS (BETA) — Браузер' for ", 120_000),
@@ -21613,7 +21613,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "obsos-webgl",
-        about: "OBSOS BETA (26.11): the desktop shortcut reads \"Браузер (BETA)\" and the window title \"OBSOS (BETA) — …\"; a host page asks for WebGL, WebGL2, RTCPeerConnection and getUserMedia. On FossAi WebGL is an honest refusal (getContext() is null: no GPU connection under swgl, no crash) and RTCPeerConnection is absent (no GStreamer); a 2D canvas draws.",
+        about: "OBSOS BETA (26.11): the desktop shortcut reads \"Браузер (BETA)\" and the window title \"OBSOS (BETA) — …\"; a host page asks for WebGL, WebGL2, RTCPeerConnection and getUserMedia. On FossAi WebGL is an honest refusal (getContext() is null: no GPU connection under swgl, no crash) and since OBSOS 0.2.2 (21.12) RTCPeerConnection is a function (calls through obsos-media, no GStreamer; getUserMedia stays off on a plain http page - not a secure context); a 2D canvas draws.",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -21643,14 +21643,14 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             // The desktop re-reads its icons on `packages_changed`.
             Step::Wait(8_000),
             Step::Move(1, 0),
             Step::Painted("obsos-beta-desktop"),
             Step::Line("run /opt/obsos/bin/obsos http://10.0.2.2:{site}/webgl.html"),
             Step::Await("desktop     : opened 'OBSOS (BETA) — Браузер' for ", 120_000),
-            Step::AwaitAny("obsos-webgl: webgl=no webgl2=no rtc=undefined", 180_000),
+            Step::AwaitAny("obsos-webgl: webgl=no webgl2=no rtc=function", 180_000),
             Step::Wait(5_000),
             Step::Move(1, 0),
             Step::Painted("obsos-beta-webgl"),
@@ -21661,10 +21661,63 @@ pub const ALL: &[Scenario] = &[
             Step::Await("browser: closed", 60_000),
         ],
     },
+    // OBSOS 0.2.2 on Servo 0.9 in the image (21.12.2026): the package carries
+    // the version of the OBSOS tree it was built from (ports/servo/OBSOS_REV,
+    // build/linux/servo-browser-<arch>.version), the About page shows the
+    // pinned Servo version (OBSOS 078e577). The version here moves with
+    // OBSOS_REV.
+    Scenario {
+        name: "obsos-about",
+        about: "OBSOS 0.2.2 on Servo 0.9.0 (21.12): the package installs as obsos 0.2.2, the browser opens obsos://about in a desktop window, the page says version 0.2.2 and Servo 0.9.0 (snapshot obsos-about).",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "4096M",
+        extra: &["-smp", "4"],
+        steps: &[
+            Step::Await("root        : ext2 at LBA", BOOT),
+            Step::Await(PROMPT, 90_000),
+            Step::AwaitAny("init: 'drvd' finished", 60_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            Step::Line("run /bin/pkg remove obsos"),
+            Step::Wait(3_000),
+            Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
+            Step::Await("pkg: installed obsos 0.2.2, ", 180_000),
+            // A restored session or the first-run demo tab would come first.
+            Step::Line("rm /home/roman/.config/obsos/default/session.json"),
+            Step::Wait(1_000),
+            Step::Line("run /opt/obsos/bin/obsos obsos://about"),
+            Step::Await("desktop     : opened 'OBSOS (BETA) — Браузер' for ", 120_000),
+            Step::AwaitAny("browser: load status Complete", 300_000),
+            Step::Wait(6_000),
+            Step::Move(1, 0),
+            Step::Painted("obsos-about"),
+            Step::Absent("panicked at"),
+            Step::Absent("user        : killed by"),
+            Step::Absent("KERNEL PANIC"),
+            Step::Key("ctrl-shift-q"),
+            Step::Await("browser: closed", 60_000),
+        ],
+    },
     // OBSOS calls without GStreamer (28.11, OBSOS branch feat/freeos-webrtc,
-    // obsos-media: str0m + Opus + H.264): the OBSOS build comes from
-    // FOSSAI_OBSOS_DIR (package.rs), e.g.
-    //   set "FOSSAI_OBSOS_DIR=E:\BlueGit\FreeOpenSourseSystemAI\build\obsos-webrtc-out"
+    // obsos-media: str0m + Opus + H.264): since 21.12 the calls are in OBSOS
+    // main (0.2.2, Servo 0.9) and in the shared build/linux build, so no
+    // FOSSAI_OBSOS_DIR is needed (it still picks another build, package.rs).
     // The page calls itself: the microphone both ways (28.11: SYS_SOUND
     // SOUND_MIC_* - the HDA input of an `hda-micro` codec on `-audiodev none`,
     // silence, but the stream runs and frames are read), the screen
@@ -21706,7 +21759,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             // MediaDevices is [SecureContext] in Servo and http://10.0.2.2 is not a
             // secure context (127.0.0.1 and https are): the page goes in as a file.
             Step::Line("run /bin/fetch http://10.0.2.2:{site}/webrtc.html /home/roman/webrtc.html"),
@@ -21773,7 +21826,7 @@ pub const ALL: &[Scenario] = &[
             Step::Line("run /bin/pkg remove obsos"),
             Step::Wait(3_000),
             Step::Line("run /bin/pkg install /media/obsos-0.1.fpk"),
-            Step::Await("pkg: installed obsos 0.1, ", 180_000),
+            Step::Await("pkg: installed obsos ", 180_000),
             // OBSOS restores the last session (F:\ObsosBrowser, 26.11): tabs left
             // on the installed disk by other scenarios would shift the tab numbers.
             Step::Line("rm /home/roman/.config/obsos/default/session.json"),
@@ -21825,7 +21878,9 @@ pub const ALL: &[Scenario] = &[
             Step::Key("ctrl-shift-s"),
             Step::Await("browser: shortcut SyncNow(None)", 60_000),
             Step::Await("browser: sync start (Папка)", 20_000),
-            Step::Await("browser: sync ok pushed 1 ", 120_000),
+            // OBSOS 0.2.2 (21.12) pushes the bookmark together with another
+            // profile operation ("pushed 2"), 0.1.x pushed it alone.
+            Step::Await("browser: sync ok pushed ", 120_000),
             Step::Absent("browser: sync failed"),
             // Ctrl+F — поиск на странице (скрипт подсвечивает совпадения).
             Step::Key("ctrl-f"),

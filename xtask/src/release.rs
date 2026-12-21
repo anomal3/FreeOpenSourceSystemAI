@@ -32,12 +32,11 @@ fn release_env() {
         if std::env::var_os("FOSSAI_LIVE_APPS").is_none() {
             std::env::set_var("FOSSAI_LIVE_APPS", "0");
         }
-        if std::env::var_os("FOSSAI_OBSOS_DIR").is_none() {
-            let dir = paths::build_dir().join("obsos-webrtc-out");
-            if dir.is_dir() {
-                std::env::set_var("FOSSAI_OBSOS_DIR", dir);
-            }
-        }
+        // OBSOS: since 21.12 the shared build/linux/servo-browser-<arch> is
+        // OBSOS 0.2.2 on Servo 0.9 with the calls (ports/servo/OBSOS_REV), the
+        // same file the test harness packs. The old default build/obsos-webrtc-out
+        // (0.1.1 on Servo 0.8) is no longer picked up; FOSSAI_OBSOS_DIR still
+        // overrides it by hand.
         // Network components (21.12, the owner's decision): Proton, Wine,
         // Chromium, OBS and VLC are not on the ISO any more - the release
         // repository carries them (`cargo xtask repo -r`, `components`), the

@@ -361,7 +361,8 @@ pub const GAMES: [&str; 15] = [
 
 /// Браузер на Servo (план «Servo нативно», N4–N9) — пакетом, как и задумано
 /// в N9: движок — десятки мегабайт, RAM-диску живой системы они не по силам.
-/// Пока в нём проверка SpiderMonkey `jsprobe` (N4).
+/// Имя файла осталось прежним (установщик, `\FREEOS\PKG\OBSOS.FPK`,
+/// сценарии); версия OBSOS — в описи пакета (`obsos_version`, 21.12: 0.2.2).
 pub const SERVO_PACKAGE: &str = "obsos-0.1.fpk";
 
 /// Пакет `servo`: программы, собранные Linux-хостом сборки
@@ -396,6 +397,25 @@ fn obsos_browser(arch: Arch) -> Option<std::path::PathBuf> {
     crate::ruststd::linux_host_program("servo-browser", arch)
 }
 
+/// OBSOS and Servo versions of a browser build: `<browser>.version` next to the
+/// program (written by `ports/servo/builder/build-servoprobe.sh` from the OBSOS
+/// tree it built, 21.12.2026: `obsos=0.2.2`, `servo=0.9.0`, `head=<commit>`).
+/// An older build without the file is OBSOS 0.1 on Servo 0.8.
+fn obsos_version(browser: Option<&std::path::Path>) -> (String, String) {
+    let mut obsos = String::from("0.1");
+    let mut servo = String::from("0.8");
+    if let Some(text) = browser.and_then(|b| fs::read_to_string(format!("{}.version", b.display())).ok()) {
+        for line in text.lines() {
+            match line.trim().split_once('=') {
+                Some(("obsos", v)) if !v.trim().is_empty() => obsos = v.trim().to_string(),
+                Some(("servo", v)) if !v.trim().is_empty() => servo = v.trim().to_string(),
+                _ => {}
+            }
+        }
+    }
+    (obsos, servo)
+}
+
 fn servo_package(arch: Arch, probes: bool) -> Result<Option<Vec<u8>>> {
     let jsprobe = crate::ruststd::linux_host_program("jsprobe", arch);
     if probes && jsprobe.is_none() {
@@ -407,11 +427,14 @@ fn servo_package(arch: Arch, probes: bool) -> Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     // OBSOS — Open Browser for System Open Source («Обсос»; Роман, 08.11.2026):
-    // браузер FreeOS на движке Servo.
-    let mut servo = Builder::new(Kind::Package, "obsos", "0.1");
+    // браузер FreeOS на движке Servo. Версия — та, из которой собран браузер
+    // (21.12.2026: 0.2.2 на Servo 0.9.0 из J:\ObsosBrowser, ports/servo/OBSOS_REV).
+    let (version, engine) = obsos_version(obsos_browser(arch).as_deref());
+    say!("OBSOS {version} (Servo {engine})");
+    let mut servo = Builder::new(Kind::Package, "obsos", &version);
     // BETA (Roman, 26.11.2026): name, description and caption say so.
-    servo.field("summary", "OBSOS (BETA), the FreeOS web browser (Servo engine, SpiderMonkey, software rendering)");
-    servo.field("about", "браузер OBSOS (BETA, Open Browser for System Open Source) на движке Servo; WebGL и звонки WebRTC на FossAi пока не работают");
+    servo.field("summary", &format!("OBSOS {version} (BETA), the FossAi web browser (Servo {engine} engine, SpiderMonkey, software rendering)"));
+    servo.field("about", &format!("браузер OBSOS {version} (BETA, Open Browser for System Open Source) на движке Servo {engine}; звонки WebRTC (obsos-media), микрофон и показ экрана; WebGL на FossAi пока не работает"));
     // Как у NetSurf: окна, файлы (база SQLite, кеш), сеть (TLS через петлю у
     // depsprobe — без `net` даже bind на 127.0.0.1 отказан). `jit` — когда
     // SpiderMonkey пойдёт с JIT (N12).

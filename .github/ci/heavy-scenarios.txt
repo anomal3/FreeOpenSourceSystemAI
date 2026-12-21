@@ -17,7 +17,7 @@ obs      | build/toolchain/games/debian-12.fpk,build/toolchain/games/obs-30.fpk 
 vlc      | build/toolchain/games/debian-12.fpk,build/toolchain/games/vlc-3.0.fpk | FOSSAI_WITH_VLC | vlc
 rupor    | build/toolchain/games/debian-12.fpk,build/toolchain/games/rupor-1.9.50.fpk | FOSSAI_WITH_RUPOR | rupor-linux
 java     | build/toolchain/games/jbr-25.fpk | FOSSAI_WITH_RIDER | java rider vbox-show
-obsos    | build/linux/jsprobe-x86_64,build/linux/servo-browser-x86_64 | - | servo-js servo-deps servo-page servo-window obsos-sites obsos-github obsos-downloads obsos-web obsos-rupor obsos-storage obsos-webgl obsos-webrtc
+obsos    | build/linux/jsprobe-x86_64,build/linux/servo-browser-x86_64 | - | servo-js servo-deps servo-page servo-window obsos-sites obsos-github obsos-downloads obsos-web obsos-rupor obsos-storage obsos-webgl obsos-about obsos-webrtc
 craft    | build/linux/gridcraft-x86_64,build/linux/wordcraft-x86_64,build/linux/pdfcraft-x86_64,build/linux/mailcraft-x86_64 | - | craft-gridcraft craft-wordcraft craft-pdfcraft craft-mailcraft files-open-types
 mono     | build/toolchain/sysroot/x86_64/bin/mono,build/toolchain/mono-bcl | - | mono mono-net mono-installed mono-drawing mono-forms mono-popups
 # Need the owner's machine, never a runner: mstsc of Windows, his Windows PC

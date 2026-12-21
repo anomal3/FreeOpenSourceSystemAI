@@ -227,6 +227,35 @@ off_t lseek(int fd, off_t offset, int whence) {
     return position < 0 ? freeos_set_errno(position) : (off_t)position;
 }
 
+/* pread/pwrite (21.12.2026): Rust std `FileExt::read_at`/`write_at` зовут их,
+ * Servo 0.9 (OBSOS 0.2.2) — тоже. Своего вызова «чтение с места» у ядра нет:
+ * встать на `offset`, прочитать/записать и вернуть прежнее место. Это не
+ * атомарно для двух потоков на ОДНОМ дескрипторе — как pread у newlib без
+ * поддержки ядра. */
+ssize_t pread(int fd, void *buf, size_t count, off_t offset) {
+    off_t here = lseek(fd, 0, SEEK_CUR);
+    if (here < 0 || lseek(fd, offset, SEEK_SET) < 0) {
+        return -1;
+    }
+    ssize_t done = read(fd, buf, count);
+    int saved = errno;
+    lseek(fd, here, SEEK_SET);
+    errno = saved;
+    return done;
+}
+
+ssize_t pwrite(int fd, const void *buf, size_t count, off_t offset) {
+    off_t here = lseek(fd, 0, SEEK_CUR);
+    if (here < 0 || lseek(fd, offset, SEEK_SET) < 0) {
+        return -1;
+    }
+    ssize_t done = write(fd, buf, count);
+    int saved = errno;
+    lseek(fd, here, SEEK_SET);
+    errno = saved;
+    return done;
+}
+
 int isatty(int fd) {
     long answer = freeos_syscall(SYS_ISATTY, fd, 0, 0);
     if (answer < 0) {

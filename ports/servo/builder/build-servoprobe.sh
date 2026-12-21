@@ -1,9 +1,9 @@
 #!/bin/sh
-# Собрать OBSOS (браузер на Servo 0.8) и servoprobe под <арх>-unknown-freeos.
+# Собрать OBSOS (браузер на Servo 0.9, с 21.12.2026; до того 0.8) и servoprobe под <арх>-unknown-freeos.
 #
 # Исходники OBSOS — отдельный проект (git https://github.com/anomal3/OBSOS,
 # MIT OR Apache-2.0, крейт obsos-fossai). С 26.11.2026 на ПК Романа это
-# F:\ObsosBrowser, и берётся его РАБОЧЕЕ ДЕРЕВО (незакоммиченные правки
+# F:\ObsosBrowser, с 21.12 — J:\ObsosBrowser, и берётся его РАБОЧЕЕ ДЕРЕВО (незакоммиченные правки
 # тоже): ports/servo/snapshot-obsos.ps1 копирует его в build/obsos-src
 # (= /work/build/obsos-src здесь) и пишет .obsos-source — из чего снимок.
 # ports/servo/OBSOS_REV — коммит, поверх которого лежит рабочее дерево.
@@ -41,8 +41,10 @@ export CARGO_TARGET_DIR=/cache/target-servo
 . /work/ports/servo/builder/servo-env.sh
 
 # SpiderMonkey — как у jsprobe (build-jsprobe.sh): копия mozjs_sys с ОС freeos.
-MOZJS_SYS=mozjs_sys-153.6.0-1
-sh /work/ports/servo/mozjs/prepare.sh
+# Версия — из Cargo.lock OBSOS (Servo 0.9: 153.8.0-0, Servo 0.8: 153.6.0-1).
+MOZJS_VERSION=$(grep -A1 '^name = "mozjs_sys"' "$OBSOS/Cargo.lock" | sed -n 's/^version = "\(.*\)"/\1/p' | tr -d '\r' | head -1)
+MOZJS_SYS=mozjs_sys-$MOZJS_VERSION
+sh /work/ports/servo/mozjs/prepare.sh "$MOZJS_VERSION"
 mkdir -p /cache/src
 (cd /work/build/servo && tar --exclude=.git -cf - "$MOZJS_SYS") | (cd /cache/src && tar -xmf - --keep-newer-files 2>/dev/null || true)
 echo "mozjs_sys = { path = \"/cache/src/$MOZJS_SYS\" }" >> /tmp/patches.toml
@@ -109,4 +111,12 @@ mkdir -p /work/build/linux
 cp -f "$CARGO_TARGET_DIR/$TRIPLE/release/servoprobe" "/work/build/linux/servoprobe-$ARCH"
 # OBSOS на столе FossAi (obsos-fossai/src/bin/browser.rs) — /opt/obsos/bin/obsos.
 cp -f "$CARGO_TARGET_DIR/$TRIPLE/release/browser" "/work/build/linux/servo-browser-$ARCH"
+# Версии для пакета (xtask package.rs `obsos_version`, 21.12.2026): OBSOS — из
+# [workspace.package] его Cargo.toml, Servo — закреплённая там же `servo = "=X"`.
+{
+    echo "obsos=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)".*/\1/p' "$OBSOS/Cargo.toml" | tr -d '\r' | head -1)"
+    echo "servo=$(sed -n 's/^servo = { version = "=\([^"]*\)".*/\1/p' "$OBSOS/Cargo.toml" | tr -d '\r' | head -1)"
+    echo "head=$HAVE"
+} > "/work/build/linux/servo-browser-$ARCH.version"
+cat "/work/build/linux/servo-browser-$ARCH.version"
 ls -la "/work/build/linux/servoprobe-$ARCH" "/work/build/linux/servo-browser-$ARCH"

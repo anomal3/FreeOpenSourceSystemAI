@@ -1,34 +1,40 @@
 # Снимок исходников OBSOS для сборки FossAi: build\obsos-src (внутри
 # контейнера fossai-builder — /work/build/obsos-src, отдельный том не нужен).
 #
-# Источник с 26.11.2026 — проект F:\ObsosBrowser (git anomal3/OBSOS), причём
+# Источник с 26.11.2026 — проект OBSOS (git anomal3/OBSOS); с 21.12.2026 он на
+# ПК в J:\ObsosBrowser (раньше F:\ObsosBrowser), OBSOS 0.2.2 на Servo 0.9. Причём
 # РАБОЧЕЕ ДЕРЕВО со всеми незакоммиченными правками. Его репозиторий не
 # трогается: копируются только исходники (без .git, target, dist, vendor —
 # vendor/ пересоздаёт `cargo xtask vendor` в контейнере). Рядом пишется
 # .obsos-source: коммит, список изменённых файлов и хеш diff — по нему
 # build-servoprobe.sh печатает, из чего собран браузер.
 #
-#   powershell -NoProfile -ExecutionPolicy Bypass -File ports\servo\snapshot-obsos.ps1 [-Src F:\ObsosBrowser] [-Rev <ветка|коммит>]
+#   powershell -NoProfile -ExecutionPolicy Bypass -File ports\servo\snapshot-obsos.ps1 [-Src J:\ObsosBrowser] [-Rev <ветка|коммит>]
 #
 # Другая ветка (28.11): -Src на её рабочее дерево (git worktree), например
 # `-Src F:\ObsosBrowser-wt\freeos-webrtc` (звонки obsos-media), — или
 # `-Rev feat/freeos-webrtc`: тогда берётся ЗАКОММИЧЕННОЕ дерево этой ветки
 # (git archive), без чьих-либо незакоммиченных правок, и рабочее дерево
 # -Src не читается вовсе. Без -Rev — как прежде, рабочее дерево -Src.
-param([string]$Src = 'F:\ObsosBrowser', [string]$Rev = '')
+# Для образа (воспроизводимо): -Rev (Get-Content ports\servo\OBSOS_REV -First 1).
+#
+# Диск J: — без владельцев файлов (git отвергает его как «dubious ownership»),
+# поэтому git зовётся с safe.directory на этот каталог.
+param([string]$Src = 'J:\ObsosBrowser', [string]$Rev = '')
 $ErrorActionPreference = 'Stop'
+$GitSrc = @('-c', "safe.directory=$($Src -replace '\\', '/')", '-C', $Src)
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $dst = Join-Path $root 'build\obsos-src'
 $from = $Src
 if ($Rev) {
-    $head = (& git -C $Src rev-parse --verify "$Rev^{commit}").Trim()
+    $head = (& git @GitSrc rev-parse --verify "$Rev^{commit}").Trim()
     if ($LASTEXITCODE -ne 0 -or -not $head) { throw "нет ревизии $Rev в $Src" }
     # git archive в файл (через конвейер PowerShell 5 двоичные данные портятся).
     $from = Join-Path $root 'build\obsos-src-export'
     $tar = "$from.tar"
     if (Test-Path $from) { Remove-Item -Recurse -Force $from }
     New-Item -ItemType Directory -Force $from | Out-Null
-    & git -C $Src archive --format=tar -o $tar $head
+    & git @GitSrc archive --format=tar -o $tar $head
     if ($LASTEXITCODE -ne 0) { throw "git archive: код $LASTEXITCODE" }
     & tar -xf $tar -C $from
     if ($LASTEXITCODE -ne 0) { throw "tar: код $LASTEXITCODE" }
@@ -48,9 +54,9 @@ if ($Rev) {
     $diff = ''
     $source = "$Src @ $Rev (git anomal3/OBSOS, committed tree)"
 } else {
-    $head = (& git -C $Src rev-parse HEAD).Trim()
-    $status = & git -C $Src status --porcelain
-    $diff = (& git -C $Src diff HEAD --binary) -join "`n"
+    $head = (& git @GitSrc rev-parse HEAD).Trim()
+    $status = & git @GitSrc status --porcelain
+    $diff = (& git @GitSrc diff HEAD --binary) -join "`n"
     $source = "$Src (git anomal3/OBSOS)"
 }
 $sha = [Security.Cryptography.SHA256]::Create()
