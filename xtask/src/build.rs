@@ -380,7 +380,7 @@ fn user_triple(arch: Arch) -> &'static str {
 }
 
 /// Имена пользовательских программ. Они же — имена файлов в `/bin`.
-pub const USER_PROGRAMS: [&str; 73] = [
+pub const USER_PROGRAMS: [&str; 74] = [
     "hello", "crash", "peek", "perms", "count", "spin", "forever", "nap", "save", "wc", "ls",
     "ask", "vec", "mc", "pkg", "init", "svclog", "svcbad", "dhcp", "echod", "echoc", "sockfd", "sshd",
     "cat", "sysupdate", "fetch", "memtest", "filemap", "posix", "winshow", "sysmon", "files",
@@ -418,6 +418,8 @@ pub const USER_PROGRAMS: [&str; 73] = [
     "mstsc",
     // Error reports and the hardware profile to the bug tracker (29.11).
     "bugreport",
+    // «Программы и компоненты»: удаление программ со следами (21.12).
+    "appwiz",
 ];
 
 /// Программы, которые в `/bin` **не** едут.
@@ -429,7 +431,9 @@ pub const USER_PROGRAMS: [&str; 73] = [
 /// установочный носитель не попадают.
 // `ldhost` (11.12), the Linux driver host, is not here: it is GPL-2.0-only and is
 // built apart, see [`build_ldhost`].
-pub const PACKAGED_PROGRAMS: [&str; 4] = ["greet", "edudrv", "ath12kfw", "ddk"];
+// `uninstdemo` (21.12): the program of the sample package `demo` of the
+// scenario `appwiz-traces` (`appwizdemo.rs`).
+pub const PACKAGED_PROGRAMS: [&str; 5] = ["greet", "edudrv", "ath12kfw", "ddk", "uninstdemo"];
 
 /// Собрать программы, исполняющиеся вне ядра.
 ///

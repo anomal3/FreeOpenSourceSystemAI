@@ -166,7 +166,7 @@ static GROUPS: [Group; 9] = [
         icon: Fi::Package,
         tint: (0xB3, 0x9D, 0xF5),
         items: &[
-            item("Программы и компоненты", "пакеты fpk: версии, удаление", Fi::Package, Go::Page("packages"), "appwiz.cpl programs features packages pkg uninstall"),
+            item("Программы и компоненты", "пакеты, компоненты, программы Windows: удаление со следами", Fi::Package, Go::Prog("appwiz"), "appwiz.cpl programs features packages pkg uninstall traces leftovers wine"),
             item("Приложения", "установленное и его место", Fi::Apps, Go::Page("apps"), "apps applications"),
             item("Программы по умолчанию", "какая программа открывает тип файла", Fi::FolderOpen, Go::Page("defaultapps"), "default apps associations"),
             item("Автозагрузка", "что стартует при входе", Fi::Play, Go::Prog("startup"), "startup autostart"),

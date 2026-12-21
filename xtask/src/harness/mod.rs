@@ -4761,6 +4761,26 @@ fn prepare_drives(
                 let bytes = std::fs::read(&path).with_context(|| format!("sdk-dotnet: нет пакета {}: dotnet new fossai-winforms -n SdkDemo, dotnet build -c Release в build/sdk-test", path.display()))?;
                 crate::package::place_media_file(&disk, "sdkdemo.fpk", &bytes)?;
             }
+            // appwiz-traces (21.12): the sample package `demo` in `/media` and
+            // the system traces a service of it would leave (root's files in
+            // /etc and /var, the system hive `demo`) - «Программы и
+            // компоненты» must find and remove them through UAC.
+            if scenario.name == "appwiz-traces" {
+                let bytes = crate::appwizdemo::package(arch, built.release)?;
+                crate::package::place_media_file(&disk, crate::appwizdemo::FILE, &bytes)?;
+                let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                for dir in ["var/lib/demo", "etc/registry"] {
+                    if fs.lookup_path(dir)?.is_none() {
+                        fs.create_dir_path(dir, 0o755, 0, 0)?;
+                    }
+                }
+                for (path, text) in crate::appwizdemo::SYSTEM_FILES {
+                    let _ = fs.remove_path(path);
+                    fs.write_file_path(path, text.as_bytes(), 0o644, 0, 0)?;
+                }
+                fs.finish()?;
+                say!("стенд: гостю положены /media/{} и системные следы demo", crate::appwizdemo::FILE);
+            }
             // fpk-update (14.12): the console template `FpkCon` packed as three
             // versions (1.0.0 with `assets/old.txt`, 1.1.0 with `assets/new.txt`,
             // 0.9.0) and `SdkDemo`, both by a fresh `cargo-fossai`

@@ -614,6 +614,8 @@ impl SettingsView {
             _ => String::from(Section::Packages.blurb()),
         };
         let mut y = row(pass, x, y, w, Some(Fi::Package), "Пакеты", &count, Ctl::Nav, Some(Deed::Open(Section::Packages)));
+        // 21.12: the list of everything installed and its removal with traces.
+        y = row(pass, x, y, w, Some(Fi::Trash), "Программы и компоненты", "Пакеты, компоненты и программы Windows: удаление со следами, поиск остатков", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/appwiz")));
         y = nav_row(pass, x, y, w, Section::Components);
         y = nav_row(pass, x, y, w, Section::Services);
         y = nav_row(pass, x, y, w, Section::DefaultApps);
@@ -701,6 +703,7 @@ impl SettingsView {
                     }
                 }
                 y = self.windows_programs(pass, x, y, w);
+                y = row(pass, x, y, w, Some(Fi::Trash), "Удаление со следами", "«Программы и компоненты»: следы в реестре и на диске, поиск остатков", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/appwiz")));
                 y = pass.group(x, y, w, "Установка");
                 y = row(pass, x, y, w, Some(Fi::Download), "Установить пакет из файла", "Файлы .fpk с носителя, из домашнего каталога и со стола", Ctl::Button("Обзор…", Weight::Primary), Some(Deed::ChooseFile));
                 y = pass.group(x, y, w, "Источник");

@@ -607,6 +607,8 @@ fn install_file(path: &str) -> i64 {
         println("pkg: the files are in place but the registry entry could not be written");
         return 1;
     }
+    // 21.12: how the package was signed - «Программы и компоненты» show it.
+    write_signature(name, if developer { "developer" } else if header.is_signed() { "trusted" } else { "unsigned" });
 
     match &previous {
         Some(old) => Line::new()
@@ -899,6 +901,11 @@ fn remove_package(name: &str) -> i64 {
     if remove(registry.as_str()) < 0 {
         println("pkg: the files are gone but the registry entry stayed");
         failed += 1;
+    } else {
+        // 21.12: «Программы и компоненты» look for what the removed
+        // package left (its settings, cache, keys) by this list.
+        remove(&alloc::format!("{REGISTRY}/{name}.sig"));
+        note_removed(name, manifest.version().unwrap_or(""));
     }
     registry.truncate(0);
 
@@ -1244,6 +1251,29 @@ fn write_registry(name: &str, text: &str) -> bool {
     }
     remove(path.as_str());
     rename(fresh.as_str(), path.as_str()) >= 0
+}
+
+/// `/var/lib/pkg/<имя>.sig`: `trusted`, `developer` или `unsigned` (21.12).
+fn write_signature(name: &str, word: &str) {
+    let path = alloc::format!("{REGISTRY}/{name}.sig");
+    remove(&path);
+    let fd = create(&path, 0o644);
+    if fd >= 0 {
+        write(fd, word.as_bytes());
+        write(fd, b"\n");
+        close(fd);
+    }
+}
+
+/// Строка `<имя> <версия>` в конец `/var/lib/pkg/removed.log` (21.12).
+fn note_removed(name: &str, version: &str) {
+    let path = alloc::format!("{REGISTRY}/removed.log");
+    let fd = user_progs::open_write(&path, true, false);
+    if fd >= 0 {
+        user_progs::seek(fd, 0, user_progs::SEEK_END);
+        write(fd, alloc::format!("{name} {version}\n").as_bytes());
+        close(fd);
+    }
 }
 
 /// Прочитать запись реестра как манифест.

@@ -332,7 +332,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 90] = [
+const PROGRAMS: [(&CStr16, &str); 91] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -425,6 +425,8 @@ const PROGRAMS: [(&CStr16, &str); 90] = [
     (cstr16!("\\FREEOS\\BIN\\MSTSC"), "mstsc"),
     // Bug tracker client (29.11): `BUGREPT` on the medium, 8.3.
     (cstr16!("\\FREEOS\\BIN\\BUGREPT"), "bugreport"),
+    // «Программы и компоненты»: удаление со следами (21.12).
+    (cstr16!("\\FREEOS\\BIN\\APPWIZ"), "appwiz"),
     // Окно «Открыть» / «Сохранить как» / «Выбор папки» для всех программ (20.11).
     (cstr16!("\\FREEOS\\BIN\\FILEDLG"), "filedlg"),
     // Системные инструменты (фаза П1/П2, 20.11) и «Администрирование» (П3):

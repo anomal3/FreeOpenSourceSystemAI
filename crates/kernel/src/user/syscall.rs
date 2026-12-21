@@ -1940,8 +1940,20 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     // changes only which system icons the desktop shows.
     // 25.11: `netcfg` without arguments — «Сетевые подключения» shows the
     // adapter to everyone; changing it stays root's.
-    let open_window = text.trim().starts_with("ui open ")
+    // 21.12: `elevate` - the helper of «Программы и компоненты» as root,
+    // always asked on the screen first (`ui::uac`), root too.
+    let elevated = crate::ui::uac::is_elevate(text)
+        && match crate::ui::uac::gate(crate::sched::current().as_u32(), text.trim()) {
+            crate::ui::uac::Verdict::Run => true,
+            crate::ui::uac::Verdict::Wait => return ERR_AGAIN,
+            crate::ui::uac::Verdict::Refused => return ERR_PERMISSION,
+        };
+    let open_window = elevated
+        || text.trim().starts_with("ui open ")
         || text.trim().starts_with("ui deskicons")
+        // 21.12: the pins of the session's desktop («Программы и компоненты»).
+        || matches!(text.trim(), "ui pins")
+        || text.trim().starts_with("ui unpin ")
         || crate::net::adapter::is_read_only(text);
     // 21.12, the DDK: `devmode on` and `consent` are the person's to say, for
     // root too (a program does not switch the mode on for itself); the mode

@@ -115,8 +115,42 @@ fn answer(yes: bool) {
     }
 }
 
+/// `elevate /bin/appwiz --system /tmp/appwiz-<N>.job` (21.12, «Программы и
+/// компоненты»): run the helper of the window as root once the person said
+/// yes - it removes a package and the traces in system folders. Always asked
+/// (as `devmode on`), and nothing but this one program line is accepted.
+#[must_use]
+pub fn is_elevate(command: &str) -> bool {
+    command.split_whitespace().next() == Some("elevate")
+}
+
+/// The program line `elevate` runs, if it is the one allowed.
+fn elevate_line(argument: &str) -> Option<&str> {
+    let line = argument.trim();
+    let job = line.strip_prefix("/bin/appwiz --system /tmp/appwiz-")?.strip_suffix(".job")?;
+    (!job.is_empty() && job.len() <= 12 && job.bytes().all(|b| b.is_ascii_digit())).then_some(line)
+}
+
+/// `elevate <line>` of the shell: start the line as root (the card was
+/// already answered, `user::syscall`).
+pub fn elevate(argument: &str) -> String {
+    let Some(line) = elevate_line(argument) else {
+        return String::from("elevate: FAILED only '/bin/appwiz --system /tmp/appwiz-<N>.job' is allowed");
+    };
+    match crate::user::spawn(line, crate::vfs::perm::Credentials::ROOT) {
+        Ok(id) => {
+            crate::kprintln!("  uac         : '{line}' started as root, task {id}");
+            alloc::format!("elevate: started as {id}")
+        }
+        Err(err) => alloc::format!("elevate: FAILED {err}"),
+    }
+}
+
 /// What the card says the command does.
 fn describe(command: &str) -> alloc::borrow::Cow<'static, str> {
+    if is_elevate(command) {
+        return alloc::borrow::Cow::Borrowed("«Программы и компоненты»: удалить программу или её следы в системных папках и реестре");
+    }
     // 21.12: the DDK's driver developer mode and «send the driver».
     if let Some(text) = crate::devmode::describe(command) {
         return alloc::borrow::Cow::Owned(text);

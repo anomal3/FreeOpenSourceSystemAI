@@ -660,3 +660,56 @@ pub fn start_command(words: &str) {
     }
     crate::kprintln!("  desktop     : start {}", describe_start());
 }
+
+/// `ui pins` — закреплённое в «Пуске» и на панели; `ui pin start|taskbar
+/// КЛЮЧ`, `ui unpin КЛЮЧ` (21.12, «Программы и компоненты»: закрепление
+/// удалённого пакета `pkg:<имя>` — его след). `pins` и `unpin` разрешены
+/// и не root (`user::syscall`): они меняют только стол того, кто вошёл.
+pub fn pin_command(words: &str) -> alloc::vec::Vec<String> {
+    let mut parts = words.split_whitespace();
+    let verb = parts.next().unwrap_or("pins");
+    let mut out = alloc::vec::Vec::new();
+    match verb {
+        "pins" => {
+            out.push(alloc::format!("start: {}", start_pins().join(" ")));
+            out.push(alloc::format!("taskbar: {}", task_pins_for(taskbar().mode).join(" ")));
+            let defaults: Vec<&str> = super::startapps::DEFAULT_PINS.iter().chain(super::startapps::DEFAULT_TASK_PINS.iter()).copied().collect();
+            out.push(alloc::format!("defaults: {}", defaults.join(" ")));
+        }
+        "pin" => {
+            let (place, key) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            if key.is_empty() {
+                out.push(String::from("usage: ui pin start|taskbar KEY"));
+            } else if place == "start" {
+                if !start_pinned(key) {
+                    toggle_start_pin(key);
+                }
+                out.push(alloc::format!("pinned {key} to the start menu"));
+            } else if place == "taskbar" {
+                if !task_pinned(key) {
+                    toggle_task_pin(key);
+                }
+                out.push(alloc::format!("pinned {key} to the taskbar"));
+            } else {
+                out.push(String::from("usage: ui pin start|taskbar KEY"));
+            }
+        }
+        "unpin" => {
+            let key = parts.next().unwrap_or("");
+            let mut what = alloc::vec::Vec::new();
+            if !key.is_empty() && start_pinned(key) {
+                toggle_start_pin(key);
+                what.push("start");
+            }
+            if !key.is_empty() && task_pinned(key) {
+                toggle_task_pin(key);
+                what.push("taskbar");
+            }
+            PIN_GEN.fetch_add(1, Ordering::Relaxed);
+            crate::kprintln!("  desktop     : unpin '{key}': {}", if what.is_empty() { String::from("was not pinned") } else { what.join(" and ") });
+            out.push(if what.is_empty() { alloc::format!("{key} was not pinned") } else { alloc::format!("unpinned {key} from {}", what.join(" and ")) });
+        }
+        _ => out.push(String::from("usage: ui pins | ui pin start|taskbar KEY | ui unpin KEY")),
+    }
+    out
+}

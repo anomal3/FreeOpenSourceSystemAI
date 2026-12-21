@@ -15,6 +15,7 @@
 #[macro_use]
 mod out;
 
+mod appwizdemo;
 mod arch;
 mod ath12k;
 mod btrfsfix;

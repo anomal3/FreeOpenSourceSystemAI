@@ -1937,11 +1937,14 @@ impl SettingsView {
                 self.programs = Programs::List;
                 self.action = 0;
             }
+            // 21.12: removal with its traces is one window and one logic -
+            // «Программы и компоненты» (`/bin/appwiz`) asks, removes the
+            // package and shows what it left.
             Deed::AskRemove(name) => {
-                kprintln!("  settings    : asks to remove '{name}'");
-                self.programs = Programs::Confirm(name);
+                kprintln!("  settings    : asks to remove '{name}' (appwiz)");
+                self.report = Some(pages::run(&format!("/bin/appwiz --remove {name}"), "«Программы и компоненты»"));
+                self.programs = Programs::List;
                 self.action = 0;
-                self.report = None;
             }
             Deed::Remove(name) => {
                 let line = format!("/bin/pkg remove {name}");

@@ -2042,6 +2042,9 @@ fn run_builtin(line: &str) -> bool {
         "whoami" => whoami(),
         // 21.12, the DDK: the driver developer mode and the person's consent
         // (both asked on the screen first, `ui::uac`, `user::syscall`).
+        // 21.12: «Программы и компоненты» - its helper as root (asked on
+        // the screen first, `ui::uac`).
+        "elevate" => sprintln!("  {}", crate::ui::uac::elevate(argument)),
         "devmode" | "consent" => {
             for line in crate::devmode::command(&alloc::format!("{command} {argument}"), user::session::credentials().uid) {
                 sprintln!("  {line}");
@@ -3311,6 +3314,14 @@ fn ui_status(argument: &str) {
     // Тема значков (22.11): `ui icons glossy|crisp`.
     if let Some(words) = argument.trim().strip_prefix("icons") {
         ui::appicon::command(words);
+        return;
+    }
+    // 21.12, «Программы и компоненты»: `ui pins`, `ui pin start|taskbar KEY`,
+    // `ui unpin KEY`.
+    if matches!(argument.trim().split_whitespace().next(), Some("pins" | "pin" | "unpin")) {
+        for line in ui::deskcfg::pin_command(argument.trim()) {
+            sprintln!("  ui {line}");
+        }
         return;
     }
     if let Some(words) = argument.trim().strip_prefix("start") {
