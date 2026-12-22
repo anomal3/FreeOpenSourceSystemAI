@@ -71,6 +71,8 @@ enum Spot {
     Pin,
     /// Плитка «Пароль».
     Password,
+    /// Другой пользователь (23.12) — номер в списке.
+    User(usize),
 }
 
 pub struct Lock {
@@ -95,14 +97,44 @@ pub struct Lock {
     shown_wait: Option<u64>,
     /// Места, уже напечатанные для стенда.
     logged: Vec<(Spot, Rect)>,
+    /// Кто может войти: имя записи и как её показать (23.12). У замка одной
+    /// записи — только она.
+    users: Vec<(String, String)>,
+    /// Кто выбран.
+    who: usize,
+    /// Пароль верен, стол готовится: ввода нет (`ui::logon`).
+    busy: bool,
 }
 
 impl Lock {
+    /// Замок того, кто вошёл.
     #[must_use]
     pub fn new() -> Self {
+        let me = crate::user::session::with_name(|name| String::from(name));
         let user = crate::user::signin::display_name();
-        let method = if crate::user::signin::has_pin() { Method::Pin } else { Method::Password };
+        Self::for_users(alloc::vec![(me, user)], 0)
+    }
+
+    /// Замок со всеми пользователями машины; выбран тот, кто вошёл (или
+    /// входил последним).
+    #[must_use]
+    pub fn choose() -> Self {
+        let me = crate::user::session::with_name(|name| String::from(name));
+        let users: Vec<(String, String)> =
+            crate::user::accounts::list().into_iter().map(|entry| (entry.name.clone(), crate::user::signin::display_name_of(&entry.name))).collect();
+        match users.iter().position(|(name, _)| *name == me) {
+            Some(at) if users.len() > 1 => Self::for_users(users, at),
+            _ => Self::new(),
+        }
+    }
+
+    fn for_users(users: Vec<(String, String)>, who: usize) -> Self {
+        let user = users[who].1.clone();
+        let method = if crate::user::signin::has_pin_of(&users[who].0) { Method::Pin } else { Method::Password };
         Self {
+            users,
+            who,
+            busy: false,
             phase: Phase::Clock,
             typed: String::new(),
             wrong: false,
@@ -126,6 +158,24 @@ impl Lock {
         let mut lock = Self::new();
         lock.setup = Some(super::oobe::Oobe::new(all, packages));
         lock
+    }
+
+    /// Имя выбранной записи (пусто — живая система).
+    #[must_use]
+    pub fn account(&self) -> String {
+        self.users[self.who].0.clone()
+    }
+
+    /// Пароль верен, стол другого человека готовится.
+    pub fn set_busy(&mut self) {
+        self.busy = true;
+        self.typed.clear();
+        self.message = None;
+        self.wrong = false;
+    }
+
+    fn has_pin(&self) -> bool {
+        crate::user::signin::has_pin_of(&self.users[self.who].0)
     }
 
     /// Идёт ли первая настройка.
@@ -152,6 +202,9 @@ impl Lock {
                 }
                 super::oobe::Outcome::Nothing => Outcome::Nothing,
             };
+        }
+        if self.busy {
+            return Outcome::Nothing;
         }
         let (enter, backspace, escape) =
             (matches!(code, KeyCode::Enter | KeyCode::KeypadEnter), code == KeyCode::Backspace, code == KeyCode::Escape);
@@ -196,7 +249,7 @@ impl Lock {
     /// Карточка входа: ПИН, если он задан.
     fn open_card(&mut self) {
         self.phase = Phase::Password;
-        self.method = if crate::user::signin::has_pin() { Method::Pin } else { Method::Password };
+        self.method = if self.has_pin() { Method::Pin } else { Method::Password };
         self.options = false;
         crate::kprintln!("  lock        : sign-in by {}", if self.method == Method::Pin { "PIN" } else { "password" });
     }
@@ -211,7 +264,7 @@ impl Lock {
             return Outcome::Redraw;
         }
         let verdict = match self.method {
-            Method::Pin => match signin::verify_pin(&self.typed) {
+            Method::Pin => match signin::verify_pin_of(&self.users[self.who].0, &self.typed) {
                 Some(ok) => Some(ok),
                 // ПИН удалили, пока экран был закрыт: вход паролем.
                 None => {
@@ -221,7 +274,7 @@ impl Lock {
                     return Outcome::Redraw;
                 }
             },
-            Method::Password => crate::user::session::verify_password(&self.typed),
+            Method::Password => crate::user::session::verify_password_of(&self.users[self.who].0, &self.typed),
         };
         self.typed.clear();
         match verdict {
@@ -257,6 +310,9 @@ impl Lock {
                 super::oobe::Outcome::Nothing => Outcome::Nothing,
             };
         }
+        if self.busy {
+            return Outcome::Nothing;
+        }
         if self.power.contains(x, y) {
             return Outcome::Power;
         }
@@ -264,7 +320,8 @@ impl Lock {
             // Учётная запись без пароля (живая система, телефон): касание
             // открывает стол сразу — карточке с полем ждать нечего, а набрать
             // Enter на телефоне с экрана блокировки нечем (03.11).
-            if crate::user::session::verify_password("").is_none() && !crate::user::signin::has_pin() {
+            let me = &self.users[self.who].0;
+            if self.users.len() == 1 && crate::user::session::verify_password_of(me, "").is_none() && !self.has_pin() {
                 return Outcome::Unlock;
             }
             self.open_card();
@@ -275,6 +332,18 @@ impl Lock {
         };
         match spot {
             Spot::Options => self.options = !self.options,
+            Spot::User(index) => {
+                if index != self.who {
+                    self.who = index;
+                    self.user = self.users[index].1.clone();
+                    self.typed.clear();
+                    self.wrong = false;
+                    self.hint = false;
+                    self.message = None;
+                    crate::kprintln!("  lock        : user '{}' chosen", self.users[index].0);
+                    self.open_card();
+                }
+            }
             Spot::Pin | Spot::Password => {
                 let method = if spot == Spot::Pin { Method::Pin } else { Method::Password };
                 if method != self.method {
@@ -328,7 +397,11 @@ impl Lock {
                 let hint = Rect::new(0, screen.bottom() - px(64) as i32, screen.w, px(24));
                 paint::text_centered(ctx, s, Role::Body, hint, "Нажмите любую клавишу", Color::rgb(0xC8, 0xD0, 0xDE));
             }
-            Phase::Password => self.card(ctx, s, screen, scale),
+            Phase::Password => {
+                self.card(ctx, s, screen, scale);
+                self.people(ctx, s, screen, scale);
+                self.log_spots();
+            }
         }
 
         // Кнопка выключения справа внизу, как в макете.
@@ -354,6 +427,11 @@ impl Lock {
         big_text_centered(ctx, s, avatar, &initial, scale);
         let name = Rect::new(0, avatar.bottom() + px(16) as i32, screen.w, px(32));
         paint::text_centered(ctx, s, Role::Heading, name, &self.user, WHITE);
+        if self.busy {
+            let line = Rect::new(0, name.bottom() + px(20) as i32, screen.w, px(24));
+            paint::text_centered(ctx, s, Role::Body, line, "Добро пожаловать", soft);
+            return;
+        }
         let field = Rect::new(cx - px(150) as i32, name.bottom() + px(20) as i32, px(300), px(40));
         draw::rounded(s, field, px(theme::R_ROW), Color::rgb(0x11, 0x15, 0x1D), 230);
         draw::rounded_stroke(s, field, px(theme::R_ROW), if self.wrong { p.bad } else { p.acc }, 255);
@@ -384,14 +462,21 @@ impl Lock {
         };
         paint::text_centered(ctx, s, Role::Caption, note, &text, color);
         y = note.bottom() + px(6) as i32;
-        let hint = signin::password_hint();
+        // 23.12: сеанс у стола один — вход другого человека закрывает его.
+        let other = super::logon::session_open().filter(|name| *name != self.users[self.who].0);
+        if let Some(name) = other {
+            let line = Rect::new(0, y, screen.w, px(20));
+            paint::text_centered(ctx, s, Role::Caption, line, &alloc::format!("Программы пользователя {name} будут закрыты"), soft);
+            y = line.bottom() + px(6) as i32;
+        }
+        let hint = signin::password_hint_of(&self.users[self.who].0);
         if self.hint && !pin && !hint.is_empty() {
             let line = Rect::new(0, y, screen.w, px(20));
             paint::text_centered(ctx, s, Role::Caption, line, &alloc::format!("Подсказка: {hint}"), soft);
             y = line.bottom() + px(6) as i32;
         }
         // «Параметры входа» — только когда есть из чего выбирать.
-        if signin::has_pin() {
+        if self.has_pin() {
             let label = "Параметры входа";
             let lw = ctx.face(Role::Body).width(label) + px(16);
             let link = Rect::new(cx - lw as i32 / 2, y + px(6) as i32, lw, px(28));
@@ -417,6 +502,42 @@ impl Lock {
                 paint::text_centered(ctx, s, Role::Caption, caption, if pin { "Вход по ПИН-коду" } else { "Вход по паролю" }, soft);
             }
         }
+    }
+
+    /// Пользователи машины слева внизу, как в Windows 11 (23.12): щелчок —
+    /// карточка этого человека.
+    fn people(&mut self, ctx: Ctx, s: &mut Surface, screen: Rect, scale: mini_ui::Scale) {
+        if self.users.len() < 2 || self.busy {
+            return;
+        }
+        let p = ctx.palette;
+        let px = |value: u32| value * scale;
+        let row_h = px(48);
+        let step = row_h + px(4);
+        let room = (screen.h / 2 / step).max(1) as usize;
+        let shown = self.users.len().min(room);
+        let mut y = screen.bottom() - px(24) as i32 - (step * shown as u32) as i32;
+        for index in 0..shown {
+            let row = Rect::new(px(24) as i32, y, px(260), row_h);
+            y += step as i32;
+            let chosen = index == self.who;
+            if chosen {
+                draw::rounded(s, row, px(theme::R_ROW), Color::rgb(0x30, 0x3A, 0x55), 210);
+            }
+            let side = px(32);
+            let avatar = Rect::new(row.x + px(8) as i32, row.y + (row_h - side) as i32 / 2, side, side);
+            draw::rounded(s, avatar, side / 2, p.acc, 255);
+            let initial: String = self.users[index].1.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
+            paint::text_centered(ctx.on(p.acc), s, Role::Title, avatar, &initial, WHITE);
+            let text_x = avatar.right() + px(12) as i32;
+            let on = ctx.on(Color::rgb(0x30, 0x3A, 0x55));
+            paint::text_clipped(on, s, Role::Body, text_x, paint::baseline(on, Role::Body, row), (row.right() - text_x) as u32, &self.users[index].1, WHITE);
+            self.spots.push((Spot::User(index), row));
+        }
+    }
+
+    /// Места для стенда — в журнал, когда они сменились.
+    fn log_spots(&mut self) {
         if self.spots == self.logged {
             return;
         }
@@ -426,6 +547,7 @@ impl Lock {
                 Spot::Options => "options",
                 Spot::Pin => "pin",
                 Spot::Password => "password",
+                Spot::User(index) => self.users[*index].0.as_str(),
             };
             crate::kprintln!("  lock        : lock spot {name} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h);
         }

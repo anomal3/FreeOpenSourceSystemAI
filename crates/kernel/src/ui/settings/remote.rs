@@ -183,7 +183,7 @@ pub(super) fn page(pass: &mut Pass, x: i32, y: i32, w: u32) {
         w,
         Some(Fi::Monitor),
         "Удалённый рабочий стол",
-        "Подключаться к этому компьютеру с другого клиентом RDP (mstsc)",
+        "Подключаться к этому компьютеру с другого (RDP, mstsc)",
         Ctl::Toggle(config.enabled),
         Some(Deed::Remote(RemoteDeed::Enable(!config.enabled))),
     );
@@ -200,8 +200,6 @@ pub(super) fn page(pass: &mut Pass, x: i32, y: i32, w: u32) {
             Ctl::Toggle(config.lock),
             Some(Deed::Remote(RemoteDeed::Lock(!config.lock))),
         );
-        y = pass.note(x, y, w, "Клавиатура и мышь этого компьютера служат только для входа: никто не сможет действовать здесь от вашего имени.");
-        y = pass.note(x, y, w, "Вход на этом компьютере завершает удалённый сеанс; после отключения компьютер остаётся заблокированным.");
     }
     y = row(
         pass,
@@ -210,12 +208,10 @@ pub(super) fn page(pass: &mut Pass, x: i32, y: i32, w: u32) {
         w,
         Some(Fi::ShieldCheck),
         "Требовать проверку подлинности на уровне сети",
-        "NLA (CredSSP, NTLMv2) — пароль проверяется до показа экрана",
+        "Пароль проверяется до показа экрана",
         Ctl::Toggle(config.nla),
         Some(Deed::Remote(RemoteDeed::Nla(!config.nla))),
     );
-    let port = format!("{}", config.port);
-    y = row(pass, x, y, w, Some(Fi::Server), "Порт удалённого рабочего стола", "TCP; открыт, только пока включено (сетевой фильтр пускает включённые службы)", Ctl::Mono(&port), None);
     // 23.12: «SSH-сервер» (`/bin/sshd`): ssh, sftp и scp с другого компьютера.
     y = pass.group(x, y, w, "SSH-сервер");
     let (ssh_on, ssh_port) = ssh_config();
@@ -227,37 +223,21 @@ pub(super) fn page(pass: &mut Pass, x: i32, y: i32, w: u32) {
         w,
         Some(Fi::Terminal),
         "SSH-сервер",
-        &format!("Вход по ssh, sftp и scp (ключи из authorized_keys): {ssh_state}"),
+        &format!("Вход по ключу: ssh, sftp, scp; порт {ssh_port}; {ssh_state}"),
         Ctl::Toggle(ssh_on),
         Some(Deed::Remote(RemoteDeed::Ssh(!ssh_on))),
     );
-    let ssh_port_text = format!("{ssh_port}");
-    y = row(pass, x, y, w, Some(Fi::Server), "Порт SSH", "TCP; меняется строкой port= в /etc/sshd.cfg (Редактор конфигурации)", Ctl::Mono(&ssh_port_text), None);
     y = pass.group(x, y, w, "Как подключиться");
     let address = crate::net::status()
         .filter(|status| !status.address.is_unspecified())
         .map_or_else(|| String::from("адрес ещё не получен"), |status| format!("{}", status.address));
     let target = if config.port == 3389 { address.clone() } else { format!("{address}:{}", config.port) };
-    y = row(pass, x, y, w, Some(Fi::Globe), "Имя этого компьютера в mstsc", "Win+R → mstsc → это имя, затем имя и пароль учётной записи", Ctl::Mono(&target), None);
-    let who = if config.users.is_empty() { String::from("Все учётные записи с паролем (root — никогда)") } else { config.users.replace(',', ", ") };
+    y = row(pass, x, y, w, Some(Fi::Globe), "Адрес этого компьютера", "Введите его в mstsc, затем имя и пароль учётной записи", Ctl::Mono(&target), None);
+    let who = if config.users.is_empty() { String::from("Все пользователи этого компьютера") } else { config.users.replace(',', ", ") };
     y = row(pass, x, y, w, Some(Fi::User), "Кто может подключаться", &who, Ctl::Button("Учётные записи", Weight::Normal), Some(Deed::Open(super::Section::Accounts)));
-    y = pass.group(x, y, w, "Сейчас");
-    let now = crate::ui::capture::remote_client().map_or_else(|| String::from("Никто не подключён"), |who| format!("Подключён: {who}"));
-    let how = if config.lock {
-        "Сеанс один; на время сеанса этот компьютер заблокирован, вход здесь завершает сеанс"
-    } else {
-        "Сеанс один; экран и ввод здесь остаются доступны, о подключении скажет уведомление"
-    };
-    y = row(pass, x, y, w, Some(Fi::Info), &now, how, Ctl::Value(""), None);
-    let ntlm = crate::config::exists("rdp-ntlm").is_some();
-    pass.note(
-        x,
-        y,
-        w,
-        if ntlm {
-            "Хеши NT для NLA лежат в /etc/rdp-ntlm (только root) — как SAM в Windows."
-        } else {
-            "Хеш NT для NLA появится после первого входа паролем; до того вход идёт по TLS с паролем."
-        },
-    );
+    if let Some(who) = crate::ui::capture::remote_client() {
+        y = pass.group(x, y, w, "Сейчас");
+        y = row(pass, x, y, w, Some(Fi::Info), &format!("Подключён: {who}"), "Вход на этом компьютере завершит сеанс", Ctl::None, None);
+    }
+    let _ = y;
 }

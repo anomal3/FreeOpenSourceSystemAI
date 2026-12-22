@@ -253,6 +253,12 @@ pub trait Node: Send + Sync {
         Err(VfsError::Unsupported)
     }
 
+    /// Сменить владельца и группу — `chown` (23.12): так файлы удалённой
+    /// учётной записи переходят администратору (`user::accounts`).
+    fn chown(&self, _uid: u32, _gid: u32) -> VfsResult<()> {
+        Err(VfsError::Unsupported)
+    }
+
     /// Создать в этом каталоге пустой файл и вернуть его.
     fn create(&self, _name: &str, _mode: u16, _uid: u32, _gid: u32) -> VfsResult<Box<dyn Node>> {
         Err(VfsError::Unsupported)

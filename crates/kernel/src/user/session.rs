@@ -83,7 +83,11 @@ pub fn adopt_account() {
     let from = config::path(PASSWD, source);
 
     let text = core::str::from_utf8(&bytes).unwrap_or("");
-    let Some(account) = text.lines().filter_map(parse_line).next() else {
+    // 23.12: учётных записей может быть несколько — начинаем с той, что входила
+    // последней (`last=` в `/etc/accounts.cfg`); кто войдёт на самом деле,
+    // решает экран входа (`ui::logon`).
+    let last = super::accounts::last();
+    let Some(account) = text.lines().filter_map(parse_line).find(|account| account.name == last).or_else(|| text.lines().filter_map(parse_line).next()) else {
         kprintln!("  session     : root, {from} has no usable account line");
         kprintln!("  session     : permission checks will deny nothing");
         return;
@@ -153,9 +157,14 @@ fn parse_line(line: &str) -> Option<Account<'_>> {
 /// от чего защищает отпечаток, — от случайного прохожего.
 #[must_use]
 pub fn verify_password(password: &str) -> Option<bool> {
+    verify_password_of(&with_name(|name| alloc::string::String::from(name)), password)
+}
+
+/// То же для учётной записи `name` (23.12, экран входа и окно UAC).
+#[must_use]
+pub fn verify_password_of(name: &str, password: &str) -> Option<bool> {
     let (bytes, _) = config::read(PASSWD, PASSWD_LIMIT)?;
     let text = core::str::from_utf8(&bytes).ok()?;
-    let name = with_name(|name| alloc::string::String::from(name));
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
         let fields: alloc::vec::Vec<&str> = line.split(':').collect();
         if fields.len() < 8 || fields[0] != name {
@@ -176,6 +185,14 @@ pub fn rename(name: &str) {
     let (bytes, len) = &mut *guard;
     *len = name.len().min(MAX_NAME);
     bytes[..*len].copy_from_slice(&name.as_bytes()[..*len]);
+}
+
+/// Сеанс переходит к другой учётной записи (23.12, `ui::logon`): права и имя
+/// всего, что запустят дальше. Программы прежней к этому времени сняты.
+pub fn switch_to(name: &str, uid: u32, gid: u32) {
+    *CREDENTIALS.lock() = Credentials::new(uid, gid);
+    rename(name);
+    kprintln!("  session     : {name} (uid {uid}, gid {gid}) signed in");
 }
 
 /// Многократный прогон хеша — тот же, что у установщика.

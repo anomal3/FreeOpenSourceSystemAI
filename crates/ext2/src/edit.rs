@@ -751,6 +751,16 @@ impl Editor {
         self.write_inode(dev, number, &inode)
     }
 
+    /// Сменить владельца и группу inode (23.12, `chown`: файлы удалённой
+    /// учётной записи переходят администратору). Права не меняются.
+    pub fn set_owner(&mut self, dev: &mut dyn BlockDevice, number: u32, uid: u32, gid: u32) -> Result<()> {
+        let mut inode = self.read_inode(dev, number)?;
+        inode.uid = uid;
+        inode.gid = gid;
+        inode.time = self.time;
+        self.write_inode(dev, number, &inode)
+    }
+
     /// Set the access and/or modification time of an inode (`utimensat`,
     /// 24.11); `None` keeps the value. The status-change time becomes «now».
     pub fn set_times(

@@ -55,6 +55,8 @@ pub mod dragdrop;
 pub mod ending;
 pub mod icons;
 pub mod lock;
+/// Signing out and signing in as another user (23.12).
+pub mod logon;
 pub mod uac;
 /// First-run setup after the installation (29.11).
 pub mod oobe;
@@ -861,6 +863,10 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
     if oobe::wanted(boot_flags) {
         desktop.setup_screen(false, true);
     } else {
+        // 23.12: several people use this computer - who signs in now.
+        if logon::boot() {
+            desktop.lock_screen();
+        }
         oobe::resume_packages(boot_flags);
         // 21.12: what the installer left to the network (`/etc/components.cfg`).
         netcomp::resume(boot_flags);
@@ -2646,6 +2652,61 @@ pub fn begin_ending(restart: bool) -> Option<usize> {
     })
 }
 
+/// «Выйти» (23.12, `logon`): every program window asked to close as by its
+/// cross. Answer - how many were asked.
+pub fn close_all_programs() -> usize {
+    with_desktop_waiting(|desktop| {
+        let apps = program_windows(desktop);
+        for app in &apps {
+            request_close(desktop, *app);
+        }
+        apps.len()
+    })
+    .unwrap_or(0)
+}
+
+/// Program windows open now.
+pub fn open_programs() -> usize {
+    with_desktop_waiting(|desktop| program_windows(desktop).len()).unwrap_or(0)
+}
+
+/// The sign-in screen (23.12, `logon`).
+pub fn show_sign_in() {
+    with_desktop_waiting(|desktop| {
+        desktop.sign_in_screen();
+        desktop.present();
+    });
+}
+
+/// The windows of the session that ended (23.12).
+pub fn forget_session_windows() {
+    RECENT.lock().clear();
+    RECENT_MENU.lock().clear();
+    with_desktop_waiting(Compositor::forget_windows);
+}
+
+/// Another person signed in (23.12): their look, icons and panel, then the
+/// lock goes.
+pub fn finish_sign_in() {
+    let status = status_now();
+    // A frame may hold the desktop longer than one round of waiting.
+    for _ in 0..10 {
+        let done = with_desktop_waiting(|desktop| {
+            apply_scale(desktop, &status);
+            desktop.reload_icons();
+            desktop.reload_menu();
+            desktop.rebuild_taskbar();
+            desktop.end_sign_in();
+            desktop.retitle_all(&status);
+            desktop.present();
+        });
+        if done.is_some() {
+            return;
+        }
+    }
+    kprintln!("  desktop     : the desktop is busy, sign-in not finished");
+}
+
 /// The machine refused to go down (24.11): the desktop comes back.
 pub fn cancel_ending() {
     with_desktop_waiting(|desktop| {
@@ -3190,7 +3251,7 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
             if outcome == lock::Outcome::Unlock {
                 kprintln!("  desktop     : {}", if setup { "first-run setup done" } else { "unlocked" });
                 desktop.refresh_panel(status);
-            } else if desktop.locked() && !setup && event.code == KeyCode::Enter {
+            } else if desktop.locked() && !setup && event.code == KeyCode::Enter && outcome == lock::Outcome::Redraw {
                 kprintln!("  desktop     : wrong password");
             }
         }
@@ -6706,6 +6767,7 @@ fn run_choice(desktop: &mut Compositor, choice: panel::Choice) {
             }
             kprintln!("  desktop     : settings opened on {section:?}");
         }
+        panel::Choice::SignOut => logon::sign_out(),
         panel::Choice::Lock => {
             desktop.lock_screen();
             kprintln!("  desktop     : locked");

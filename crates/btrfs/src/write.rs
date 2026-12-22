@@ -1583,6 +1583,24 @@ impl Writer {
         Ok(())
     }
 
+    /// Сменить владельца и группу (23.12, `chown`: файлы удалённой учётной
+    /// записи переходят администратору). Права не меняются.
+    pub fn set_owner(&mut self, dev: &mut dyn BlockDevice, number: u64, uid: u32, gid: u32, time: u64) -> Result<()> {
+        if self.broken {
+            return Err(Error::Aborted);
+        }
+        self.ensure_objects(dev, &[number])?;
+        let generation = self.generation + 1;
+        let raw = self.inode_mut(number)?;
+        put_u32(raw, INODE_UID, uid);
+        put_u32(raw, INODE_GID, gid);
+        put_u64(raw, INODE_TRANSID, generation);
+        put_u64(raw, INODE_CTIME, time);
+        put_u32(raw, INODE_CTIME + 8, 0);
+        self.time = time;
+        Ok(())
+    }
+
     /// Set the access and/or modification time (`utimensat`, 24.11); `None`
     /// keeps the value, nanoseconds become zero. `ctime` becomes `time`.
     pub fn set_times(

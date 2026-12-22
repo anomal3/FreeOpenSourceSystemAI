@@ -167,7 +167,19 @@ impl Compositor {
                 }
                 // `rdpd` checked the password: a desktop locked before (or
                 // after the last session) opens for the session.
-                if console.is_some() && self.lock.is_some() && !self.in_setup() {
+                // 23.12: only the person whose session it is: somebody else (or
+                // nobody signed in yet) meets the sign-in screen.
+                let owner = crate::ui::logon::session_open();
+                let theirs = match &owner {
+                    Some(name) => who.split(" (").next().is_some_and(|user| user.eq_ignore_ascii_case(name)),
+                    None => crate::user::accounts::list().is_empty() || crate::user::session::credentials().uid == 0,
+                };
+                if !theirs {
+                    if !self.in_setup() {
+                        self.lock_screen();
+                    }
+                    crate::kprintln!("  desktop     : the remote session is not of the signed-in user: it gets the sign-in screen");
+                } else if console.is_some() && self.lock.is_some() && !self.in_setup() {
                     self.lock = None;
                     super::super::wallpaper::lock_done();
                     crate::kprintln!("  desktop     : unlocked for the remote session (rdpd checked the password)");

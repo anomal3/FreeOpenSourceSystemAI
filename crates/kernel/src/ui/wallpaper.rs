@@ -212,6 +212,13 @@ fn bump() {
     GENERATION.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Вошёл другой человек (23.12): готовые картинки прежнего не годятся.
+pub fn session_changed() {
+    STATE.lock().note = None;
+    bump();
+    LOCK_GENERATION.fetch_add(1, Ordering::Relaxed);
+}
+
 #[must_use]
 pub fn choice() -> Choice {
     STATE.lock().choice.clone()

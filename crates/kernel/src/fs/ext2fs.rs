@@ -715,6 +715,11 @@ impl Node for Ext2Node {
         self.fs.change(&[Touched::Inode(number)], |disk, editor| editor.set_mode(disk, number, mode).map_err(convert))
     }
 
+    fn chown(&self, uid: u32, gid: u32) -> VfsResult<()> {
+        let number = self.inode.number;
+        self.fs.change(&[Touched::Inode(number)], |disk, editor| editor.set_owner(disk, number, uid, gid).map_err(convert))
+    }
+
     fn times(&self) -> crate::vfs::Times {
         let inode = self.fs.inode(self.inode.number).unwrap_or_else(|_| self.inode.clone());
         crate::vfs::Times { mtime: inode.mtime, atime: inode.atime, ctime: inode.ctime }

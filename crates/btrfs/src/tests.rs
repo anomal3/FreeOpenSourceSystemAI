@@ -1250,6 +1250,25 @@ fn chmod_changes_only_the_permission_bits() {
 }
 
 #[test]
+fn chown_changes_only_the_owner() {
+    let mut disk = fresh_volume(128);
+    let mut writer = Writer::open(&mut disk, 0).unwrap();
+    let file = writer.create_file(&mut disk, 256, "note.txt", b"hello\n", &attrs()).unwrap();
+    writer.set_mode(&mut disk, file, 0o600, LATER).unwrap();
+    writer.commit(&mut disk).unwrap();
+    writer.set_owner(&mut disk, file, 1002, 1003, LATER).unwrap();
+    writer.commit(&mut disk).unwrap();
+    drop(writer);
+
+    let mut fs = Btrfs::mount(&mut disk, 0).unwrap();
+    let node = fs.resolve(&mut disk, "/note.txt").unwrap();
+    assert_eq!((node.uid, node.gid, node.mode), (1002, 1003, 0o600));
+    drop(fs);
+    assert_eq!(read_path(&mut disk, "/note.txt"), b"hello\n");
+    assert_clean(&mut disk);
+}
+
+#[test]
 fn rewriting_a_file_again_and_again_reuses_its_space() {
     // Шестьдесят перезаписей по два мегабайта — это 120 МиБ на томе в 128.
     // Пройти это можно, только освобождая прежние экстенты.

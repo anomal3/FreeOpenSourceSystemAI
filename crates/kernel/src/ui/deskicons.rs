@@ -187,6 +187,12 @@ pub fn art(special: Special) -> Option<String> {
     chosen_art(special).or_else(|| special.default_art().map(String::from))
 }
 
+/// Back to the built-in set (23.12: another person signed in, [`adopt`] reads
+/// theirs).
+pub fn forget() {
+    *STATE.lock() = State { decided: 0, shown: 0, labels: Vec::new(), art: Vec::new() };
+}
+
 /// Read the three lines from `desktop.cfg` (`prefs::adopt`).
 pub fn adopt(text: &str) {
     let mut state = STATE.lock();

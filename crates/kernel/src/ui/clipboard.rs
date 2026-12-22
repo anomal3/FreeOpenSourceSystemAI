@@ -60,6 +60,13 @@ pub fn seq() -> u32 {
     SEQ.load(Ordering::Acquire)
 }
 
+/// Forget everything (23.12: another person signs in).
+pub fn forget() {
+    *CLIP.lock() = Clip { text: String::new(), files: Vec::new(), cut: false, image: Vec::new() };
+    *IMAGE_ORIGIN.lock() = None;
+    SEQ.fetch_add(1, Ordering::AcqRel);
+}
+
 /// The text (a copy).
 #[must_use]
 pub fn text() -> String {

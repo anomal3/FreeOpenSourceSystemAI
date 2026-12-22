@@ -36,25 +36,37 @@ pub(super) enum Form {
     Password,
     /// Переименовать компьютер.
     Host,
+    /// Добавить пользователя (23.12, `users`).
+    AddUser,
+    /// Новый пароль другому пользователю.
+    UserPassword,
+    /// Удалить пользователя: что делать с файлами.
+    RemoveUser,
 }
 
 impl Form {
     /// Поля формы по порядку (Tab ходит по ним).
-    const fn fields(self) -> &'static [Field] {
+    pub(super) const fn fields(self) -> &'static [Field] {
         match self {
             Form::Pin => &[Field::SignCurrent, Field::SignNew, Field::SignRepeat],
             Form::RemovePin => &[Field::SignCurrent],
             Form::Password => &[Field::SignCurrent, Field::SignNew, Field::SignRepeat, Field::SignHint],
             Form::Host => &[Field::Host],
+            Form::AddUser => &[Field::User, Field::SignNew, Field::SignRepeat],
+            Form::UserPassword => &[Field::SignNew, Field::SignRepeat],
+            Form::RemoveUser => &[],
         }
     }
 
-    const fn tag(self) -> &'static str {
+    pub(super) const fn tag(self) -> &'static str {
         match self {
             Form::Pin => "pin",
             Form::RemovePin => "remove-pin",
             Form::Password => "password",
             Form::Host => "hostname",
+            Form::AddUser => "add-user",
+            Form::UserPassword => "user-password",
+            Form::RemoveUser => "remove-user",
         }
     }
 }
@@ -66,25 +78,32 @@ pub(super) enum SignDeed {
     Apply,
     Close,
     Diagnostics(bool),
+    /// Раскрыть строку пользователя (номер в `accounts::list`, 23.12).
+    Person(u8),
+    /// Тип раскрытого пользователя: администратор ли.
+    Kind(bool),
+    /// Тип нового пользователя.
+    Role(bool),
+    /// Удалить раскрытого пользователя: и файлы (`true`) или только запись.
+    Remove(bool),
 }
 
 impl SettingsView {
     // ── Страницы ─────────────────────────────────────────────────────────────
 
     pub(super) fn accounts(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
-        let ctx = pass.ctx;
         let mut y = super::pages::accounts_head(pass, x, y, w);
-        y = pass.group(x, y, w, "Параметры входа");
         if signin::account().is_none() {
-            pass.note(x, y, w, "ПИН-код и пароль есть у установленной системы; эта загружена с носителя.");
+            pass.note(x, y, w, "Система запущена с носителя: пользователи и пароли появятся после установки на диск.");
             return;
         }
+        y = pass.group(x, y, w, "Вход");
         let form = self.net.sign;
         let has_pin = signin::has_pin();
         let (pin_desc, pin_button) = if has_pin {
-            ("Задан: экран блокировки спрашивает ПИН-код", "Сменить")
+            ("Задан: вход и экран блокировки спрашивают его", "Сменить")
         } else {
-            ("Не задан: быстрый вход 4–8 цифрами вместо пароля", "Добавить")
+            ("Быстрый вход 4–8 цифрами вместо пароля", "Добавить")
         };
         y = row(pass, x, y, w, Some(Fi::Keyboard), "ПИН-код", pin_desc, Ctl::Button(pin_button, Weight::Normal), Some(Deed::Sign(SignDeed::Open(Form::Pin))));
         if form == Some(Form::Pin) {
@@ -96,23 +115,18 @@ impl SettingsView {
                 y = self.form_rows(pass, x, y, w, Form::RemovePin);
             }
         }
-        y = row(pass, x, y, w, Some(Fi::Lock), "Пароль", "Вход, экран блокировки, SSH и удалённый рабочий стол", Ctl::Button("Изменить", Weight::Normal), Some(Deed::Sign(SignDeed::Open(Form::Password))));
+        y = row(pass, x, y, w, Some(Fi::Lock), "Пароль", "Для входа, подтверждений и удалённого подключения", Ctl::Button("Изменить", Weight::Normal), Some(Deed::Sign(SignDeed::Open(Form::Password))));
         if form == Some(Form::Password) {
             y = self.form_rows(pass, x, y, w, Form::Password);
         }
-        pass.note(
-            x,
-            y + ctx.px(4) as i32,
-            w,
-            "ПИН-код хранится только здесь, медленным хешем с солью (/etc/pin). После пяти неверных попыток подряд вход задерживается. Новый пароль сразу действует и для удалённого рабочего стола.",
-        );
+        self.people(pass, x, y, w);
     }
 
     /// Группа «Этот компьютер» вверху «О системе». Возвращает `y` под ней.
     pub(super) fn identity(&self, pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
         let mut y = pass.group(x, y, w, "Этот компьютер");
         let host = signin::hostname();
-        y = row(pass, x, y, w, Some(Fi::Laptop), &host, "Имя компьютера: так его видят сеть и удалённый рабочий стол", Ctl::Button("Переименовать", Weight::Normal), Some(Deed::Sign(SignDeed::Open(Form::Host))));
+        y = row(pass, x, y, w, Some(Fi::Laptop), &host, "Имя компьютера в сети", Ctl::Button("Переименовать", Weight::Normal), Some(Deed::Sign(SignDeed::Open(Form::Host))));
         if self.net.sign == Some(Form::Host) {
             y = self.form_rows(pass, x, y, w, Form::Host);
         }
@@ -137,24 +151,22 @@ impl SettingsView {
             w,
             Some(Fi::ShieldCheck),
             "Отправлять диагностические данные",
-            "Мы видим ошибки, которых вы могли не заметить, выпускаем исправления и драйверы",
+            "Помогает находить ошибки и выпускать исправления и драйверы",
             Ctl::Radio(chosen == Some(true)),
             Some(Deed::Sign(SignDeed::Diagnostics(true))),
         );
-        y = row(pass, x, y, w, Some(Fi::EyeOff), "Не отправлять", "Сведения о работе компьютера останутся только на нём", Ctl::Radio(chosen == Some(false)), Some(Deed::Sign(SignDeed::Diagnostics(false))));
+        y = row(pass, x, y, w, Some(Fi::EyeOff), "Не отправлять", "Сведения останутся только на этом компьютере", Ctl::Radio(chosen == Some(false)), Some(Deed::Sign(SignDeed::Diagnostics(false))));
         y = pass.note(
             x,
             y + ctx.px(4) as i32,
             w,
-            "В данные попадают оборудование (материнская плата, ОЗУ, процессор, видеокарта и их PCI ID), версия ОС, журналы ошибок и дампы сбоев. Личных данных — файлов, паролей, переписки — мы не собираем.",
+            "Отправляются модель оборудования, версия системы и журналы ошибок. Файлы, пароли и переписка — никогда.",
         );
-        y = pass.group(x, y, w, "Сеть");
-        y = row(pass, x, y, w, Some(Fi::Globe), "Обращения в сеть без вашей команды", "dhcp берёт адрес, drvd ищет драйверы для неизвестных устройств", Ctl::Value("dhcp, drvd"), None);
-        super::pages::privacy_rights(pass, x, y, w);
+        super::pages::bug_reports(pass, x, y, w);
     }
 
     /// Поля открытой формы и её кнопки.
-    fn form_rows(&self, pass: &mut Pass, x: i32, y: i32, w: u32, form: Form) -> i32 {
+    pub(super) fn form_rows(&self, pass: &mut Pass, x: i32, y: i32, w: u32, form: Form) -> i32 {
         let mut y = y;
         for field in form.fields() {
             let (label, note) = match (form, field) {
@@ -164,11 +176,19 @@ impl SettingsView {
                 (_, Field::SignNew) => ("Новый пароль", "До 32 знаков"),
                 (_, Field::SignRepeat) => ("Повторите пароль", ""),
                 (_, Field::SignHint) => ("Подсказка к паролю", "Необязательно; видна после неверного пароля"),
+                (_, Field::User) => ("Имя пользователя", "Маленькие латинские буквы, цифры, «-» и «_»"),
                 _ => ("Новое имя", "Латинские буквы, цифры и дефис, до 15 знаков"),
             };
             y = self.field_row(pass, x, y, w, *field, label, note);
         }
-        let label = if form == Form::RemovePin { "Удалить" } else { "Сохранить" };
+        if form == Form::AddUser {
+            y = self.role_row(pass, x, y, w);
+        }
+        let label = match form {
+            Form::RemovePin => "Удалить",
+            Form::AddUser => "Добавить",
+            _ => "Сохранить",
+        };
         y = row(pass, x, y, w, None, "Применить", "Enter в поле — то же", Ctl::Button(label, Weight::Primary), Some(Deed::Sign(SignDeed::Apply)));
         row(pass, x, y, w, None, "Не менять", "Esc в поле — то же", Ctl::Button("Отмена", Weight::Normal), Some(Deed::Sign(SignDeed::Close)))
     }
@@ -209,6 +229,10 @@ impl SettingsView {
         } else if field == Field::Host {
             let upper = ch.is_some_and(char::is_uppercase);
             (keymap::latin(code).filter(|c| c.is_ascii_alphanumeric() || *c == '-').map(|c| if upper { c.to_ascii_uppercase() } else { c }), signin::HOST_MAX)
+        } else if field == Field::User {
+            // Имя латинское при любой раскладке; «_» — только набранный.
+            let typed = ch.filter(char::is_ascii).or_else(|| keymap::latin(code));
+            (typed.map(|c| c.to_ascii_lowercase()).filter(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_')), signin::USER_MAX)
         } else if field == Field::SignHint {
             (ch.filter(|c| !c.is_control()), 48)
         } else {
@@ -240,11 +264,15 @@ impl SettingsView {
                 self.net.editing = form.fields().first().copied();
                 self.report = None;
                 kprintln!("  settings    : sign-in form '{}' opened", form.tag());
+                self.lift(&Deed::Sign(SignDeed::Open(form)));
             }
             SignDeed::Close => {
                 self.clear_form();
                 self.report = None;
+                self.settle();
             }
+            SignDeed::Person(_) | SignDeed::Kind(_) | SignDeed::Role(_) | SignDeed::Remove(_) => self.person(deed),
+            SignDeed::Apply if matches!(self.net.sign, Some(Form::AddUser | Form::UserPassword | Form::RemoveUser)) => self.apply_person(),
             SignDeed::Apply => {
                 let Some(form) = self.net.sign else { return };
                 match self.apply_form(form) {
@@ -269,7 +297,7 @@ impl SettingsView {
         }
     }
 
-    fn clear_form(&mut self) {
+    pub(super) fn clear_form(&mut self) {
         self.net.sign = None;
         if self.net.editing.is_some_and(Field::sign) {
             self.net.editing = None;
@@ -279,6 +307,8 @@ impl SettingsView {
         self.net.sign_repeat.clear();
         self.net.sign_hint.clear();
         self.net.host.clear();
+        self.net.user.clear();
+        self.net.user_admin = false;
     }
 
     /// Проверить текущий пароль (с тем же счётом ошибок, что у экрана
@@ -301,6 +331,8 @@ impl SettingsView {
 
     fn apply_form(&mut self, form: Form) -> Result<String, String> {
         match form {
+            // Их ведёт `users`: с окном подтверждения и отдельной задачей.
+            Form::AddUser | Form::UserPassword | Form::RemoveUser => Err(String::new()),
             Form::Host => {
                 let name = self.net.host.clone();
                 signin::set_hostname(&name)?;

@@ -215,7 +215,7 @@ pub const fn depth_title(bits: u32) -> &'static str {
 // ── Хранение ────────────────────────────────────────────────────────────────
 
 /// Строка `look=` — включённые эффекты через запятую.
-fn format_flags() -> alloc::string::String {
+pub(super) fn format_flags() -> alloc::string::String {
     let mut out = alloc::string::String::new();
     for flag in Flag::ALL.into_iter().filter(|flag| on(*flag)) {
         if !out.is_empty() {

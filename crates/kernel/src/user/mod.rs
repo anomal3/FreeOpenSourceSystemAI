@@ -64,6 +64,7 @@
 
 /// Драйвер — программа: устройство, отданное ей ядром (Д1).
 pub(crate) mod driver;
+pub mod accounts;
 pub mod elf;
 pub mod files;
 pub mod pipe;
@@ -6901,6 +6902,25 @@ pub fn linux_processes() -> Vec<u32> {
         .filter_map(|(_, process)| {
             let program = process.lock();
             (program.linux && !program.ending && program.linux_pid != 0).then_some(program.linux_pid)
+        })
+        .collect()
+}
+
+/// Programs that run with the rights of `uid` (23.12, signing out and removing
+/// an account): the task of each and whether it is a Linux process.
+#[must_use]
+pub fn programs_of(uid: u32) -> Vec<(sched::TaskId, bool)> {
+    live_processes()
+        .into_iter()
+        .filter_map(|(slot, process)| {
+            let program = process.lock();
+            if program.ending || program.cred.uid != uid {
+                return None;
+            }
+            if program.linux && program.linux_pid != 0 {
+                return Some((sched::TaskId::new(program.linux_pid), true));
+            }
+            Some((sched::id_of_slot(slot)?, false))
         })
         .collect()
 }

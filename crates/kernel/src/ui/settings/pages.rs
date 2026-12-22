@@ -32,6 +32,10 @@ impl SettingsView {
                 for section in [Section::Display, Section::Sound, Section::Power, Section::Storage, Section::Remote, Section::Developers, Section::About] {
                     y = nav_row(pass, x, y, w, section);
                 }
+                // 23.12: администрирование машины — в «Панели управления»
+                // (`/bin/control`), «Параметры» его не повторяют.
+                y = pass.group(x, y, w, "Администрирование");
+                row(pass, x, y, w, Some(Fi::Sliders), "Панель управления", "Диски, службы, устройства, журналы и инструменты администратора", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/control")));
             }
             Section::Display => self.display(pass, x, y, w),
             Section::Sound => sound_page(pass, x, y, w),
@@ -45,6 +49,7 @@ impl SettingsView {
                 for section in [Section::Keyboard, Section::Usb, Section::Network] {
                     y = nav_row(pass, x, y, w, section);
                 }
+                row(pass, x, y, w, Some(Fi::Cpu), "Диспетчер устройств", "Все устройства компьютера и их драйверы", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/devmgr")));
             }
             Section::Keyboard => keyboard(pass, x, y, w),
             Section::Usb => self.usb(pass, x, y, w),
@@ -97,16 +102,10 @@ impl SettingsView {
             let mut ty = card.y + ctx.px(26) as i32;
             pass.text(Role::Title, tx, ty, room, "FossAi", p.ink);
             ty += line_h(ctx, Role::Title) + ctx.px(4) as i32;
-            let version = format!("{} · {}", crate::version_text(), arch::ARCH_NAME);
-            pass.text(Role::Caption, tx, ty, room, &version, p.ink3);
+            let host = crate::user::signin::hostname();
+            pass.text(Role::Caption, tx, ty, room, &host, p.ink3);
             ty += line_h(ctx, Role::Caption) + ctx.px(2) as i32;
-            pass.text(Role::Caption, tx, ty, room, "UEFI", p.ink3);
-            ty += line_h(ctx, Role::Caption) + ctx.px(2) as i32;
-            let slot = match crate::slot::booted() {
-                Some(slot) => format!("Активный слот {}", slot.name()),
-                None => String::from("Живая система с носителя"),
-            };
-            pass.text(Role::Caption, tx, ty, room, &slot, p.ink3);
+            pass.text(Role::Caption, tx, ty, room, &format!("Версия {}", crate::version_text()), p.ink3);
             ty += line_h(ctx, Role::Caption) + ctx.px(10) as i32;
             let link = "Сведения о системе";
             let lw = ctx.face(Role::Body).width(link).min(room);
@@ -132,18 +131,21 @@ impl SettingsView {
             let d = ctx.px(32);
             let cx = state.x + ctx.px(16) as i32 + d as i32 / 2;
             let cy = state.y + state.h as i32 / 2;
-            kit::ok_badge(pass, cx, cy, d, Tone::Ok);
+            // Состояние обновления — то же, что на его странице (23.12).
+            let look = update_look(&crate::slot::progress());
+            let (tone, title, sub) = if installed {
+                let title = if crate::slot::progress().phase == 0 { String::from("Обновление системы") } else { look.title };
+                (look.tone, title, look.sub)
+            } else {
+                (Tone::Accent, String::from("Работает с носителя"), String::from("На диски компьютера ничего не пишется"))
+            };
+            kit::ok_badge(pass, cx, cy, d, tone);
             let tx = cx + d as i32 / 2 + ctx.px(14) as i32;
             let room = (state.right() - ctx.px(14) as i32 - tx).max(0) as u32;
             let both = line_h(ctx, Role::Body) + ctx.px(3) as i32 + line_h(ctx, Role::Caption);
             let ty = state.y + (state.h as i32 - both) / 2;
-            let (title, sub) = if installed {
-                ("Система установлена", "Обновления ставятся во второй слот")
-            } else {
-                ("Работает с носителя", "На диски машины ничего не пишется")
-            };
-            pass.text(Role::Body, tx, ty, room, title, p.ink);
-            pass.text(Role::Caption, tx, ty + line_h(ctx, Role::Body) + ctx.px(3) as i32, room, sub, p.ink4);
+            pass.text(Role::Body, tx, ty, room, &title, p.ink);
+            pass.text(Role::Caption, tx, ty + line_h(ctx, Role::Body) + ctx.px(3) as i32, room, &sub, p.ink4);
         }
         let space = Rect::new(rx, state.bottom() + gap as i32, rw, hero_h - half - gap);
         if kit::hero_card(pass, space) {
@@ -164,17 +166,16 @@ impl SettingsView {
 
         // ── Рекомендуемые ───────────────────────────────────────────────────
         y = pass.group(x, y + ctx.px(8) as i32, w, "Рекомендуемые");
-        let slot_desc = match crate::slot::booted() {
-            Some(slot) => format!("Слот {} активен · откат на прежний слот включён", slot.name()),
-            None => String::from("Обновлять можно установленную систему"),
+        y = row(pass, x, y, w, Some(Fi::Refresh), "Обновление системы", "Проверить и установить новую версию", Ctl::Nav, Some(Deed::Open(Section::Update)));
+        let free = match self.cache.space.first() {
+            Some((_, total, free)) => format!("Свободно {} из {}", kit::size_text(*free), kit::size_text(*total)),
+            None => String::from(Section::Storage.blurb()),
         };
-        y = row(pass, x, y, w, Some(Fi::Refresh), "Обновление системы", &slot_desc, Ctl::Nav, Some(Deed::Open(Section::Update)));
-        let mounts = format!("Точек монтирования: {}", fs::mounted().len());
-        y = row(pass, x, y, w, Some(Fi::Drive), "Хранилище", &mounts, Ctl::Nav, Some(Deed::Open(Section::Storage)));
+        y = row(pass, x, y, w, Some(Fi::Drive), "Хранилище", &free, Ctl::Nav, Some(Deed::Open(Section::Storage)));
         let packages = match &self.cache.packages {
-            Some(Ok(list)) if list.is_empty() => String::from("Пока не установлено ни одного"),
+            Some(Ok(list)) if list.is_empty() => String::from("Пока ничего не установлено"),
             Some(Ok(list)) => format!("Установлено: {}", list.len()),
-            _ => String::from("Реестр пакетов не прочитан"),
+            _ => String::from(Section::Packages.blurb()),
         };
         y = row(pass, x, y, w, Some(Fi::Package), "Пакеты", &packages, Ctl::Nav, Some(Deed::Open(Section::Packages)));
 
@@ -183,7 +184,7 @@ impl SettingsView {
         let dark = theme::chosen_dark();
         y = row(pass, x, y, w, Some(Fi::Moon), "Тёмная тема", "", Ctl::Toggle(dark), Some(Deed::Theme(!dark)));
         let uptime = super::super::panel::shows(PanelPref::Uptime);
-        y = row(pass, x, y, w, Some(Fi::Clock), "Показывать аптайм на панели", "Время работы рядом с часами", Ctl::Toggle(uptime), Some(Deed::Panel(PanelPref::Uptime, !uptime)));
+        y = row(pass, x, y, w, Some(Fi::Clock), "Время работы на панели задач", "Сколько компьютер включён — рядом с часами", Ctl::Toggle(uptime), Some(Deed::Panel(PanelPref::Uptime, !uptime)));
         // Как «Эффекты анимации» в Windows. На медленной машине анимация и
         // включённая не играется — стол сам видит, что кадры не успевают.
         let animations = super::super::panel::shows(PanelPref::Animations);
@@ -212,11 +213,10 @@ impl SettingsView {
                 let current = (width, height) == self.screen;
                 y = row(pass, x, y, w, None, &label, "", Ctl::Radio(current), Some(Deed::Mode(width, height)));
             }
-            y = pass.note(x, y + ctx.px(4) as i32, w, "Меняется сразу и запоминается на следующий запуск.");
+            y = pass.note(x, y + ctx.px(4) as i32, w, "Меняется сразу и остаётся после перезагрузки.");
         } else {
-            let label = format!("{} × {}", self.screen.0, self.screen.1);
-            y = row(pass, x, y, w, Some(Fi::Monitor), "Разрешение", "Задаёт прошивка (UEFI GOP) до загрузки ядра", Ctl::Mono(&label), None);
-            y = pass.note(x, y + ctx.px(4) as i32, w, "Сменить режим может только драйвер видеокарты — для этой его в системе пока нет.");
+            let label = format!("Сейчас {} × {}. Для этой видеокарты сменить разрешение можно только в настройках компьютера (UEFI).", self.screen.0, self.screen.1);
+            y = pass.note(x, y, w, &label);
         }
         self.scale_rows(pass, x, y, w);
     }
@@ -225,18 +225,10 @@ impl SettingsView {
     fn scale_rows(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
         let ctx = pass.ctx;
         let mut y = pass.group(x, y, w, "Масштаб и макет");
-        let scale = match ctx.scale.pct() {
-            125 => "125 %",
-            150 => "150 %",
-            175 => "175 %",
-            200 => "200 %",
-            _ => "100 %",
-        };
-        y = row(pass, x, y, w, Some(Fi::Sliders), "Масштаб сейчас", "", Ctl::Value(scale), None);
         // Выбор действует сразу (20.11): стол перестраивается целиком.
         let chosen = theme::scale_choice();
         for (choice, label, hint) in [
-            (0, "Авто", "200 % на экранах от 3840 точек (4K), иначе 100 %"),
+            (0, "Авто", "По размеру экрана: 200 % на 4K, иначе 100 %"),
             (100, "100 %", ""),
             (125, "125 %", ""),
             (150, "150 %", "для 2560×1440 — крупнее и чётко"),
@@ -245,8 +237,7 @@ impl SettingsView {
         ] {
             y = row(pass, x, y, w, None, label, hint, Ctl::Radio(chosen == choice), Some(Deed::Scale(choice)));
         }
-        y = pass.note(x, y + ctx.px(4) as i32, w, "Масштаб применяется сразу ко всему: панели, окнам и программам.");
-        y = row(pass, x, y, w, Some(Fi::Monitor), "Ориентация", "", Ctl::Value("Альбомная"), None);
+        y = pass.note(x, y + ctx.px(4) as i32, w, "Применяется сразу: к панели, окнам и программам.");
         depth_rows(pass, x, y, w);
     }
 
@@ -256,36 +247,18 @@ impl SettingsView {
         for (point, total, free) in &self.cache.space {
             let card = Rect::new(x, y, w, ctx.px(64));
             if kit::hero_card(pass, card) {
-                let label = format!("Том {point}");
-                kit::usage_bar(pass, card.x + ctx.px(16) as i32, card.y + ctx.px(16) as i32, w.saturating_sub(ctx.px(32)), &label, total - free, *total);
+                kit::usage_bar(pass, card.x + ctx.px(16) as i32, card.y + ctx.px(16) as i32, w.saturating_sub(ctx.px(32)), &volume_title(point), total - free, *total);
             }
             y = card.bottom() + ctx.px(8) as i32;
         }
-        let disks: Vec<Vec<&str>> = self
-            .cache
-            .devices
-            .lines()
-            .filter(|line| line.starts_with("disk\t"))
-            .map(|line| line.split('\t').collect())
-            .collect();
-        if !disks.is_empty() {
-            y = pass.group(x, y, w, "Диски");
-            for fields in &disks {
-                let name = fields.get(1).copied().unwrap_or("?");
-                let size = fields.get(2).copied().unwrap_or("");
-                let mib = size.trim_end_matches(" MiB").parse::<u64>().ok();
-                let size = mib.map_or_else(|| size.to_string(), |mib| kit::size_text(mib << 20));
-                y = row(pass, x, y, w, Some(Fi::Drive), name, "Носитель найден при загрузке", Ctl::Mono(&size), None);
-            }
-        }
-        y = pass.group(x, y, w, "Смонтировано");
-        for (point, kind) in fs::mounted() {
-            let point = if point.is_empty() { "/" } else { point };
-            y = row(pass, x, y, w, Some(Fi::FolderOpen), point, "", Ctl::Mono(kind), None);
-        }
-        y = pass.group(x, y, w, "Проверка тома");
-        y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Проверить сейчас", "Только чтение; исправления — при следующей загрузке", Ctl::Button("Проверить", Weight::Normal), Some(Deed::CheckDisks));
-        pass.note(x, y + ctx.px(4) as i32, w, "Чинить том под работающей системой нельзя: его держит редактор.");
+        // 23.12: только то, что можно сделать; устройства, точки монтирования
+        // и файловые системы — в «Управлении дисками».
+        y = pass.group(x, y, w, "Освободить место");
+        y = row(pass, x, y, w, Some(Fi::Trash), "Очистка диска", "Временные файлы, корзина и кэши программ", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/cleanmgr")));
+        y = row(pass, x, y, w, Some(Fi::Package), "Удалить программы", "Установленные программы и их следы", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/appwiz")));
+        y = pass.group(x, y, w, "Диски");
+        y = row(pass, x, y, w, Some(Fi::Drive), "Управление дисками", "Разделы, форматирование, подключение и извлечение", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/compmgmt --page disks")));
+        row(pass, x, y, w, Some(Fi::ShieldCheck), "Проверить диски", "Найденное чинится при следующей загрузке", Ctl::Button("Проверить", Weight::Normal), Some(Deed::CheckDisks));
     }
 
     fn about(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
@@ -305,29 +278,30 @@ impl SettingsView {
         if fs::ramvol::live() {
             let packages: u64 = volumes.iter().filter(|(path, _)| matches!(*path, "/opt" | "/var")).map(|(_, bytes)| bytes).sum();
             let text = format!("{} МиБ", packages >> 20);
-            y = row(pass, x, y, w, Some(Fi::Memory), "Пакеты живой флешки в памяти", "Распакованы в память, освобождаются перезагрузкой", Ctl::Value(&text), None);
+            y = row(pass, x, y, w, Some(Fi::Memory), "Пакеты живой флешки в памяти", "Освобождаются перезагрузкой", Ctl::Value(&text), None);
         }
         let all: u64 = volumes.iter().map(|(_, bytes)| bytes).sum();
         if all > 0 {
             let text = format!("{} МиБ", all >> 20);
-            y = row(pass, x, y, w, Some(Fi::Memory), "Тома в памяти", "/opt, /var, /root, /tmp без диска под ними", Ctl::Value(&text), None);
+            y = row(pass, x, y, w, Some(Fi::Memory), "Файлы в памяти", "Хранятся до перезагрузки", Ctl::Value(&text), None);
         }
         let screen = format!("{} × {}", self.screen.0, self.screen.1);
         y = row(pass, x, y, w, Some(Fi::Monitor), "Экран", "", Ctl::Mono(&screen), None);
         let pci = self.cache.devices.lines().filter(|line| line.starts_with("pci\t")).count();
         let missing = self.cache.devices.lines().filter(|line| line.starts_with("pci\t") && line.split('\t').nth(5) == Some("none")).count();
         let bus = format!("{pci} · без драйвера {missing}");
-        y = row(pass, x, y, w, Some(Fi::Layers), "Устройства PCI", "Подробно — в «Диспетчере устройств»", Ctl::Value(&bus), None);
-        y = row(pass, x, y, w, Some(Fi::Info), "Загрузка", "", Ctl::Value("UEFI"), None);
+        y = row(pass, x, y, w, Some(Fi::Layers), "Устройства", "Подробно — в «Диспетчере устройств»", Ctl::Value(&bus), None);
 
         y = pass.group(x, y, w, "Система");
         y = row(pass, x, y, w, Some(Fi::Info), "Версия", "", Ctl::Mono(&crate::version_text()), None);
-        y = row(pass, x, y, w, Some(Fi::FileCode), "Ядро", "Написано с нуля на Rust, без std", Ctl::Value("FossAi"), None);
+        // 23.12: сведения о слотах — отсюда, а не со страницы обновления.
+        if let Some(slot) = crate::slot::booted() {
+            let slot = format!("Слот {}", slot.name());
+            y = row(pass, x, y, w, Some(Fi::Layers), "Активная копия системы", "Обновление пишется во вторую; если она не запустится, вернётся эта", Ctl::Value(&slot), None);
+        }
         let uptime = crate::time::uptime_ms() / 1000;
         let up = format!("{} ч {:02} мин", uptime / 3600, (uptime / 60) % 60);
-        y = row(pass, x, y, w, Some(Fi::Clock), "Время работы", "", Ctl::Value(&up), None);
-        let root = fs::mounted().into_iter().find(|(point, _)| point.is_empty()).map_or("—", |(_, kind)| kind);
-        row(pass, x, y, w, Some(Fi::Drive), "Корень", "", Ctl::Mono(root), None);
+        row(pass, x, y, w, Some(Fi::Clock), "Время работы", "", Ctl::Value(&up), None);
     }
 
     // ── Устройства ───────────────────────────────────────────────────────────
@@ -337,65 +311,31 @@ impl SettingsView {
         let mut any = false;
         for line in self.cache.devices.lines().filter(|line| line.starts_with("usb\t")) {
             let fields: Vec<&str> = line.split('\t').collect();
-            let port = fields.get(1).copied().unwrap_or("");
             let id = fields.get(2).copied().unwrap_or("");
-            let kind = fields.get(3).copied().unwrap_or("usb device");
-            let driver = fields.get(4).copied().unwrap_or("");
-            let title = usb_kind_ru(kind);
-            let desc = format!("{driver} · {port} · {id}");
-            y = row(pass, x, y, w, Some(Fi::Usb), &title, &desc, Ctl::Chip("РАБОТАЕТ", Tone::Ok), None);
+            let title = usb_kind_ru(fields.get(3).copied().unwrap_or("usb device"));
+            y = row(pass, x, y, w, Some(Fi::Usb), &title, id, Ctl::Chip("РАБОТАЕТ", Tone::Ok), None);
             any = true;
         }
         if !any {
-            y = pass.note(x, y, w, "Ни одного устройства USB не подключено.");
+            y = pass.note(x, y, w, "Подключённых устройств USB нет.");
         }
-        // Геймпады (24.11.2026): что ядро видит сейчас - кнопки, стики,
-        // курки; игры Windows получают их как геймпад Xbox 360 (XInput).
+        // Геймпады (24.11.2026): игры Windows получают их как геймпад Xbox 360.
         let pads = crate::usb::gamepad::pads();
         if !pads.is_empty() {
             y = pass.group(x, y, w, "Игровые контроллеры");
             for pad in pads {
-                let state = pad.state;
-                let desc = format!(
-                    "Кнопки: {} · левый стик {}, {} · правый {}, {} · курки {}, {} · для игр: /dev/input/event{}",
-                    state.pressed(),
-                    state.lx,
-                    state.ly,
-                    state.rx,
-                    state.ry,
-                    state.lt,
-                    state.rt,
-                    pad.index
-                );
-                let title = format!("{} ({:04x}:{:04x})", pad.name, pad.vendor, pad.product);
-                y = row(pass, x, y, w, Some(Fi::Usb), &title, &desc, Ctl::Chip("РАБОТАЕТ", Tone::Ok), None);
+                let pressed = format!("{}", pad.state.pressed());
+                let desc = if pressed.is_empty() { String::from("Нажмите кнопку, чтобы проверить") } else { format!("Нажато: {pressed}") };
+                y = row(pass, x, y, w, Some(Fi::Usb), &pad.name, &desc, Ctl::Chip("РАБОТАЕТ", Tone::Ok), None);
             }
         }
-        y = pass.group(x, y, w, "Контроллеры");
-        for line in self.cache.devices.lines().filter(|line| line.starts_with("pci\t") && line.contains("usb controller")) {
-            let fields: Vec<&str> = line.split('\t').collect();
-            let address = fields.get(1).copied().unwrap_or("");
-            let id = fields.get(2).copied().unwrap_or("");
-            let class = fields.get(3).copied().unwrap_or("");
-            let driver = fields.get(4).copied().unwrap_or("-");
-            let state = fields.get(5).copied().unwrap_or("");
-            let title = class.trim_start_matches("usb controller").trim().trim_matches(|c| c == '(' || c == ')').to_uppercase();
-            let title = if title.is_empty() { String::from("USB") } else { title };
-            let desc = format!("{address} · {id}");
-            let (chip, tone) = match state {
-                "active" => (driver, Tone::Ok),
-                "idle" => ("НЕ ЗАНЯТ", Tone::Muted),
-                // 14.12: драйвер взял устройство и не смог запустить.
-                "failed" => ("СБОЙ ЗАПУСКА", Tone::Warn),
-                _ => ("НЕТ ДРАЙВЕРА", Tone::Warn),
-            };
-            let chip = chip.to_uppercase();
-            y = row(pass, x, y, w, Some(Fi::Server), &title, &desc, Ctl::Chip(&chip, tone), None);
-        }
+        // Контроллеры и адреса на шине — в «Диспетчере устройств» (23.12).
+        y = pass.group(x, y, w, "Управление");
+        y = row(pass, x, y, w, Some(Fi::Drive), "Флешки и диски", "Подключить, извлечь, отформатировать", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/compmgmt --page disks")));
+        row(pass, x, y, w, Some(Fi::Cpu), "Диспетчер устройств", "Контроллеры и драйверы", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/devmgr")));
     }
 
     fn network(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
-        let ctx = pass.ctx;
         // Wi-Fi (03.11) — первым, если у машины есть что включать: на
         // телефоне это единственная связь, и искать её ниже карты Ethernet,
         // которой нет, человек не станет.
@@ -484,8 +424,7 @@ impl SettingsView {
             if wifi != crate::wifi::State::Absent {
                 return;
             }
-            let y = row(pass, x, y, w, Some(Fi::Globe), "Сетевая карта", "Драйверы: Intel, Realtek, Atheros/Killer, virtio-net", Ctl::Value("не найдена"), None);
-            pass.note(x, y + ctx.px(4) as i32, w, "Адрес задавать нечему: раздел оживёт вместе с драйвером для вашей карты.");
+            row(pass, x, y, w, Some(Fi::Globe), "Сетевая карта не найдена", "Проверьте её драйвер в «Диспетчере устройств»", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/devmgr")));
             return;
         }
         let Some(now) = crate::net::adapter::snapshot() else {
@@ -497,47 +436,12 @@ impl SettingsView {
         y = pass.group(x, y, w, "Параметры IP");
         let ip_how = if now.dhcp { "Автоматически (DHCP)" } else { "Вручную" };
         let dns_how = if now.dns_manual { "вручную" } else { "автоматически" };
-        let ip_desc = format!("{ip_how} · DNS-серверы {dns_how} · меняется в «Сетевых подключениях»");
+        let ip_desc = format!("{ip_how} · DNS-серверы {dns_how}");
         y = row(pass, x, y, w, Some(Fi::NetworkWired), "Назначение IP", &ip_desc, Ctl::Button("Изменить", Weight::Normal), Some(Deed::Launch("/bin/ncpa --ipv4")));
 
-        // «Состояние» (11.12), как окно состояния адаптера Windows: связь,
-        // адрес и откуда он, счётчики, и словами — что не так.
+        // «Состояние» (11.12): словами, работает ли сеть и что не так. 23.12:
+        // MAC, шлюз, счётчики — в окне состояния «Сетевых подключений».
         y = pass.group(x, y, w, "Состояние");
-        let link = match (now.enabled, now.link) {
-            (false, _) => String::from("отключён"),
-            (true, Some((true, mbps))) if mbps >= 1000 => format!("есть · {} Гбит/с", mbps / 1000),
-            (true, Some((true, mbps))) if mbps > 0 => format!("есть · {mbps} Мбит/с"),
-            (true, Some((true, _))) => String::from("есть"),
-            (true, Some((false, _))) => String::from(if now.kind == "wireless" { "нет подключения" } else { "кабель не подключён" }),
-            (true, None) => String::from("нет данных у драйвера"),
-        };
-        y = row(pass, x, y, w, Some(Fi::NetworkWired), "Подключение", now.device, Ctl::Value(&link), None);
-        let mac = format!("{}", crate::net::eth::Display(now.mac));
-        y = row(pass, x, y, w, Some(Fi::Globe), "Аппаратный адрес", "", Ctl::Mono(&mac), None);
-        let shown = |value: crate::net::ipv4::Ipv4| if value.is_unspecified() || !now.enabled { String::from("нет") } else { format!("{value}") };
-        let address = if now.address.is_unspecified() || !now.enabled {
-            String::from(if now.dhcp { "ещё не получен" } else { "нет" })
-        } else {
-            format!("{}/{}", now.address, now.netmask.prefix().unwrap_or(0))
-        };
-        let origin = if !now.dhcp {
-            String::from("Задан вручную")
-        } else {
-            now.dhcp_server.map_or_else(|| String::from("По DHCP: ждёт ответа сервера"), |server| format!("Получен по DHCP от {server}"))
-        };
-        y = row(pass, x, y, w, Some(Fi::Info), "Адрес IPv4", &origin, Ctl::Mono(&address), None);
-        let gateway = shown(now.gateway);
-        y = row(pass, x, y, w, Some(Fi::ArrowRight), "Основной шлюз", "", Ctl::Mono(&gateway), None);
-        let dns = match (shown(now.dns1), now.dns2.is_unspecified()) {
-            (first, true) => first,
-            (first, false) => format!("{first}, {}", now.dns2),
-        };
-        let dns_from = if now.dns_manual { "Заданы вручную" } else { "Автоматически" };
-        y = row(pass, x, y, w, Some(Fi::Search), "DNS-серверы", dns_from, Ctl::Mono(&dns), None);
-        let sent = format!("{} пакетов · {}", now.tx_frames, bytes_text(now.tx_bytes));
-        y = row(pass, x, y, w, Some(Fi::ArrowUp), "Отправлено", "", Ctl::Value(&sent), None);
-        let received = format!("{} пакетов · {}", now.rx_frames, bytes_text(now.rx_bytes));
-        y = row(pass, x, y, w, Some(Fi::Download), "Принято", "", Ctl::Value(&received), None);
         let (fine, why) = crate::net::adapter::diagnose();
         let title = if fine { "Сеть работает" } else { "Что не так" };
         y = row(pass, x, y, w, Some(if fine { Fi::Check } else { Fi::Warning }), title, &why, Ctl::Button("Диагностика", Weight::Normal), Some(Deed::NetDiag));
@@ -546,8 +450,8 @@ impl SettingsView {
         // адаптеров - включение, отключение, свойства, IP и DNS вручную.
         // Последними на странице: порядок клавиатуры выше не меняется.
         y = pass.group(x, y, w, "Дополнительные сетевые параметры");
-        y = row(pass, x, y, w, Some(Fi::NetworkWired), "Дополнительные параметры сетевого адаптера", "Сетевые подключения: адаптеры, состояние, отключение, IP и DNS", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/ncpa")));
-        row(pass, x, y, w, Some(Fi::Info), "Свойства адаптера", "Компоненты и IP версии 4 (TCP/IPv4)", Ctl::Button("Свойства", Weight::Normal), Some(Deed::Launch("/bin/ncpa --props")));
+        y = row(pass, x, y, w, Some(Fi::NetworkWired), "Сетевые подключения", "Адаптеры: состояние, счётчики, отключение, IP и DNS", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/ncpa")));
+        row(pass, x, y, w, Some(Fi::Info), "Свойства адаптера", "Протоколы и IP версии 4", Ctl::Button("Свойства", Weight::Normal), Some(Deed::Launch("/bin/ncpa --props")));
     }
 
     /// Строка с полем ввода справа.
@@ -615,29 +519,33 @@ impl SettingsView {
         };
         let mut y = row(pass, x, y, w, Some(Fi::Package), "Пакеты", &count, Ctl::Nav, Some(Deed::Open(Section::Packages)));
         // 21.12: the list of everything installed and its removal with traces.
-        y = row(pass, x, y, w, Some(Fi::Trash), "Программы и компоненты", "Пакеты, компоненты и программы Windows: удаление со следами, поиск остатков", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/appwiz")));
+        y = row(pass, x, y, w, Some(Fi::Trash), "Программы и компоненты", "Удаление вместе со следами, поиск остатков", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/appwiz")));
         y = nav_row(pass, x, y, w, Section::Components);
         y = nav_row(pass, x, y, w, Section::Services);
         y = nav_row(pass, x, y, w, Section::DefaultApps);
+        y = row(pass, x, y, w, Some(Fi::Play), "Автозагрузка", "Что запускается при входе в систему", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/startup")));
         y = pass.group(x, y, w, "Установка");
-        row(pass, x, y, w, Some(Fi::Download), "Установить пакет из файла", ".fpk раскладывается в /opt/<имя>, запись — в /var/lib/pkg", Ctl::Button("Обзор…", Weight::Primary), Some(Deed::ChooseFile));
+        row(pass, x, y, w, Some(Fi::Download), "Установить программу из файла", "Файл .fpk с диска или флешки", Ctl::Button("Обзор…", Weight::Primary), Some(Deed::ChooseFile));
     }
 
-    /// «Сетевые компоненты» (21.12): что из тяжёлых пакетов стоит, что
-    /// качается и сколько, что ждёт сеть; «Скачать», «Повторить», «Удалить».
+    /// «Загружаемые программы» (21.12, имя — 23.12): что стоит, что качается и
+    /// сколько; «Скачать», «Повторить», «Удалить». Драйверам здесь не место:
+    /// их ставит система или «Диспетчер устройств».
     fn components_page(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
         use super::super::netcomp;
         let wanted = netcomp::wanted();
         let states = netcomp::states();
         let running = netcomp::running();
-        let mut y = pass.group(x, y, w, "Скачиваются из интернета");
+        let mut y = pass.group(x, y, w, "Скачиваются из интернета бесплатно");
         // Known first, then whatever else `want=` names (DDK and others).
         let mut ids: Vec<(String, String, String)> = netcomp::KNOWN
             .iter()
+            .filter(|k| k.id != "broadcom-wl" || netcomp::installed(k.id))
             .map(|k| (k.id.to_string(), k.title.to_string(), format!("{} · загрузка ~{} МБ", k.about, k.mib)))
             .collect();
         for id in wanted.iter().chain(states.iter().map(|s| &s.id)) {
-            if !ids.iter().any(|(have, ..)| have == id) {
+            let driver = id == "broadcom-wl";
+            if !driver && !ids.iter().any(|(have, ..)| have == id) {
                 ids.push((id.clone(), id.clone(), String::new()));
             }
         }
@@ -669,13 +577,7 @@ impl SettingsView {
             };
             y = row(pass, x, y, w, Some(Fi::Download), &title, &desc, ctl, deed);
         }
-        y = pass.group(x, y, w, "Как это работает");
-        y = pass.note(
-            x,
-            y,
-            w,
-            "Компоненты качаются фоном с GitHub и зеркала обновлений, с докачкой после обрыва и перезагрузки; без сети ждут подключения. Подпись каталога и SHA-256 файла проверяются, пакет ставит pkg install.",
-        );
+        y = pass.note(x, y + pass.ctx.px(4) as i32, w, "Скачивание идёт в фоне и продолжается после перезагрузки. Драйверы ставит «Диспетчер устройств».");
         let _ = y;
     }
 
@@ -694,39 +596,31 @@ impl SettingsView {
                             y = pass.note(x, y, w, "Пока ничего не установлено.");
                         }
                         for name in names {
-                            let desc = format!("/opt/{name}");
-                            y = row(pass, x, y, w, Some(Fi::Package), &name, &desc, Ctl::Button("Удалить", Weight::Normal), Some(Deed::AskRemove(name.clone())));
+                            y = row(pass, x, y, w, Some(Fi::Package), &name, "", Ctl::Button("Удалить", Weight::Normal), Some(Deed::AskRemove(name.clone())));
                         }
                     }
                     Err(err) => {
-                        y = row(pass, x, y, w, Some(Fi::Warning), "Реестр пакетов", &err, Ctl::Chip("ОШИБКА", Tone::Bad), None);
+                        y = row(pass, x, y, w, Some(Fi::Warning), "Список программ не прочитан", &err, Ctl::Chip("ОШИБКА", Tone::Bad), None);
                     }
                 }
                 y = self.windows_programs(pass, x, y, w);
-                y = row(pass, x, y, w, Some(Fi::Trash), "Удаление со следами", "«Программы и компоненты»: следы в реестре и на диске, поиск остатков", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/appwiz")));
+                y = row(pass, x, y, w, Some(Fi::Trash), "Программы и компоненты", "Удаление вместе со следами, поиск остатков", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/appwiz")));
                 y = pass.group(x, y, w, "Установка");
-                y = row(pass, x, y, w, Some(Fi::Download), "Установить пакет из файла", "Файлы .fpk с носителя, из домашнего каталога и со стола", Ctl::Button("Обзор…", Weight::Primary), Some(Deed::ChooseFile));
-                y = pass.group(x, y, w, "Источник");
-                y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Подпись пакетов", "Проверяет pkg install", Ctl::Value("Проверяется"), None);
+                y = row(pass, x, y, w, Some(Fi::Download), "Установить программу из файла", "Файлы .fpk с носителя, из домашней папки и со стола", Ctl::Button("Обзор…", Weight::Primary), Some(Deed::ChooseFile));
                 let _ = y;
             }
             Programs::Choose(found) => {
                 let mut y = pass.group(x, y, w, "Найденные файлы");
                 if found.is_empty() {
-                    pass.note(x, y, w, "В /media, в домашнем каталоге и на столе ничего не нашлось.");
+                    pass.note(x, y, w, "На носителе, в домашней папке и на столе файлов .fpk нет.");
                     return;
                 }
                 for path in found {
                     y = row(pass, x, y, w, Some(Fi::Package), &short_name(path), path, Ctl::Button("Установить", Weight::Primary), Some(Deed::Install(path.clone())));
                 }
-                pass.note(x, y + ctx.px(4) as i32, w, "Пакет ставит pkg install; ответ — в терминале.");
             }
             Programs::Confirm(name) => {
-                let mut y = pass.group(x, y, w, "Что исчезнет");
-                let dir = format!("/opt/{name}");
-                let entry = format!("/var/lib/pkg/{name}.pkg");
-                y = row(pass, x, y, w, Some(Fi::Folder), "Каталог", "", Ctl::Mono(&dir), None);
-                y = row(pass, x, y, w, Some(Fi::FileText), "Запись в реестре", "", Ctl::Mono(&entry), None);
+                let y = pass.group(x, y, w, &format!("Программа {name} и её файлы будут удалены"));
                 pass.note(x, y + ctx.px(4) as i32, w, "Вернуть удалённое можно только установкой заново.");
             }
         }
@@ -776,18 +670,18 @@ impl SettingsView {
         // The running version with its build (Roman: «0.9» alone said nothing).
         let current = format!("FossAi {}", crate::version_text());
         let booted = match crate::slot::booted() {
-            Some(slot) => format!("Загружена со слота {}", slot.name()),
-            None => String::from("Живая система: обновляется установленная"),
+            Some(_) => String::from("Настройки, программы и файлы при обновлении сохраняются"),
+            None => String::from("Работает с носителя: обновить можно установленную систему"),
         };
         y = row(pass, x, y, w, Some(Fi::Info), "Текущая версия", &booted, Ctl::Mono(&current), None);
         // Необязательные обновления драйверов (03.12, как у Windows Update):
         // что каталог драйверов в сети предлагает устройствам этой машины —
         // по файлу службы `drvd`. Ставит служба от root, страница её просит.
-        y = pass.group(x, y, w, "Необязательные обновления драйверов");
+        y = pass.group(x, y, w, "Драйверы");
         let drivers = &self.cache.drivers;
         if drivers.offers.is_empty() {
             let desc = if drivers.checked == 0 {
-                "Каталог драйверов ещё не проверялся"
+                "Ещё не проверялись"
             } else {
                 "Для устройств этого компьютера новых драйверов нет"
             };
@@ -800,26 +694,13 @@ impl SettingsView {
             let button = if update { "Обновить" } else { "Установить" };
             y = row(pass, x, y, w, Some(Fi::Package), &title, &desc, Ctl::Button(button, Weight::Primary), Some(Deed::DriverOffer(index)));
         }
-        y = pass.group(x, y, w, "Параметры");
-        if let Some(state) = &self.cache.slots {
-            let active = format!("{}", state.active.name());
-            y = row(pass, x, y, w, Some(Fi::Layers), "Активный слот", "Новая система пишется в другой, этот продолжает работать", Ctl::Mono(&active), None);
-            let tries = format!("После {} неудачных загрузок", slots::DEFAULT_TRIES);
-            y = row(pass, x, y, w, Some(Fi::Undo), "Автоматический откат", "Загрузчик возвращается к прежнему слоту сам", Ctl::Value(&tries), None);
-            let confirmed = if state.confirmed { "Подтверждена" } else { "Не подтверждена" };
-            y = row(pass, x, y, w, Some(Fi::Check), "Эта загрузка", "Подтверждается после запуска рабочего стола", Ctl::Value(confirmed), None);
-        } else {
-            y = row(pass, x, y, w, Some(Fi::Layers), "Слоты A/B", "Есть у установленной системы", Ctl::Value("Нет"), None);
-        }
-        y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Подпись обновлений", "Ставится только образ с доверенной подписью", Ctl::Value("Обязательна"), None);
-        y = row(pass, x, y, w, Some(Fi::Folder), "Что сохраняется", "/etc, /home, /var, /opt живут на разделе состояния", Ctl::Mono("state"), None);
         // 21.12 (Роман: «для чего в параметрах ссылки? в GitHub всё есть»):
         // names and the state of the last poll; the addresses stay in
         // /etc/update.cfg.
         y = pass.group(x, y, w, "Источники обновлений");
         let servers = &self.cache.update_servers;
         if servers.is_empty() {
-            y = pass.note(x, y, w, "Источники обновлений не заданы.");
+            pass.note(x, y, w, "Источники обновлений не заданы.");
         }
         for server in servers {
             let ctl = match server.chip {
@@ -828,7 +709,6 @@ impl SettingsView {
             };
             y = row(pass, x, y, w, Some(Fi::Globe), &server.name, &server.desc, ctl, None);
         }
-        pass.note(x, y + ctx.px(4) as i32, w, "Состояние — по последней проверке. То же из терминала: sysupdate check, sysupdate install.");
     }
 
     // ── Для разработчиков (21.12) ────────────────────────────────────────────
@@ -847,19 +727,11 @@ impl SettingsView {
             w,
             Some(Fi::ShieldCheck),
             "Режим разработчика драйверов",
-            "Ставить и запускать свои драйверы: пакеты ddk-*, подписанные ключом этой машины; журнал ядра (dmesg) и ping без root",
+            "Ставить и запускать свои драйверы, подписанные ключом этой машины",
             Ctl::Toggle(dev.mode.on),
             Some(Deed::DevMode(!dev.mode.on)),
         );
-        if dev.mode.on {
-            let key = format!("{}…", &dev.mode.key[..dev.mode.key.len().min(16)]);
-            let mut desc = String::from("Открытый ключ разработчика (закрытый — ~/.config/ddk/devkey)");
-            if dev.mode.since != 0 {
-                desc = format!("{desc} · включён {}", when(dev.mode.since));
-            }
-            y = row(pass, x, y, w, Some(Fi::Lock), "Доверенный ключ", &desc, Ctl::Mono(&key), None);
-        }
-        y = pass.note(x, y, w, "Включение и выключение подтверждаются в окне контроля учётных записей. Ключ доверяется только пакетам ddk-* и только на этой машине. То же из терминала: ddk devmode on|off|status.");
+        y = pass.note(x, y, w, "Включайте, только если пишете драйверы: такой драйвер работает с оборудованием напрямую.");
         y = pass.group(x, y + ctx.px(4) as i32, w, "Набор для драйверов (DDK)");
         let (ctl, deed) = if dev.ddk_installed {
             (Ctl::Chip("УСТАНОВЛЕН", Tone::Ok), None)
@@ -880,7 +752,7 @@ impl SettingsView {
         y = row(pass, x, y, w, Some(Fi::Package), "Rust для драйверов", &dev.rust.state, ctl, deed);
         y = pass.group(x, y, w, "Мои драйверы");
         if dev.projects.is_empty() {
-            y = pass.note(x, y, w, "В ~/ddk проектов нет. Новый: ddk new <имя> --pci vvvv:dddd [--lang rust], затем ddk build и ddk run.");
+            y = pass.note(x, y, w, "Пока нет. Новый создаёт команда ddk new в терминале, проекты лежат в ~/ddk.");
         }
         for project in &dev.projects {
             let desc = format!("PCI {} · {}{}", project.pci, if project.rust { "Rust · " } else { "" }, if project.built { "собран" } else { "не собран" });
@@ -893,28 +765,15 @@ impl SettingsView {
     fn recovery(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
         let ctx = pass.ctx;
         let mut y = pass.group(x, y, w, "Варианты восстановления");
-        y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Проверить файловые системы", "Порядок как в e2fsck: inode, каталоги, ссылки, битовые карты", Ctl::Button("Проверить", Weight::Normal), Some(Deed::CheckDisks));
-        if let Some(state) = &self.cache.slots {
-            let previous = format!("Слот {}", state.previous.name());
-            y = row(pass, x, y, w, Some(Fi::Undo), "Предыдущая версия", "Загрузчик вернётся к ней сам, если новая не поднимется", Ctl::Value(&previous), None);
-        }
+        y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Проверить диски", "Найденное чинится при следующей загрузке", Ctl::Button("Проверить", Weight::Normal), Some(Deed::CheckDisks));
         // Экран загрузки (24.11): логотип с полосой или журнал.
         y = pass.group(x, y, w, "Экран загрузки");
         let verbose = super::super::prefs::boot_verbose();
-        y = row(pass, x, y, w, Some(Fi::Terminal), "Подробная загрузка", "Журнал загрузки на экране вместо логотипа и полосы — со следующей загрузки", Ctl::Toggle(verbose), Some(Deed::BootLog(!verbose)));
+        y = row(pass, x, y, w, Some(Fi::Terminal), "Подробная загрузка", "Журнал на экране вместо логотипа, со следующей загрузки", Ctl::Toggle(verbose), Some(Deed::BootLog(!verbose)));
+        // 23.12: шесть строк с цифрами меню были только подписью к нему.
         y = pass.group(x, y, w, "Меню загрузки");
-        y = pass.note(x, y, w, "Нажмите любую клавишу, пока машина загружается, — откроется меню:");
-        for (title, desc, key) in [
-            ("Безопасный режим", "Без рабочего стола, корень только для чтения", "2"),
-            ("Проверить том, затем загрузить", "Найденное чинится до монтирования", "3"),
-            ("Безопасный режим с проверкой", "Оба пункта сразу", "4"),
-            ("Режим экрана прошивки", "Если экран остаётся чёрным", "5"),
-            ("Один процессор", "Если загрузка встаёт на «processors»", "6"),
-            ("Подробная загрузка", "Журнал вместо логотипа — только эту загрузку", "7"),
-        ] {
-            y = row(pass, x, y, w, Some(Fi::History), title, desc, Ctl::Mono(key), None);
-        }
-        pass.note(x, y + ctx.px(4) as i32, w, "Консоль восстановления и fsck работают даже без корневого тома.");
+        y = row(pass, x, y, w, Some(Fi::Restart), "Безопасный режим и другие варианты", "Перезагрузите и нажмите любую клавишу, пока на экране логотип", Ctl::Button("Перезагрузить", Weight::Normal), Some(Deed::Restart));
+        pass.note(x, y + ctx.px(4) as i32, w, "Если новая версия системы не запустится, компьютер сам вернётся к прежней.");
     }
 }
 
@@ -946,7 +805,33 @@ fn default_apps(pass: &mut Pass, x: i32, y: i32, w: u32) {
         shown += 1;
     }
     if shown == 0 {
-        row(pass, x, y, w, Some(Fi::Info), "Нет программ для файлов", "Поставьте пакет, который открывает файлы (opens= в манифесте)", Ctl::None, None);
+        row(pass, x, y, w, Some(Fi::Info), "Нет программ для файлов", "Установите программу, которая открывает файлы", Ctl::None, None);
+    }
+}
+
+/// Место на томах, самый большой первым, временные файлы в конце: «Главная»
+/// показывает первый (23.12: им оказывался `/tmp`).
+pub(super) fn space() -> Vec<(&'static str, u64, u64)> {
+    let mut list = fs::space();
+    list.sort_by_key(|&(point, total, _)| (point == "/tmp", core::cmp::Reverse(total)));
+    list
+}
+
+/// Том словами (23.12): человеку важно, чьё это место, а не точка монтирования.
+fn volume_title(point: &str) -> String {
+    match point {
+        "/" => String::from("Система"),
+        // У живой системы это отдельные тома в памяти, у установленной — один.
+        "/opt" if fs::ramvol::live() => String::from("Программы"),
+        "/var" if fs::ramvol::live() => String::from("Данные программ"),
+        "/etc" | "/home" | "/var" | "/opt" | "/root" => String::from("Программы и ваши файлы"),
+        "/tmp" => String::from("Временные файлы"),
+        "/media" => String::from("Установочный носитель"),
+        other if other.starts_with("/usb") => format!("Флешка {other}"),
+        other => match other.strip_prefix("/mnt/") {
+            Some(name) => format!("Диск {name}"),
+            None => format!("Диск {other}"),
+        },
     }
 }
 
@@ -1076,22 +961,21 @@ fn power(pass: &mut Pass, x: i32, y: i32, w: u32) {
         let label = if seconds == 0 { String::from("Никогда") } else { format!("Через {}", screen_off_text(seconds)) };
         y = row(pass, x, y, w, None, &label, "", Ctl::Radio(limit == seconds), Some(Deed::ScreenOff(seconds)));
     }
-    y = pass.note(x, y + ctx.px(4) as i32, w, "Мониторы уходят в режим ожидания; любая клавиша, мышь или касание зажигают их обратно.");
+    y = pass.note(x, y + ctx.px(4) as i32, w, "Любая клавиша или движение мыши включает экран обратно.");
     // Заставка переехала в «Персонализация → Экран блокировки» (24.11).
     let saver = if super::super::saver::settings().enabled { "Вкл." } else { "Откл." };
-    y = row(pass, x, y, w, Some(Fi::Image), "Заставка", "Персонализация → Экран блокировки", Ctl::NavValue(saver), Some(Deed::Open(Section::LockScreen)));
+    y = row(pass, x, y, w, Some(Fi::Image), "Заставка", "Картинки и часы, пока за компьютером никого нет", Ctl::NavValue(saver), Some(Deed::Open(Section::LockScreen)));
     let due = super::super::saver::after();
     if due != 0 && limit != 0 && limit <= due {
         y = pass.note(x, y + ctx.px(4) as i32, w, &format!("Экран гаснет раньше, чем появится заставка (через {}): выберите срок больше.", super::super::saver::after_text(due)));
     }
     y = pass.group(x, y, w, "Действия");
     if crate::power::can_power_off() {
-        y = row(pass, x, y, w, Some(Fi::Power), "Завершение работы", "Счётчики сбрасываются на диск, том помечается чистым", Ctl::Button("Выключить", Weight::Primary), Some(Deed::Shutdown));
+        y = row(pass, x, y, w, Some(Fi::Power), "Завершение работы", "Программы закроются, компьютер выключится", Ctl::Button("Выключить", Weight::Primary), Some(Deed::Shutdown));
     } else {
-        y = row(pass, x, y, w, Some(Fi::Power), "Завершение работы", "Эта машина не умеет снять с себя питание", Ctl::Value("Недоступно"), None);
+        y = row(pass, x, y, w, Some(Fi::Power), "Завершение работы", "Этот компьютер выключается только кнопкой питания", Ctl::Value("Недоступно"), None);
     }
-    y = row(pass, x, y, w, Some(Fi::Restart), "Перезагрузка", "Загрузчик снова выберет активный слот", Ctl::Button("Перезагрузить", Weight::Normal), Some(Deed::Restart));
-    pass.note(x, y + ctx.px(4) as i32, w, "Настоящего сна (ACPI S3) здесь нет — машина не засыпает, а гасит мониторы и перестаёт рисовать.");
+    row(pass, x, y, w, Some(Fi::Restart), "Перезагрузка", "Программы закроются, система запустится заново", Ctl::Button("Перезагрузить", Weight::Normal), Some(Deed::Restart));
 }
 
 /// «Система → Звук» (29.11): громкость и звуки системы (`ui::sounds`).
@@ -1100,8 +984,13 @@ fn sound_page(pass: &mut Pass, x: i32, y: i32, w: u32) {
     let ctx = pass.ctx;
     let present = crate::sound::present();
     let mut y = pass.group(x, y, w, "Вывод");
-    let volume = if present { format!("{} %", crate::sound::volume()) } else { String::from("Нет звуковой карты") };
-    y = row(pass, x, y, w, Some(Fi::Volume), "Громкость", "Меняется значком динамика на панели задач", Ctl::Value(&volume), None);
+    if present {
+        // 23.12: громкость меняется здесь же, а не только показывается.
+        let volume = u32::from(crate::sound::volume());
+        y = slider_row(pass, x, y, w, Fi::Volume, "Громкость", &format!("{volume} %"), volume, 0, 100, Deed::Volume(volume as u8));
+    } else {
+        y = row(pass, x, y, w, Some(Fi::Volume), "Звуковая карта не найдена", "Проверьте её драйвер в «Диспетчере устройств»", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/devmgr")));
+    }
     y = pass.group(x, y, w, "Звуки системы");
     let on = sounds::enabled();
     y = row(pass, x, y, w, Some(Fi::Volume), "Звуки системы", "Загрузка, открытие папки, выключение, изменение громкости", Ctl::Toggle(on), Some(Deed::SystemSounds(!on)));
@@ -1114,7 +1003,7 @@ fn sound_page(pass: &mut Pass, x: i32, y: i32, w: u32) {
         let deed = (on && present).then_some(Deed::HearSound(cue));
         y = row(pass, x, y, w, None, title, blurb, Ctl::Button("Прослушать", Weight::Normal), deed);
     }
-    pass.note(x, y + ctx.px(4) as i32, w, "Звуки свои, синтезированные системой. Пока звук играет программа, звуки системы молчат — смесителя нет.");
+    pass.note(x, y + ctx.px(4) as i32, w, "Пока звук играет программа, звуки системы молчат.");
 }
 
 /// «Заставка» на странице «Питание» (22.11, `saver`).
@@ -1184,17 +1073,7 @@ fn keyboard(pass: &mut Pass, x: i32, y: i32, w: u32) {
         y = row(pass, x, y, w, Some(Fi::Keyboard), "Обратное направление прокрутки", "Страница идёт за пальцами, как на телефоне", Ctl::Toggle(touch.natural), Some(Deed::Touch(TouchDeed::Natural(!touch.natural))));
         y = row(pass, x, y, w, Some(Fi::Keyboard), "Касание как щелчок", "Одно касание - левая кнопка, касание двумя пальцами - правая", Ctl::Toggle(touch.tap), Some(Deed::Touch(TouchDeed::Tap(!touch.tap))));
     }
-    y = pass.group(x, y, w, "Горячие клавиши");
-    for (title, desc, keys) in [
-        ("Переключить раскладку", "", "Alt+Shift"),
-        ("Меню FossAi", "", "F1"),
-        ("Закрыть окно", "", "Alt+F4"),
-        ("Переключить окно", "", "Alt+Tab"),
-        ("Сдвинуть окно", "", "Win+стрелки"),
-        ("Прервать программу", "В терминале", "Ctrl+C"),
-    ] {
-        y = row(pass, x, y, w, Some(Fi::Keyboard), title, desc, Ctl::Mono(keys), None);
-    }
+    pass.note(x, y + pass.ctx.px(4) as i32, w, "Alt+Shift переключает раскладку, Alt+Tab — окна, Win открывает «Пуск».");
 }
 
 fn colors(pass: &mut Pass, x: i32, y: i32, w: u32) {
@@ -1292,10 +1171,9 @@ fn dock(pass: &mut Pass, x: i32, y: i32, w: u32) {
     y = row(pass, x, y, w, Some(Fi::Dock), "Только значки", "Окна одной программы — в одной кнопке, как в Windows 11", Ctl::Radio(!labels), Some(Deed::Panel(PanelPref::Labels, false)));
     y = row(pass, x, y, w, Some(Fi::Dock), "Значки и подписи", "Кнопка с названием на каждое окно; у панели снизу и сверху", Ctl::Radio(labels), Some(Deed::Panel(PanelPref::Labels, true)));
     let pins = deskcfg::task_pins_for(cfg.mode).len();
-    let pins_text = format!("{pins}");
-    y = row(pass, x, y, w, Some(Fi::Pin), "Закреплённые программы", "Закрепляются правой кнопкой в «Пуске»", Ctl::Value(&pins_text), None);
     if pins > 0 {
-        y = row(pass, x, y, w, None, "Открепить все", "Останутся только кнопки открытых окон", Ctl::Button("Открепить", Weight::Normal), Some(Deed::Taskbar(TaskbarDeed::ClearPins)));
+        let desc = format!("Закреплено: {pins}. Останутся только кнопки открытых окон");
+        y = row(pass, x, y, w, Some(Fi::Pin), "Открепить все программы", &desc, Ctl::Button("Открепить", Weight::Normal), Some(Deed::Taskbar(TaskbarDeed::ClearPins)));
     }
 
     // Tray icons (24.11, like Windows «Другие значки в области
@@ -1317,7 +1195,7 @@ fn dock(pass: &mut Pass, x: i32, y: i32, w: u32) {
 
     y = pass.group(x, y, w, "Часы");
     let uptime = super::super::panel::shows(PanelPref::Uptime);
-    y = row(pass, x, y, w, Some(Fi::Clock), "Показывать аптайм", "Время и время работы отвечают на разные вопросы", Ctl::Toggle(uptime), Some(Deed::Panel(PanelPref::Uptime, !uptime)));
+    y = row(pass, x, y, w, Some(Fi::Clock), "Показывать время работы", "Сколько компьютер включён", Ctl::Toggle(uptime), Some(Deed::Panel(PanelPref::Uptime, !uptime)));
     let date = super::super::panel::shows(PanelPref::Date);
     y = row(pass, x, y, w, Some(Fi::Calendar), "Показывать дату", "", Ctl::Toggle(date), Some(Deed::Panel(PanelPref::Date, !date)));
     y = pass.group(x, y, w, "Меню «Пуск»");
@@ -1337,10 +1215,8 @@ fn start_page(pass: &mut Pass, x: i32, y: i32, w: u32) {
     y = row(pass, x, y, w, Some(Fi::List), "Все программы", "Список по алфавиту с папками", Ctl::Toggle(cfg.all), Some(Deed::Start(StartDeed::All(!cfg.all))));
     y = row(pass, x, y, w, Some(Fi::History), "Недавние файлы", "Файлы, открытые со стола и из «Пуска»", Ctl::Toggle(cfg.recent), Some(Deed::Start(StartDeed::Recent(!cfg.recent))));
     y = pass.group(x, y, w, "Закреплённые");
-    let count = format!("{}", deskcfg::start_pins().len());
-    y = row(pass, x, y, w, Some(Fi::Apps), "Закреплено", "Правая кнопка на программе в «Пуске» — закрепить, открепить, в начало", Ctl::Value(&count), None);
     y = row(pass, x, y, w, Some(Fi::Undo), "Вернуть как было", "Терминал, Параметры, Файлы, папки «Системные утилиты» и «SDK C#»", Ctl::Button("Вернуть", Weight::Normal), Some(Deed::Start(StartDeed::ResetPins)));
-    pass.note(x, y, w, "Win или F1 — открыть «Пуск»; набор текста сразу ищет; Ctrl+Shift+Esc — диспетчер задач.");
+    pass.note(x, y, w, "Закрепить или открепить программу — правой кнопкой в «Пуске».");
 }
 
 /// Ширина дорожки ползунка (точки при масштабе 1).
@@ -1350,7 +1226,7 @@ const SLIDER_W: u32 = 280;
 /// по дорожке ставит значение, дальше его тянут (`SettingsView::drag_to`).
 /// Пункт `deed` заводится на всю дорожку.
 #[allow(clippy::too_many_arguments)]
-fn slider_row(pass: &mut Pass, x: i32, y: i32, w: u32, icon: Fi, title: &str, value_text: &str, value: u32, min: u32, max: u32, deed: Deed) -> i32 {
+pub(super) fn slider_row(pass: &mut Pass, x: i32, y: i32, w: u32, icon: Fi, title: &str, value_text: &str, value: u32, min: u32, max: u32, deed: Deed) -> i32 {
     let ctx = pass.ctx;
     let p = ctx.palette;
     let h = ctx.px(60);
@@ -1404,7 +1280,7 @@ pub(super) fn slider_value(ctx_scale: mini_ui::Scale, hit: Rect, px: i32, min: u
 }
 
 /// Строка-карточка с переключателем из нескольких кнопок справа.
-fn seg_row(pass: &mut Pass, x: i32, y: i32, w: u32, icon: Fi, title: &str, desc: &str, options: &[(&str, Deed, bool)]) -> i32 {
+pub(super) fn seg_row(pass: &mut Pass, x: i32, y: i32, w: u32, icon: Fi, title: &str, desc: &str, options: &[(&str, Deed, bool)]) -> i32 {
     let ctx = pass.ctx;
     let p = ctx.palette;
     let h = ctx.px(60);
@@ -1535,7 +1411,6 @@ fn mode_card(pass: &mut Pass, rect: Rect, mode: super::super::deskcfg::Mode, edg
 /// settings) — only switches that do something here.
 fn sharing(pass: &mut Pass, x: i32, y: i32, w: u32) {
     use crate::net::lan;
-    let ctx = pass.ctx;
     let discovery = lan::discovery_enabled();
     let mut y = pass.group(x, y, w, "Эта сеть");
     y = row(
@@ -1545,52 +1420,17 @@ fn sharing(pass: &mut Pass, x: i32, y: i32, w: u32) {
         w,
         Some(Fi::Search),
         "Сетевое обнаружение",
-        "Находить компьютеры сети и отвечать на имя FOSSAI",
+        "Видеть другие компьютеры и отвечать на имя этого",
         Ctl::Toggle(discovery),
         Some(Deed::Share(lan::KEY_DISCOVERY, !discovery)),
     );
-    y = row(
-        pass,
-        x,
-        y,
-        w,
-        Some(Fi::FolderOpen),
-        "Общий доступ к файлам и принтерам",
-        "Свои папки для других — сервер SMB будет позже",
-        Ctl::Value("Недоступно"),
-        None,
-    );
-    y = pass.group(x, y, w, "Все сети");
-    let protected = lan::password_protected();
-    y = row(
-        pass,
-        x,
-        y,
-        w,
-        Some(Fi::Lock),
-        "Общий доступ с парольной защитой",
-        "Свои общие папки — только по учётной записи и паролю",
-        Ctl::Toggle(protected),
-        Some(Deed::Share(lan::KEY_PASSWORD_PROTECTED, !protected)),
-    );
-    y = row(
-        pass,
-        x,
-        y,
-        w,
-        Some(Fi::ShieldCheck),
-        "Подключения общего доступа к файлам",
-        "SMB 2–3.1.1, NTLMv2, подпись; шифрования SMB 3 пока нет",
-        Ctl::Value("С подписью"),
-        None,
-    );
     y = pass.group(x, y, w, "Компьютеры в сети");
     if !discovery {
-        y = pass.note(x, y, w, "Сетевое обнаружение выключено. Открыть компьютер по имени или адресу можно и так: Win+R → \\\\имя.");
+        y = pass.note(x, y, w, "Обнаружение выключено. Открыть компьютер можно и так: Win+R → \\\\имя.");
     } else {
         let hosts = lan::hosts();
         if hosts.is_empty() {
-            y = pass.note(x, y, w, "Пока никого не найдено — поиск идёт раз в минуту. Компьютер по адресу: Win+R → \\\\192.168.1.10.");
+            y = pass.note(x, y, w, "Пока никого не найдено, поиск идёт раз в минуту. По адресу: Win+R → \\\\192.168.1.10.");
         }
         for host in hosts.iter().take(32) {
             let address = format!("{}", host.address);
@@ -1600,117 +1440,70 @@ fn sharing(pass: &mut Pass, x: i32, y: i32, w: u32) {
             y = row(pass, x, y, w, Some(Fi::Monitor), &title, &desc, Ctl::Button("Открыть", Weight::Normal), Some(Deed::NetOpen(format!("/net/{target}"))));
         }
     }
-    let saved = crate::config::exists("netcreds").is_some();
-    pass.note(
-        x,
-        y + ctx.px(4) as i32,
-        w,
-        if saved {
-            "Запомненные учётные данные лежат в /etc/netcreds (только root, без паролей — хеш NT)."
-        } else {
-            "Учётные данные спрашиваются при первом входе; «Запомнить» сохраняет их без пароля (хеш NT, только root)."
-        },
-    );
+    let _ = y;
 }
 
 fn explorer(pass: &mut Pass, x: i32, y: i32, w: u32) {
-    let mut y = row(pass, x, y, w, Some(Fi::FolderOpen), "Файловый менеджер", "Программа /bin/files", Ctl::Button("Открыть", Weight::Primary), Some(Deed::Launch("/bin/files")));
-    y = pass.group(x, y, w, "Папки");
-    let home = super::super::context::home_dir();
-    y = row(pass, x, y, w, Some(Fi::Home), "Домашняя папка", "", Ctl::Mono(&home), None);
-    let desktop = super::super::context::desktop_dir();
-    y = row(pass, x, y, w, Some(Fi::Monitor), "Рабочий стол", "Файлы отсюда — значки на столе", Ctl::Mono(&desktop), None);
-    row(pass, x, y, w, Some(Fi::Usb), "Носители USB", "Только чтение: FAT32 и ext2", Ctl::Mono("/usb"), None);
+    // 23.12: те же ключи, что «Параметры папок» в «Файлах» (`explorer/…`);
+    // открытые окна «Файлов» и стол перечитывают их сами.
+    let options = sysconf::store::FolderOptions::read(config::registry::get);
+    let mut y = pass.group(x, y, w, "Что показывать");
+    for (index, (_, title)) in sysconf::store::FolderOptions::ROWS.iter().enumerate() {
+        let now = options.get(index);
+        y = row(pass, x, y, w, None, title, "", Ctl::Toggle(now), Some(Deed::Explorer(index, !now)));
+    }
+    y = pass.group(x, y, w, "Открыть");
+    row(pass, x, y, w, Some(Fi::FolderOpen), "Файлы", "Файловый менеджер", Ctl::Button("Открыть", Weight::Primary), Some(Deed::Launch("/bin/files")));
 }
 
 fn services(pass: &mut Pass, x: i32, y: i32, w: u32) {
-    let ctx = pass.ctx;
-    let mut y = pass.group(x, y, w, "/etc/services");
-    let text = config::read("services", 8 * 1024)
-        .map(|(bytes, _)| String::from_utf8_lossy(&bytes).to_string())
-        .unwrap_or_default();
-    let mut any = false;
-    for line in text.lines().map(str::trim).filter(|line| !line.is_empty() && !line.starts_with('#')) {
-        let mut fields = line.split_whitespace();
-        let (Some(name), Some(exec)) = (fields.next(), fields.next()) else { continue };
-        let uid = fields.next().map_or_else(|| String::from("uid супервизора"), |uid| format!("uid {uid}"));
-        let desc = format!("{exec} · {uid}");
-        y = row(pass, x, y, w, Some(Fi::Server), name, &desc, Ctl::None, None);
-        any = true;
-    }
-    if !any {
-        y = pass.note(x, y, w, "Файл служб пуст или не найден.");
-    }
-    y = pass.group(x, y, w, "Супервизор");
-    y = row(pass, x, y, w, Some(Fi::Restart), "Перезапуск после сбоя", "", Ctl::Value("Сразу"), None);
-    y = row(pass, x, y, w, Some(Fi::X), "Остановка", "", Ctl::Value("После нескольких сбоев подряд"), None);
-    pass.note(x, y + ctx.px(4) as i32, w, "Что работает сейчас — в «Диспетчере задач», вкладка «Службы».");
+    // 23.12: список `/etc/services` здесь только показывался; запускать,
+    // останавливать и смотреть журнал умеет программа «Службы».
+    let y = row(pass, x, y, w, Some(Fi::Server), "Службы", "Состояние, запуск, остановка и журнал служб", Ctl::Button("Открыть", Weight::Primary), Some(Deed::Launch("/bin/services")));
+    row(pass, x, y, w, Some(Fi::Play), "Автозагрузка", "Что запускается при входе в систему", Ctl::Button("Открыть", Weight::Normal), Some(Deed::Launch("/bin/startup")));
 }
 
-/// Шапка «Учётных записей» и список пользователей. Возвращает `y` под ними
-/// («Параметры входа» — в `signin`, 29.11).
+/// Шапка «Учётных записей». Возвращает `y` под ней.
 pub(super) fn accounts_head(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
     let ctx = pass.ctx;
     let p = ctx.palette;
     let card = Rect::new(x, y, w, ctx.px(92));
     let name = session_name();
     let full = crate::user::signin::full_name();
-    let cred = crate::user::session::credentials();
+    let shown = if full.is_empty() { &name } else { &full };
     if kit::hero_card(pass, card) {
         let d = ctx.px(60);
         let avatar = Rect::new(card.x + ctx.px(18) as i32, card.y + (card.h - d) as i32 / 2, d, d);
-        self::avatar(pass, avatar, if full.is_empty() { &name } else { &full });
+        self::avatar(pass, avatar, shown);
         let tx = avatar.right() + ctx.px(18) as i32;
         let room = (card.right() - tx - ctx.px(14) as i32).max(0) as u32;
         let both = line_h(ctx, Role::Title) + ctx.px(4) as i32 + line_h(ctx, Role::Caption);
         let ty = card.y + (card.h as i32 - both) / 2;
-        pass.text(Role::Title, tx, ty, room, if full.is_empty() { &name } else { &full }, p.ink);
-        let kind = if cred.uid == 0 { "администратор" } else { "локальная учётная запись" };
-        let sub = if full.is_empty() { format!("uid {} · gid {} · {kind}", cred.uid, cred.gid) } else { format!("{name} · uid {} · {kind}", cred.uid) };
+        pass.text(Role::Title, tx, ty, room, shown, p.ink);
+        let kind = crate::user::accounts::kind_title(crate::user::accounts::session_is_admin());
+        let sub = if full.is_empty() { String::from(kind) } else { format!("{name} · {kind}") };
         pass.text(Role::Caption, tx, ty + line_h(ctx, Role::Title) + ctx.px(4) as i32, room, &sub, p.ink4);
     }
-    let mut y = card.bottom() + ctx.px(6) as i32;
-    y = pass.group(x, y, w, "Пользователи этой машины");
-    let rows = accounts();
-    if rows.is_empty() {
-        y = pass.note(x, y, w, "Учётных записей нет: система загружена с носителя.");
-    }
-    for (user, uid, gid) in rows {
-        let desc = format!("uid {uid} · gid {gid}");
-        let ctl = if user == name {
-            Ctl::Chip("ВЫ", Tone::Accent)
-        } else if uid == 0 {
-            Ctl::Value("Системная")
-        } else {
-            Ctl::None
-        };
-        y = row(pass, x, y, w, Some(Fi::User), &user, &desc, ctl, None);
-    }
-    y
+    card.bottom() + ctx.px(6) as i32
 }
 
 fn time(pass: &mut Pass, x: i32, y: i32, w: u32) {
     let ctx = pass.ctx;
-    let mut y = pass.group(x, y, w, "Дата и время");
-    let now = crate::time::now_local().map_or_else(|| String::from("часов нет"), |t| format!("{t}"));
-    y = row(pass, x, y, w, Some(Fi::Clock), "Текущее время", "", Ctl::Mono(&now), None);
-    y = row(pass, x, y, w, Some(Fi::Calendar), "Источник времени", "Прошивка при загрузке и монотонный счётчик", Ctl::Value("UEFI GetTime"), None);
-    y = row(pass, x, y, w, Some(Fi::Clock), "Установить время вручную", "Перевести часы прошивки эта система не умеет", Ctl::Value("Недоступно"), None);
+    let now = crate::time::now_local().map_or_else(|| String::from("Время неизвестно"), |t| format!("Сейчас {:02}:{:02}, {:02}.{:02}.{}", t.hour, t.minute, t.day, t.month, t.year));
+    let mut y = pass.note(x, y + ctx.px(4) as i32, w, &format!("{now}. Время берётся из интернета."));
     // 24.11: what the battery clock keeps — Windows keeps local time there.
-    y = pass.group(x, y, w, "Аппаратные часы");
+    y = pass.group(x, y, w, "Часы компьютера хранят");
     let local = crate::time::rtc_local();
-    y = row(pass, x, y, w, None, "Местное время", "Как в Windows: так часы ведёт компьютер, где есть Windows", Ctl::Radio(local), Some(Deed::RtcLocal(true)));
+    y = row(pass, x, y, w, None, "Местное время", "Выберите, если на этом компьютере есть и Windows", Ctl::Radio(local), Some(Deed::RtcLocal(true)));
     y = row(pass, x, y, w, None, "UTC", "Как в Linux и macOS", Ctl::Radio(!local), Some(Deed::RtcLocal(false)));
-    y = pass.note(x, y + ctx.px(4) as i32, w, "Если время из сети разойдётся с часами ровно на часовой пояс, настройка переключится сама.");
+    y = pass.note(x, y + ctx.px(4) as i32, w, "Обычно выбирать не нужно: система определяет это сама.");
     y = pass.group(x, y, w, "Часовой пояс");
     let current = crate::time::offset_minutes();
     for minutes in crate::time::TIMEZONES {
         let label = format!("UTC{}", crate::time::zone_text(minutes).trim_start_matches("UTC"));
         y = row(pass, x, y, w, None, &label, "", Ctl::Radio(minutes == current), Some(Deed::Timezone(minutes)));
     }
-    y = pass.note(x, y + ctx.px(4) as i32, w, "Хранится в /etc/system.cfg; внутри системы всё — в UTC.");
-    y = pass.group(x, y, w, "Язык и регион");
-    y = row(pass, x, y, w, Some(Fi::Globe), "Язык интерфейса", "", Ctl::Value("Русский"), None);
+    y = pass.group(x, y, w, "Ввод");
     row(pass, x, y, w, Some(Fi::Keyboard), "Раскладка", "", Ctl::NavValue(crate::input::keymap::layout().name()), Some(Deed::Open(Section::Keyboard)));
 }
 
@@ -1720,7 +1513,7 @@ fn time(pass: &mut Pass, x: i32, y: i32, w: u32) {
 pub(super) fn bug_reports(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
     let ctx = pass.ctx;
     let mut y = pass.group(x, y, w, "Отчёты об ошибках");
-    y = row(pass, x, y, w, Some(Fi::FileText), "Что уже отправлено", "Каждый отчёт целиком, как он ушёл: /var/log/bugreport.log", Ctl::Button("Открыть", Weight::Normal), Some(Deed::ShowSent));
+    y = row(pass, x, y, w, Some(Fi::FileText), "Что уже отправлено", "Каждый отчёт целиком, как он ушёл", Ctl::Button("Открыть", Weight::Normal), Some(Deed::ShowSent));
     // The button greys out while sending and for the hour after (06.12); the
     // line under the title is the answer of the last try.
     let ui = crate::panicdump::bug_ui();
@@ -1778,17 +1571,6 @@ pub(super) fn bug_reports(pass: &mut Pass, x: i32, y: i32, w: u32) -> i32 {
         y = row(pass, x, y, w, Some(Fi::Warning), "Последний сбой системы", &desc, Ctl::Button("Подробнее", Weight::Normal), Some(Deed::ShowDump));
     }
     pass.note(x, y + ctx.px(4) as i32, w, "Отчёты открыты всем: game.blueboxproduction.ru/bugs/. Серийных номеров, имён и файлов в них нет.")
-}
-
-/// Нижняя часть «Конфиденциальности»: права доступа (выбор диагностики —
-/// в `signin::privacy`).
-pub(super) fn privacy_rights(pass: &mut Pass, x: i32, y: i32, w: u32) {
-    let y = bug_reports(pass, x, y, w);
-    let mut y = pass.group(x, y, w, "Права доступа");
-    y = row(pass, x, y, w, Some(Fi::Lock), "Проверка прав на системных вызовах", "mode, uid и gid на диске решают, что может прочитать программа", Ctl::Value("Включена"), None);
-    y = row(pass, x, y, w, Some(Fi::ShieldCheck), "Проверка каждого каталога пути", "Нельзя прочитать файл 0644 внутри каталога 0700", Ctl::Value("Включена"), None);
-    y = row(pass, x, y, w, Some(Fi::Shield), "W^X для программ", "Страница не бывает одновременно записываемой и исполняемой", Ctl::Value("Всегда"), None);
-    row(pass, x, y, w, Some(Fi::Lock), "Вход по SSH", "Только по ключу; ключ живой системы лежит на носителе", Ctl::Value("По ключу"), None);
 }
 
 // ── Кирпичи ──────────────────────────────────────────────────────────────────
@@ -1967,34 +1749,6 @@ fn minutes_text(count: u32) -> String {
     format!("{count} {word}")
 }
 
-/// Учётные записи из `/etc/passwd`: имя, uid, gid. Хеш пароля не читается.
-pub(super) fn accounts() -> Vec<(String, u32, u32)> {
-    let Some((bytes, _)) = config::read("passwd", 8 * 1024) else {
-        return Vec::new();
-    };
-    let Ok(text) = core::str::from_utf8(&bytes) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for line in text.lines() {
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split(':');
-        let (Some(name), Some(uid), Some(gid)) = (fields.next(), fields.next(), fields.next()) else {
-            continue;
-        };
-        let (Ok(uid), Ok(gid)) = (uid.parse::<u32>(), gid.parse::<u32>()) else {
-            continue;
-        };
-        if !name.is_empty() {
-            out.push((name.to_string(), uid, gid));
-        }
-    }
-    out
-}
-
 /// Имена установленных пакетов из реестра `/var/lib/pkg` — того же места,
 /// куда пишет `pkg`.
 pub(super) fn packages() -> Result<Vec<String>, String> {
@@ -2022,7 +1776,7 @@ pub(super) fn run(line: &str, what: &str) -> super::Report {
     match crate::user::spawn(line, crate::user::session::credentials()) {
         Ok(id) => {
             crate::kprintln!("  settings    : started '{line}' as {id}");
-            super::Report::ok(format!("{what} запущен как {id}; ответ — в терминале"))
+            super::Report::ok(format!("{what}: запущено"))
         }
         Err(err) => {
             crate::kprintln!("  settings    : cannot start '{line}': {err}");
@@ -2442,7 +2196,7 @@ pub(super) fn dev_info() -> DevInfo {
         match &state {
             Some(s) if wanted && s.state != "installed" => (running && !matches!(s.state.as_str(), "failed" | "retry"), netcomp::describe(s)),
             _ if wanted && running => (true, String::from("В очереди")),
-            _ => (false, String::from("Не установлен · сетевой компонент, загрузка ~86 МБ")),
+            _ => (false, String::from("Не установлен · загрузка ~86 МБ")),
         }
     };
     let home = super::super::context::home_dir();
@@ -2468,7 +2222,7 @@ pub(super) fn dev_info() -> DevInfo {
         }
     }
     projects.sort_by(|a, b| a.name.cmp(&b.name));
-    let rust = comp_row("ddk-rust", "Установлен: rustc, cargo, fossai-driver", "Не установлен · сетевой компонент, загрузка ~170 МБ (нужен DDK)");
+    let rust = comp_row("ddk-rust", "Установлен: rustc, cargo, fossai-driver", "Не установлен · загрузка ~170 МБ (нужен DDK)");
     DevInfo { mode: crate::devmode::mode(), ddk_installed: installed, ddk_busy: busy, ddk_state: text, rust, projects }
 }
 
@@ -2543,7 +2297,6 @@ fn appearance(pass: &mut Pass, x: i32, y: i32, w: u32) {
         let on = look::on(flag);
         y = row(pass, x, y, w, Some(icon), title, hint, Ctl::Toggle(on), Some(Deed::Look(LookDeed::Flag(flag, !on))));
     }
-    y = pass.note(x, y + ctx.px(4) as i32, w, "Плавной прокрутки в системе нет — прокрутка и так идёт строками, без анимации.");
     row(pass, x, y, w, Some(Fi::Monitor), "Глубина цвета", "", Ctl::NavValue(look::depth_title(look::depth())), Some(Deed::Open(Section::Display)));
 }
 
@@ -2586,7 +2339,7 @@ fn depth_rows(pass: &mut Pass, x: i32, y: i32, w: u32) {
     for bits in [32, 16, 8, 4] {
         y = row(pass, x, y, w, None, look::depth_title(bits), "", Ctl::Radio(current == bits), Some(Deed::Look(LookDeed::Depth(bits))));
     }
-    pass.note(x, y + ctx.px(4) as i32, w, "Меняется сразу. Кадр собирается в 32 битах и сводится к выбранной палитре при выводе на экран.");
+    pass.note(x, y + ctx.px(4) as i32, w, "Меняется сразу. Меньше 32 бит — для старых мониторов и ради вида.");
 }
 
 /// «12,3 МБ» — байты счётчиков «Сети».

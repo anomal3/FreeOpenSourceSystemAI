@@ -722,7 +722,7 @@ impl TrayPop {
                 paint::text(ctx, s, Role::Caption, left, y + px(4) as i32, "Раскладка", p.ink4);
                 y += px(24) as i32;
                 let current = crate::input::keymap::layout();
-                for (layout, name, tag) in [(Layout::Ru, "Русский", "РУС"), (Layout::Us, "English", "ENG")] {
+                for (layout, name, tag) in [(Layout::Ru, "Русский", "РУС"), (Layout::Us, "Английский", "ENG")] {
                     let row = Rect::new(px(8) as i32, y, bounds.w - px(16), px(32));
                     if layout == current {
                         draw::rounded(s, row, px(theme::R_ROW), p.btnhov.over(fill), 255);

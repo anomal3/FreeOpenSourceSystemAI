@@ -37,6 +37,7 @@ mod wifi;
 pub mod remote;
 // 29.11: «Параметры входа» (ПИН, пароль), имя компьютера, диагностика.
 mod signin;
+mod users;
 
 use alloc::format;
 use alloc::string::{String, ToString};
@@ -98,7 +99,7 @@ pub enum Section {
     Explorer,
     Apps,
     Packages,
-    /// «Сетевые компоненты» (21.12): Proton, Chromium, OBS, VLC из
+    /// «Загружаемые программы» (21.12): Proton, Chromium, OBS, VLC из
     /// интернета (`ui::netcomp`, `sysupdate components`).
     Components,
     Services,
@@ -200,7 +201,7 @@ impl Section {
             Section::Explorer => "Проводник",
             Section::Apps => "Приложения",
             Section::Packages => "Пакеты",
-            Section::Components => "Сетевые компоненты",
+            Section::Components => "Загружаемые программы",
             Section::Services => "Службы",
             Section::DefaultApps => "Программы по умолчанию",
             Section::Accounts => "Учётные записи",
@@ -214,7 +215,6 @@ impl Section {
     /// Заголовок страницы — у одной он длиннее строки списка.
     const fn heading(self) -> &'static str {
         match self {
-            Section::Privacy => "Конфиденциальность и безопасность",
             Section::Appearance => "Темы и оформление",
             other => other.title(),
         }
@@ -314,20 +314,20 @@ impl Section {
     /// Одной строкой — пояснение в строке-ссылке и в результатах поиска.
     pub const fn blurb(self) -> &'static str {
         match self {
-            Section::Home => "Обзор машины и быстрые настройки",
+            Section::Home => "Обзор компьютера и быстрые настройки",
             Section::System => "Дисплей, питание, хранилище, сведения",
             Section::Display => "Мониторы, разрешение, частота, масштаб",
             Section::Sound => "Громкость, звуки системы",
             Section::Power => "Гашение экрана, выключение, перезагрузка",
-            Section::Storage => "Диски, тома, проверка файловых систем",
+            Section::Storage => "Свободное место, очистка, диски",
             Section::About => "Версия, архитектура, оборудование",
-            Section::Remote => "Подключение к этому компьютеру по RDP (mstsc)",
+            Section::Remote => "Работать за этим компьютером с другого",
             Section::Developers => "Режим разработчика драйверов, DDK, свои драйверы",
             Section::Devices => "Клавиатура и USB",
-            Section::Keyboard => "Раскладка и горячие клавиши",
-            Section::Usb => "Подключённые устройства и контроллеры",
-            Section::Network => "Адрес: по DHCP или постоянный",
-            Section::Sharing => "Сетевое обнаружение, общий доступ к файлам, парольная защита",
+            Section::Keyboard => "Раскладка, тачпад",
+            Section::Usb => "Подключённые устройства",
+            Section::Network => "Подключение, IP-адрес, общий доступ",
+            Section::Sharing => "Видеть компьютеры сети",
             Section::Wifi => "Сети поблизости, подключение, известные сети",
             Section::WifiKnown => "Сохранённые сети: автоподключение, забыть",
             Section::WifiProps => "SSID, протокол, защита, диапазон, канал, IP и MAC-адрес",
@@ -338,17 +338,17 @@ impl Section {
             Section::LockScreen => "Фон экрана блокировки, заставка",
             Section::Dock => "Вид, сторона экрана, автоскрытие, значки",
             Section::Start => "Ширина, разделы и закреплённые программы",
-            Section::Explorer => "Файловый менеджер",
-            Section::Apps => "Пакеты и службы",
-            Section::Packages => "Установленные .fpk в /opt",
-            Section::Components => "Proton, Chromium, OBS, VLC — из интернета",
-            Section::Services => "Что запускает /bin/init",
+            Section::Explorer => "Скрытые файлы, расширения, подсказки",
+            Section::Apps => "Установка, удаление, программы по умолчанию",
+            Section::Packages => "Установленные программы",
+            Section::Components => "Proton, Chromium, OBS, VLC, .NET — из интернета",
+            Section::Services => "Состояние, запуск и остановка",
             Section::DefaultApps => "Какой программой открывать файлы",
-            Section::Accounts => "Кто может входить в систему",
-            Section::Time => "Часовой пояс, раскладка, язык",
-            Section::Privacy => "Что система делает с вашими данными",
-            Section::Update => "Слоты A/B, источники обновлений, проверка",
-            Section::Recovery => "Проверка тома и меню загрузки",
+            Section::Accounts => "Пароль, ПИН-код, другие пользователи",
+            Section::Time => "Часовой пояс, раскладка",
+            Section::Privacy => "Диагностические данные, отчёты об ошибках",
+            Section::Update => "Проверка и установка новой версии",
+            Section::Recovery => "Проверка дисков, безопасный режим",
         }
     }
 
@@ -356,7 +356,7 @@ impl Section {
     const fn keywords(self) -> &'static str {
         match self {
             Section::Home => "главная обзор",
-            Section::System => "система уведомления",
+            Section::System => "система уведомления панель управления администрирование",
             Section::Display => "дисплей экран разрешение масштаб режим монитор мониторы частота основной расположение глубина цвета бит цветов",
             Section::Sound => "звук звуки системы громкость динамики колонки сигнал загрузка выключение папка",
             Section::Power => "питание выключить перезагрузить гасить экран сон",
@@ -379,15 +379,15 @@ impl Section {
             Section::Appearance => "темы стиль значков значки оформление интерфейс вид эффекты анимация сворачивание открытие тени прозрачность размытие подсмотр контур перетаскивание простой классический современный быстродействие",
             Section::Dock => "панель задач dock аптайм дата часы расположение скрывать автоскрытие сверху слева справа значки мониторы дисплеи кнопки окон",
             Section::Start => "пуск меню закреплённые недавние все программы ширина широкий",
-            Section::Explorer => "проводник файлы папки files",
+            Section::Explorer => "проводник файлы папки files скрытые расширения",
             Section::Apps => "приложения программы",
             Section::Packages => "пакеты fpk установить удалить pkg",
-            Section::Components => "сетевые компоненты скачать proton wine chromium obs vlc интернет загрузка докачка",
+            Section::Components => "загружаемые программы сетевые компоненты скачать proton wine chromium obs vlc интернет загрузка докачка",
             Section::Services => "службы init services",
             Section::DefaultApps => "программы по умолчанию открыть с помощью тип файла расширение блокнот",
-            Section::Accounts => "учётные записи пользователь uid root",
-            Section::Time => "время дата часовой пояс язык",
-            Section::Privacy => "конфиденциальность безопасность телеметрия права w^x",
+            Section::Accounts => "учётные записи пользователь пользователи добавить создать удалить пароль пин администратор root",
+            Section::Time => "время дата часовой пояс язык раскладка",
+            Section::Privacy => "конфиденциальность безопасность телеметрия диагностика отчёт",
             Section::Update => "обновление sysupdate слот сервер откат драйверы драйвер необязательные",
             Section::Recovery => "восстановление безопасный режим меню загрузки fsck",
         }
@@ -473,6 +473,10 @@ enum Deed {
     Saver(super::saver::Deed),
     /// «Подробная загрузка» (24.11): журнал вместо логотипа со следующей загрузки.
     BootLog(bool),
+    /// Громкость ползунком (23.12): 0..100.
+    Volume(u8),
+    /// Переключатель «Проводника» (23.12): номер в `FolderOptions::ROWS`.
+    Explorer(usize, bool),
     /// «Звуки системы» (29.11, `ui::sounds`): вкл/выкл.
     SystemSounds(bool),
     /// «Прослушать» звук системы (29.11).
@@ -607,6 +611,8 @@ enum Field {
     SignRepeat,
     SignHint,
     Host,
+    /// Имя нового пользователя (23.12, `users`).
+    User,
 }
 
 impl Field {
@@ -617,7 +623,7 @@ impl Field {
 
     /// Поле «Параметров входа» (свой разбор клавиш).
     const fn sign(self) -> bool {
-        matches!(self, Field::SignCurrent | Field::SignNew | Field::SignRepeat | Field::SignHint | Field::Host)
+        matches!(self, Field::SignCurrent | Field::SignNew | Field::SignRepeat | Field::SignHint | Field::Host | Field::User)
     }
 }
 
@@ -642,6 +648,11 @@ struct NetDraft {
     sign_repeat: String,
     sign_hint: String,
     host: String,
+    /// Новый пользователь (23.12): имя и администратор ли он.
+    user: String,
+    user_admin: bool,
+    /// Чья строка раскрыта на странице «Учётные записи».
+    person: Option<String>,
 }
 
 impl NetDraft {
@@ -660,6 +671,9 @@ impl NetDraft {
             sign_repeat: String::new(),
             sign_hint: String::new(),
             host: String::new(),
+            user: String::new(),
+            user_admin: false,
+            person: None,
         }
     }
 
@@ -671,6 +685,7 @@ impl NetDraft {
             Field::SignRepeat => &self.sign_repeat,
             Field::SignHint => &self.sign_hint,
             Field::Host => &self.host,
+            Field::User => &self.user,
         }
     }
 
@@ -682,6 +697,7 @@ impl NetDraft {
             Field::SignRepeat => &mut self.sign_repeat,
             Field::SignHint => &mut self.sign_hint,
             Field::Host => &mut self.host,
+            Field::User => &mut self.user,
         }
     }
 }
@@ -773,8 +789,11 @@ pub struct SettingsView {
     seen: Cell<Option<Seen>>,
     /// Черновик раскладки мониторов («Дисплей», 16.11).
     displays: displays::Displays,
-    /// Ползунок размера значков Dock держат (20.11): его место в окне.
-    dock_slider: Option<Rect>,
+    /// Ползунок держат (20.11 — размер значков Dock, 23.12 — громкость): его
+    /// место в окне и что он меняет.
+    slider: Option<(Rect, Slider)>,
+    /// Что ждёт ответа окна контроля учётных записей (23.12).
+    awaiting: Option<users::Await>,
     /// Полоса прокрутки (11.12): захват бегунка и подсветка живут здесь,
     /// смещение - в `scroll` (копируется туда и обратно).
     bar_scroll: mini_ui::kit::Scroll,
@@ -786,6 +805,13 @@ pub struct SettingsView {
     /// получает фокус, когда в список заходят снова, - а не первая по
     /// алфавиту (чужой пакет под «Удалить»).
     fresh_package: Option<String>,
+}
+
+/// Что меняет ползунок под указателем.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Slider {
+    Dock,
+    Volume,
 }
 
 /// Что вернул проход.
@@ -821,7 +847,8 @@ impl SettingsView {
             cache: Cache::default(),
             seen: Cell::new(None),
             displays: displays::Displays::load(),
-            dock_slider: None,
+            slider: None,
+            awaiting: None,
             bar_scroll: mini_ui::kit::Scroll::new(),
             bar_view: Cell::new(None),
             bar_logged: Cell::new(None),
@@ -884,7 +911,8 @@ impl SettingsView {
         self.programs = Programs::List;
         self.net.editing = None;
         // A sign-in form (29.11) does not follow to another page.
-        self.net.sign = None;
+        self.clear_form();
+        self.net.person = None;
         self.refresh();
     }
 
@@ -894,12 +922,12 @@ impl SettingsView {
             Section::Home | Section::Packages | Section::Apps => {
                 self.cache.packages = Some(pages::packages());
                 if self.page == Section::Home {
-                    self.cache.space = crate::fs::space();
+                    self.cache.space = pages::space();
                 }
             }
             Section::Storage => {
                 self.cache.devices = crate::devices::report();
-                self.cache.space = crate::fs::space();
+                self.cache.space = pages::space();
             }
             Section::Usb | Section::About => self.cache.devices = crate::devices::report(),
             Section::Update | Section::Recovery => {
@@ -954,6 +982,31 @@ impl SettingsView {
         self.clamp_scroll(&layout);
     }
 
+    /// Поднять строку `deed` к верху страницы (23.12): под ней раскрылась
+    /// форма, и человек должен видеть, что в ней набирает.
+    fn lift(&mut self, deed: &Deed) {
+        let layout = self.layout();
+        if let Some((_, rect)) = layout.order.iter().find(|(other, _)| other == deed) {
+            self.scroll += rect.y - layout.top - 8;
+        }
+        self.clamp_scroll(&layout);
+    }
+
+    /// Поле с кареткой — в видимой части.
+    fn follow_field(&mut self) {
+        let Some(field) = self.net.editing else { return };
+        let layout = self.layout();
+        let wanted = Deed::NetEdit(field);
+        if let Some((_, rect)) = layout.order.iter().find(|(other, _)| *other == wanted) {
+            if rect.y < layout.top {
+                self.scroll -= layout.top - rect.y + 12;
+            } else if rect.bottom() > layout.limit {
+                self.scroll += rect.bottom() - layout.limit + 12;
+            }
+        }
+        self.clamp_scroll(&layout);
+    }
+
     fn clamp_scroll(&mut self, layout: &Layout) {
         // `extent` посчитан при прежней прокрутке: полная высота — это он плюс
         // то, на сколько уже прокручено.
@@ -994,7 +1047,9 @@ impl SettingsView {
             return self.type_password(code, ch);
         }
         if let Some(field) = self.net.editing.filter(|field| field.sign()) {
-            return self.type_sign(field, code, ch);
+            let used = self.type_sign(field, code, ch);
+            self.follow_field();
+            return used;
         }
         if ctrl && self.arrange(code) {
             return true;
@@ -1003,7 +1058,7 @@ impl SettingsView {
         if used {
             self.follow_focus();
             // «Сеть» (11.12): куда встал фокус — для сценариев стенда.
-            if matches!(self.page, Section::Network | Section::Developers | Section::Update) && !self.on_sections {
+            if matches!(self.page, Section::Network | Section::Developers | Section::Update | Section::Accounts | Section::Sound) && !self.on_sections {
                 if let Some(deed) = self.deeds().into_iter().nth(self.action) {
                     let name = match deed {
                         Deed::NetDiag => String::from("NetDiag"),
@@ -1012,6 +1067,8 @@ impl SettingsView {
                         Deed::DevMode(on) => format!("DevMode({on})"),
                         Deed::CompGet(id) => format!("CompGet({id})"),
                         Deed::CheckUpdates => String::from("CheckUpdates"),
+                        Deed::Sign(deed) => format!("{deed:?}"),
+                        Deed::Volume(_) => String::from("Volume"),
                         _ => String::from("other"),
                     };
                     kprintln!("  settings    : focus {name}");
@@ -1042,6 +1099,10 @@ impl SettingsView {
     /// Такт стола (раз в секунду): отсчёт «Сохранить эти параметры
     /// дисплея?». `true` — окно надо перерисовать.
     pub fn tick(&mut self) -> bool {
+        // 23.12: ответ окна контроля учётных записей, конец изменения записей.
+        if self.people_tick() {
+            return true;
+        }
         // «Обновление системы» follows the update (03.12): redrawn when its
         // phase or percent moved, not every second.
         if self.page == Section::Update && pages::update_moved() {
@@ -1069,7 +1130,7 @@ impl SettingsView {
         if self.page == Section::Network && crate::net::is_present() {
             return true;
         }
-        // «Сетевые компоненты» (21.12): проценты загрузки - раз в секунду.
+        // «Загружаемые программы» (21.12): проценты загрузки - раз в секунду.
         if self.page == Section::Components {
             return true;
         }
@@ -1089,7 +1150,7 @@ impl SettingsView {
     /// Тянут ли монитор на холсте «Дисплея».
     #[must_use]
     pub fn dragging(&self) -> bool {
-        self.displays.dragging() || self.dock_slider.is_some() || self.bar_scroll.dragging()
+        self.displays.dragging() || self.slider.is_some() || self.bar_scroll.dragging()
     }
 
     /// Полоса прокрутки по последней раскладке (`None` - страница помещается).
@@ -1125,10 +1186,25 @@ impl SettingsView {
         if self.bar_scroll.dragging() {
             return self.drag_bar(x, y);
         }
-        if let Some(track) = self.dock_slider {
-            return self.slide_dock(track, x);
+        if let Some((track, what)) = self.slider {
+            return self.slide(track, what, x);
         }
         self.displays.drag_to(x, y)
+    }
+
+    /// Ползунок в точке `x`: `true` — значение сменилось.
+    fn slide(&mut self, track: Rect, what: Slider, x: i32) -> bool {
+        if what == Slider::Dock {
+            return self.slide_dock(track, x);
+        }
+        let scale = self.seen.get().map_or(mini_ui::Scale::ONE, |seen| seen.ctx.scale);
+        let value = pages::slider_value(scale, track, x, 0, 100).min(100) as u8;
+        if value == crate::sound::volume() {
+            return false;
+        }
+        crate::sound::set_volume(value);
+        self.request = Some(Request::Panel);
+        true
     }
 
     /// Ползунок размера значков Dock в точке `x` (20.11): Dock меняется
@@ -1148,8 +1224,11 @@ impl SettingsView {
         if self.bar_scroll.release() {
             kprintln!("  settings    : scroll bar released, page at {}", self.scroll);
         }
-        if self.dock_slider.take().is_some() {
-            kprintln!("  settings    : dock icon size {} (slider released)", super::deskcfg::taskbar().icon);
+        match self.slider.take() {
+            Some((_, Slider::Dock)) => kprintln!("  settings    : dock icon size {} (slider released)", super::deskcfg::taskbar().icon),
+            // Запоминается, когда отпустили, а не на каждой точке пути.
+            Some((_, Slider::Volume)) => self.keep_volume(),
+            None => {}
         }
         if let Some((index, x, y)) = self.displays.drop_drag() {
             kprintln!("  settings    : display {} moved to {x},{y}", index + 1);
@@ -1228,6 +1307,14 @@ impl SettingsView {
                     self.action = (self.action + 1).min(self.deeds().len().saturating_sub(1));
                     self.report = None;
                 }
+                true
+            }
+            // Ползунок громкости с клавиатуры: влево и вправо по 4 (23.12).
+            KeyCode::Left | KeyCode::Right if !self.on_sections && matches!(self.deeds().get(self.action), Some(Deed::Volume(_))) => {
+                let now = crate::sound::volume();
+                crate::sound::set_volume(if code == KeyCode::Left { now.saturating_sub(4) } else { (now + 4).min(100) });
+                self.request = Some(Request::Panel);
+                self.keep_volume();
                 true
             }
             KeyCode::Right | KeyCode::Tab => {
@@ -1408,14 +1495,29 @@ impl SettingsView {
                 }
                 // Ползунок Dock: значение — по точке щелчка, дальше тянут.
                 if let Deed::Taskbar(super::deskcfg::TaskbarDeed::Icon(_)) = deed {
-                    self.dock_slider = Some(hit.rect);
+                    self.slider = Some((hit.rect, Slider::Dock));
                     self.slide_dock(hit.rect, x);
+                    return true;
+                }
+                if let Deed::Volume(_) = deed {
+                    self.slider = Some((hit.rect, Slider::Volume));
+                    self.slide(hit.rect, Slider::Volume, x);
                     return true;
                 }
                 self.perform(deed);
                 true
             }
         }
+    }
+
+    /// Запомнить громкость и дать её услышать.
+    fn keep_volume(&mut self) {
+        let value = crate::sound::volume();
+        kprintln!("  settings    : volume {value}");
+        if let Err(err) = super::prefs::store_volume(value) {
+            self.report = Some(Report::bad(format!("громкость не запомнена: {err}")));
+        }
+        super::sounds::play(super::sounds::Cue::Volume);
     }
 
     /// Поставить клавиатурный фокус на пункт (если он есть на странице).
@@ -1432,8 +1534,29 @@ impl SettingsView {
         self.perform(deed);
     }
 
+    /// Сделать то, что нажали. То, что меняет компьютер для всех, обычная
+    /// учётная запись делает с паролем администратора (23.12).
     fn perform(&mut self, deed: Deed) {
+        if !crate::user::accounts::session_is_admin() {
+            if let Some(what) = users::system_wide(&deed, self.net.sign) {
+                self.ask(&format!("settings {what}"), users::Await::Deed(deed));
+                return;
+            }
+        }
+        self.perform_now(deed);
+    }
+
+    fn perform_now(&mut self, deed: Deed) {
         match deed {
+            Deed::Volume(_) => {}
+            Deed::Explorer(index, on) => {
+                let Some((key, title)) = sysconf::store::FolderOptions::ROWS.get(index) else { return };
+                kprintln!("  settings    : {key} {}", if on { "on" } else { "off" });
+                self.report = match crate::config::registry::set(crate::config::registry::Scope::User, key, Some(if on { "1" } else { "0" })) {
+                    Ok(()) => None,
+                    Err(err) => Some(Report::bad(format!("«{title}» не запомнено: {err:?}"))),
+                };
+            }
             Deed::Sign(deed) => self.sign(deed),
             Deed::Open(section) => {
                 kprintln!("  settings    : opened '{}'", section.title());
@@ -1909,7 +2032,7 @@ impl SettingsView {
             }
             Deed::CompGet(id) => {
                 self.report = Some(match super::netcomp::add(&id) {
-                    Ok(()) => Report::ok(format!("{id}: скачивание идёт фоном, ход - на этой странице")),
+                    Ok(()) => Report::ok(String::from("Скачивание началось, ход — на этой странице")),
                     Err(err) => Report::bad(err),
                 });
             }
@@ -1960,7 +2083,8 @@ impl SettingsView {
             }
             Deed::Shutdown => self.request = Some(Request::Shutdown),
             Deed::Restart => self.request = Some(Request::Restart),
-            Deed::Launch(path) => self.report = Some(pages::run(path, path)),
+            // Открывшееся окно и есть ответ; говорить надо только об отказе.
+            Deed::Launch(path) => self.report = Some(pages::run(path, "Программа")).filter(|report| !report.ok),
             Deed::Run(line) => self.report = Some(pages::run(&line, "Proton")),
             Deed::NetOpen(path) => self.report = Some(pages::run(&format!("/bin/netlogon --open {path}"), "Обзор сети")),
             Deed::PickOutput(index) => {
@@ -2221,7 +2345,7 @@ impl SettingsView {
         let sub = if crate::user::session::credentials().uid == 0 {
             "Администратор системы"
         } else {
-            "Локальная учётная запись"
+            crate::user::accounts::kind_title(crate::user::accounts::session_is_admin())
         };
         pass.text(Role::Caption, text_x, ty + line_h(ctx, Role::Strong) + ctx.px(2) as i32, room, sub, p.ink4);
         pass.hit(Rect::new(x, avatar.y, w, avatar_d), Spot::Nav(Section::Accounts));

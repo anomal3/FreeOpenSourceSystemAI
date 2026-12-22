@@ -79,6 +79,13 @@ fn cwd() -> String {
     if now.is_empty() { ui::context::home_dir() } else { now }
 }
 
+/// Another person signed in (23.12): every shell starts in their home.
+pub fn forget_dirs() {
+    for slot in &CWD {
+        slot.lock().clear();
+    }
+}
+
 /// The current directory of the terminal tab of the calling task (14.12,
 /// `SYSTEXT_CWD`: `cd /opt/x && dotnet X.dll`).
 pub fn current_dir() -> String {

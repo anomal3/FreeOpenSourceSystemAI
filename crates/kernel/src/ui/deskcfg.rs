@@ -336,6 +336,14 @@ fn parse_list(text: &str) -> Vec<String> {
     text.split('|').map(str::trim).filter(|key| !key.is_empty()).map(String::from).collect()
 }
 
+/// Закреплённое — снова по умолчанию (23.12: вошёл другой человек, его
+/// список прочитает [`adopt`]).
+pub fn forget_pins() {
+    *START_PINS.lock() = None;
+    *TASK_PINS.lock() = None;
+    PIN_GEN.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Прочитать из текста `desktop.cfg` (зовёт [`super::prefs::adopt`]).
 pub fn adopt(text: &str, path: &str) {
     if let Some(line) = sysconf::value(text, "taskbar") {

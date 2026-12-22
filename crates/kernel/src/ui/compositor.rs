@@ -2648,7 +2648,8 @@ impl Compositor {
         let Some(surface) = Surface::new(w, h, theme::palette().wall_top) else {
             return;
         };
-        self.lock = Some((super::lock::Lock::new(), surface));
+        // 23.12: с несколькими пользователями замок предлагает и остальных.
+        self.lock = Some((super::lock::Lock::choose(), surface));
         self.redraw_lock();
     }
 
@@ -2662,6 +2663,30 @@ impl Compositor {
         };
         self.lock = Some((super::lock::Lock::setup(all, packages), surface));
         self.redraw_lock();
+    }
+
+    /// Экран входа заново (23.12, `ui::logon`): и поверх открытого замка.
+    pub fn sign_in_screen(&mut self) {
+        self.lock = None;
+        self.lock_screen();
+    }
+
+    /// Вошёл другой человек: замок убран.
+    pub fn end_sign_in(&mut self) {
+        self.lock = None;
+        super::wallpaper::lock_done();
+    }
+
+    /// Окна стола прежнего человека («Параметры», терминал, вопросы) закрыть,
+    /// и программные, что остались.
+    pub fn forget_windows(&mut self) {
+        while let Some(app) = self.app_at(0) {
+            if !self.close(app) {
+                break;
+            }
+        }
+        self.closing = None;
+        self.uac = None;
     }
 
     /// Убрать первую настройку, не проходя её (`ui oobe skip`, стенд).
@@ -2736,6 +2761,15 @@ impl Compositor {
     fn after_lock(&mut self, outcome: super::lock::Outcome) -> super::lock::Outcome {
         match outcome {
             super::lock::Outcome::Redraw => self.redraw_lock(),
+            // 23.12: вошёл другой человек — стол открывает `ui::logon`, когда
+            // программы прежнего закончатся; замок пока остаётся.
+            super::lock::Outcome::Unlock if self.lock.as_ref().is_some_and(|(lock, _)| !lock.in_setup() && !super::logon::entered(&lock.account())) => {
+                if let Some((lock, _)) = self.lock.as_mut() {
+                    lock.set_busy();
+                }
+                self.redraw_lock();
+                return super::lock::Outcome::Nothing;
+            }
             super::lock::Outcome::Unlock => {
                 self.lock = None;
                 super::wallpaper::lock_done();

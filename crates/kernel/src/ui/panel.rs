@@ -2247,6 +2247,8 @@ pub enum Choice {
     Settings(super::settings::Section),
     /// Заблокировать (то же, что Win+L).
     Lock,
+    /// Выйти из профиля (23.12, `ui::logon`).
+    SignOut,
     /// Недавний файл: команда программы и путь.
     Recent(String, String),
     /// The power menu of Start (24.11): shut down (`false`) or restart
@@ -4050,8 +4052,7 @@ impl Menu {
         [
             ("Параметры учётной записи", PopAct::Account, true, ""),
             ("Заблокировать", PopAct::Lock, true, "Win+L"),
-            // Выйти из профиля пока нельзя: сеанс у стола один.
-            ("Выйти из профиля", PopAct::Logout, false, "функция запланирована"),
+            ("Выйти", PopAct::Logout, super::logon::can_sign_out(), ""),
         ]
     }
 
@@ -4103,7 +4104,8 @@ impl Menu {
             PopAct::Location(file) => MenuClick::Launch(Choice::Recent(String::from("/bin/files"), file)),
             PopAct::Account => MenuClick::Launch(Choice::Settings(super::settings::Section::Accounts)),
             PopAct::Lock => MenuClick::Launch(Choice::Lock),
-            PopAct::Logout | PopAct::Sleep => MenuClick::Stay,
+            PopAct::Logout => MenuClick::Launch(Choice::SignOut),
+            PopAct::Sleep => MenuClick::Stay,
             // Shift held at the click (24.11): at once, as before; without
             // it — programs are asked to close first.
             PopAct::PowerOff(restart) => {
@@ -4497,7 +4499,7 @@ impl Menu {
                 draw_avatar(ctx, &mut self.surface, avatar, &user);
                 let x = avatar.right() + px(12) as i32;
                 paint::text(ctx, &mut self.surface, Role::Title, x, avatar.y + px(2) as i32, &user, p.ink);
-                paint::text(ctx, &mut self.surface, Role::Caption, x, avatar.y + px(22) as i32, "Локальная учётная запись", p.ink3);
+                paint::text(ctx, &mut self.surface, Role::Caption, x, avatar.y + px(22) as i32, crate::user::accounts::kind_title(crate::user::accounts::session_is_admin()), p.ink3);
                 draw::hline(&mut self.surface, rect.x + px(10) as i32, rect.y + px(62) as i32, rect.w - px(20), p.line2.color, p.line2.alpha);
                 for ((line, target), (label, act, enabled, hint)) in lines.iter().zip(Self::user_rows().iter()) {
                     if self.hot == Some(*target) && *enabled {

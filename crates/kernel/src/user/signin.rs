@@ -75,7 +75,7 @@ pub struct Account {
     pub has_password: bool,
 }
 
-fn passwd_text() -> Option<String> {
+pub(super) fn passwd_text() -> Option<String> {
     let (bytes, _) = config::read(PASSWD, 8 * 1024)?;
     String::from_utf8(bytes).ok()
 }
@@ -87,7 +87,12 @@ fn session_name() -> String {
 /// Учётная запись того, кто вошёл. `None` — живая система (root, файла нет).
 #[must_use]
 pub fn account() -> Option<Account> {
-    let me = session_name();
+    account_of(&session_name())
+}
+
+/// Учётная запись по имени (23.12).
+#[must_use]
+pub fn account_of(me: &str) -> Option<Account> {
     if me.is_empty() {
         return None;
     }
@@ -118,9 +123,8 @@ pub fn valid_user(name: &str) -> bool {
         && name.chars().all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '_')
 }
 
-/// Переписать строку учётной записи сеанса: `edit` получает поля строки.
-fn edit_passwd(edit: impl FnOnce(&mut Vec<String>)) -> Result<(), String> {
-    let me = session_name();
+/// Переписать строку учётной записи `me`: `edit` получает поля строки.
+fn edit_passwd(me: &str, edit: impl FnOnce(&mut Vec<String>)) -> Result<(), String> {
     let text = passwd_text().ok_or_else(|| String::from("учётных записей нет: система загружена с носителя"))?;
     let mut out = String::new();
     let mut found = false;
@@ -152,7 +156,7 @@ fn edit_passwd(edit: impl FnOnce(&mut Vec<String>)) -> Result<(), String> {
 /// Записать настройку так, чтобы пропавшее питание не оставило пустой файл:
 /// сначала `<имя>.new`, потом переименование поверх. Файловая система, не
 /// умеющая заменить файл переименованием, получает обычную запись.
-fn write_safely(name: &str, text: &str, mode: u16) -> Result<(), String> {
+pub(super) fn write_safely(name: &str, text: &str, mode: u16) -> Result<(), String> {
     let fresh = format!("{}/{name}.new", config::ETC);
     let full = format!("{}/{name}", config::ETC);
     let _ = fs::remove_as(Credentials::ROOT, &fresh);
@@ -172,7 +176,7 @@ fn write_safely(name: &str, text: &str, mode: u16) -> Result<(), String> {
     result.map_err(|err| format!("/etc/{name} не записан: {err:?}"))
 }
 
-fn random_bytes<const N: usize>() -> [u8; N] {
+pub(super) fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     let _ = crate::random::fill(&mut out);
     out
@@ -181,23 +185,33 @@ fn random_bytes<const N: usize>() -> [u8; N] {
 /// Сменить пароль. Пустой — пароль убрать нельзя: у установленной системы он
 /// обязателен (вход по RDP/SSH без пароля был бы открытой дверью).
 pub fn set_password(password: &str) -> Result<(), String> {
+    set_password_of(&session_name(), password)
+}
+
+/// Поля `алгоритм:соль:отпечаток` строки `/etc/passwd` для нового пароля.
+pub(super) fn password_fields(password: &str) -> [String; 3] {
+    let salt = u64::from_le_bytes(random_bytes::<8>());
+    let digest = super::session::derive(password, salt, PASSWORD_ROUNDS);
+    [format!("fnv1a64-{PASSWORD_ROUNDS}"), format!("{salt:016x}"), format!("{digest:016x}")]
+}
+
+/// Сменить пароль учётной записи `me` (23.12: и чужой — администратором).
+pub fn set_password_of(me: &str, password: &str) -> Result<(), String> {
     if password.is_empty() {
         return Err(String::from("пароль не может быть пустым"));
     }
     if password.chars().count() > PASSWORD_MAX {
         return Err(format!("пароль длиннее {PASSWORD_MAX} знаков"));
     }
-    let salt = u64::from_le_bytes(random_bytes::<8>());
-    let digest = super::session::derive(password, salt, PASSWORD_ROUNDS);
-    edit_passwd(|fields| {
-        fields[5] = format!("fnv1a64-{PASSWORD_ROUNDS}");
-        fields[6] = format!("{salt:016x}");
-        fields[7] = format!("{digest:016x}");
+    let [algorithm, salt, digest] = password_fields(password);
+    edit_passwd(me, |fields| {
+        fields[5] = algorithm;
+        fields[6] = salt;
+        fields[7] = digest;
     })?;
-    let me = session_name();
     // RDP (NLA) proves the password by its NT hash: the new one goes in at
     // once, the old one must stop working.
-    store_nt_hash(&me, Some(smb::ntlm::nt_hash(password)));
+    store_nt_hash(me, Some(smb::ntlm::nt_hash(password)));
     kprintln!("  signin      : password of '{me}' changed (passwd, rdp-ntlm)");
     Ok(())
 }
@@ -222,7 +236,7 @@ fn write_ntlm(lines: &[(String, String)]) -> Result<(), String> {
 }
 
 /// Записать (или стереть) NT-хеш пользователя для `rdpd`.
-fn store_nt_hash(user: &str, hash: Option<[u8; 16]>) {
+pub(super) fn store_nt_hash(user: &str, hash: Option<[u8; 16]>) {
     let mut lines: Vec<(String, String)> = ntlm_lines().into_iter().filter(|(name, _)| !name.eq_ignore_ascii_case(user)).collect();
     if let Some(hash) = hash {
         lines.push((user.to_string(), hex(&hash)));
@@ -279,7 +293,7 @@ pub fn rename_account(new: &str) -> Result<(), String> {
     } else {
         account.home.clone()
     };
-    if let Err(err) = edit_passwd(|fields| {
+    if let Err(err) = edit_passwd(&old, |fields| {
         fields[0] = new.to_string();
         fields[4] = home.clone();
     }) {
@@ -311,6 +325,7 @@ pub fn rename_account(new: &str) -> Result<(), String> {
         let renamed: Vec<&str> = users.split(',').map(|user| if user.trim() == old { new } else { user }).collect();
         let _ = config::write("rdp.cfg", &config::replace_key(&rdp, "users", &renamed.join(",")));
     }
+    super::accounts::renamed(&old, new);
     kprintln!("  signin      : account '{old}' renamed to '{new}', home {home}");
     Ok(())
 }
@@ -332,28 +347,55 @@ fn set_system_key(key: &str, value: &str) -> Result<(), String> {
 /// Полное имя («Роман Кощеев») — показывается на экране входа и в «Пуске».
 #[must_use]
 pub fn full_name() -> String {
-    system_key("fullname")
+    full_name_of(&session_name())
+}
+
+/// Полное имя учётной записи `me` (23.12): первая запись машины держит его в
+/// `/etc/system.cfg`, остальные — в `/etc/accounts.cfg`.
+#[must_use]
+pub fn full_name_of(me: &str) -> String {
+    if super::accounts::is_first(me) { system_key("fullname") } else { super::accounts::info(me).full }
 }
 
 pub fn set_full_name(name: &str) -> Result<(), String> {
+    let me = session_name();
+    if !super::accounts::is_first(&me) {
+        return super::accounts::change(&me, |info| info.full = name.trim().to_string());
+    }
     set_system_key("fullname", name)
 }
 
 /// Подсказка к паролю: экран входа показывает её после неверного пароля.
 #[must_use]
 pub fn password_hint() -> String {
-    system_key("password_hint")
+    password_hint_of(&session_name())
+}
+
+/// Подсказка учётной записи `me`.
+#[must_use]
+pub fn password_hint_of(me: &str) -> String {
+    if super::accounts::is_first(me) { system_key("password_hint") } else { super::accounts::info(me).hint }
 }
 
 pub fn set_password_hint(hint: &str) -> Result<(), String> {
+    let me = session_name();
+    if !super::accounts::is_first(&me) {
+        return super::accounts::change(&me, |info| info.hint = hint.trim().to_string());
+    }
     set_system_key("password_hint", hint)
 }
 
 /// Как назвать того, кто вошёл: полное имя, а без него — имя учётной записи.
 #[must_use]
 pub fn display_name() -> String {
-    let full = full_name();
-    if full.is_empty() { session_name() } else { full }
+    display_name_of(&session_name())
+}
+
+/// То же для учётной записи `me`.
+#[must_use]
+pub fn display_name_of(me: &str) -> String {
+    let full = full_name_of(me);
+    if full.is_empty() { me.to_string() } else { full }
 }
 
 // ── ПИН-код ──────────────────────────────────────────────────────────────────
@@ -404,8 +446,13 @@ fn write_pins(lines: &[(String, String)]) -> Result<(), String> {
 /// Задан ли ПИН у того, кто вошёл.
 #[must_use]
 pub fn has_pin() -> bool {
-    let me = session_name();
-    !me.is_empty() && pin_lines().iter().any(|(name, _)| *name == me)
+    has_pin_of(&session_name())
+}
+
+/// Задан ли ПИН у учётной записи `me`.
+#[must_use]
+pub fn has_pin_of(me: &str) -> bool {
+    !me.is_empty() && pin_lines().iter().any(|(name, _)| name == me)
 }
 
 /// Задать или сменить ПИН.
@@ -429,18 +476,21 @@ pub fn set_pin(pin: &str) -> Result<(), String> {
 
 /// Удалить ПИН: вход снова только паролем.
 pub fn remove_pin() -> Result<(), String> {
-    let me = session_name();
-    let lines: Vec<(String, String)> = pin_lines().into_iter().filter(|(name, _)| *name != me).collect();
+    remove_pin_of(&session_name())
+}
+
+/// Удалить ПИН учётной записи `me`.
+pub(super) fn remove_pin_of(me: &str) -> Result<(), String> {
+    let lines: Vec<(String, String)> = pin_lines().into_iter().filter(|(name, _)| name != me).collect();
     write_pins(&lines)?;
     kprintln!("  signin      : PIN of '{me}' removed");
     Ok(())
 }
 
-/// Проверить ПИН. `None` — ПИН не задан.
+/// Проверить ПИН учётной записи `me`. `None` — ПИН не задан.
 #[must_use]
-pub fn verify_pin(pin: &str) -> Option<bool> {
-    let me = session_name();
-    let (_, rest) = pin_lines().into_iter().find(|(name, _)| *name == me)?;
+pub fn verify_pin_of(me: &str, pin: &str) -> Option<bool> {
+    let (_, rest) = pin_lines().into_iter().find(|(name, _)| name == me)?;
     let mut parts = rest.split(':');
     let rounds = parts.next()?.strip_prefix("pbkdf2-sha256-")?.parse::<u32>().ok()?.clamp(1, 1_000_000);
     let salt = unhex(parts.next()?)?;
@@ -665,7 +715,7 @@ pub fn create_account(name: &str, password: &str) -> Result<(), String> {
     write_safely(PASSWD, &text, 0o640)?;
     super::session::rename(name);
     let home = format!("/home/{name}");
-    make_home(name)?;
+    make_home(name, FIRST_UID, 0o750)?;
     let mut system = config::text(SYSTEM, 4096);
     system = config::replace_key(&system, "user", name);
     system = config::replace_key(&system, "home", &home);
@@ -676,12 +726,12 @@ pub fn create_account(name: &str, password: &str) -> Result<(), String> {
 }
 
 /// Первый uid обычного пользователя — как в установщике.
-const FIRST_UID: u32 = 1000;
+pub(super) const FIRST_UID: u32 = 1000;
 
-/// `/home/<имя>` (0750, 1000:1000) и `notes.txt` (0600) — то, что раньше
+/// `/home/<имя>` (`mode`, `uid`:`uid`) и `notes.txt` (0600) — то, что раньше
 /// делал установщик. Владелец ставится при создании: `/home` принадлежит root,
 /// поэтому узлы создаются прямо у родителя, мимо проверки прав.
-fn make_home(name: &str) -> Result<(), String> {
+pub(super) fn make_home(name: &str, uid: u32, mode: u16) -> Result<(), String> {
     use crate::vfs::VfsError;
     use crate::vfs::perm::Access;
     let parent = match fs::resolve_as(Credentials::ROOT, "/home", Access::NONE) {
@@ -689,18 +739,18 @@ fn make_home(name: &str) -> Result<(), String> {
         Some(Err(err)) => return Err(format!("/home недоступен: {err:?}")),
         None => return Err(String::from("файловой системы нет")),
     };
-    let home = match parent.mkdir(name, 0o750, FIRST_UID, FIRST_UID) {
+    let home = match parent.mkdir(name, mode, uid, uid) {
         Ok(node) => node,
         Err(VfsError::Exists) => return Ok(()),
         Err(err) => return Err(format!("/home/{name} не создан: {err:?}")),
     };
-    let _ = home.chmod(0o750);
+    let _ = home.chmod(mode);
     let notes = format!(
         "Hello, {name}.\n\
          This file belongs to you and to nobody else: mode 0600.\n\
          A program running as you can read it; one running as anyone else cannot.\n"
     );
-    if let Ok(file) = home.create("notes.txt", 0o600, FIRST_UID, FIRST_UID) {
+    if let Ok(file) = home.create("notes.txt", 0o600, uid, uid) {
         let _ = file.chmod(0o600);
         let _ = file.write_at(0, notes.as_bytes());
     }

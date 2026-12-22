@@ -69,7 +69,7 @@ impl Layout {
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
-            Layout::Us => "English (US)",
+            Layout::Us => "Английская (США)",
             Layout::Ru => "Русская",
         }
     }

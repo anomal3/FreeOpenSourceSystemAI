@@ -97,6 +97,53 @@ pub fn gate(program: u32, command: &str) -> Verdict {
     }
 }
 
+/// «Параметры» themselves ask (23.12: accounts, and what a standard account
+/// may not change alone): there is no program behind the question.
+const LOCAL: u32 = u32::MAX;
+
+/// Put the question of the desktop itself on the screen; the answer is
+/// [`take_local`]. `Err` - another question waits for the person.
+pub fn ask_local(command: &str) -> Result<(), String> {
+    let now = crate::time::uptime_ms();
+    let mut ask = ASK.lock();
+    if ask.as_ref().is_some_and(|ask| ask.program != LOCAL && ask.state == State::Pending && now.saturating_sub(ask.seen_ms) <= STALE_MS) {
+        return Err(String::from("Сначала ответьте на предыдущий вопрос"));
+    }
+    crate::kprintln!("  uac         : confirmation asked for '{command}'");
+    *ask = Some(Ask { program: LOCAL, command: String::from(command), state: State::Pending, seen_ms: u64::MAX });
+    Ok(())
+}
+
+/// The answer to [`ask_local`], once.
+pub fn take_local() -> Option<bool> {
+    let mut ask = ASK.lock();
+    let state = ask.as_ref().filter(|ask| ask.program == LOCAL && ask.state != State::Pending)?.state;
+    *ask = None;
+    Some(state == State::Approved)
+}
+
+/// Is the typed password one of an administrator (23.12: a standard account
+/// confirms with an administrator's password, as in Windows). The live
+/// system and a session without accounts - as before.
+fn fits(typed: &str) -> bool {
+    let me = crate::user::session::with_name(|name| String::from(name));
+    let admins = crate::user::accounts::admins();
+    if me.is_empty() || admins.is_empty() {
+        return crate::user::session::verify_password(typed) == Some(true);
+    }
+    admins.iter().any(|name| crate::user::session::verify_password_of(name, typed) == Some(true))
+}
+
+/// Must a password be typed at all.
+fn password_needed() -> bool {
+    let me = crate::user::session::with_name(|name| String::from(name));
+    if me.is_empty() {
+        return crate::user::session::verify_password("").is_some_and(|empty_fits| !empty_fits);
+    }
+    let session = crate::user::session::verify_password("");
+    if crate::user::accounts::session_is_admin() { session.is_some_and(|empty_fits| !empty_fits) } else { true }
+}
+
 /// The command waiting for an answer, if a live program waits for it.
 #[must_use]
 pub fn wanted() -> Option<String> {
@@ -167,6 +214,13 @@ fn describe(command: &str) -> alloc::borrow::Cow<'static, str> {
     if let Some(text) = crate::diskmgr::describe(command) {
         return alloc::borrow::Cow::Owned(text);
     }
+    // 23.12: accounts, and a system-wide change of «Параметры».
+    if let Some(text) = crate::user::accounts::describe(command) {
+        return alloc::borrow::Cow::Owned(text);
+    }
+    if let Some(what) = command.strip_prefix("settings ") {
+        return alloc::borrow::Cow::Owned(alloc::format!("Изменить параметры компьютера: {what}"));
+    }
     // 23.12: «Сетевой фильтр» — что станет с правилами.
     if let Some(text) = crate::net::filter::describe(command) {
         return alloc::borrow::Cow::Owned(text);
@@ -209,6 +263,8 @@ pub struct Prompt {
     /// What the command does, worked out once (21.12: the disk manager
     /// reads the disk for «было → станет», not on every frame).
     summary: String,
+    /// Whose password is asked (23.12).
+    placeholder: String,
 }
 
 impl Prompt {
@@ -217,9 +273,13 @@ impl Prompt {
     pub fn new(command: String, mut under: Surface) -> Self {
         let bounds = under.bounds();
         draw::blend_rect(&mut under, bounds, Color::rgb(0, 0, 0), 150);
-        let password = crate::user::session::verify_password("").is_some_and(|empty_fits| !empty_fits);
+        let password = password_needed();
         let summary = String::from(describe(&command));
-        Self { command, password, typed: String::new(), wrong: None, under, yes: Rect::EMPTY, no: Rect::EMPTY, logged: false, summary }
+        let placeholder = match crate::user::accounts::admins().first() {
+            Some(admin) if !crate::user::accounts::session_is_admin() => alloc::format!("Пароль администратора ({admin})"),
+            _ => String::from("Пароль учётной записи"),
+        };
+        Self { placeholder, command, password, typed: String::new(), wrong: None, under, yes: Rect::EMPTY, no: Rect::EMPTY, logged: false, summary }
     }
 
     fn submit(&mut self) -> Outcome {
@@ -230,7 +290,7 @@ impl Prompt {
                 self.wrong = Some(alloc::format!("Слишком много попыток. Повторите через {seconds} с."));
                 return Outcome::Redraw;
             }
-            let fits = crate::user::session::verify_password(&self.typed) == Some(true);
+            let fits = fits(&self.typed);
             self.typed.clear();
             if !fits {
                 let _ = signin::record_failure();
@@ -301,7 +361,7 @@ impl Prompt {
         put(s, Role::Heading, line(40, 34), "Разрешить это действие?", p.ink);
         // «Что: подробности» — двумя строками (21.12, диски: было → станет).
         match self.summary.split_once(": ") {
-            Some((what, detail)) if self.command.starts_with("diskpart ") || self.command.starts_with("netfw ") => {
+            Some((what, detail)) if ["diskpart ", "netfw ", "account ", "settings "].iter().any(|verb| self.command.starts_with(verb)) => {
                 put(s, Role::Body, line(86, 24), what, p.ink);
                 put(s, Role::Caption, line(110, 22), detail, p.ink2);
             }
@@ -316,7 +376,7 @@ impl Prompt {
             draw::rounded_stroke(s, field, px(theme::R_ROW), if self.wrong.is_some() { p.bad } else { p.acc }, 255);
             if self.typed.is_empty() {
                 let hint = Rect::new(field.x + px(12) as i32, field.y, field.w.saturating_sub(px(24)), field.h);
-                put(s, Role::Body, hint, "Пароль учётной записи", p.ink4);
+                put(s, Role::Body, hint, &self.placeholder, p.ink4);
             } else {
                 for index in 0..self.typed.chars().count().min(32) as i32 {
                     draw::circle(s, field.x + px(18) as i32 + index * px(12) as i32, field.y + field.h as i32 / 2, px(3), p.ink, 255);

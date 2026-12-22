@@ -1017,6 +1017,11 @@ impl Node for BtrfsNode {
         self.fs.change(&[Touched::Inode(number)], |disk, writer, time| writer.set_mode(disk, number, mode, time))
     }
 
+    fn chown(&self, uid: u32, gid: u32) -> VfsResult<()> {
+        let number = self.inode.number;
+        self.fs.change(&[Touched::Inode(number)], |disk, writer, time| writer.set_owner(disk, number, uid, gid, time))
+    }
+
     fn times(&self) -> crate::vfs::Times {
         let inode = self.fs.inode(self.inode.number).unwrap_or_else(|_| self.inode.clone());
         let clip = |seconds: i64| u32::try_from(seconds).unwrap_or(0);

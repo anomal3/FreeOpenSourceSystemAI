@@ -30,18 +30,128 @@ static OPEN_WITH: crate::sync::SpinLock<alloc::string::String> = crate::sync::Sp
 /// значок, до [`super::icons`] сотни штук) — им и нужен запас.
 const LIMIT: usize = 16 * 1024;
 
+// ── Свой вид у каждой учётной записи (23.12) ────────────────────────────────
+
+/// То, что в `desktop.cfg` относится к машине, а не к человеку: одно на всех,
+/// всегда в `/etc/desktop.cfg`.
+const MACHINE: [&str; 4] = ["outputs", "boot_log", "volume", "screen_off"];
+
+/// Вид «из коробки», каким он был до первого чтения настроек: тот, кто входит
+/// после другого человека, не должен получить его тему и обои.
+static BUILTIN: crate::sync::SpinLock<alloc::string::String> = crate::sync::SpinLock::new(alloc::string::String::new());
+
+fn builtin() -> alloc::string::String {
+    use super::settings::PanelPref;
+    use alloc::format;
+    use mini_ui::theme;
+    let on = |value: bool| if value { "on" } else { "off" };
+    let mut out = alloc::string::String::new();
+    let touch = crate::arch::touch_settings();
+    for (key, value) in [
+        ("theme", format!("{}", if theme::chosen_dark() { "dark" } else { "light" })),
+        ("accent", format!("{}", theme::accent().tag())),
+        ("wallpaper", format!("{}", theme::wallpaper().tag())),
+        ("background", format!("preset")),
+        ("background_color", format!("{:06x}", super::wallpaper::color())),
+        ("background_fit", format!("{}", super::wallpaper::fit().tag())),
+        ("lock_background_same", format!("on")),
+        ("lock_background", format!("fossai")),
+        ("scale", format!("{}", theme::scale_choice_tag(theme::scale_choice()))),
+        ("titlebar", format!("{}", theme::title_h())),
+        ("icon_places", format!("")),
+        ("icon_size", format!("{}", super::icons::ICON_SIZE_TAGS[usize::from(super::icons::icon_size().min(2))])),
+        ("icon_grid", format!("{}", on(super::icons::align_grid()))),
+        ("icon_auto", format!("{}", on(super::icons::auto_arrange()))),
+        ("icons_shown", format!("{}", on(super::icons::icons_shown()))),
+        ("hidden_shortcuts", format!("")),
+        ("open_with", format!("")),
+        ("system_sounds", format!("{}", on(super::sounds::enabled()))),
+        ("panel_uptime", format!("{}", on(super::panel::shows(PanelPref::Uptime)))),
+        ("panel_date", format!("{}", on(super::panel::shows(PanelPref::Date)))),
+        ("panel_labels", format!("{}", on(super::panel::shows(PanelPref::Labels)))),
+        ("look", super::look::format_flags()),
+        ("depth", format!("{}", super::look::depth())),
+        ("icon_theme", format!("{}", mini_ui::image::icon_theme_id())),
+        ("taskbar", super::deskcfg::describe()),
+        ("start", super::deskcfg::describe_start()),
+        ("start_folders", format!("")),
+        ("touch_scroll", format!("{}", on(touch.scroll))),
+        ("touch_natural", format!("{}", on(touch.natural))),
+        ("touch_tap", format!("{}", on(touch.tap))),
+        ("saver", format!("off")),
+        ("saver_after", format!("{}", super::saver::DEFAULT_AFTER)),
+        ("saver_kind", format!("photo")),
+        ("saver_source", format!("")),
+        ("saver_clock", format!("on")),
+        ("saver_info", format!("off")),
+        ("saver_lock", format!("off")),
+    ] {
+        out.push_str(&format!("{key}={value}\n"));
+    }
+    out
+}
+
+/// Файл вида того, кто вошёл: `None` — `/etc/desktop.cfg` (первая запись
+/// машины, живая система), иначе — в его домашней папке.
+fn own_path() -> Option<alloc::string::String> {
+    let me = crate::user::session::with_name(|name| alloc::string::String::from(name));
+    (!crate::user::accounts::is_first(&me)).then(|| alloc::format!("/home/{me}/.config/{CONFIG}"))
+}
+
+/// Настройки сеанса целиком: своё, затем общее машины, затем вид «из коробки»
+/// (первая встреченная строка ключа главнее).
+fn session_text() -> (alloc::string::String, alloc::string::String) {
+    let etc = config::text(CONFIG, LIMIT);
+    let Some(path) = own_path() else {
+        return (alloc::format!("{etc}\n{}", *BUILTIN.lock()), alloc::format!("{}/{CONFIG}", config::ETC));
+    };
+    let own = match crate::fs::read(&path, LIMIT) {
+        Some(Ok((bytes, _))) => alloc::string::String::from_utf8(bytes).unwrap_or_default(),
+        _ => alloc::string::String::new(),
+    };
+    let mut text = alloc::format!("{own}\n");
+    for line in etc.lines().filter(|line| MACHINE.iter().any(|key| line.split('=').next().map(str::trim) == Some(*key))) {
+        text.push_str(line);
+        text.push('\n');
+    }
+    text.push_str(&BUILTIN.lock());
+    (text, path)
+}
+
 /// Прочитать тему при загрузке и применить её.
 ///
 /// Отсутствие файла — обычное состояние только что установленной системы, а не
 /// отказ: тема остаётся той, что зашита умолчанием.
 pub fn adopt() {
+    {
+        let fresh = BUILTIN.lock().is_empty().then(builtin);
+        if let Some(fresh) = fresh {
+            *BUILTIN.lock() = fresh;
+        }
+    }
+    if own_path().is_some() {
+        adopt_session();
+        return;
+    }
     let Some((bytes, source)) = config::read(CONFIG, LIMIT) else {
         return;
     };
     let Ok(text) = core::str::from_utf8(&bytes) else {
         return;
     };
-    let path = config::path(CONFIG, source);
+    apply(text, config::path(CONFIG, source));
+}
+
+/// Вошёл другой человек (23.12, `ui::logon`): его вид вместо прежнего.
+pub fn adopt_session() {
+    super::deskcfg::forget_pins();
+    super::deskicons::forget();
+    let (text, path) = session_text();
+    apply(&text, path);
+    super::wallpaper::session_changed();
+}
+
+fn apply(text: &str, path: alloc::string::String) {
     if let Some(dark) = sysconf::theme_dark(text) {
         mini_ui::theme::set_dark(dark);
         crate::kprintln!(
@@ -343,8 +453,39 @@ pub fn store_line(key: &str, value: &str) -> Result<(), crate::vfs::VfsError> {
     store_key(key, value)
 }
 
+/// То же в файле самого человека (23.12): его права, его папка.
+fn store_own(path: &str, key: &str, value: &str) -> Result<(), crate::vfs::VfsError> {
+    use crate::vfs::VfsError;
+    use crate::vfs::perm::Access;
+    let cred = crate::user::session::credentials();
+    let text = match crate::fs::read(path, LIMIT) {
+        Some(Ok((bytes, _))) => alloc::string::String::from_utf8(bytes).unwrap_or_default(),
+        _ => alloc::string::String::new(),
+    };
+    let updated = config::replace_key(&text, key, value);
+    if let Some((folder, _)) = path.rsplit_once('/') {
+        let _ = crate::fs::mkdir_as(cred, folder, 0o755);
+    }
+    let node = match crate::fs::resolve_as(cred, path, Access::WRITE).ok_or(VfsError::NotFound)? {
+        Ok(node) => {
+            node.truncate(0)?;
+            node
+        }
+        Err(VfsError::NotFound) => crate::fs::create_as(cred, path, 0o644).ok_or(VfsError::NotFound)??,
+        Err(err) => return Err(err),
+    };
+    node.write_at(0, updated.as_bytes())?;
+    let _ = crate::fs::sync_all();
+    Ok(())
+}
+
 /// Правится одна строка файла, остальные остаются как были.
 fn store_key(key: &str, value: &str) -> Result<(), crate::vfs::VfsError> {
+    if !MACHINE.contains(&key) {
+        if let Some(path) = own_path() {
+            return store_own(&path, key, value);
+        }
+    }
     let text = config::text(CONFIG, LIMIT);
     let updated = config::replace_key(&text, key, value);
     config::write(CONFIG, &updated)
