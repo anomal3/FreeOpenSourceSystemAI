@@ -74,7 +74,7 @@ rem ===================================================================
 :test
 call :version || exit /b 9
 if not exist "build\release\FossAi_!VER!_x86_64_release.iso" (echo no ISO for !VER! - run build first & exit /b 5)
-if "%SCEN%"=="" set "SCEN=iso-choice,iso-usb,iso-ventoy,iso-install,iso-installed-pkgs,components-online,components-nonet,update-resume"
+if "%SCEN%"=="" set "SCEN=iso-choice,iso-usb,iso-ventoy,iso-install,iso-installer-cd,iso-installed-pkgs,components-online,components-nonet,update-resume"
 set "FOSSAI_TARGET_DISK=build\release-target.img"
 set "FOSSAI_TEST_DIR=build\release-test"
 echo === ISO scenarios !VER!: %SCEN%
