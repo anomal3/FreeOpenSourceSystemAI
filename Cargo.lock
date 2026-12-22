@@ -643,6 +643,7 @@ dependencies = [
  "disk",
  "edid",
  "ext2",
+ "flate2",
  "fpk",
  "fzc",
  "http",

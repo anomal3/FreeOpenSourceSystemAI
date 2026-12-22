@@ -333,6 +333,13 @@ pub static TARGETS: &[Target] = &[
         run: more::wpa_run,
     },
     Target {
+        name: "ntfs",
+        about: "Том NTFS (образ Windows): загрузочный сектор, MFT, атрибуты, отрезки, индексы, сжатие.",
+        seeds: crate::ntfs::seeds,
+        hot_bytes: usize::MAX,
+        run: crate::ntfs::run,
+    },
+    Target {
         name: "osupdate",
         about: "Текстовые файлы обновления: индекс, каталог драйверов, список ключей, подпись.",
         seeds: more::update_texts,

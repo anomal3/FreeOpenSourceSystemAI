@@ -45,6 +45,7 @@ pub mod exfat;
 pub mod fat32;
 pub mod gpt;
 pub mod iso9660;
+pub mod ntfs;
 pub mod guid;
 mod mem;
 

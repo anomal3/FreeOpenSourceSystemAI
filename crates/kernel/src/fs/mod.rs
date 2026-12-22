@@ -37,6 +37,8 @@ pub mod locks;
 pub mod netfs;
 // Наблюдение за каталогами (20.11): события создания, удаления, записи.
 pub mod notify;
+// NTFS (22.12): флешки и диски Windows, чтение и запись.
+pub mod ntfsfs;
 pub mod orphan;
 pub mod ramvol;
 pub mod union;
@@ -46,6 +48,7 @@ pub use exfatfs::ExfatFs;
 pub use ext2fs::Ext2Fs;
 pub use fat::Fat32;
 pub use isofs::IsoFs;
+pub use ntfsfs::NtfsFs;
 
 use alloc::boxed::Box;
 use alloc::sync::Arc;

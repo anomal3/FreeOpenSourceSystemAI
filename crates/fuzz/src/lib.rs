@@ -51,6 +51,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub mod more;
+pub mod ntfs;
 pub mod seeds;
 pub mod targets;
 pub mod view;
