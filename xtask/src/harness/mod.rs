@@ -251,7 +251,9 @@ pub fn default_jobs() -> usize {
 
 /// Scenarios that install the `nodejs` package from `/media`: a run with any
 /// of them puts it on the medium (`FOSSAI_WITH_NODE=1`).
-const NODE_SCENARIOS: [&str; 2] = ["bluegent", "ai-agents"];
+// iso-installer-cd installs the disk iso-installed-pkgs checks (`pkg install nodejs`): run
+// alone, its medium must carry Node.js as the release one does (22.12).
+const NODE_SCENARIOS: [&str; 4] = ["bluegent", "ai-agents", "iso-installer-cd", "iso-installed-pkgs"];
 /// Installer ISO with the P52 fake stride (`FOSSAI_GOP_TEST`), 17.12.
 const GOP_FAKE: &str = "iso-installer-gop-fake";
 

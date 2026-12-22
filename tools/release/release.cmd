@@ -48,14 +48,7 @@ if not "%HEAD_SHA%"=="%ORIGIN_SHA%" (
 )
 echo === build from %HEAD_SHA% %DATE% %TIME%
 cargo build -q -p xtask || exit /b 2
-set "FOSSAI_WITH_PROTON=1"
-set "FOSSAI_WITH_OBS=1"
-set "FOSSAI_WITH_VLC=1"
-set "FOSSAI_WITH_CHROMIUM=1"
-set "FOSSAI_WITH_NODE=1"
-set "FOSSAI_LIVE_APPS=0"
-set "FOSSAI_LDHOST_WIFI_PACKAGE=1"
-set "FOSSAI_LDHOST_WIFI="
+call :release_env
 set "FOSSAI_TARGET_DISK="
 set "FOSSAI_TEST_DIR="
 echo --- release-iso
@@ -74,16 +67,34 @@ rem ===================================================================
 :test
 call :version || exit /b 9
 if not exist "build\release\FossAi_!VER!_x86_64_release.iso" (echo no ISO for !VER! - run build first & exit /b 5)
-if "%SCEN%"=="" set "SCEN=iso-choice,iso-usb,iso-ventoy,iso-install,iso-installer-cd,iso-installed-pkgs,components-online,components-nonet,update-resume"
+if "%SCEN%"=="" set "SCEN=iso-choice,iso-usb,iso-ventoy,iso-install,components-online,components-nonet,update-resume"
+rem The pair iso-installer-cd + iso-installed-pkgs (same disk) runs as two separate
+rem calls: xtask sorts the scenarios of one call and iso-installed-pkgs went first.
+if "%CHAIN%"=="" set "CHAIN=iso-installer-cd iso-installed-pkgs"
+rem The same package set as the build: without it the harness rebuilt build\ISO with
+rem no Node.js/ldhost-wifi and with Chromium, and tested an image nobody publishes.
+call :release_env
+set "FOSSAI_HEAVY_ONLINE=1"
 set "FOSSAI_TARGET_DISK=build\release-target.img"
 set "FOSSAI_TEST_DIR=build\release-test"
-echo === ISO scenarios !VER!: %SCEN%
+echo === ISO scenarios !VER!: %SCEN%, then %CHAIN%
 cargo build -q -p xtask || exit /b 5
-target\debug\xtask.exe test -r -a x86_64 -j 1 -s %SCEN% --results "%LOGS%\iso-!VER!.tsv" > "%LOGS%\log-test.txt" 2>&1
-set "RC=%ERRORLEVEL%"
-type "%LOGS%\iso-!VER!.tsv"
 if exist build\release-target.img del build\release-target.img
-if not "%RC%"=="0" (echo TESTS FAILED - do not publish, see %LOGS%\log-test.txt & exit /b 5)
+set "RC=0"
+if not "%SCEN%"=="-" (
+  target\debug\xtask.exe test -r -a x86_64 -j 1 -s %SCEN% --results "%LOGS%\iso-!VER!.tsv" > "%LOGS%\log-test.txt" 2>&1
+  if errorlevel 1 set "RC=1"
+  type "%LOGS%\iso-!VER!.tsv"
+)
+if exist build\release-target.img del build\release-target.img
+for %%S in (%CHAIN%) do (
+  echo --- %%S
+  target\debug\xtask.exe test -r -a x86_64 -j 1 -s %%S --results "%LOGS%\iso-!VER!-%%S.tsv" > "%LOGS%\log-test-%%S.txt" 2>&1
+  if errorlevel 1 set "RC=1"
+  type "%LOGS%\iso-!VER!-%%S.tsv"
+)
+if exist build\release-target.img del build\release-target.img
+if not "%RC%"=="0" (echo TESTS FAILED - do not publish, see %LOGS%\log-test*.txt & exit /b 5)
 echo tested> "%LOGS%\tested-!VER!.txt"
 echo === tests OK !VER!. Next: write %LOGS%\notes-!VER!.md and run "release.cmd publish"
 exit /b 0
@@ -122,6 +133,23 @@ curl.exe -sL https://github.com/%REPO%/releases/latest/download/components | fin
 curl.exe -s https://update.fossai.blueboxproduction.ru/freeos/index | findstr version
 curl.exe -s https://game.blueboxproduction.ru/freeos/index | findstr version
 echo === published %VER%
+exit /b 0
+
+rem ===================================================================
+rem Package set of the release: build and test must see the same one.
+:release_env
+set "FOSSAI_WITH_PROTON=1"
+set "FOSSAI_WITH_OBS=1"
+set "FOSSAI_WITH_VLC=1"
+set "FOSSAI_WITH_CHROMIUM=1"
+set "FOSSAI_WITH_NODE=1"
+set "FOSSAI_LIVE_APPS=0"
+set "FOSSAI_LDHOST_WIFI_PACKAGE=1"
+set "FOSSAI_LDHOST_WIFI="
+set "FOSSAI_WITH_TMNF="
+set "FOSSAI_ISO_BIGTEST="
+set "FOSSAI_ISO_EMBED_HEAVY="
+set "FOSSAI_OBSOS_DIR="
 exit /b 0
 
 rem ===================================================================
