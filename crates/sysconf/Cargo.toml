@@ -7,6 +7,10 @@ license.workspace = true
 rust-version.workspace = true
 publish = false
 
+[features]
+# Образец PE для фаззера (`peicon::sample`).
+sample = []
+
 [dependencies]
 
 [lints]

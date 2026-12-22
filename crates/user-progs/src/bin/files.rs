@@ -80,7 +80,7 @@ use user_progs::app::{self, App, Spec};
 use user_progs::{
     Args, SysInfo, WIN_KEY_DELETE, WIN_KEY_DOWN, WIN_KEY_END, WIN_KEY_HOME, WIN_KEY_LEFT,
     WIN_KEY_MENU, WIN_KEY_PAGE_DOWN, WIN_KEY_PAGE_UP, WIN_KEY_RIGHT, WIN_KEY_UP,
-    close, create, mkdir, monotonic_ms, mounts, open, open_write, println, read, readdir_raw, remove,
+    close, create, mkdir, monotonic_ms, mounts, open, seek, open_write, println, read, readdir_raw, remove,
     clipboard_get, clipboard_set, desktop_drop_take, drag_ghost, drop_target, rename, spawn, stat, sysinfo, time_now, write,
 };
 
@@ -163,6 +163,8 @@ struct Row {
     free: u64,
     /// У тома — метка (`Z7S` у exFAT-диска, 20.11); пусто — нет.
     label: String,
+    /// Служебный том: ядро пометило его `system` (слот системы, EFI).
+    system: bool,
 }
 
 impl Row {
@@ -178,6 +180,7 @@ impl Row {
             volume: String::new(),
             free: 0,
             label: String::new(),
+            system: false,
         }
     }
 
@@ -193,6 +196,7 @@ impl Row {
             volume: kind.to_string(),
             free,
             label: String::new(),
+            system: false,
         }
     }
 
@@ -230,6 +234,101 @@ fn draw_design_icon(cache: &IconCache, s: &mut Surface, rect: Rect, name: &str) 
     // Значки темы (22.11): одни на систему, `/usr/share/icons/<тема>.pak`.
     let _ = cache;
     user_progs::icons::draw(s, rect, name)
+}
+
+/// Читатель файла для разбора PE: кусками по `seek`, файл целиком не грузится.
+struct FdSource {
+    fd: i64,
+    size: u64,
+}
+
+impl sysconf::peicon::Source for FdSource {
+    fn len(&self) -> u64 {
+        self.size
+    }
+
+    fn read(&self, at: u64, buf: &mut [u8]) -> bool {
+        if seek(self.fd, at as i64, 0) < 0 {
+            return false;
+        }
+        let mut got = 0;
+        while got < buf.len() {
+            let step = read(self.fd, &mut buf[got..]);
+            if step <= 0 {
+                return false;
+            }
+            got += step as usize;
+        }
+        true
+    }
+}
+
+/// Сколько значков программ держит один просмотр (дальше вытесняются самые старые).
+const EXE_ICONS_MAX: usize = 96;
+
+impl Files {
+    /// Значок `.exe` из его ресурсов (23.12). Программа Windows, которую
+    /// запускает Proton, получает в углу плашку «P» (не стрелку ярлыка);
+    /// сборка .NET запускается через `dotnet`, плашки у неё нет и значок -
+    /// свой, если он вшит. `false` - не `.exe` (рисует обычный путь);
+    /// у `.exe` без значка рисуется общий (`fallback`), `true`.
+    fn draw_exe_icon(&self, s: &mut Surface, ctx: Ctx, rect: Rect, row: &Row, fallback: &str) -> bool {
+        if row.directory || row.is_volume() || !row.name.to_ascii_lowercase().ends_with(".exe") || self.on_computer() || self.in_trash() {
+            return false;
+        }
+        let path = join(&self.path, &row.name);
+        let key = sysconf::peicon::cache_key(&path, row.mtime, row.size);
+        let mut cache = self.exe_icons.borrow_mut();
+        if !cache.iter().any(|(k, _, _)| *k == key) {
+            // Сетевые папки не читаем ради значка: медленно и по чужому каналу.
+            let image = if is_net(&self.path) || row.size < 512 {
+                None
+            } else {
+                let fd = open(&path);
+                let image = if fd >= 0 {
+                    let source = FdSource { fd, size: row.size };
+                    let icon = sysconf::peicon::extract(&source, 64);
+                    close(fd);
+                    icon.and_then(|icon| mini_ui::image::Image::from_rgba(icon.width, icon.height, icon.rgba))
+                } else {
+                    None
+                };
+                image
+            };
+            let proton = dotnet_command(&path).is_none() && windows_command(&path).is_some();
+            if cache.len() >= EXE_ICONS_MAX {
+                cache.remove(0);
+            }
+            cache.push((key.clone(), image, proton));
+        }
+        let Some((_, image, proton)) = cache.iter().find(|(k, _, _)| *k == key) else { return false };
+        match image {
+            Some(image) => image.draw(s, rect),
+            None => {
+                if !draw_design_icon(&self.icons, s, rect, fallback) {
+                    return false;
+                }
+            }
+        }
+        if *proton {
+            draw_proton_badge(s, ctx, rect);
+        }
+        true
+    }
+}
+
+/// Плашка Proton: круг акцента с белой «P» в правом нижнем углу значка.
+fn draw_proton_badge(s: &mut Surface, ctx: Ctx, rect: Rect) {
+    let side = (rect.w * 2 / 5).max(ctx.px(8));
+    let badge = Rect::new(rect.right() - side as i32, rect.bottom() - side as i32, side, side);
+    draw::rounded(s, Rect::new(badge.x - 1, badge.y - 1, side + 2, side + 2), side / 2 + 1, mini_ui::Color::rgb(255, 255, 255), 255);
+    draw::rounded(s, badge, side / 2, mini_ui::Color::rgb(0x6A, 0x3D, 0xE8), 255);
+    if side >= ctx.px(12) {
+        let face = ctx.face(Role::Caption);
+        let w = face.width("P");
+        let y = badge.y + (side as i32 - i32::from(face.line)) / 2;
+        paint::text_clipped(ctx, s, Role::Caption, badge.x + (side as i32 - w as i32) / 2, y, side, "P", mini_ui::Color::rgb(255, 255, 255));
+    }
 }
 
 /// Значок и тип файла по имени, как в Проводнике (таблица — общая со
@@ -1074,6 +1173,8 @@ struct Files {
     note: Option<String>,
     /// Значки макета (72g).
     icons: IconCache,
+    /// Значки программ Windows из ресурсов PE (23.12), ключ - путь+время+размер.
+    exe_icons: core::cell::RefCell<Vec<(String, Option<mini_ui::image::Image>, bool)>>,
     /// Поиск в текущей папке (72g): набранное и стоит ли в поле курсор.
     query: String,
     searching: bool,
@@ -1717,6 +1818,7 @@ impl Files {
             props: None,
             note: None,
             icons: IconCache::default(),
+            exe_icons: core::cell::RefCell::new(Vec::new()),
             query: String::new(),
             searching: false,
             offset: local_offset(),
@@ -1756,14 +1858,17 @@ impl Files {
         let changed = opts != self.opts || pinned != self.pinned;
         if opts != self.opts {
             println(&format!(
-                "files: folder options hidden {} ext {} path {} window {} status {} tips {} sizes {}",
+                "files: folder options hidden {} ext {} path {} window {} status {} tips {} sizes {} single {} tab {} service {}",
                 u8::from(opts.show_hidden),
                 u8::from(!opts.hide_known_ext),
                 u8::from(opts.full_path_title),
                 u8::from(opts.new_window),
                 u8::from(opts.status_bar),
                 u8::from(opts.info_tips),
-                u8::from(opts.folder_size_tips)
+                u8::from(opts.folder_size_tips),
+                u8::from(opts.single_click),
+                u8::from(opts.open_in_tab),
+                u8::from(opts.show_service)
             ));
         }
         self.opts = opts;
@@ -1968,7 +2073,7 @@ impl Files {
         self.error = None;
 
         if self.on_computer() {
-            self.rows = computer_rows();
+            self.rows = computer_rows(self.opts.show_service);
             return;
         }
         // A network folder is read in the background (24.11): connecting to
@@ -2579,6 +2684,11 @@ impl Files {
             // «Открывать каждую папку в отдельном окне» (24.11).
             if self.opts.new_window && !row.is_volume() && !self.in_trash() {
                 return self.open_window(&target);
+            }
+            // «Открывать каждую папку в новой вкладке» (23.12).
+            if self.opts.open_in_tab && !row.is_volume() && !self.in_trash() {
+                self.open_tab(target, true);
+                return true;
             }
             self.go_to(target);
             return true;
@@ -4313,7 +4423,12 @@ impl Files {
         // не получает — приходят два обычных, — и «двойной» здесь значит
         // «второй по той же строке за 500 мс и 4 px» (`mini_ui::click`).
         self.last_click.set_slop(mini_ui::click::slop(ctx.scale.pct()));
-        let double = self.last_click.double(index, x, y, monotonic_ms());
+        let mut double = self.last_click.double(index, x, y, monotonic_ms());
+        // «Открывать одним щелчком» (23.12): простой щелчок без Ctrl/Shift
+        // по строке вне многострочного выделения открывает её.
+        if self.opts.single_click && self.press_mods & (WIN_MOD_CTRL | WIN_MOD_SHIFT) == 0 && !(self.picked.len() > 1 && self.picked.contains(&index)) {
+            double = true;
+        }
         // Простой щелчок снимает отметки — как в Проводнике. Но щелчок по
         // строке внутри выделения его не трогает до отпускания: может быть,
         // выделение сейчас потащат (21.11).
@@ -5250,7 +5365,7 @@ impl Files {
             // Картинка темы без плитки (22.11, Роман: «синий квадрат с синей
             // папкой» не нужен); плитка — только если картинки нет.
             let kind_icon = self.row_art(row).0;
-            if !draw_design_icon(&self.icons, s, tile, kind_icon) {
+            if !self.draw_exe_icon(s, ctx, tile, row, kind_icon) && !draw_design_icon(&self.icons, s, tile, kind_icon) {
                 let (icon, tone, filled) = row.icon();
                 paint::icon_tile(ctx, s, tile, icon, tone, filled);
             }
@@ -5287,7 +5402,7 @@ impl Files {
         let pad = ctx.px(if small { 4 } else { 8 });
         let icon = Rect::new(cell.x + pad as i32, cell.y + (cell.h as i32 - grid.icon as i32) / 2, grid.icon, grid.icon);
         let (kind_icon, kind_name) = self.row_art(row);
-        if !draw_design_icon(&self.icons, s, icon, kind_icon) {
+        if !self.draw_exe_icon(s, ctx, icon, row, kind_icon) && !draw_design_icon(&self.icons, s, icon, kind_icon) {
             let (glyph, tone, filled) = row.icon();
             paint::icon_tile(ctx, s, icon, glyph, tone, filled);
         }
@@ -5636,7 +5751,7 @@ impl Files {
             } else {
                 let used = paint::text_clipped(bar, s, Role::Body, x, y, room, &self.query, p.ink);
                 if self.searching {
-                    s.fill(Rect::new(x + used as i32 + 1, plan.search.y + ctx.px(8) as i32, 1, plan.search.h - ctx.px(16)), p.acc);
+                    mini_ui::caret::draw(s, Rect::new(x + used as i32 + 1, plan.search.y + ctx.px(8) as i32, ctx.px(1).max(1), plan.search.h - ctx.px(16)), p.acc);
                 }
             }
         }
@@ -5776,7 +5891,7 @@ impl Files {
             let side = ctx.px(18);
             let icon = Rect::new(rect.x + ctx.px(8) as i32, rect.y + (rect.h as i32 - side as i32) / 2, side, side);
             let (kind_icon, kind_name) = self.row_art(row);
-            if !draw_design_icon(&self.icons, s, icon, kind_icon) {
+            if !self.draw_exe_icon(s, ctx, icon, row, kind_icon) && !draw_design_icon(&self.icons, s, icon, kind_icon) {
                 let (glyph, tone, filled) = row.icon();
                 paint::icon_tile(ctx, s, icon, glyph, tone, filled);
             }
@@ -6505,6 +6620,8 @@ fn list_volumes() -> Vec<Row> {
             let mut row = Row::volume(point, kind, total, free);
             // Пятое поле — метка тома (20.11).
             row.label = fields.next().unwrap_or("").to_string();
+            // Шестое поле `system` - служебный том (признак ставит ядро).
+            row.system = fields.next() == Some("system");
             Some(row)
         })
         .fold(Vec::new(), |mut out: Vec<Row>, row| {
@@ -6524,10 +6641,22 @@ fn list_volumes() -> Vec<Row> {
         })
 }
 
+/// Служебный том (23.12): загрузочный раздел, слоты системы, раздел с
+/// пакетами. Пока ядро не помечает такие тома само, судим по точке
+/// монтирования и метке; «Показывать служебные диски» в «Параметрах папок»
+/// возвращает их в список.
+fn is_service_volume(point: &str, label: &str) -> bool {
+    let point = point.trim_end_matches('/');
+    let by_point = matches!(point, "/boot" | "/boot/efi" | "/efi" | "/esp" | "/media") || point.starts_with("/slot") || point.starts_with("/iso");
+    let upper: String = label.chars().map(|c| c.to_ascii_uppercase()).collect();
+    let by_label = upper == "ESP" || upper == "EFI" || upper.starts_with("EFI ") || upper.starts_with("FREEOS-SLOT") || upper.starts_with("SLOT-");
+    by_point || by_label
+}
+
 /// «Этот компьютер»: the disks, then «Сеть» (24.11) — `/net` is not a disk
 /// tile but the network place, last, under «Сетевые расположения».
-fn computer_rows() -> Vec<Row> {
-    let mut rows: Vec<Row> = list_volumes().into_iter().filter(|row| row.name != sysconf::winpath::NET).collect();
+fn computer_rows(show_service: bool) -> Vec<Row> {
+    let mut rows: Vec<Row> = list_volumes().into_iter().filter(|row| row.name != sysconf::winpath::NET && (show_service || row.name == "/" || !(row.system || is_service_volume(&row.name, &row.label)))).collect();
     if is_directory(sysconf::winpath::NET) {
         rows.push(Row::volume(sysconf::winpath::NET, "SMB", 0, 0));
     }
@@ -7657,7 +7786,12 @@ impl App for Files {
         if self.opts.full_path_title && !self.on_computer() {
             return Some(format!("{TITLE}\x1f{}", self.path));
         }
-        Some(format!("{TITLE}\x1f{}", folder_title(&self.path, &self.home)))
+        // Название папки уже на вкладке: в заголовке окна оно не
+        // повторяется (23.12, «Этот компьютер» стоял дважды).
+        if self.on_computer() {
+            return Some(format!("{TITLE}\x1fФайлы"));
+        }
+        Some(format!("{TITLE}\x1fФайлы — {}", folder_title(&self.path, &self.home)))
     }
 
     fn wants_quit(&self) -> bool {
@@ -8479,7 +8613,7 @@ impl Files {
             let side = ctx.px(16);
             let icon = Rect::new(rect.x + ctx.px(8) as i32, rect.y + (rect.h as i32 - side as i32) / 2, side, side);
             let (kind_icon, _) = self.row_art(row);
-            if !draw_design_icon(&self.icons, s, icon, kind_icon) {
+            if !self.draw_exe_icon(s, ctx, icon, row, kind_icon) && !draw_design_icon(&self.icons, s, icon, kind_icon) {
                 let (glyph, tone, filled) = row.icon();
                 paint::icon_tile(ctx, s, icon, glyph, tone, filled);
             }
@@ -8940,7 +9074,7 @@ impl Files {
     /// Подпапки `path` для списка у шеврона; у «Этого компьютера» — тома.
     fn subfolders(&self, path: &str) -> Vec<(String, String)> {
         if path == COMPUTER {
-            return computer_rows().into_iter().map(|row| (volume_title(&row.name, &row.label), row.name.clone())).collect();
+            return computer_rows(self.opts.show_service).into_iter().map(|row| (volume_title(&row.name, &row.label), row.name.clone())).collect();
         }
         // Under `/net` only what is already read (24.11): another listing
         // here could hold the window for seconds.

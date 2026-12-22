@@ -305,6 +305,15 @@ pub static TARGETS: &[Target] = &[
         run: more::edid_run,
     },
     Target {
+        name: "peicon",
+        about: "Значок из ресурсов PE (.exe): каталоги ресурсов, группа значков, DIB с маской.",
+        seeds: || vec![sysconf::peicon::sample()],
+        hot_bytes: usize::MAX,
+        run: |bytes| {
+            let _ = sysconf::peicon::extract(bytes, 32);
+        },
+    },
+    Target {
         name: "ssh",
         about: "SSH: пакеты транспорта, KEXINIT, обмен ключами, вход по ключу, SFTP.",
         seeds: more::ssh_inputs,

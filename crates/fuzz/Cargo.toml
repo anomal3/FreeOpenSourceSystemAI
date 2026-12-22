@@ -27,6 +27,7 @@ smb = { path = "../smb" }
 rdp = { path = "../rdp" }
 edid = { path = "../edid" }
 wpa = { path = "../wpa" }
+sysconf = { path = "../sysconf", features = ["sample"] }
 osupdate = { path = "../osupdate", features = ["build"] }
 # Образ NTFS цели `ntfs` хранится сжатым (crates/disk/testdata).
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }

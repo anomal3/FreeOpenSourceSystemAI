@@ -35,6 +35,16 @@ pub struct Image {
 }
 
 impl Image {
+    /// Картинка из готовых точек `R G B A` (значок из PE и подобное).
+    /// `None` - размер не сходится с числом точек или слишком велик.
+    #[must_use]
+    pub fn from_rgba(width: u32, height: u32, rgba: Vec<[u8; 4]>) -> Option<Self> {
+        if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE || rgba.len() != (width * height) as usize {
+            return None;
+        }
+        Some(Self { width, height, rgba, levels: Vec::new() })
+    }
+
     /// Разобрать FIMG или QOI — с меньшими размерами следом, если они есть.
     /// `None` — не тот формат или размер не сходится.
     #[must_use]

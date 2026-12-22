@@ -545,6 +545,12 @@ pub struct FolderOptions {
     pub info_tips: bool,
     /// The tooltip of a folder counts its size and what it holds.
     pub folder_size_tips: bool,
+    /// One click opens a folder or a file (instead of a double click).
+    pub single_click: bool,
+    /// A folder opens in a new tab of the same window.
+    pub open_in_tab: bool,
+    /// «Этот компьютер» also lists service volumes (ESP, slots).
+    pub show_service: bool,
 }
 
 impl FolderOptions {
@@ -559,10 +565,13 @@ impl FolderOptions {
         status_bar: true,
         info_tips: true,
         folder_size_tips: true,
+        single_click: false,
+        open_in_tab: false,
+        show_service: false,
     };
 
     /// Keys of the options in the order of the dialog, with their captions.
-    pub const ROWS: [(&'static str, &'static str); 7] = [
+    pub const ROWS: [(&'static str, &'static str); 10] = [
         ("explorer/show_hidden", "Показывать скрытые файлы и папки"),
         ("explorer/hide_known_ext", "Скрывать расширения для известных типов файлов"),
         ("explorer/full_path_title", "Выводить полный путь в заголовке окна"),
@@ -570,6 +579,9 @@ impl FolderOptions {
         ("explorer/status_bar", "Показывать строку состояния"),
         ("explorer/info_tips", "Отображать описание для папок и элементов во всплывающих подсказках"),
         ("explorer/folder_size_tips", "Отображать сведения о размере папок во всплывающих подсказках"),
+        ("explorer/single_click", "Открывать одним щелчком (вместо двойного)"),
+        ("explorer/open_in_tab", "Открывать каждую папку в новой вкладке"),
+        ("explorer/show_service", "Показывать служебные диски (загрузочный раздел, слоты системы)"),
     ];
 
     /// Option number `index` of [`Self::ROWS`].
@@ -582,7 +594,10 @@ impl FolderOptions {
             3 => self.new_window,
             4 => self.status_bar,
             5 => self.info_tips,
-            _ => self.folder_size_tips,
+            6 => self.folder_size_tips,
+            7 => self.single_click,
+            8 => self.open_in_tab,
+            _ => self.show_service,
         }
     }
 
@@ -594,7 +609,10 @@ impl FolderOptions {
             3 => self.new_window = on,
             4 => self.status_bar = on,
             5 => self.info_tips = on,
-            _ => self.folder_size_tips = on,
+            6 => self.folder_size_tips = on,
+            7 => self.single_click = on,
+            8 => self.open_in_tab = on,
+            _ => self.show_service = on,
         }
     }
 
