@@ -1571,6 +1571,70 @@ pub fn stream_table() -> alloc::vec::Vec<(usize, &'static str, u16, Ipv4, u16, u
     }
 }
 
+/// Все сокеты стека с хозяевами — для Диспетчера задач (22.12,
+/// `SYS_PROCINFO`): TCP ли, номер, хозяин, состояние, свой порт, собеседник,
+/// байт в очередях отправки и приёма.
+pub fn sockets_table() -> alloc::vec::Vec<(bool, usize, TaskId, &'static str, u16, Ipv4, u16, usize, usize)> {
+    let guard = INTERFACE.lock();
+    let Some(iface) = guard.as_ref() else {
+        return alloc::vec::Vec::new();
+    };
+    let mut out = alloc::vec::Vec::new();
+    for index in iface.streams.indices() {
+        if let Some(conn) = iface.streams.peek(index) {
+            out.push((true, index, conn.owner, conn.state.name(), conn.local_port, conn.remote, conn.remote_port, conn.send.len(), conn.recv.len()));
+        }
+    }
+    for (index, owner, port, peer, queued) in iface.sockets.list() {
+        let (remote, remote_port) = peer.unwrap_or((Ipv4::UNSPECIFIED, 0));
+        out.push((false, index, owner, if port == 0 { "unbound" } else { "open" }, port, remote, remote_port, 0, queued));
+    }
+    out
+}
+
+/// Хозяин соединения TCP `index`; `None` — такого нет.
+pub fn stream_owner(index: usize) -> Option<TaskId> {
+    let guard = INTERFACE.lock();
+    guard.as_ref()?.streams.peek(index).map(|conn| conn.owner)
+}
+
+/// Разорвать соединение TCP `index` хозяина `owner` по просьбе Диспетчера
+/// задач (22.12): собеседнику — `RST`, программе — обрыв на ближайшем
+/// чтении или записи (как от собеседника). Слот освобождает сама программа,
+/// закрыв дескриптор: освободить его здесь значило бы отдать номер новому
+/// соединению, пока старый дескриптор на него ещё указывает.
+pub fn stream_abort(owner: TaskId, index: usize) -> Result<(), NetError> {
+    let mut guard = INTERFACE.lock();
+    let iface = guard.as_mut().ok_or(NetError::NoDevice)?;
+    let (local_port, remote, remote_port, sequence, rcv_nxt, open) = {
+        let conn = iface.streams.get(owner, index).map_err(NetError::Stream)?;
+        (conn.local_port, conn.remote, conn.remote_port, conn.snd_nxt, conn.rcv_nxt, conn.state.is_open() && conn.state != stream::State::Listen)
+    };
+    if open && !remote.is_unspecified() {
+        let out = tcp::Outgoing {
+            source_port: local_port,
+            destination_port: remote_port,
+            sequence,
+            acknowledgement: rcv_nxt,
+            flags: tcp::RST | tcp::ACK,
+            window: 0,
+            options: &[],
+            payload: &[],
+        };
+        let mut buffer = [0u8; tcp::HEADER];
+        let len = tcp::write(&mut buffer, source_for(iface, remote), remote, &out);
+        if send_ipv4(iface, remote, ipv4::PROTOCOL_TCP, &buffer[..len]).is_ok() {
+            iface.counters.tcp_out += 1;
+            iface.counters.tcp_resets += 1;
+        }
+    }
+    let conn = iface.streams.get_mut(owner, index).map_err(NetError::Stream)?;
+    conn.reset = true;
+    conn.state = stream::State::Closed;
+    conn.send.clear();
+    Ok(())
+}
+
 /// Кто прислал последнюю забранную датаграмму.
 /// Готовность сокета-дескриптора для ожидания и `SYS_POLL` (фаза 65a):
 /// `(есть что читать, можно писать, связь кончилась)`.

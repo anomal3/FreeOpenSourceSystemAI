@@ -224,6 +224,15 @@ impl Table {
         Ok(())
     }
 
+    /// Все сокеты для Диспетчера задач (22.12): номер, хозяин, свой порт,
+    /// собеседник по `connect`, сколько датаграмм ждёт.
+    pub fn list(&self) -> impl Iterator<Item = (usize, TaskId, u16, Option<(Ipv4, u16)>, usize)> + '_ {
+        self.slots.iter().enumerate().filter_map(|(index, slot)| {
+            let socket = slot.as_ref()?;
+            Some((index, socket.owner, socket.local_port, socket.peer, socket.queue.len()))
+        })
+    }
+
     /// Закрыть все сокеты задачи — вызывается, когда она кончилась.
     ///
     /// Возвращает, сколько их было: программа, забывшая закрыть сокет, ничем не

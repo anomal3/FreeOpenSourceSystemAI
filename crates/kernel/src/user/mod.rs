@@ -67,6 +67,7 @@ pub(crate) mod driver;
 pub mod elf;
 pub mod files;
 pub mod pipe;
+pub mod procinfo;
 pub mod session;
 /// Пароль, ПИН-код, имя компьютера, первая настройка (29.11).
 pub mod signin;

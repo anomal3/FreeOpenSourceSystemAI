@@ -1,0 +1,294 @@
+<Window x:Class="TaskmgrWindow" x:DataType="TaskModel" Title="Task Manager" Width="1240" Height="700" MinWidth="780" MinHeight="480"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        PreviewKeyDown="key" Loaded="loaded">
+  <Grid>
+    <Grid ColumnDefinitions="210,*">
+      <!-- Разделы слева, как в Argus и Windows 11. -->
+      <Border BorderThickness="0,0,1,0" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+              Background="{DynamicResource LayerFillColorDefaultBrush}">
+        <Grid RowDefinitions="Auto,*,Auto" Margin="8,16,8,12" RowSpacing="12">
+          <StackPanel Orientation="Horizontal" Spacing="10" Margin="8,0">
+            <Border Width="32" Height="32" CornerRadius="8" Background="{DynamicResource AccentFillColorDefaultBrush}">
+              <Path Data="M3,14 L7,14 L9,8 L12,18 L15,4 L17,14 L21,14" Stroke="White" StrokeThickness="1.6" Width="24" Height="22"
+                    HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <TextBlock Text="Диспетчер задач" VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+          </StackPanel>
+          <ListBox x:Name="Nav" Grid.Row="1" ItemsSource="{Binding NavRows}" SelectedIndex="{Binding Page}" SelectionChanged="nav_changed">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="NavRow">
+                <Grid ColumnDefinitions="28,*" Margin="0,7">
+                  <TextBlock Text="{Binding Glyph}" Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="1" Text="{Binding Title}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+                </Grid>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <Button Grid.Row="2" Content="Запустить задачу…" Click="run_new" HorizontalAlignment="Stretch"/>
+        </Grid>
+      </Border>
+
+      <Grid Grid.Column="1" RowDefinitions="Auto,*,Auto" RowSpacing="10">
+        <!-- Заголовок раздела, сводка и поиск. -->
+        <Grid Margin="20,16,20,0" ColumnDefinitions="*,Auto" ColumnSpacing="12">
+          <StackPanel VerticalAlignment="Center" Spacing="2">
+            <TextBlock Text="{Binding Heading}" Style="{StaticResource SubtitleTextBlockStyle}" TextTrimming="CharacterEllipsis"/>
+            <TextBlock Text="{Binding Summary}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+          </StackPanel>
+          <TextBox x:Name="Search" Grid.Column="1" Width="280" VerticalAlignment="Center" PlaceholderText="{Binding SearchHint}"
+                   Text="{Binding Query}" TextChanged="search_changed" Visibility="{Binding HasSearch}"/>
+        </Grid>
+
+        <!-- ============ Процессы ============ -->
+        <Grid Grid.Row="1" Margin="16,0" RowDefinitions="Auto,*" RowSpacing="8" Visibility="{Binding PageProcesses}">
+          <Grid ColumnDefinitions="Auto,*,Auto">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+              <Button Content="{Binding ViewApps}" Click="view_apps" Style="{StaticResource SubtleButtonStyle}"/>
+              <Button Content="{Binding ViewTree}" Click="view_tree" Style="{StaticResource SubtleButtonStyle}"/>
+              <Button Content="{Binding ViewList}" Click="view_list" Style="{StaticResource SubtleButtonStyle}"/>
+            </StackPanel>
+            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
+              <Button Content="Подробности" Click="toggle_details"/>
+              <Button Content="Завершить дерево" Click="end_tree"/>
+              <Button Content="Снять задачу" Click="end_task" Style="{StaticResource AccentButtonStyle}"/>
+            </StackPanel>
+          </Grid>
+          <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+            <DataGrid x:Name="Procs" ItemsSource="{Binding ProcRows}" SelectedIndex="{Binding ProcSelected}" IsReadOnly="True" SelectionMode="Extended" MouseDoubleClick="row_double">
+              <DataGrid.Columns x:DataType="ProcRow">
+                <DataGridTextColumn Header="Имя" Binding="{Binding Name}" Width="210"/>
+                <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="56" SortMemberPath="PidV"/>
+                <DataGridTextColumn Header="Состояние" Binding="{Binding Status}" Width="96"/>
+                <DataGridTextColumn Header="Тип" Binding="{Binding Kind}" Width="150"/>
+                <DataGridTextColumn Header="ЦП" Binding="{Binding Cpu}" Width="66" SortMemberPath="CpuV" TextAlignment="Right"/>
+                <DataGridTextColumn Header="Память" Binding="{Binding Mem}" Width="80" SortMemberPath="MemV" TextAlignment="Right"/>
+                <DataGridTextColumn Header="Диск" Binding="{Binding Disk}" Width="72" SortMemberPath="DiskV" TextAlignment="Right"/>
+                <DataGridTextColumn Header="Сеть" Binding="{Binding Net}" Width="72" SortMemberPath="NetV" TextAlignment="Right"/>
+                <DataGridTextColumn Header="Потоки" Binding="{Binding Threads}" Width="60" SortMemberPath="ThreadsV" TextAlignment="Right"/>
+                <DataGridTextColumn Header="Приоритет" Binding="{Binding Prio}" Width="104"/>
+                <DataGridTextColumn Header="Пользователь" Binding="{Binding User}" Width="*"/>
+              </DataGrid.Columns>
+              <DataGrid.ContextMenu>
+                <ContextMenu>
+                  <MenuItem Header="Снять задачу" Click="end_task"/>
+                  <MenuItem Header="Завершить дерево процессов" Click="end_tree"/>
+                  <Separator/>
+                  <MenuItem Header="Приоритет">
+                    <MenuItem Header="Высокий" Click="prio_high"/>
+                    <MenuItem Header="Выше среднего" Click="prio_above"/>
+                    <MenuItem Header="Обычный" Click="prio_normal"/>
+                    <MenuItem Header="Ниже среднего" Click="prio_below"/>
+                    <MenuItem Header="Низкий" Click="prio_low"/>
+                  </MenuItem>
+                  <Separator/>
+                  <MenuItem Header="Подробности" Click="show_details"/>
+                  <MenuItem Header="Открыть расположение файла" Click="open_location"/>
+                  <MenuItem Header="Обновить" Click="refresh_now"/>
+                </ContextMenu>
+              </DataGrid.ContextMenu>
+            </DataGrid>
+
+            <!-- Подробности процесса: справа, по кнопке или Enter. -->
+            <Border Grid.Column="1" Width="360" Visibility="{Binding DetailShown}" CornerRadius="8" BorderThickness="1" Padding="14"
+                    BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" Background="{DynamicResource CardBackgroundFillColorDefaultBrush}">
+              <Grid RowDefinitions="Auto,Auto,Auto,*" RowSpacing="8">
+                <TextBlock Text="{Binding DetailTitle}" Style="{StaticResource BodyStrongTextBlockStyle}" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Grid.Row="1" Text="{Binding DetailText}" TextWrapping="Wrap" Style="{StaticResource CaptionTextBlockStyle}"/>
+                <TextBlock Grid.Row="2" Text="{Binding DetailFilesTitle}" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                <ListBox Grid.Row="3" ItemsSource="{Binding DetailFiles}">
+                  <ListBox.ItemTemplate>
+                    <DataTemplate x:DataType="FileLine">
+                      <Grid ColumnDefinitions="34,52,*" Margin="0,2">
+                        <TextBlock Text="{Binding Fd}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        <TextBlock Grid.Column="1" Text="{Binding Kind}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                        <TextBlock Grid.Column="2" Text="{Binding Path}" Style="{StaticResource CaptionTextBlockStyle}" TextTrimming="CharacterEllipsis"/>
+                      </Grid>
+                    </DataTemplate>
+                  </ListBox.ItemTemplate>
+                </ListBox>
+              </Grid>
+            </Border>
+          </Grid>
+        </Grid>
+
+        <!-- ============ Производительность ============ -->
+        <Grid Grid.Row="1" Margin="16,0" ColumnDefinitions="250,*" ColumnSpacing="16" Visibility="{Binding PagePerformance}">
+          <ListBox x:Name="Meters" ItemsSource="{Binding Meters}" SelectedIndex="{Binding Meter}" SelectionChanged="meter_changed">
+            <ListBox.ItemTemplate>
+              <DataTemplate x:DataType="MeterRow">
+                <Grid ColumnDefinitions="72,*" ColumnSpacing="10" Margin="0,6">
+                  <Border Width="68" Height="40" BorderThickness="1" BorderBrush="{Binding Color}">
+                    <Path Data="{Binding Spark}" Fill="{Binding Color}" Stretch="Fill" Opacity="0.55"/>
+                  </Border>
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                    <TextBlock Text="{Binding Title}" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+                    <TextBlock Text="{Binding Value}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                  </StackPanel>
+                </Grid>
+              </DataTemplate>
+            </ListBox.ItemTemplate>
+          </ListBox>
+          <ScrollViewer Grid.Column="1">
+            <StackPanel Spacing="10" Margin="0,0,12,12">
+              <Grid ColumnDefinitions="*,Auto">
+                <TextBlock Text="{Binding MeterTitle}" Style="{StaticResource TitleTextBlockStyle}"/>
+                <TextBlock Grid.Column="1" Text="{Binding MeterModel}" VerticalAlignment="Bottom" TextTrimming="CharacterEllipsis"
+                           Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+              </Grid>
+              <TextBlock Text="{Binding MeterAxis}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+              <Border Height="220" BorderThickness="1" BorderBrush="{Binding MeterColor}">
+                <Path Data="{Binding MeterGraph}" Fill="{Binding MeterColor}" Stretch="Fill" Opacity="0.45"/>
+              </Border>
+              <TextBlock Text="{Binding MeterStats}" TextWrapping="Wrap"/>
+              <TextBlock Text="{Binding CoresTitle}" Style="{StaticResource BodyStrongTextBlockStyle}" Visibility="{Binding CoresShown}"/>
+              <ItemsControl ItemsSource="{Binding Cores}" Visibility="{Binding CoresShown}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="CoreRow">
+                    <Grid ColumnDefinitions="64,*,56" ColumnSpacing="8" Margin="0,2">
+                      <TextBlock Text="{Binding Name}" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"/>
+                      <Border Grid.Column="1" Height="28" BorderThickness="1" BorderBrush="#4C9AE6">
+                        <Path Data="{Binding Graph}" Fill="#4C9AE6" Stretch="Fill" Opacity="0.5"/>
+                      </Border>
+                      <TextBlock Grid.Column="2" Text="{Binding Value}" VerticalAlignment="Center" HorizontalAlignment="Right" Style="{StaticResource CaptionTextBlockStyle}"/>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+            </StackPanel>
+          </ScrollViewer>
+        </Grid>
+
+        <!-- ============ История ============ -->
+        <Grid Grid.Row="1" Margin="16,0" RowDefinitions="Auto,Auto,*,Auto,*" RowSpacing="8" Visibility="{Binding PageHistory}">
+          <Grid ColumnDefinitions="Auto,*">
+            <StackPanel Orientation="Horizontal" Spacing="4">
+              <Button Content="{Binding Hours1}" Click="hours_1" Style="{StaticResource SubtleButtonStyle}"/>
+              <Button Content="{Binding Hours6}" Click="hours_6" Style="{StaticResource SubtleButtonStyle}"/>
+              <Button Content="{Binding Hours24}" Click="hours_24" Style="{StaticResource SubtleButtonStyle}"/>
+            </StackPanel>
+            <TextBlock Grid.Column="1" Margin="12,0" Text="{Binding HistoryInfo}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                       Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          </Grid>
+          <Grid Grid.Row="1" ColumnDefinitions="*,*" ColumnSpacing="12">
+            <StackPanel Spacing="4">
+              <TextBlock Text="{Binding HistoryCpuTitle}" Style="{StaticResource CaptionTextBlockStyle}"/>
+              <Border Height="90" BorderThickness="1" BorderBrush="#4C9AE6">
+                <Path Data="{Binding HistoryCpu}" Fill="#4C9AE6" Stretch="Fill" Opacity="0.45"/>
+              </Border>
+            </StackPanel>
+            <StackPanel Grid.Column="1" Spacing="4">
+              <TextBlock Text="{Binding HistoryMemTitle}" Style="{StaticResource CaptionTextBlockStyle}"/>
+              <Border Height="90" BorderThickness="1" BorderBrush="#9B6BDF">
+                <Path Data="{Binding HistoryMem}" Fill="#9B6BDF" Stretch="Fill" Opacity="0.45"/>
+              </Border>
+            </StackPanel>
+          </Grid>
+          <DataGrid Grid.Row="2" ItemsSource="{Binding Leaders}" IsReadOnly="True">
+            <DataGrid.Columns x:DataType="LeaderRow">
+              <DataGridTextColumn Header="Кто ел больше всех" Binding="{Binding Name}" Width="*"/>
+              <DataGridTextColumn Header="Средний ЦП" Binding="{Binding Cpu}" Width="110" SortMemberPath="CpuV" TextAlignment="Right"/>
+              <DataGridTextColumn Header="Пик памяти" Binding="{Binding Mem}" Width="110" SortMemberPath="MemV" TextAlignment="Right"/>
+              <DataGridTextColumn Header="Минут в топе" Binding="{Binding Minutes}" Width="110" SortMemberPath="MinutesV" TextAlignment="Right"/>
+            </DataGrid.Columns>
+          </DataGrid>
+          <TextBlock Grid.Row="3" Text="По минутам" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+          <DataGrid Grid.Row="4" ItemsSource="{Binding MinuteRows}" IsReadOnly="True">
+            <DataGrid.Columns x:DataType="MinuteRow">
+              <DataGridTextColumn Header="Время" Binding="{Binding Time}" Width="120"/>
+              <DataGridTextColumn Header="ЦП" Binding="{Binding Cpu}" Width="76" SortMemberPath="CpuV" TextAlignment="Right"/>
+              <DataGridTextColumn Header="Память" Binding="{Binding Mem}" Width="84" SortMemberPath="MemV" TextAlignment="Right"/>
+              <DataGridTextColumn Header="Больше всех ЦП" Binding="{Binding TopCpu}" Width="*"/>
+              <DataGridTextColumn Header="Больше всех памяти" Binding="{Binding TopMem}" Width="*"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
+
+        <!-- ============ Автозагрузка и службы ============ -->
+        <Grid Grid.Row="1" Margin="16,0" RowDefinitions="Auto,Auto,*" RowSpacing="8" Visibility="{Binding PageStartup}">
+          <TextBlock Text="{Binding StartupHint}" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6">
+            <Button Content="{Binding ToggleText}" Click="startup_toggle" Style="{StaticResource AccentButtonStyle}"/>
+            <Button Content="Открыть «Автозагрузку»" Click="open_startup"/>
+            <Button Content="Обновить" Click="refresh_now"/>
+          </StackPanel>
+          <DataGrid x:Name="Startup" Grid.Row="2" ItemsSource="{Binding StartRows}" IsReadOnly="True">
+            <DataGrid.Columns x:DataType="StartRow">
+              <DataGridTextColumn Header="Состояние" Binding="{Binding State}" Width="100"/>
+              <DataGridTextColumn Header="Что" Binding="{Binding Kind}" Width="140"/>
+              <DataGridTextColumn Header="Имя" Binding="{Binding Name}" Width="140"/>
+              <DataGridTextColumn Header="Команда" Binding="{Binding Command}" Width="*"/>
+              <DataGridTextColumn Header="Пользователь" Binding="{Binding User}" Width="100"/>
+              <DataGridTextColumn Header="Сейчас" Binding="{Binding Running}" Width="150"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
+
+        <!-- ============ Сеть и порты ============ -->
+        <Grid Grid.Row="1" Margin="16,0" RowDefinitions="Auto,*" RowSpacing="8" Visibility="{Binding PagePorts}">
+          <StackPanel Orientation="Horizontal" Spacing="6">
+            <Button Content="Разорвать соединение" Click="close_connection" Style="{StaticResource AccentButtonStyle}"/>
+            <Button Content="Перейти к процессу" Click="port_process"/>
+            <Button Content="Обновить" Click="refresh_now"/>
+          </StackPanel>
+          <DataGrid x:Name="Ports" Grid.Row="1" ItemsSource="{Binding PortRows}" IsReadOnly="True">
+            <DataGrid.Columns x:DataType="PortRow">
+              <DataGridTextColumn Header="Протокол" Binding="{Binding Proto}" Width="80"/>
+              <DataGridTextColumn Header="Порт" Binding="{Binding Port}" Width="70" SortMemberPath="PortV" TextAlignment="Right"/>
+              <DataGridTextColumn Header="Удалённый адрес" Binding="{Binding Remote}" Width="170"/>
+              <DataGridTextColumn Header="Состояние" Binding="{Binding State}" Width="110"/>
+              <DataGridTextColumn Header="Процесс" Binding="{Binding Process}" Width="*"/>
+              <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="64"/>
+              <DataGridTextColumn Header="Очереди" Binding="{Binding Queue}" Width="120"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
+
+        <!-- ============ Кто держит файл ============ -->
+        <Grid Grid.Row="1" Margin="16,0" RowDefinitions="Auto,Auto,*" RowSpacing="8" Visibility="{Binding PageFiles}">
+          <TextBlock Text="{Binding FilesHint}" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          <StackPanel Grid.Row="1" Orientation="Horizontal" Spacing="6">
+            <Button Content="Снять задачу" Click="end_holder" Style="{StaticResource AccentButtonStyle}"/>
+            <Button Content="Перейти к процессу" Click="holder_process"/>
+          </StackPanel>
+          <DataGrid x:Name="HolderGrid" Grid.Row="2" ItemsSource="{Binding HolderRows}" IsReadOnly="True">
+            <DataGrid.Columns x:DataType="HolderRow">
+              <DataGridTextColumn Header="Процесс" Binding="{Binding Process}" Width="200"/>
+              <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="64"/>
+              <DataGridTextColumn Header="Дескриптор" Binding="{Binding Fd}" Width="90"/>
+              <DataGridTextColumn Header="Путь" Binding="{Binding Path}" Width="*"/>
+            </DataGrid.Columns>
+          </DataGrid>
+        </Grid>
+
+        <!-- Строка состояния. -->
+        <Border Grid.Row="2" Padding="20,6" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+                Background="{DynamicResource LayerFillColorDefaultBrush}">
+          <TextBlock Text="{Binding Status}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+        </Border>
+      </Grid>
+    </Grid>
+
+    <!-- Вопрос и «Запустить задачу» — карточкой поверх окна, как ContentDialog WinUI. -->
+    <Grid Visibility="{Binding DialogShown}" Background="#4D000000">
+      <Border Width="560" HorizontalAlignment="Center" VerticalAlignment="Center" CornerRadius="8" BorderThickness="1"
+              BorderBrush="{DynamicResource SurfaceStrokeColorFlyoutBrush}" Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}"
+              BoxShadow="0 8 32 #40000000">
+        <StackPanel>
+          <StackPanel Margin="24,22,24,20" Spacing="12">
+            <TextBlock Text="{Binding DialogTitle}" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap"/>
+            <TextBlock Text="{Binding DialogText}" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+            <TextBox x:Name="RunLine" Text="{Binding RunText}" PlaceholderText="Например: files или /bin/notepad" Visibility="{Binding RunShown}"/>
+          </StackPanel>
+          <Border Padding="24,18" CornerRadius="0,0,8,8" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                  BorderThickness="0,1,0,0" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+              <Button x:Name="DialogPrimary" Content="{Binding PrimaryText}" MinWidth="130" Click="dialog_primary" Style="{StaticResource AccentButtonStyle}"/>
+              <Button Content="Отмена" MinWidth="130" Click="dialog_cancel"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Grid>
+</Window>

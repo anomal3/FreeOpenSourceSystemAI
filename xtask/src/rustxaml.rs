@@ -30,7 +30,7 @@ use crate::arch::Arch;
 use crate::{cbuild, paths, ruststd, util};
 
 /// The programs in `/bin`: `ports/rustxaml/<name>`, binary `<name>`.
-pub const PROGRAMS: &[&str] = &["appwiz"];
+pub const PROGRAMS: &[&str] = &["appwiz", "taskmgr"];
 
 fn port() -> PathBuf {
     paths::workspace_root().join("ports/rustxaml")

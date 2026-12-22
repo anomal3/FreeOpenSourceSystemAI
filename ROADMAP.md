@@ -80,7 +80,8 @@
 
 ### Рабочий стол, звук, программы
 - Звук: смеситель, звук уведомления/ошибки, выбор звуков — [29.11](docs/roadmap/2026-11-29.md).
-- Правка по словам: перевести свои однострочные поля программ (run, taskmgr, eventlog, charmap, cfgedit) на `filedlg::Line`/`words`; мультивыбор файлов в `filedlg` — [29.11](docs/roadmap/2026-11-29.md).
+- Правка по словам: перевести свои однострочные поля программ (run, eventlog, charmap, cfgedit) на `filedlg::Line`/`words`; мультивыбор файлов в `filedlg` — [29.11](docs/roadmap/2026-11-29.md).
+- Диспетчер задач (RustXaml): загрузка видеокарты от ядра, модули процесса в подробностях, значок в трее, перерисовка только изменившегося (в QEMU без KVM ест ЦП) — [22.12](docs/roadmap/2026-12-22.md), раздел «Диспетчер задач на RustXaml по образцу Argus».
 - Свой трей для программ Wine (winewayland в панель задач) — [29.11](docs/roadmap/2026-11-29.md).
 - Хвосты Chromium и стола (`rename` поверх открытого файла) — [29.11](docs/roadmap/2026-11-29.md).
 - RustXaml/appwiz: шаг CI с клоном RustForms на `ports/rustxaml/RUSTFORMS_REV` (без него в образе CI нет `/bin/appwiz`); ядро: `ui pin/unpin/pins` из `SYS_KERNEL_COMMAND` отвечает «no framebuffer» во время сборки кадра (`shell::ui_status`, `ui::is_active`) - [22.12](docs/roadmap/2026-12-22.md), раздел «Программы и компоненты» на RustXaml.

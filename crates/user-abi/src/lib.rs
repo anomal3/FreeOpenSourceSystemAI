@@ -2048,6 +2048,45 @@ pub const SYMLINK_CREATE: usize = 1;
 pub const SYMLINK_READ: usize = 2;
 /// [`SYS_SYMLINK`]: процесс понимает ссылки.
 pub const SYMLINK_FOLLOW: usize = 3;
+
+/// Сведения о процессах для Диспетчера задач (22.12, по образцу Argus).
+/// `(op | (arg << 8), ptr, len) -> сколько байт записано`.
+///
+/// Ответ — текст, по строке на запись, поля через табуляцию; не
+/// поместившееся отбрасывается по границе строки, как у [`SYS_TASKS`].
+/// Читающий меньше полей продолжает работать: новые поля дописываются в конец.
+///
+/// * [`PROCINFO_LIST`] — по строке на задачу-программу:
+///   `<задача>\t<процесс>\t<родитель>\t<род>\t<окно>\t<заголовок окна>`.
+///   Процесс — номер первой задачи процесса (потоки делят его); родитель —
+///   задача, которая запустила (у программы Linux — её `ppid`), `0` — нет;
+///   род — `native` или `linux`; окно — `-` (нет), `w` (есть) или `h` («Не
+///   отвечает»). Список задач — публичный, как [`SYS_TASKS`].
+/// * [`PROCINFO_DETAIL`] (`arg` — номер задачи): строки `<ключ>\t<значение>`:
+///   `path`, `cmdline` (аргументы через пробел), `cwd`, `uid`, `gid`,
+///   `rights` (права пакета словами), `linux` (`0`/`1`), `thread\t<номер>`,
+///   `file\t<дескриптор>\t<вид>\t<путь>` (вид — `file`, `dir`, `pipe`,
+///   `socket`, `std`, `object`; у безымянного путь пуст). Чужой процесс —
+///   только root ([`ERR_PERMISSION`]): открытые файлы и аргументы — личное.
+/// * [`PROCINFO_SOCKETS`] — по строке на сокет стека:
+///   `<tcp|udp>\t<номер>\t<задача-хозяин>\t<состояние>\t<свой порт>\t<адрес>\t<порт собеседника>\t<в очереди отправки>\t<в очереди приёма>`;
+///   хозяин чужого сокета для не-root — `0`.
+/// * [`PROCINFO_SOCKET_CLOSE`] (`arg` = `номер * 2 + 1` для TCP, `номер * 2`
+///   для UDP): разорвать (TCP — `RST`). Свой — кто угодно, чужой — root.
+/// * [`PROCINFO_FILES`] — все открытые файлы с путём:
+///   `<процесс>\t<задача>\t<дескриптор>\t<путь>`; не-root видит только свои
+///   процессы («Кто держит файл»).
+pub const SYS_PROCINFO: usize = 111;
+/// [`SYS_PROCINFO`]: задачи-программы с процессом, родителем, окном.
+pub const PROCINFO_LIST: usize = 0;
+/// [`SYS_PROCINFO`]: подробности процесса задачи `arg`.
+pub const PROCINFO_DETAIL: usize = 1;
+/// [`SYS_PROCINFO`]: сокеты стека с хозяевами.
+pub const PROCINFO_SOCKETS: usize = 2;
+/// [`SYS_PROCINFO`]: разорвать соединение.
+pub const PROCINFO_SOCKET_CLOSE: usize = 3;
+/// [`SYS_PROCINFO`]: открытые файлы всех (своих) процессов.
+pub const PROCINFO_FILES: usize = 4;
 /// Ссылка в `Dirent::mode` ([`SYS_SYMLINK`]): биты `S_IFLNK` POSIX.
 pub const MODE_SYMLINK: u32 = 0o120_000;
 
@@ -4127,7 +4166,7 @@ mod tests {
             SYS_SOUND, SYS_LIVE_KEYS, SYS_KERNEL_COMMAND, SYS_CLIPBOARD, SYS_SETCLOCK, SYS_MODEM, SYS_FLOCK,
             SYS_FSWATCH, SYS_OPEN_WITH, SYS_SCREENCAP, SYS_WINLIMITS,
             SYS_REGISTRY, SYS_CHMOD, SYS_STATX, SYS_UTIMES, SYS_PRIORITY, SYS_NOTIFY, SYS_SYSTEXT,
-            SYS_DEVICE_CONFIG, SYS_NETDEV, SYS_DEVICE_PORT, SYS_SIGCTL,
+            SYS_DEVICE_CONFIG, SYS_NETDEV, SYS_DEVICE_PORT, SYS_SIGCTL, SYS_SYMLINK, SYS_PROCINFO,
         ];
         for (at, number) in numbers.iter().enumerate() {
             assert!(

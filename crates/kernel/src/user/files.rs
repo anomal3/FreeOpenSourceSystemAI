@@ -853,7 +853,10 @@ impl Table {
             entries,
             append: AtomicBool::new(false),
             ofd_locked: AtomicBool::new(false),
-            path: writable.then(|| alloc::boxed::Box::from(path)),
+            // С 22.12 путь помнит и открытый на чтение: «Кто держит файл»
+            // Диспетчера задач. Событие записи по-прежнему только у писавшего
+            // (`wrote`, см. `Drop`).
+            path: Some(alloc::boxed::Box::from(path)),
             wrote: AtomicBool::new(truncated),
         }))))
     }
@@ -1040,6 +1043,44 @@ impl Table {
             Slot::File(open) => Some(FileIo(Arc::clone(open))),
             _ => None,
         }
+    }
+
+    /// Что открыто в таблице — для Диспетчера задач (22.12, `SYS_PROCINFO`):
+    /// дескриптор, вид (`file`, `dir`, `pipe`, `socket`, `std`, `object`) и
+    /// путь, по которому открыли (пусто — безымянное или открытое ядром).
+    #[must_use]
+    pub fn open_list(&self) -> Vec<(usize, &'static str, alloc::string::String)> {
+        let named = |slot: &Slot| -> (&'static str, alloc::string::String) {
+            match slot {
+                Slot::File(open) => {
+                    let kind = if open.entries.is_some() { "dir" } else { "file" };
+                    let path = open.path.as_deref().map(alloc::string::String::from);
+                    #[cfg(target_arch = "x86_64")]
+                    let path = path.or_else(|| crate::linux::mapnames::name_of(&open.node));
+                    (kind, path.unwrap_or_default())
+                }
+                Slot::PipeRead(..) | Slot::PipeWrite(..) => ("pipe", alloc::string::String::new()),
+                Slot::Socket(_) => ("socket", alloc::string::String::new()),
+                Slot::Std(_) => ("std", alloc::string::String::new()),
+                Slot::Object(..) => ("object", alloc::string::String::new()),
+            }
+        };
+        let mut out = Vec::new();
+        if self.linux {
+            for (fd, slot) in self.std.iter().enumerate() {
+                if let Some(slot) = slot {
+                    let (kind, path) = named(slot);
+                    out.push((fd, kind, path));
+                }
+            }
+        }
+        for (index, slot) in self.slots.iter().enumerate() {
+            if let Some(slot) = slot {
+                let (kind, path) = named(slot);
+                out.push((index + FD_FIRST, kind, path));
+            }
+        }
+        out
     }
 
     /// Узел за дескриптором — файл **или каталог** (`fchmod`, фаза 74: .NET

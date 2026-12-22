@@ -251,6 +251,8 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         // Фаза С5: диспетчер задач.
         SYS_TASKS => tasks(a0, a1),
         SYS_KILL => kill(a0),
+        // 22.12: процессы, окна, сокеты, открытые файлы (Диспетчер задач).
+        user_abi::SYS_PROCINFO => super::procinfo::call(a0, a1, a2),
         // 25.11.2026: priorities (Task Manager «Задать приоритет»).
         user_abi::SYS_PRIORITY => priority(a0, a1, a2),
         // 10.12.2026: a card on the desktop from a native program.

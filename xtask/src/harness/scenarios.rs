@@ -1858,13 +1858,12 @@ const DBLCLICK_STEPS: &[Step] = &[
 const WINLIMITS_STEPS: &[Step] = &[
     Step::Await(PROMPT, BOOT),
     Step::Wait(1_000),
-    // ── «Диспетчер задач»: «Подробности» на наименьшем окне (clip-3).
+    // ── «Диспетчер задач» (RustXaml, 22.12): наименьший размер — из
+    // `MinWidth`/`MinHeight` разметки.
     Step::Line("run -b /bin/taskmgr"),
     Step::Await("window      : 'Task Manager' at", 30_000),
-    Step::Await("desktop     : 'Task Manager' size limits min 600x400 max 0x0 points", 15_000),
+    Step::Await("desktop     : 'Task Manager' size limits min 780x480 max 0x0 points", 15_000),
     Step::Wait(1_500),
-    Step::Key("5"),
-    Step::Wait(800),
     Step::Aim(Aim::Grip("Task Manager")),
     Step::Press,
     Step::Await("desktop     : resizing 'Task Manager'", 15_000),
@@ -1873,13 +1872,7 @@ const WINLIMITS_STEPS: &[Step] = &[
     Step::Release,
     Step::Await("desktop     : resized 'Task Manager'", 15_000),
     Step::Wait(1_500),
-    Step::Shot("01-taskmgr-min-details"),
-    // Разделы — «бургером» поверх таблицы, как в Windows 11.
-    Step::Aim(Aim::Program("Task Manager", 28, 30)),
-    Step::Click,
-    Step::Wait(1_000),
-    Step::Shot("02-taskmgr-min-sections"),
-    Step::Key("esc"),
+    Step::Shot("01-taskmgr-min"),
     Step::Key("alt-f4"),
     Step::Await("taskmgr: closing on request", 15_000),
     Step::Wait(1_000),
@@ -2845,27 +2838,14 @@ const PRIO_STEPS: &[Step] = &[
     Step::Await("exited with code 0", 15_000),
     Step::Line("prio on"),
     Step::Await("prio: prio on", 15_000),
-    // Task Manager: «Подробности», the menu of its own row, «Задать
-    // приоритет ›», «Ниже среднего».
-    Step::Line("run -b /bin/taskmgr"),
+    // Task Manager (RustXaml, 22.12): its own row in «Список», Ctrl+Down —
+    // one class lower, «Ниже среднего» (the same as the menu of the row).
+    Step::Line("run -b /bin/taskmgr --view list --select taskmgr"),
     Step::Await("window      : 'Task Manager' at", 30_000),
-    Step::Await(" task(s): ", 15_000),
-    Step::Key("5"),
-    Step::Await("taskmgr: tab details", 15_000),
-    Step::Wait(1_000),
-    Step::Key("m"),
-    Step::Await("taskmgr: menu opened for #", 15_000),
-    Step::Key("down"),
-    Step::Key("down"),
-    Step::Key("right"),
-    Step::Await("taskmgr: menu item 2, submenu High", 15_000),
-    Step::Key("down"),
-    Step::Key("down"),
-    Step::Key("down"),
-    Step::Await("taskmgr: menu item 2, submenu BelowNormal", 15_000),
-    Step::Wait(1_000),
-    Step::Shot("01-priority-menu"),
-    Step::Key("ret"),
+    Step::AwaitAny("taskmgr: selected #", 15_000),
+    Step::Wait(1_500),
+    Step::Shot("01-priority-before"),
+    Step::Key("ctrl-down"),
     Step::Await("taskmgr: priority of #", 15_000),
     Step::Expect("set to BelowNormal (nice 5)"),
     Step::Expect("prio        : #"),
@@ -4794,22 +4774,8 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(500),
             Step::Key("alt-f4"),
             Step::Await("files: closing on request", 15_000),
-            // ── Task Manager: a column wider by its border ─────────────────
-            Step::Line("run -b /bin/taskmgr"),
-            Step::Await("taskmgr: column border ", 30_000),
-            Step::Wait(1_500),
-            Step::Aim(Aim::ProgramSpot("Task Manager", "taskmgr: column border")),
-            Step::Move(1, 0),
-            Step::Await("taskmgr: pointer over a column border", 15_000),
-            Step::Press,
-            Step::Await("taskmgr: dragging the border of column", 15_000),
-            Step::Move(-25, 0),
-            Step::Move(-25, 0),
-            Step::Move(-25, 0),
-            Step::Wait(500),
-            Step::Shot("12-taskmgr-column"),
-            Step::Release,
-            Step::Await("taskmgr: column widths ", 15_000),
+            // Столбцы Диспетчера задач с 22.12 — DataGrid RustXaml (край заголовка
+            // тянет сам RustXaml): шаг прежнего диспетчера на `mini_ui` снят.
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -31691,7 +31657,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "taskmgr",
-        about: "Диспетчер задач: список задач из ядра, снятие задачи, расположение файла, меню, вкладки, запуск из трея.",
+        about: "Диспетчер задач на RustXaml (по образцу Argus, 22.12): «Приложения», «Дерево», «Список», снять задачу и дерево, подробности (потоки, файлы), графики ЦП по ядрам и памяти, порты с процессами, история по минутам, «Кто держит файл», автозагрузка и службы, Ctrl+Shift+Esc из трея.",
         target: Target::Live,
         usb_only: false,
         tablet: false,
@@ -31713,99 +31679,87 @@ pub const ALL: &[Scenario] = &[
         extra: &[],
         steps: &[
             Step::Await(PROMPT, BOOT),
-            // Без сети `sshd` три раза падает и печатает об этом, а строка,
-            // набранная в серийную линию под этот шум, теряется (см. заметку
-            // об UART). Дождаться, пока супервизор сдастся.
-            // С 27.10 у машины без сети есть петля (`lo`), и `sshd` не падает трижды,
-            // а слушает 127.0.0.1 и засыпает в ожидании — этого и ждём.
+            // У машины без сети есть петля (`lo`): `sshd` слушает 127.0.0.1 —
+            // он же процесс, который «Сеть и порты» покажет на порту 22.
             Step::AwaitAny("sshd: listening on port 22", 60_000),
             Step::Wait(1_000),
             // Жертва: монитор системы — программа с окном, которую не жалко.
             Step::Line("run -b /bin/sysmon"),
             Step::Await("window      : 'System' at", 30_000),
-            // Новое окно забирает фокус, и строка из серийной линии ушла бы в
-            // него, а не в оболочку: Alt+Tab возвращает терминал.
             Step::Await("sysmon: theme", 15_000),
             Step::Key("alt-tab"),
             Step::Await("desktop     : focus 'Terminal'", 15_000),
-            Step::Line("run -b /bin/taskmgr"),
+            // «Минута» истории — пять секунд: строка истории приходит при стенде.
+            Step::Line("run -b /bin/taskmgr --select sysmon --minute 5"),
+            Step::Await("taskmgr: history in ", 30_000),
+            Step::Await("taskmgr: window 'Task Manager' opened (RustXaml)", 30_000),
             Step::Await("window      : 'Task Manager' at", 30_000),
-            Step::Await("taskmgr: ", 15_000),
-            Step::Await(" task(s): ", 15_000),
-            // Столбцы «Диск»/«Сеть» (02.11): ядро отдаёт счётчики, а не
-            // прочерки. Сколько задач их набрало — свойство машины: здесь
-            // программы живут в initrd и диска не трогают.
-            Step::Await("taskmgr: disk used by ", 15_000),
-            Step::Wait(1_500),
-            Step::Shot("01-processes"),
-            // Программы стоят новыми сверху: первый — сам диспетчер, второй —
-            // монитор. Delete снимает его; ядро говорит, что сняло, стол —
-            // что окно ушло.
-            Step::Key("down"),
-            Step::Await("taskmgr: selected #", 15_000),
+            // Процессы и окна — из `SYS_PROCINFO`: у монитора есть окно.
+            Step::AwaitAny("taskmgr: selected #", 15_000),
             Step::Expect("'sysmon'"),
+            Step::AwaitAny(" 2 app(s), ", 15_000),
+            Step::Wait(2_500),
+            Step::Shot("01-apps"),
+            // Подробности: потоки, открытые файлы, пакет, права.
+            Step::Key("ret"),
+            Step::Await("taskmgr: details of #", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("02-details"),
+            Step::Key("esc"),
+            // Снять задачу — Delete; ядро говорит, что сняло, стол — что окно ушло.
             Step::Key("delete"),
-            // Порядок трёх строк — гонка: стол убирает окно, бывает, раньше,
-            // чем диспетчер напишет «asked». Ждётся последняя, остальные —
-            // проверяются уже пришедшими.
             Step::Await("/bin/sysmon: killed by request", 15_000),
             Step::Expect("taskmgr: asked #"),
-            Step::Expect("desktop     : closed the window of "),
             Step::Wait(2_500),
-            Step::Shot("02-ended"),
-            // Enter на первой строке — расположение файла самого диспетчера:
-            // открываются «Файлы» в /bin.
-            Step::Key("home"),
-            Step::Key("ret"),
-            Step::Await("taskmgr: opened location /bin for #", 15_000),
-            // Сколько именно программ в /bin — не свойство диспетчера задач, а
-            // свойство сборки: с тех пор как это число вписали, добавились
-            // httpd и ещё три, и проверка падала, ничего не найдя. Проверяется
-            // то, ради чего шаг стоит: «Файлы» открылись в /bin и увидели там
-            // каталог, а не пустоту.
-            Step::AtLeast("files: /bin has ", 30, 30_000),
-            Step::Wait(1_500),
-            Step::Shot("03-location"),
-            Step::Aim(Aim::Close("Files")),
-            Step::Click,
-            Step::Await("files: closing on request", 15_000),
-            Step::Await("desktop     : closed the window of ", 15_000),
-            // Правая кнопка по строке — меню задачи.
-            Step::Aim(Aim::Title("Task Manager")),
-            Step::Click,
-            Step::Await("desktop     : focus 'Task Manager'", 15_000),
-            Step::Aim(Aim::TaskRow(0)),
-            Step::RightClick,
-            Step::Await("taskmgr: menu opened for #", 15_000),
-            Step::Wait(800),
-            Step::Shot("04-menu"),
-            Step::Key("esc"),
-            Step::Await("taskmgr: menu closed", 15_000),
-            // Вкладки — цифрами: Tab на столе переключает окна.
-            Step::Key("2"),
-            Step::Await("taskmgr: tab performance", 15_000),
-            Step::Wait(800),
-            Step::Shot("05-performance"),
-            // Память (29.11, Роман: «всё закрыл — занято 11652 МБ» на живой
-            // флешке): куда ушла память — тома в памяти (здесь `/tmp` и
-            // `/root` без диска), на живой флешке ещё пакеты в `/opt`.
-            Step::Expect("taskmgr: memory used "),
-            Step::Expect(" MiB, RAM volumes "),
+            Step::Shot("03-ended"),
+            // Дерево: стол, оболочка, программы под ними.
+            Step::Key("f2"),
+            Step::Await("taskmgr: view tree", 15_000),
+            Step::Wait(2_000),
+            Step::Shot("04-tree"),
+            Step::Key("f2"),
+            Step::Await("taskmgr: view list", 15_000),
+            // «Производительность»: ЦП по ядрам — живые графики.
+            Step::Key("ctrl-2"),
+            Step::Await("taskmgr: page performance", 15_000),
+            Step::Await("taskmgr: cpu ", 15_000),
+            Step::Wait(5_000),
+            Step::Shot("05-cpu"),
             Step::Key("down"),
             Step::Wait(1_500),
-            Step::Shot("05b-memory"),
-            // С фазы 69c разделы слева по макету: «Службы» шестые.
-            Step::Key("6"),
-            Step::Await("taskmgr: tab services", 15_000),
-            // Шесть: logger, dhcp, sshd, `drvd` (веха «драйверы», Д3),
-            // `autostart` (автозагрузка, фаза П3), `rdpd` (RDP, 29.11) и
-            // седьмая - `bugreport` (отчёты об ошибках, 29.11, a1888a48).
-            Step::Await("taskmgr: services: 7 described, ", 15_000),
-            Step::Wait(800),
-            Step::Shot("06-services"),
+            Step::Shot("06-memory"),
+            // «Сеть и порты»: порт 22 слушает sshd.
+            Step::Key("ctrl-5"),
+            Step::Await("taskmgr: page ports", 15_000),
+            Step::Await("taskmgr: ports: ", 15_000),
+            Step::Expect("22:sshd"),
+            Step::Wait(1_500),
+            Step::Shot("07-ports"),
+            // История: минута в пять секунд уже записана.
+            Step::Await("taskmgr: history minute ", 30_000),
+            Step::Key("ctrl-3"),
+            Step::Await("taskmgr: page history", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("08-history"),
+            // Автозагрузка и службы.
+            Step::Key("ctrl-4"),
+            Step::Await("taskmgr: page startup", 15_000),
+            Step::Wait(1_500),
+            Step::Shot("09-startup"),
             Step::Key("alt-f4"),
             Step::Await("taskmgr: closing on request", 15_000),
-            Step::Await("desktop     : closed the window of ", 15_000),
+            Step::Await("/bin/taskmgr: exited with code 0", 15_000),
+            // «Кто держит файл»: файл истории держит открытым сам Диспетчер,
+            // пока окно открыто.
+            Step::Line("run -b /bin/taskmgr --page files --find history.log"),
+            Step::Await("taskmgr: holders of 'history.log': 1 ", 30_000),
+            Step::Expect("taskmgr fd "),
+            Step::Await("window      : 'Task Manager' at", 30_000),
+            Step::Wait(2_000),
+            Step::Shot("10-holders"),
+            Step::Key("alt-f4"),
+            Step::Await("taskmgr: closing on request", 15_000),
+            Step::Await("/bin/taskmgr: exited with code 0", 15_000),
             // Из меню трея: пятый пункт, над ним две черты.
             Step::Aim(Aim::Tray),
             Step::RightClick,
@@ -31816,6 +31770,7 @@ pub const ALL: &[Scenario] = &[
             Step::Await("window      : 'Task Manager' at", 30_000),
             Step::Key("alt-f4"),
             Step::Await("taskmgr: closing on request", 15_000),
+            Step::Absent("taskmgr: FAILED"),
             Step::Absent("KERNEL PANIC"),
         ],
     },

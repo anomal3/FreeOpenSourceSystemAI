@@ -1600,6 +1600,8 @@ pub fn spawn_raw(
     // Сессия терминала — от того, кто порождает.
     let parent = sched.current();
     SESSION[slot].store(SESSION[parent].load(Ordering::Relaxed), Ordering::Relaxed);
+    // Кто запустил (22.12, дерево процессов Диспетчера задач).
+    PARENT[slot].store(sched.tasks[parent].as_ref().map_or(0, |task| task.id.as_u32()), Ordering::Relaxed);
     // Без терминала (29.11) — от родителя, или родитель запускает со стола.
     let detached = DETACHED[parent].load(Ordering::Relaxed) || DETACH_CHILDREN[parent].load(Ordering::Relaxed);
     DETACHED[slot].store(detached, Ordering::Relaxed);
@@ -1689,6 +1691,16 @@ pub fn set_session(session: usize) {
 /// «Файлы» - and its children. What it prints without a pipe goes to the
 /// kernel log (serial, `dmesg`), not into the first terminal tab.
 static DETACHED: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];
+
+/// Номер задачи, которая породила задачу слота (22.12, дерево процессов
+/// Диспетчера задач); `0` — не знаем.
+static PARENT: [AtomicU32; MAX_TASKS] = [const { AtomicU32::new(0) }; MAX_TASKS];
+
+/// Номер задачи, породившей задачу слота `slot`; `0` — не знаем.
+#[must_use]
+pub fn parent_of(slot: usize) -> u32 {
+    PARENT.get(slot).map_or(0, |parent| parent.load(Ordering::Relaxed))
+}
 
 /// Tasks spawned by this task now are [`DETACHED`] (the desktop launching).
 static DETACH_CHILDREN: [AtomicBool; MAX_TASKS] = [const { AtomicBool::new(false) }; MAX_TASKS];

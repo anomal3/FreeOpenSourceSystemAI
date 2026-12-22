@@ -8043,6 +8043,31 @@ fn watch_stalled(desktop: &mut Compositor) {
             desktop.refresh_panel(&status_now());
         }
     }
+    // Окна программ для Диспетчера задач (22.12, `SYS_PROCINFO`): снимок
+    // собирается, только пока его спрашивают — в простое стол ничего не копит.
+    if now < WINDOWS_WANTED_UNTIL.load(core::sync::atomic::Ordering::Relaxed) {
+        let mut facts = Vec::new();
+        for app in desktop.program_apps() {
+            if let (App::Program(task, _), Some(window)) = (app, desktop.find(app)) {
+                facts.push((task, window.hung, String::from(window.caption())));
+            }
+        }
+        *WINDOWS_SEEN.lock() = facts;
+    }
+}
+
+/// Окна программ, последний снимок стола: задача, «Не отвечает», заголовок.
+static WINDOWS_SEEN: SpinLock<Vec<(u32, bool, String)>> = SpinLock::new(Vec::new());
+/// До какого мгновения (мс работы) стол обновляет [`WINDOWS_SEEN`].
+static WINDOWS_WANTED_UNTIL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Окна программ для Диспетчера задач (22.12): задача, «Не отвечает»,
+/// заголовок. Снимок стола не старше кадра; первый вопрос после тишины
+/// получает прошлый снимок, а стол начинает собирать на десять секунд вперёд.
+#[must_use]
+pub fn taskmgr_windows() -> Vec<(u32, bool, String)> {
+    WINDOWS_WANTED_UNTIL.store(crate::time::uptime_ms() + 10_000, core::sync::atomic::Ordering::Relaxed);
+    WINDOWS_SEEN.lock().clone()
 }
 
 /// Через сколько молчания на просьбу закрыться спросить «Завершить?».

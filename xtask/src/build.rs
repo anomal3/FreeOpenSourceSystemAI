@@ -408,11 +408,11 @@ fn user_triple(arch: Arch) -> &'static str {
 }
 
 /// Имена пользовательских программ. Они же — имена файлов в `/bin`.
-pub const USER_PROGRAMS: [&str; 73] = [
+pub const USER_PROGRAMS: [&str; 72] = [
     "hello", "crash", "peek", "perms", "count", "spin", "forever", "nap", "save", "wc", "ls",
     "ask", "vec", "mc", "pkg", "init", "svclog", "svcbad", "dhcp", "echod", "echoc", "sockfd", "sshd",
     "cat", "sysupdate", "fetch", "memtest", "filemap", "posix", "winshow", "sysmon", "files",
-    "taskmgr", "devmgr", "dotnet", "sftp-server", "big", "smash", "httpd", "threads", "drvd",
+    "devmgr", "dotnet", "sftp-server", "big", "smash", "httpd", "threads", "drvd",
     "notepad", "calc", "stuck", "bigfile", "phone", "png2fimg",
     // Обрыв питания посреди фиксации btrfs, сценарий `btrfs-powercut` (18.12).
     "pwrcut",
@@ -448,6 +448,8 @@ pub const USER_PROGRAMS: [&str; 73] = [
     "bugreport",
     // «Программы и компоненты» (`appwiz`) с 22.12 - программа на RustXaml,
     // `xtask/src/rustxaml.rs`, `ports/rustxaml/appwiz`.
+    // Диспетчер задач (`taskmgr`) с 22.12 - тоже на RustXaml,
+    // `ports/rustxaml/taskmgr` (по образцу Argus).
 ];
 
 /// Программы, которые в `/bin` **не** едут.

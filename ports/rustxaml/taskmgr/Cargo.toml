@@ -1,0 +1,30 @@
+[package]
+name = "taskmgr"
+description = "Диспетчер задач FossAi на RustXaml: процессы, производительность, история, автозагрузка, порты, «Кто держит файл» (по образцу Argus)"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Свой workspace: программа на std Rust (`<арх>-unknown-freeos`) собирается
+# своей целью и своим -Zbuild-std (`xtask/src/rustxaml.rs`).
+[workspace]
+
+[[bin]]
+name = "taskmgr"
+path = "src/main.rs"
+
+[dependencies]
+# RustXaml из снимка RustForms на ревизии `../RUSTFORMS_REV` (xtask готовит
+# его в build/rustxaml/rustforms из локального клона): процессорная отрисовка.
+rustxaml = { path = "../../../build/rustxaml/rustforms/crates/rustxaml", default-features = false }
+user-abi = { path = "../../../crates/user-abi" }
+# Разбор манифеста пакета (`permissions`, `version`).
+sysconf = { path = "../../../crates/sysconf" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"
