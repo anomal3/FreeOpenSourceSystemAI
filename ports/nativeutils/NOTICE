@@ -1,0 +1,21 @@
+Native FossAi shell utilities (/bin/coreutils) - third-party components
+
+The program in ports/nativeutils is a multi-call front end (GPL-3.0-or-later,
+as FossAi) over these components, used unmodified except for the FreeOS
+patches xtask/src/nativeutils.rs applies by anchor:
+
+- uutils coreutils 0.13 (uu_* crates, uucore) - MIT
+  https://github.com/uutils/coreutils
+- uutils findutils 0.11 (find, xargs) - MIT
+  https://github.com/uutils/findutils
+- uutils diffutils 0.6 (diff, cmp) - MIT OR Apache-2.0
+  https://github.com/uutils/diffutils
+- uutils sed 0.3 - MIT
+  https://github.com/uutils/sed
+- posixutils-rs (awk, grep, file; plib with musl's regex, MIT) - MIT
+  https://github.com/rustcoreutils/posixutils-rs
+  revision 3f3ad11d0033f06164eac4ca1317652a0f9bb6e0
+- their crates.io dependencies (nix, rustix, libc, clap, regex, ...) - MIT
+  and/or Apache-2.0, as listed by `cargo vendor` in build/nativeutils/vendor.
+
+All of these licenses are compatible with GPL-3.0.

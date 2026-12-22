@@ -69,7 +69,7 @@ pub fn enabled() -> bool {
 /// Пакеты Debian 12 (снимок 20261020): git, ripgrep, OpenSSH и то, чего из их
 /// зависимостей нет в корне `debian-12` (замыкание `Depends` без perl, git-man
 /// и служебных пакетов). Путь в архиве и SHA-256 из `Packages`.
-const PACKAGES: [(&str, &str); 59] = [
+const PACKAGES: [(&str, &str); 51] = [
     ("pool/main/g/git/git_2.39.5-0+deb12u3_amd64.deb", "637a85ddd6247fab13bdd0592f2f39aff04ce4dbf0655d3ab553ac359a38ce6f"),
     ("pool/main/r/rust-ripgrep/ripgrep_13.0.0-4+b2_amd64.deb", "feba1aea6022d84c67293686fe82132f7283d3c485a2cbd5af5c0e210615ecc2"),
     ("pool/main/o/openssh/openssh-client_9.2p1-2+deb12u10_amd64.deb", "42c250b8b9110382488c53c066a960bc564ddac2cb9e449f47b6cdbb5fc1cb60"),
@@ -111,8 +111,6 @@ const PACKAGES: [(&str, &str); 59] = [
     // /etc/ssl/certs/ca-certificates.crt), sed, find/xargs, unzip, tar.
     ("pool/main/c/curl/curl_7.88.1-10+deb12u15_amd64.deb", "0dd9b6bf7a0bd11af2d68a52ec44c2a223fa7c11f9104c36ce1047e1137d4a8f"),
     ("pool/main/c/curl/libcurl4_7.88.1-10+deb12u15_amd64.deb", "3042904de01f9c4fbdcf1452b8f81abedcf2b015f9b9deba109063322b5bd68b"),
-    ("pool/main/s/sed/sed_4.9-1+deb12u1_amd64.deb", "fd557efeee8aae4619c2cb7f68aadccb804322ad4a99ab048aaae5901d253885"),
-    ("pool/main/f/findutils/findutils_4.9.0-4_amd64.deb", "5dd86bd0af4aa73f067dfd6b8339dd868f2dd84056aa79db29d1206d4fbc5e04"),
     ("pool/main/u/unzip/unzip_6.0-28_amd64.deb", "b3d9529c34382cc8d2e6cc8299a18536504edbc284b9133ffbe522704865068e"),
     ("pool/main/t/tar/tar_1.34+dfsg-1.2+deb12u1_amd64.deb", "24fb92e98c2969171f81a8b589263d705f6b1670f95d121cd74c810d4605acc3"),
     ("pool/main/b/bzip2/libbz2-1.0_1.0.8-5+b1_amd64.deb", "54149da3f44b22d523b26b692033b84503d822cc5122fed606ea69cc83ca5aeb"),
@@ -120,8 +118,6 @@ const PACKAGES: [(&str, &str); 59] = [
     // ...` of Claude Code was «awk: command not found»): awk (mawk, Debian's
     // default awk), grep, procps (ps, top, free, pgrep, pkill, uptime,
     // watch - /proc/<pid> of the Linux layer), diff/cmp, less, file, which.
-    ("pool/main/m/mawk/mawk_1.3.4.20200120-3.1_amd64.deb", "bcbc83f391854ea9d50ce2a4101aacf330de3b8b71d81a798faadba14a157f78"),
-    ("pool/main/g/grep/grep_3.8-5_amd64.deb", "3264acea728df3c48a54f20e9291b965130e306b9d00adac76647049da7196df"),
     ("pool/main/p/procps/procps_4.0.2-3_amd64.deb", "d9d0e75779cb79af869181f17b93c5c263a2b89cac6a0193c436160a4483ddc1"),
     ("pool/main/p/procps/libproc2-0_4.0.2-3_amd64.deb", "e82ba5d01929eafb8b9954606a3c38b0332a987c2b3432388b4ee7365e54deae"),
     ("pool/main/n/ncurses/libncursesw6_6.4-4_amd64.deb", "98fa7a53dc565a38b65fb70422ad08001bf5361d8fbc74255280c329996a6bec"),
@@ -130,11 +126,7 @@ const PACKAGES: [(&str, &str); 59] = [
     ("pool/main/libg/libgpg-error/libgpg-error0_1.46-1_amd64.deb", "89944ee11d7370ce6ef46fc52f094c4a6512eff8943ec4c6ebefeae6360ceada"),
     ("pool/main/l/lz4/liblz4-1_1.9.4-1_amd64.deb", "64cde86cef1deaf828bd60297839b59710b5cd8dc50efd4f12643caaee9389d3"),
     ("pool/main/x/xz-utils/liblzma5_5.4.1-1+deb12u1_amd64.deb", "f96d8876b53ec89d76a992bc199679b818cf518225a768954d9451fb556a4eb7"),
-    ("pool/main/d/diffutils/diffutils_3.8-4_amd64.deb", "8bdfedc14c1035e3750e9f055ac9c1ecd9b5d05d9e6dc6466c4e9237eef407dd"),
     ("pool/main/l/less/less_590-2.1~deb12u2_amd64.deb", "3c4ee8ce5e0f625e1169da9584e309c375a8a68e22de5821461d14446825cc1a"),
-    ("pool/main/f/file/file_5.44-3_amd64.deb", "2c57221bf8cc0ff5d2295ececb9215cc1b9ff9040dacb152c385bba3087ab1df"),
-    ("pool/main/f/file/libmagic1_5.44-3_amd64.deb", "a241c2adc7438a7e217f32544028489981768a349d3e48673392703255c7b88e"),
-    ("pool/main/f/file/libmagic-mgc_5.44-3_amd64.deb", "bad01673ba5dfb9b5db4f3ae6a71f18d492cb6801eab45ad3c7d483c0a1f6ad2"),
     ("pool/main/d/debianutils/debianutils_5.7-0.5~deb12u1_amd64.deb", "55f951359670eb3236c9e2ccd5fac9ccb3db734f5a22aff21589e7a30aee48c9"),
 ];
 
@@ -142,7 +134,7 @@ const PACKAGES: [(&str, &str); 59] = [
 const LIB_DIRS: [&str; 4] = ["usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib", "lib"];
 
 /// Программы Debian: путь в пакете и имя в `libexec` (в `bin` — сценарий).
-const PROGRAMS: [(&str, &str); 29] = [
+const PROGRAMS: [(&str, &str); 20] = [
     ("usr/bin/git", "git-core/git"),
     ("usr/bin/rg", "rg"),
     ("usr/bin/ssh", "ssh"),
@@ -152,16 +144,10 @@ const PROGRAMS: [(&str, &str); 29] = [
     ("usr/bin/ssh-add", "ssh-add"),
     ("usr/bin/ssh-agent", "ssh-agent"),
     ("usr/bin/curl", "curl"),
-    ("bin/sed", "sed"),
-    ("usr/bin/find", "find"),
-    ("usr/bin/xargs", "xargs"),
     ("usr/bin/unzip", "unzip"),
     ("bin/tar", "tar"),
     ("usr/bin/funzip", "funzip"),
     // 21.12 (see PACKAGES).
-    ("usr/bin/mawk", "awk"),
-    ("usr/bin/mawk", "mawk"),
-    ("bin/grep", "grep"),
     ("bin/ps", "ps"),
     ("usr/bin/top", "top"),
     ("usr/bin/free", "free"),
@@ -170,10 +156,7 @@ const PROGRAMS: [(&str, &str); 29] = [
     ("usr/bin/pkill", "pkill"),
     ("usr/bin/uptime", "uptime"),
     ("usr/bin/watch", "watch"),
-    ("usr/bin/diff", "diff"),
-    ("usr/bin/cmp", "cmp"),
     ("usr/bin/less", "less"),
-    ("usr/bin/file", "file"),
 ];
 
 /// Общее окружение сценариев пакета: `PATH` с Node, программами npm и
@@ -578,19 +561,15 @@ pub fn build(arch: Arch) -> Result<()> {
         bail!("nodejs: не нашлись библиотеки: {}", missing.join(", "));
     }
 
-    // 21.12: the base of `file`, `which` (a sh script of debianutils),
-    // `egrep`/`fgrep` as in grep 3.8.
-    let Some((magic, _)) = follow(&deb, "usr/lib/file/magic.mgc", 0) else {
-        bail!("в libmagic-mgc нет usr/lib/file/magic.mgc");
-    };
-    files.push((String::from("share/misc/magic.mgc"), magic.clone(), 0o644));
+    // 21.12: `which` (a sh script of debianutils). sed, find/xargs, awk,
+    // grep/egrep/fgrep, diff/cmp and file are the native shell utilities of
+    // the system now (`/usr/lib/coreutils/bin`, `xtask/src/nativeutils.rs`):
+    // the native shell utilities replace their Debian builds here.
     let Some((which, _)) = follow(&deb, "usr/bin/which.debianutils", 0) else {
         bail!("в debianutils нет usr/bin/which.debianutils");
     };
     files.push((String::from("bin/which"), which.clone(), 0o755));
-    for (name, flag) in [("egrep", "-E"), ("fgrep", "-F")] {
-        files.push((format!("bin/{name}"), format!("#!/bin/bash\n# {name} of the nodejs package of FossAi.\nexec grep {flag} \"$@\"\n").into_bytes(), 0o755));
-    }
+
 
     // Свои сценарии.
     files.push((String::from("share/fossai/env.sh"), ENV_SH.as_bytes().to_vec(), 0o644));
@@ -605,7 +584,7 @@ pub fn build(arch: Arch) -> Result<()> {
     files.push((String::from("bin/corepack"), COREPACK.as_bytes().to_vec(), 0o755));
 
     let mut builder = Builder::new(Kind::Package, "nodejs", "24");
-    builder.field("summary", "Node.js 24 LTS with npm for AI coding agents (Claude Code, Codex, OpenCode, Gemini CLI), git, ripgrep, OpenSSH, awk, grep, procps, diff, less, file from Debian 12");
+    builder.field("summary", "Node.js 24 LTS with npm for AI coding agents (Claude Code, Codex, OpenCode, Gemini CLI), git, ripgrep, OpenSSH, curl, tar, unzip, procps, less, which from Debian 12 (awk, grep, sed, find, diff, file: native utilities of the system)");
     builder.field("about", "Node.js и npm для ИИ-агентов: npm install -g, git, ripgrep, ssh");
     // `jit`: V8 keeps its code in write+execute pages (no PKU here) - without
     // it Node dies at start in `OS::SetPermissions`. Native agents from npm

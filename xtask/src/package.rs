@@ -1105,6 +1105,18 @@ fn build_root_image(
             .write_file_path(&mut disk, &format!("bin/{name}"), &data, 0o755, 0, 0)
             .map_err(|err| anyhow::anyhow!("не удалось записать /bin/{name}: {err}"))?;
     }
+    // Имена родных утилит оболочки (21.12) - тот же набор, что кладут RAM-диск
+    // и установщик.
+    if programs.iter().any(|(name, _)| *name == crate::nativeutils::PROGRAM) {
+        fs_image
+            .create_dir_path(&mut disk, crate::nativeutils::STUB_DIR, 0o755, 0, 0)
+            .map_err(|err| anyhow::anyhow!("не удалось создать /{}: {err}", crate::nativeutils::STUB_DIR))?;
+        for (image, _) in crate::nativeutils::stub_files()? {
+            fs_image
+                .write_file_path(&mut disk, &image, crate::nativeutils::STUB, 0o755, 0, 0)
+                .map_err(|err| anyhow::anyhow!("не удалось записать /{image}: {err}"))?;
+        }
+    }
 
     fs_image
         .flush_everywhere(&mut disk)

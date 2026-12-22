@@ -41,9 +41,25 @@ pub fn resolve(path: &str, cred: Credentials) -> String {
         Some(Ok(_)) => inside,
         _ => match ALIASES.iter().find(|(linux, _)| *linux == path) {
             Some((_, system)) if matches!(crate::fs::resolve_as(cred, system, Access::NONE), Some(Ok(_))) => String::from(*system),
-            _ => String::from(path),
+            _ => native_utility(path, cred).unwrap_or_else(|| String::from(path)),
         },
     }
+}
+
+/// The native shell utilities (21.12): `/bin/coreutils` answers to the names
+/// of the `#!/bin/coreutils` stubs here (`xtask/src/nativeutils.rs`).
+pub const NATIVE_UTILITIES: &str = "/usr/lib/coreutils/bin";
+
+/// `/bin/sed`, `/usr/bin/grep`... that the Debian root does not have: the
+/// native utility of that name, for scripts naming them by full path
+/// (`#!/usr/bin/awk -f`, `/bin/grep -q ...`).
+fn native_utility(path: &str, cred: Credentials) -> Option<String> {
+    let name = path.strip_prefix("/usr/bin/").or_else(|| path.strip_prefix("/bin/"))?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    let utility = alloc::format!("{NATIVE_UTILITIES}/{name}");
+    matches!(crate::fs::resolve_as(cred, &utility, Access::NONE), Some(Ok(_))).then_some(utility)
 }
 
 /// Well-known Linux paths a package provides outside the Debian root (29.11):

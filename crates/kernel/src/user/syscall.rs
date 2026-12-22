@@ -435,7 +435,7 @@ fn kmsg_lines(text: &str) {
 /// `open(ptr, len, flags) -> fd`.
 fn open(ptr: usize, len: usize, flags: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_path(ptr, len, &mut buffer) {
+    let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -469,7 +469,7 @@ fn open(ptr: usize, len: usize, flags: usize) -> i64 {
 /// `create(ptr, len, mode) -> fd`.
 fn create(ptr: usize, len: usize, mode: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_path(ptr, len, &mut buffer) {
+    let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -683,7 +683,7 @@ fn settled(result: i64) -> i64 {
 
 fn mkdir(ptr: usize, len: usize, mode: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_path(ptr, len, &mut buffer) {
+    let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -701,7 +701,7 @@ fn mkdir(ptr: usize, len: usize, mode: usize) -> i64 {
 /// `remove(ptr, len) -> 0`.
 fn remove(ptr: usize, len: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_path(ptr, len, &mut buffer) {
+    let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -842,7 +842,8 @@ fn rename(ptr: usize, old_len: usize, total: usize) -> i64 {
         return ERR_BAD_PATH;
     };
 
-    match crate::fs::rename_as(super::credentials(), old, new) {
+    let (old, new) = (viewed(old), viewed(new));
+    match crate::fs::rename_as(super::credentials(), &old, &new) {
         Some(Ok(())) => 0,
         Some(Err(err)) => vfs_errno(err),
         None => ERR_NO_FILESYSTEM,
@@ -946,7 +947,7 @@ fn close(fd: usize) -> i64 {
 /// `stat(ptr, len, out)`.
 fn stat(ptr: usize, len: usize, out: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_path(ptr, len, &mut buffer) {
+    let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -1008,6 +1009,40 @@ fn copy_path<'a>(ptr: usize, len: usize, buffer: &'a mut [u8; MAX_PATH]) -> Resu
     core::str::from_utf8(&buffer[..len]).map_err(|_| ERR_BAD_PATH)
 }
 
+/// A path of a file-system call (21.12): [`copy_path`], then, for a native
+/// program in the Linux view of paths (`Program::linux_view`: `ls` run by
+/// bash or Node), the system path the Linux parent meant - the Debian root
+/// over the system, `/tmp` on the state partition (`linux_path::resolve`).
+fn copy_fs_path<'a>(ptr: usize, len: usize, buffer: &'a mut [u8; MAX_PATH]) -> Result<&'a str, i64> {
+    let len = copy_path(ptr, len, buffer)?.len();
+    let system = match viewed(core::str::from_utf8(&buffer[..len]).map_err(|_| ERR_BAD_PATH)?) {
+        alloc::borrow::Cow::Owned(system) if system.len() <= MAX_PATH => Some(system),
+        _ => None,
+    };
+    let len = match system {
+        Some(system) => {
+            buffer[..system.len()].copy_from_slice(system.as_bytes());
+            system.len()
+        }
+        None => len,
+    };
+    core::str::from_utf8(&buffer[..len]).map_err(|_| ERR_BAD_PATH)
+}
+
+/// `path` as the file system names it for the current program (see
+/// [`copy_fs_path`]).
+fn viewed(path: &str) -> alloc::borrow::Cow<'_, str> {
+    if !path.starts_with('/') || !super::with_current(|program| program.linux_view).unwrap_or(false) {
+        return alloc::borrow::Cow::Borrowed(path);
+    }
+    let system = crate::linux_path::resolve(path, super::credentials());
+    if system == path {
+        alloc::borrow::Cow::Borrowed(path)
+    } else {
+        alloc::borrow::Cow::Owned(system)
+    }
+}
+
 /// `update(ptr, len) -> номер слота`.
 ///
 /// Вся работа — в [`crate::slot::apply`]: та же функция, которую зовёт команда
@@ -1059,7 +1094,7 @@ fn update(ptr: usize, len: usize, mode: usize) -> i64 {
         return 0;
     }
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_path(ptr, len, &mut buffer) {
+    let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -1767,7 +1802,7 @@ fn registry(action: usize, ptr: usize, len: usize) -> i64 {
 /// `SYS_CHMOD` (24.11): права файла по пути — владельцу и root.
 fn chmod(ptr: usize, len: usize, mode: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_path(ptr, len, &mut buffer) {
+    let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -1789,7 +1824,7 @@ fn node_of(ptr: usize, len: usize) -> Result<alloc::sync::Arc<dyn crate::vfs::No
         };
     }
     let mut buffer = [0u8; MAX_PATH];
-    let path = copy_path(ptr, len, &mut buffer)?;
+    let path = copy_fs_path(ptr, len, &mut buffer)?;
     match crate::fs::resolve_as(super::credentials(), path, Access::NONE) {
         Some(Ok(node)) => Ok(alloc::sync::Arc::from(node)),
         Some(Err(err)) => Err(vfs_errno(err)),
@@ -3817,7 +3852,7 @@ fn fswatch(a0: usize, a1: usize, a2: usize) -> i64 {
         user_abi::FSWATCH_ADD => {
             let (len, mask) = (a2 & 0xffff_ffff, (a2 >> 32) as u32);
             let mut buffer = [0u8; MAX_PATH];
-            let path = match copy_path(a1, len, &mut buffer) {
+            let path = match copy_fs_path(a1, len, &mut buffer) {
                 Ok(path) => path,
                 Err(err) => return err,
             };

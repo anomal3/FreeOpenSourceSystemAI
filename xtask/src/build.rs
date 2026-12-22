@@ -156,6 +156,12 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
             Ok(built) => programs.extend(built),
             Err(err) => say!("программы на std Rust пропущены: {err:#}"),
         }
+        // Родные утилиты оболочки (21.12): `/bin/coreutils` (uutils,
+        // posixutils-rs), имена - заглушки в `/usr/lib/coreutils/bin`.
+        match crate::nativeutils::build(opts.arch) {
+            Ok(path) => programs.push((crate::nativeutils::PROGRAM, path)),
+            Err(err) => say!("родные утилиты оболочки пропущены: {err:#}"),
+        }
         // vDSO программ Linux (01.11.2026) — в `/bin`, как программы.
         match crate::cbuild::build_linux_vdso(opts.arch) {
             Ok(Some(vdso)) => programs.push((crate::cbuild::LINUX_VDSO, vdso)),
@@ -174,6 +180,10 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
             .collect();
         // Шрифты (фаза 61) — всегда, если подготовлены.
         extra.extend(crate::cbuild::foreign_files().into_iter().map(|file| (file.image, file.host)));
+        // Имена родных утилит (21.12) - заглушки `#!/bin/coreutils`.
+        if programs.iter().any(|(name, _)| *name == crate::nativeutils::PROGRAM) {
+            extra.extend(crate::nativeutils::stub_files()?);
+        }
         // Проверочные программы Linux (фаза 71a) — в `/compat/linux/bin`.
         if !programs.is_empty() {
             match crate::cbuild::build_linux_programs(opts.arch) {
@@ -1096,6 +1106,7 @@ mod tests {
             // Проба std Rust: из трёх программ `ruststd::PROGRAMS` на носитель
             // едет одна `rstd` (сценарий `rust-std` на установленной системе).
             .chain(crate::ruststd::PROGRAMS.iter().copied().filter(|name| *name == "rstd"))
+            .chain([crate::nativeutils::PROGRAM])
             .collect();
 
         let missing: Vec<&&str> = expected

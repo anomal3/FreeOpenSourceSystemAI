@@ -1,4 +1,4 @@
-﻿//! Оболочка ядра: приглашение, разбор команд, вывод.
+//! Оболочка ядра: приглашение, разбор команд, вывод.
 //!
 //! # Одна оболочка на два экрана
 //!
@@ -2423,6 +2423,12 @@ fn find_program(name: &str) -> Option<String> {
     let native = alloc::format!("/bin/{name}");
     if exists(&native) {
         return Some(native);
+    }
+    // 21.12: the native shell utilities - names of `/bin/coreutils`
+    // (`#!/bin/coreutils` stubs, `xtask/src/nativeutils.rs`).
+    let utility = alloc::format!("/usr/lib/coreutils/bin/{name}");
+    if exists(&utility) {
+        return Some(with_interpreter(utility));
     }
     // 21.12: отдельного пакета Wine нет - `wine ...` идёт в Proton со всем
     // его окружением (префикс `~/.proton`, `wine` без слов - Блокнот), а не

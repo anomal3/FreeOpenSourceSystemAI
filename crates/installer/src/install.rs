@@ -518,6 +518,17 @@ pub fn run(
         programs += 1;
     }
     logln!("[install] root: {programs} program(s) in /bin");
+    // Names of the native shell utilities (21.12): `#!/bin/coreutils` stubs
+    // (`xtask/src/nativeutils.rs`), when `/bin/coreutils` came.
+    if payload.items.iter().any(|item| item.what == payload::What::Program && item.target == "coreutils") {
+        for dir in ["usr/lib", "usr/lib/coreutils", "usr/lib/coreutils/bin"] {
+            fs.create_dir_path(&mut dev, dir, 0o755, 0, 0)?;
+        }
+        let names = include_str!("../../../ports/nativeutils/NAMES").lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#'));
+        for name in names {
+            fs.write_file_path(&mut dev, &format!("usr/lib/coreutils/bin/{name}"), b"#!/bin/coreutils\n", 0o755, 0, 0)?;
+        }
+    }
 
     // `/media` на корне - пустая точка монтирования (14.12): пакеты `.fpk`
     // лежат на разделе состояния (`write_state`), ядро показывает их под

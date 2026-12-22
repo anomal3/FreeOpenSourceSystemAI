@@ -58,6 +58,7 @@ mod obs;
 mod proton;
 mod tmnf;
 mod vlc;
+mod nativeutils;
 mod nodejs;
 mod rider;
 mod rupor;

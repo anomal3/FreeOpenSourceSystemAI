@@ -871,6 +871,8 @@ pub struct Program {
     /// Текущий каталог программы Linux (фаза 71b) — так, как его видит она;
     /// у родных программ текущий каталог держит libc.
     pub linux_cwd: alloc::string::String,
+    /// 21.12: a native program `execve`d by a Linux one (bash, Node running`n    /// `ls`, `grep`) - or launched by such a native program - keeps the Linux`n    /// view of paths: its path calls see the Debian root over the system and`n    /// `/tmp` on the state partition, as the Linux parent named them`n    /// (`syscall::copy_fs_path`).
+    pub linux_view: bool,
     /// `umask` программы Linux (14.12): `open(O_CREAT)`/`mkdir` отнимают его
     /// от режима. Переживает `execve` и наследуется при `fork`, как у Linux.
     pub linux_umask: u16,
@@ -3428,6 +3430,11 @@ fn default_path() -> alloc::string::String {
             }
         }
     }
+    // 21.12: the native shell utilities before Debian's `/usr/bin`.
+    if matches!(crate::fs::resolve_as(crate::vfs::perm::Credentials::ROOT, crate::linux_path::NATIVE_UTILITIES, crate::vfs::perm::Access::NONE), Some(Ok(_))) {
+        path.push(':');
+        path.push_str(crate::linux_path::NATIVE_UTILITIES);
+    }
     path.push_str(":/usr/local/bin:/usr/bin:/bin");
     path
 }
@@ -4290,6 +4297,7 @@ fn run(
             linux: loaded.linux.is_some(),
             brk: (0, 0, 0),
             linux_cwd: alloc::string::String::from("/"),
+            linux_view: LINUX_VIEW_NEXT[sched::current_slot()].swap(false, Ordering::AcqRel),
             linux_umask: 0o022,
             linux_pid: sched::current().as_u32(),
             linux_ppid: 0,
@@ -4495,7 +4503,13 @@ struct Request {
     /// принимает одно машинное слово, и это слово уже занято заявкой.
     stdin: Option<pipe::Reader>,
     stdout: Option<pipe::Writer>,
+    /// The new program takes the Linux view of paths of its launcher
+    /// (`Program::linux_view`, 21.12).
+    linux_view: bool,
 }
+
+/// `Request::linux_view` on its way from `program_entry` to the `Program``n/// that `run` creates in the same task: by slot, set and taken by that task.
+static LINUX_VIEW_NEXT: [AtomicBool; sched::MAX_TASKS] = [const { AtomicBool::new(false) }; sched::MAX_TASKS];
 
 /// Самая длинная командная строка, которую принимает [`spawn`].
 const MAX_LINE: usize = 255;
@@ -4596,7 +4610,16 @@ pub fn spawn_streams_rights(
         return Err(Error::OutOfMemory);
     }
     let mut request =
-        Request { line: [0; MAX_LINE], len: line.len(), cred, rights, daemon, stdin, stdout };
+        Request {
+            line: [0; MAX_LINE],
+            len: line.len(),
+            cred,
+            rights,
+            daemon,
+            stdin,
+            stdout,
+            linux_view: with_current(|program| program.linux_view).unwrap_or(false),
+        };
     request.line[..line.len()].copy_from_slice(line.as_bytes());
     // SAFETY: блок только что выделен под `Request` с нужными размером и
     // выравниванием и никому больше не принадлежит.
@@ -5081,6 +5104,7 @@ impl Program {
             linux: self.linux,
             brk: self.brk,
             linux_cwd: self.linux_cwd.clone(),
+            linux_view: self.linux_view,
             linux_umask: self.linux_umask,
             linux_pid: 0,
             linux_ppid: self.linux_pid,
@@ -5311,6 +5335,9 @@ pub fn exec(frame: &mut arch::TrapFrame, path: &str, args: &[&[u8]], env: &[&[u8
         let old_mappings = core::mem::replace(&mut program.mappings, loaded.mappings);
         program.mmap_start = layout.mmap_start;
         program.brk = (0, 0, 0);
+        // A Linux program replaced by a native one: the native one keeps the
+        // Linux view of paths (`Program::linux_view`).
+        program.linux_view = program.linux_view || (program.linux && loaded.linux.is_none());
         program.linux = loaded.linux.is_some();
         program.path = alloc::string::String::from(path);
         program.linux_stack = (layout.stack_top - MAIN_STACK_PAGES * PAGE_SIZE, layout.stack_top);
@@ -5812,6 +5839,7 @@ extern "C" fn program_entry(arg: usize) -> ! {
     let (stdin, stdout) = (request.stdin.take(), request.stdout.take());
     let cred = request.cred;
     let rights = request.rights;
+    LINUX_VIEW_NEXT[sched::current_slot()].store(request.linux_view, Ordering::Release);
     // Задача помечает себя служебной сама, хотя это же сделал и [`spawn_with`].
     // Дублирование не лишнее: пометка снаружи успевает не всегда — между
     // возвратом `spawn_raw` и ней задачу могут вытеснить, — а всё, что эта

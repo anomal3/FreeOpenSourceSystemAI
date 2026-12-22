@@ -808,6 +808,8 @@ fn medium_name(name: &str) -> String {
         "screenrec" => String::from("SCRNREC"),
         // Nine letters too (29.11, the bug tracker client).
         "bugreport" => String::from("BUGREPT"),
+        // 21.12, the native shell utilities.
+        "coreutils" => String::from("COREUTIL"),
         other => other.to_uppercase(),
     }
 }
