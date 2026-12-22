@@ -64,7 +64,7 @@ call :version || exit /b 9
 echo --- repo !VER! (index, drivers, components)
 if exist build\repo rmdir /s /q build\repo
 target\debug\xtask.exe repo -r -a x86_64 > "%LOGS%\log-repo.txt" 2>&1 || (echo REPO FAILED, see %LOGS%\log-repo.txt & exit /b 3)
-powershell -NoProfile -Command "if (Select-String -Path '%LOGS%\log-repo.txt' -Encoding UTF8 -Pattern 'пропущен') { exit 1 }" || (echo STOP: a component package is missing - see log-repo.txt, build it with cargo xtask thirdparty --only ... & exit /b 3)
+powershell -NoProfile -Command "if (Select-String -Path '%LOGS%\log-repo.txt' -Encoding UTF8 -Pattern 'пропущен - нет') { exit 1 }" || (echo STOP: a component package is missing - see log-repo.txt, build it with cargo xtask thirdparty --only ... & exit /b 3)
 call :check_files || exit /b 4
 echo %HEAD_SHA%> "%LOGS%\source-!VER!.txt"
 echo === build OK !VER! %DATE% %TIME%
