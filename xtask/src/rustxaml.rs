@@ -1,7 +1,8 @@
 //! Programs of FossAi on RustXaml (22.12): «WPF on Rust» of the RustForms
 //! repository (`anomal3/RustForms`, MIT-0) built for `<arch>-unknown-freeos`
 //! with our std. The first one is «Программы и компоненты» (`/bin/appwiz`,
-//! `ports/rustxaml/appwiz`).
+//! `ports/rustxaml/appwiz`); each program is `ports/rustxaml/<name>` (its own
+//! cargo workspace, binary `<name>`) and one line of [`PROGRAMS`].
 //!
 //! # Where RustForms comes from
 //!
@@ -28,8 +29,8 @@ use anyhow::{bail, Context, Result};
 use crate::arch::Arch;
 use crate::{cbuild, paths, ruststd, util};
 
-/// The program in `/bin`.
-pub const PROGRAM: &str = "appwiz";
+/// The programs in `/bin`: `ports/rustxaml/<name>`, binary `<name>`.
+pub const PROGRAMS: &[&str] = &["appwiz"];
 
 fn port() -> PathBuf {
     paths::workspace_root().join("ports/rustxaml")
@@ -98,8 +99,8 @@ fn prepare() -> Result<()> {
     Ok(())
 }
 
-/// Build `/bin/appwiz` for `arch`.
-pub fn build(arch: Arch) -> Result<PathBuf> {
+/// Build `/bin/<program>` (one of [`PROGRAMS`]) for `arch`.
+pub fn build(arch: Arch, program: &str) -> Result<PathBuf> {
     let lib = cbuild::sysroot(arch).join("lib");
     for need in ["libc.a", "libfreeos.a", "libunwind.a", "crt0.o", "freeos-cxx.ld"] {
         if !lib.join(need).is_file() {
@@ -111,7 +112,7 @@ pub fn build(arch: Arch) -> Result<PathBuf> {
 
     let triple = format!("{}-unknown-freeos", arch.name());
     let target_dir = root().join("target");
-    let out = target_dir.join(&triple).join("release").join(PROGRAM);
+    let out = target_dir.join(&triple).join("release").join(program);
     // The libraries of the toolchain are not tracked by cargo (as in ruststd).
     let newest_lib = ["libfreeos.a", "libc.a", "libunwind.a", "crt0.o"]
         .iter()
@@ -123,7 +124,7 @@ pub fn build(arch: Arch) -> Result<PathBuf> {
             let release = out.parent().map(Path::to_path_buf).unwrap_or_default();
             if let Ok(entries) = fs::read_dir(release.join("deps")) {
                 for entry in entries.flatten() {
-                    if entry.file_name().to_string_lossy().starts_with(&format!("{PROGRAM}-")) {
+                    if entry.file_name().to_string_lossy().starts_with(&format!("{program}-")) {
                         let _ = fs::remove_file(entry.path());
                     }
                 }
@@ -133,7 +134,7 @@ pub fn build(arch: Arch) -> Result<PathBuf> {
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
-    cmd.current_dir(port().join("appwiz"))
+    cmd.current_dir(port().join(program))
         .arg("build")
         .arg("--release")
         .arg("-Zbuild-std=std,panic_abort")
@@ -151,7 +152,7 @@ pub fn build(arch: Arch) -> Result<PathBuf> {
         .env_remove("CARGO_BUILD_TARGET")
         .env_remove("CARGO_TARGET_DIR")
         .env("__CARGO_TESTS_ONLY_SRC_ROOT", &library);
-    util::run(&mut cmd, &format!("«Программы и компоненты» на RustXaml ({triple})"))?;
+    util::run(&mut cmd, &format!("/bin/{program} на RustXaml ({triple})"))?;
     if !out.is_file() {
         bail!("нет {} после сборки", out.display());
     }

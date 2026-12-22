@@ -162,14 +162,17 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
             Ok(path) => programs.push((crate::nativeutils::PROGRAM, path)),
             Err(err) => say!("родные утилиты оболочки пропущены: {err:#}"),
         }
-        // «Программы и компоненты» на RustXaml (22.12, `ports/rustxaml`):
-        // `/bin/appwiz` - программа на std Rust с RustXaml из снимка RustForms.
-        match crate::rustxaml::build(opts.arch) {
-            Ok(path) => {
-                programs.retain(|(name, _)| *name != crate::rustxaml::PROGRAM);
-                programs.push((crate::rustxaml::PROGRAM, path));
+        // Программы на RustXaml (22.12, `ports/rustxaml/<имя>`): программы на
+        // std Rust с RustXaml из снимка RustForms - «Программы и компоненты»
+        // (`/bin/appwiz`) и другие из `rustxaml::PROGRAMS`.
+        for &program in crate::rustxaml::PROGRAMS {
+            match crate::rustxaml::build(opts.arch, program) {
+                Ok(path) => {
+                    programs.retain(|(name, _)| *name != program);
+                    programs.push((program, path));
+                }
+                Err(err) => say!("/bin/{program} на RustXaml пропущена: {err:#}"),
             }
-            Err(err) => say!("программы на RustXaml пропущены: {err:#}"),
         }
         // vDSO программ Linux (01.11.2026) — в `/bin`, как программы.
         match crate::cbuild::build_linux_vdso(opts.arch) {
@@ -1123,7 +1126,7 @@ mod tests {
             .chain(crate::ruststd::PROGRAMS.iter().copied().filter(|name| *name == "rstd"))
             .chain([crate::nativeutils::PROGRAM])
             // 22.12: «Программы и компоненты» на RustXaml (`xtask/src/rustxaml.rs`).
-            .chain([crate::rustxaml::PROGRAM])
+            .chain(crate::rustxaml::PROGRAMS.iter().copied())
             // 21.12: `/bin/dotnet-lite` - the installer copies `DOTNET` once more.
             .chain(["dotnet-lite"])
             .collect();
