@@ -219,12 +219,14 @@ pub extern "C" fn _start() -> ! {
         exit(1);
     };
 
+    // 23.12: `port=` of /etc/sshd.cfg («Параметры › Удалённый рабочий стол»).
+    let port = configured_port();
     let server = stream();
-    if server < 0 || bind(server, PORT) < 0 || listen(server) < 0 {
-        error("sshd: cannot listen on port 22\n");
+    if server < 0 || bind(server, port) < 0 || listen(server) < 0 {
+        Line::to_log().str("sshd: cannot listen on port ").signed(i64::from(port)).end();
         exit(1);
     }
-    error("sshd: listening on port 22\n");
+    Line::to_log().str("sshd: listening on port ").signed(i64::from(port)).end();
     // Кого вообще можно впустить, видно до первого соединения — и сказать об
     // этом лучше сразу. Система без учётных записей молча отказывает всем, и
     // «сервер работает, но не пускает» — худший из способов это узнать.
@@ -2127,6 +2129,20 @@ fn disabled_by_config() -> bool {
         let line = line.strip_suffix(b"\r").unwrap_or(line);
         matches!(line.strip_prefix(b"enabled="), Some(b"0" | b"no" | b"off"))
     })
+}
+
+/// `port=` of `/etc/sshd.cfg` (23.12), [`PORT`] without it.
+fn configured_port() -> u16 {
+    let Some(len) = read_file("/etc/sshd.cfg") else { return PORT };
+    // SAFETY: буфер статический, программа однопоточная.
+    let text = unsafe { &(&raw const FILE_BUFFER).as_ref().unwrap()[..len] };
+    text.split(|&b| b == b'\n')
+        .find_map(|line| {
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            let value = core::str::from_utf8(line.strip_prefix(b"port=")?).ok()?;
+            value.trim().parse::<u16>().ok().filter(|port| *port > 0)
+        })
+        .unwrap_or(PORT)
 }
 
 /// Прочитать файл целиком в статический буфер. Возвращает длину.

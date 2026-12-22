@@ -21,9 +21,9 @@ use crate::fs;
 use crate::vfs::NodeKind;
 
 /// Встроенные команды оболочки — то, что разбирает `run_command`.
-pub const BUILTINS: [&str; 48] = [
+pub const BUILTINS: [&str; 49] = [
     "acpidump", "arp", "beep", "cat", "cd", "clear", "cp", "date", "dmesg", "echo", "exit", "free", "fsck", "guard",
-    "help", "history", "input", "intel", "ip", "irq", "kill", "lastpanic", "ls", "mem", "mkdir", "mounts",
+    "help", "history", "input", "intel", "ip", "irq", "kill", "lastpanic", "ls", "mem", "mkdir", "mounts", "netfw",
     "panic", "pci", "ping", "power", "poweroff", "pwd", "quit", "reboot", "resolve", "restart", "rm", "run",
     "shutdown", "slots", "stat", "sum", "sysupdate", "tasks", "tcp", "ui", "uptime", "usb",
 ];

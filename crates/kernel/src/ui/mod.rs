@@ -6550,7 +6550,27 @@ pub fn open_command(words: &str) -> Result<String, String> {
             });
             Ok(String::from(what))
         }
-        _ => Err(alloc::format!("unknown window '{what}' (settings [page] | terminal | about)")),
+        // 23.12, «Удалённый доступ»: a bookmark opens the terminal with the
+        // OpenSSH client of the nodejs package. Only the words of an address,
+        // a login and a port reach the line (no spaces, quotes or `;`).
+        "ssh" | "sftp" => {
+            let args: Vec<&str> = core::iter::once(rest).chain(parts).filter(|word| !word.is_empty()).collect();
+            let fine = |word: &&str| word.len() <= 128 && word.bytes().all(|b| b.is_ascii_alphanumeric() || b".@_:-".contains(&b));
+            if args.is_empty() || !args.iter().all(fine) {
+                return Err(alloc::format!("{what}: only an address, a login and -p PORT"));
+            }
+            let client = alloc::format!("/opt/nodejs/bin/{what}");
+            if !matches!(crate::fs::read(&client, 1), Some(Ok(_))) {
+                return Err(alloc::format!("{what}: no {client} (the OpenSSH client comes with the nodejs package)"));
+            }
+            let line = alloc::format!("{client} {}", args.join(" "));
+            with_desktop(|desktop| {
+                run_in_terminal(desktop, &line);
+                desktop.present();
+            });
+            Ok(alloc::format!("{what} in the terminal"))
+        }
+        _ => Err(alloc::format!("unknown window '{what}' (settings [page] | terminal | about | ssh ARGS | sftp ARGS)")),
     }
 }
 

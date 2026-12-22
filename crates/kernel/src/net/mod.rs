@@ -44,6 +44,8 @@ pub mod sky2;
 pub mod atlantic;
 pub mod r8169;
 pub mod eth;
+// 23.12: the filter of incoming connections («Сетевой фильтр»).
+pub mod filter;
 pub mod icmp;
 pub mod ipv4;
 pub mod lan;
@@ -2023,6 +2025,10 @@ fn handle_udp(iface: &mut Interface, source: Ipv4, destination: Ipv4, payload: &
         iface.counters.dhcp_in += 1;
     }
 
+    // 23.12: the filter of incoming datagrams (`filter`).
+    if !filter::admits(filter::Proto::Udp, datagram.destination_port, source, iface.address, iface.netmask) {
+        return;
+    }
     if !iface.sockets.deliver(
         datagram.destination_port,
         source,
@@ -2063,6 +2069,11 @@ fn handle_tcp(
         // Соединения нет. Либо это `SYN` кому-то слушающему, либо сегмент,
         // адресованный никому.
         if segment.has(tcp::SYN) && !segment.has(tcp::ACK) {
+            // 23.12: a connection the filter does not let in gets no answer at
+            // all (no `RST`), as with Windows: the port stays silent.
+            if !filter::admits(filter::Proto::Tcp, segment.destination_port, source, iface.address, iface.netmask) {
+                return;
+            }
             if let Some(listener) = iface.streams.listener_for(segment.destination_port) {
                 let iss = stream::initial_sequence(now);
                 if let Some(index) = iface.streams.accept_syn(

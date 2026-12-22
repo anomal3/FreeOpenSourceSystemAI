@@ -13,6 +13,11 @@
 //! ends the session, a disconnected session leaves the computer locked.
 //! `lock=0` — as before: «Удалённый сеанс» on the monitors and the local
 //! input goes to the desktop too.
+//!
+//! 23.12: «SSH-сервер» on the same page: `/etc/sshd.cfg` `enabled=` (the
+//! switch starts `/bin/sshd` or stops it; init does not bring a disabled one
+//! back) and `port=` (22 by default). Both ports are what the filter of
+//! incoming connections lets in as services (`net::filter`).
 
 use alloc::format;
 use alloc::string::String;
@@ -74,6 +79,56 @@ pub fn store(config: &RemoteConfig) -> Result<(), crate::vfs::VfsError> {
     crate::config::write(FILE, &text)
 }
 
+/// The file of the SSH service (23.12).
+const SSH_FILE: &str = "sshd.cfg";
+
+/// `/etc/sshd.cfg`: on (no file or `enabled=1`) and the port.
+#[must_use]
+pub fn ssh_config() -> (bool, u16) {
+    let text = crate::config::text(SSH_FILE, 4096);
+    let mut on = true;
+    let mut port = 22;
+    for line in text.lines().map(str::trim) {
+        if let Some(v) = line.strip_prefix("enabled=") {
+            on = !matches!(v, "0" | "no" | "off");
+        } else if let Some(v) = line.strip_prefix("port=") {
+            port = v.parse().ok().filter(|&p| p > 0).unwrap_or(22);
+        }
+    }
+    (on, port)
+}
+
+/// Tasks of `/bin/sshd` now.
+fn ssh_tasks() -> alloc::vec::Vec<crate::sched::TaskId> {
+    crate::user::native_programs().into_iter().filter(|(_, path)| path.ends_with("/sshd")).map(|(id, _)| id).collect()
+}
+
+/// Switch the SSH server: the file, then the service itself.
+fn set_ssh(on: bool) -> Result<(), String> {
+    let old = crate::config::text(SSH_FILE, 4096);
+    let base = if old.trim().is_empty() { String::from("# SSH server (/bin/sshd). enabled=0 - off; port= - the port (22).\n") } else { old };
+    let text = crate::config::replace_key(&base, "enabled", if on { "1" } else { "0" });
+    crate::config::write(SSH_FILE, &text).map_err(|err| format!("не удалось сохранить /etc/{SSH_FILE}: {err}"))?;
+    let tasks = ssh_tasks();
+    if on && tasks.is_empty() {
+        let id = crate::user::spawn("/bin/sshd", crate::vfs::perm::Credentials::ROOT).map_err(|err| format!("/bin/sshd не запустился: {err:?}"))?;
+        crate::kprintln!("  settings    : ssh server started as {id}");
+    } else if !on {
+        // init brings it back, and it sees `enabled=0` and ends with 0.
+        for id in tasks {
+            let _ = crate::user::request_kill(id);
+            crate::kprintln!("  settings    : ssh server task {id} stopped");
+        }
+    }
+    Ok(())
+}
+
+/// Is `/bin/sshd` running now.
+#[must_use]
+pub fn ssh_running() -> bool {
+    !ssh_tasks().is_empty()
+}
+
 /// What the page's buttons do.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum RemoteDeed {
@@ -81,10 +136,18 @@ pub enum RemoteDeed {
     Nla(bool),
     /// 12.12: «Блокировать этот компьютер во время удалённого сеанса».
     Lock(bool),
+    /// 23.12: «SSH-сервер».
+    Ssh(bool),
 }
 
 /// Apply a deed; the line for the report.
 pub fn apply(deed: RemoteDeed) -> Result<&'static str, String> {
+    if let RemoteDeed::Ssh(on) = deed {
+        set_ssh(on)?;
+        crate::net::filter::refresh_services();
+        crate::kprintln!("  settings    : ssh server enabled={on}");
+        return Ok(if on { "SSH-сервер включён: вход по ssh и sftp" } else { "SSH-сервер выключен, порт закрыт" });
+    }
     let mut config = config();
     let text = match deed {
         RemoteDeed::Enable(on) => {
@@ -103,8 +166,10 @@ pub fn apply(deed: RemoteDeed) -> Result<&'static str, String> {
                 "во время удалённого сеанса экран и ввод этого компьютера остаются доступны"
             }
         }
+        RemoteDeed::Ssh(_) => unreachable!(),
     };
     store(&config).map_err(|err| format!("не удалось сохранить /etc/{FILE}: {err}"))?;
+    crate::net::filter::refresh_services();
     crate::kprintln!("  settings    : remote desktop enabled={} nla={} lock={}", config.enabled, config.nla, config.lock);
     Ok(text)
 }
@@ -150,7 +215,24 @@ pub(super) fn page(pass: &mut Pass, x: i32, y: i32, w: u32) {
         Some(Deed::Remote(RemoteDeed::Nla(!config.nla))),
     );
     let port = format!("{}", config.port);
-    y = row(pass, x, y, w, Some(Fi::Server), "Порт удалённого рабочего стола", "TCP; брандмауэра нет — порт открыт, только пока включено", Ctl::Mono(&port), None);
+    y = row(pass, x, y, w, Some(Fi::Server), "Порт удалённого рабочего стола", "TCP; открыт, только пока включено (сетевой фильтр пускает включённые службы)", Ctl::Mono(&port), None);
+    // 23.12: «SSH-сервер» (`/bin/sshd`): ssh, sftp и scp с другого компьютера.
+    y = pass.group(x, y, w, "SSH-сервер");
+    let (ssh_on, ssh_port) = ssh_config();
+    let ssh_state = if ssh_running() { "работает" } else if ssh_on { "включён, служба не запущена" } else { "выключен" };
+    y = row(
+        pass,
+        x,
+        y,
+        w,
+        Some(Fi::Terminal),
+        "SSH-сервер",
+        &format!("Вход по ssh, sftp и scp (ключи из authorized_keys): {ssh_state}"),
+        Ctl::Toggle(ssh_on),
+        Some(Deed::Remote(RemoteDeed::Ssh(!ssh_on))),
+    );
+    let ssh_port_text = format!("{ssh_port}");
+    y = row(pass, x, y, w, Some(Fi::Server), "Порт SSH", "TCP; меняется строкой port= в /etc/sshd.cfg (Редактор конфигурации)", Ctl::Mono(&ssh_port_text), None);
     y = pass.group(x, y, w, "Как подключиться");
     let address = crate::net::status()
         .filter(|status| !status.address.is_unspecified())

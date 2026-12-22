@@ -635,6 +635,8 @@ extern "C" fn resume_on_kernel_stack(boot_info: usize) -> ! {
     // аренда, приехавшая на секунду позже применения, перезаписала бы то, что
     // человек задал сам.
     net::persist::adopt();
+    // 23.12: rules of the filter of incoming connections (`/etc/firewall.cfg`).
+    net::filter::load();
 
     // Подтверждение загрузки — здесь, и это самое позднее место, до которого
     // ядро вообще доходит перед тем, как отдать управление планировщику. Раньше

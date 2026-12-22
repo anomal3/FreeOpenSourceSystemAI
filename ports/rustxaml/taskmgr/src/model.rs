@@ -147,6 +147,44 @@ pub struct Socket {
 }
 
 /// Снимок системы и всё, что из него посчитано.
+/// Задача между двумя снимками: номер и порядковый среди задач с тем же номером.
+///
+/// Холостые задачи всех процессоров приходят из `SYS_TASKS` с одним номером 0 -
+/// по строке на процессор, в порядке процессоров. Пока прошлый снимок искался
+/// по одному номеру, разность каждого ядра считалась от последней холостой
+/// задачи: ядро, простоявшее с загрузки меньше всех (обычно ЦП 0 - он грузил
+/// систему), всегда выходило занятым на 100 %, остальные - на 0 %, а общая
+/// загрузка - ровно 1/N (23.12, 0.9.1384 на KVM: «ЦП 0 - 100 %, всего 25 %»).
+type Key = (u32, u32);
+
+fn keys(tasks: &[Task]) -> Vec<Key> {
+    let mut seen: BTreeMap<u32, u32> = BTreeMap::new();
+    tasks
+        .iter()
+        .map(|t| {
+            let n = seen.entry(t.id).or_insert(0);
+            let key = (t.id, *n);
+            *n += 1;
+            key
+        })
+        .collect()
+}
+
+/// Занятость каждого ядра за `elapsed` мс: 100 - доля его задачи `idle`.
+fn core_busy(tasks: &[Task], keys: &[Key], before: &BTreeMap<Key, (u64, u64, u64)>, elapsed: u64) -> Vec<f64> {
+    tasks
+        .iter()
+        .zip(keys)
+        .filter(|(t, _)| t.is_idle())
+        .map(|(t, key)| match before.get(key) {
+            Some((was, _, _)) if elapsed > 0 => {
+                (100.0 - t.cpu_ms.saturating_sub(*was) as f64 * 100.0 / elapsed as f64).clamp(0.0, 100.0)
+            }
+            _ => 0.0,
+        })
+        .collect()
+}
+
 #[derive(Default)]
 pub struct Monitor {
     pub tasks: Vec<Task>,
@@ -164,7 +202,7 @@ pub struct Monitor {
     pub mem: user_abi::MemInfo,
     /// Ядро знает `SYS_PROCINFO` (новое ядро).
     pub procinfo: bool,
-    before: BTreeMap<u32, (u64, u64, u64)>,
+    before: BTreeMap<Key, (u64, u64, u64)>,
     before_at: u64,
 }
 
@@ -190,21 +228,17 @@ impl Monitor {
         let first = self.before_at == 0 || elapsed == 0;
         let idle: Vec<&Task> = tasks.iter().filter(|t| t.is_idle()).collect();
         self.cpus = idle.len().max(1);
+        let keys = keys(&tasks);
 
         // Доля задачи — мс на процессоре за промежуток на промежуток.
-        let share = |id: u32, ms: u64, before: &BTreeMap<u32, (u64, u64, u64)>| -> f64 {
-            match before.get(&id) {
+        let share = |key: &Key, ms: u64, before: &BTreeMap<Key, (u64, u64, u64)>| -> f64 {
+            match before.get(key) {
                 Some((was, _, _)) if !first => (ms.saturating_sub(*was) as f64 * 100.0 / elapsed as f64).min(100.0),
                 _ => 0.0,
             }
         };
         // Ядра — по своим задачам `idle`: занятость = 100 - простой.
-        let mut idle_sorted = idle.clone();
-        idle_sorted.sort_by_key(|t| t.id);
-        self.per_cpu = idle_sorted
-            .iter()
-            .map(|t| if first { 0.0 } else { (100.0 - share(t.id, t.cpu_ms, &self.before)).clamp(0.0, 100.0) })
-            .collect();
+        self.per_cpu = if first { vec![0.0; idle.len()] } else { core_busy(&tasks, &keys, &self.before, elapsed) };
         self.cpu_total =
             if self.per_cpu.is_empty() { 0.0 } else { self.per_cpu.iter().sum::<f64>() / self.per_cpu.len() as f64 };
 
@@ -236,15 +270,15 @@ impl Monitor {
         let mut order: Vec<u32> = Vec::new();
         let mut by_pid: BTreeMap<u32, Process> = BTreeMap::new();
         let (mut disk_sum, mut net_sum) = (0u64, 0u64);
-        for task in &tasks {
+        for (task, key) in tasks.iter().zip(&keys) {
             if task.is_idle() {
                 continue;
             }
             let link = links.get(&task.id);
             let pid = link.map_or(task.id, |l| if l.process != 0 { l.process } else { task.id });
             owner.insert(task.id, pid);
-            let cpu = share(task.id, task.cpu_ms, &self.before);
-            let (disk_rate, net_rate) = match self.before.get(&task.id) {
+            let cpu = share(key, task.cpu_ms, &self.before);
+            let (disk_rate, net_rate) = match self.before.get(key) {
                 Some((_, disk, net)) if !first => (
                     task.disk_bytes.saturating_sub(*disk) * 1000 / elapsed,
                     task.net_bytes.saturating_sub(*net) * 1000 / elapsed,
@@ -320,7 +354,7 @@ impl Monitor {
                 process.parent = 0;
             }
         }
-        self.before = tasks.iter().map(|t| (t.id, (t.cpu_ms, t.disk_bytes, t.net_bytes))).collect();
+        self.before = tasks.iter().zip(&keys).map(|(t, key)| (*key, (t.cpu_ms, t.disk_bytes, t.net_bytes))).collect();
         self.before_at = now;
         self.disk_rate = disk_sum;
         self.net_rate = net_sum;
@@ -531,6 +565,22 @@ mod tests {
         assert_eq!((t.id, t.cpu_ms, t.pages, t.uid), (12, 340, Some(300), Some(1000)));
         let k = Task::parse("0\tidle0\tready\t5000\tkernel\t-\t\t1\t-\t0\t0\t0\t0").unwrap();
         assert!(k.is_idle() && k.uid.is_none());
+    }
+
+    #[test]
+    fn every_core_against_its_own_idle_task() {
+        // Четыре холостые задачи с номером 0; ЦП 0 грузил систему и простоял меньше всех.
+        let idle = |ms: u64| Task::parse(&format!("0\tidle\tready\t{ms}\tkernel\t-\t\t1\t-\t0\t0\t0\t0")).unwrap();
+        let was: Vec<Task> = [1_000, 9_000, 9_100, 9_050].into_iter().map(idle).collect();
+        let keys = keys(&was);
+        assert_eq!(keys, vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
+        let before = was.iter().zip(&keys).map(|(t, k)| (*k, (t.cpu_ms, 0, 0))).collect();
+        // Секунду спустя: ЦП 0 и 2 простаивали всю секунду, ЦП 1 - половину, ЦП 3 - 990 мс.
+        let now: Vec<Task> = [2_000, 9_500, 10_100, 10_040].into_iter().map(idle).collect();
+        let busy = core_busy(&now, &keys, &before, 1_000);
+        assert_eq!(busy.len(), 4);
+        let rounded: Vec<i64> = busy.iter().map(|b| b.round() as i64).collect();
+        assert_eq!(rounded, vec![0, 50, 0, 1]);
     }
 
     #[test]

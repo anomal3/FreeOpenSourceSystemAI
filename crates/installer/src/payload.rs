@@ -332,7 +332,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 96] = [
+const PROGRAMS: [(&CStr16, &str); 97] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -449,6 +449,8 @@ const PROGRAMS: [(&CStr16, &str); 96] = [
     (cstr16!("\\FREEOS\\BIN\\STARTUP"), "startup"),
     (cstr16!("\\FREEOS\\BIN\\AUTORUN"), "autorun"),
     (cstr16!("\\FREEOS\\BIN\\CFGEDIT"), "cfgedit"),
+    // 23.12: сетевые инструменты, удалённый доступ, сетевой фильтр, Proton.
+    (cstr16!("\\FREEOS\\BIN\\ADMTOOLS"), "admtools"),
     // Своя среда .NET (веха v0.7c, фаза N2).
     (cstr16!("\\FREEOS\\BIN\\DOTNET"), "dotnet"),
     // 21.12: the same file as `/bin/dotnet-lite` - by that name it never
