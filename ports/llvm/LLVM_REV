@@ -1,0 +1,9 @@
+# LLVM родного clang/lld FossAi: ровно то дерево, на котором собран rustc
+# закреплённой ночной сборки (nightly-2026-08-11, rustc 12c36e25, «LLVM version:
+# 23.1.0»; подмодуль src/llvm-project, ветка rustc/23.1-2026-07-22). Так libLLVM
+# того же дерева годится и родному rustc (агент «родной rustc»).
+repo=https://github.com/rust-lang/llvm-project
+commit=21cf28432798952d942bacc6bcee3a328faa3638
+version=23.1.0-rc1
+# SHA-256 архива https://github.com/rust-lang/llvm-project/archive/<commit>.tar.gz
+sha256=c808aa9652c2b89b1b16d9102f39813b99c28ffa97f863258c4537c3b544fd9b

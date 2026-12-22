@@ -60,7 +60,7 @@ module=e1000 linux/drivers/net/ethernet/intel/e1000
 
 ### 4. Сборка: `ddk build`
 
-Компилируются только файлы проекта (clang 19, флаги хоста — `/opt/ddk/host/cflags`), хост линкуется заново: Rust-часть и слой — готовые (`/opt/ddk/host/lib`). Журнал — `build/build.log`. Что говорит компилятор и что делать:
+Компилируются только файлы проекта (родной clang 23 — `/opt/ddk/llvm/bin/llvm clang`, флаги хоста — `/opt/ddk/host/cflags`), хост линкуется заново: Rust-часть и слой — готовые (`/opt/ddk/host/lib`). Журнал — `build/build.log`. Что говорит компилятор и что делать:
 
 | Ошибка | Что сделать |
 |---|---|

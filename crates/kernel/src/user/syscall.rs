@@ -329,6 +329,12 @@ fn write(fd: usize, ptr: usize, len: usize) -> i64 {
     }
 
     let fd = standard.unwrap_or(fd);
+    // `dup2(1, 2)` of a native program (21.12): stderr goes where stdout goes.
+    let fd = if fd == FD_STDERR && super::with_current(|program| program.stderr_to_stdout).unwrap_or(false) {
+        FD_STDOUT
+    } else {
+        fd
+    };
     // Диагностика уходит в журнал, минуя окно. Это не оформление, а разделение
     // каналов: программа, рисующая весь экран, обязана иметь место, куда сказать
     // слово, не испортив картинку, — а проверить её снаружи можно только по
@@ -2197,6 +2203,16 @@ pub(crate) fn mmap_errno(err: super::MmapError) -> i64 {
 /// Вся работа — в таблице дескрипторов: там же сказано, почему копии делят
 /// позицию и почему занять ноль, единицу или двойку нельзя.
 fn dup(fd: usize, to: usize) -> i64 {
+    // 21.12: `dup2(1, 2)` of a native program - its stderr follows its stdout
+    // (into the pipe of whoever launched it), as in Unix. Other standard
+    // streams of a native program are not places of the table (see the
+    // contract of `SYS_DUP`).
+    if fd == FD_STDOUT && to == FD_STDERR {
+        return match super::with_current(|program| program.stderr_to_stdout = true) {
+            Some(()) => FD_STDERR as i64,
+            None => ERR_NO_PROGRAM,
+        };
+    }
     match super::with_current(|program| program.files.dup(fd, to)) {
         Some(Ok(new_fd)) => new_fd as i64,
         Some(Err(err)) => errno(err),

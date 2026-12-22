@@ -1,0 +1,156 @@
+diff --git a/llvm/include/llvm/Support/ExitCodes.h b/llvm/include/llvm/Support/ExitCodes.h
+index 4eb5dedc6..b08e52189 100644
+--- a/llvm/include/llvm/Support/ExitCodes.h
++++ b/llvm/include/llvm/Support/ExitCodes.h
+@@ -20,7 +20,7 @@
+ 
+ #if HAVE_SYSEXITS_H
+ #include <sysexits.h>
+-#elif __MVS__ || defined(_WIN32)
++#elif __MVS__ || defined(_WIN32) || defined(__FossAi__)
+ // <sysexits.h> does not exist on z/OS and Windows. The only value used in LLVM
+ // is EX_IOERR, which is used to signal a special error condition (broken pipe).
+ // Define the macro with its usual value from BSD systems, which is chosen to
+diff --git a/llvm/lib/Support/FileUtilities.cpp b/llvm/lib/Support/FileUtilities.cpp
+index dbd6c324c..98c4c7ec6 100644
+--- a/llvm/lib/Support/FileUtilities.cpp
++++ b/llvm/lib/Support/FileUtilities.cpp
+@@ -318,7 +318,8 @@ Error FilePermissionsApplier::apply(
+     sys::fs::perms Perm = Status.permissions();
+     if (OutputFilename != InputFilename)
+       Perm = static_cast<sys::fs::perms>(Perm & ~sys::fs::getUmask() & ~06000);
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__FossAi__)
++    // FossAi: no fchmod (a descriptor does not know its path) - by the path.
+     if (std::error_code EC = sys::fs::setPermissions(OutputFilename, Perm))
+ #else
+     if (std::error_code EC = sys::fs::setPermissions(FD, Perm))
+diff --git a/llvm/lib/Support/Unix/Path.inc b/llvm/lib/Support/Unix/Path.inc
+index f5b013575..1c598556d 100644
+--- a/llvm/lib/Support/Unix/Path.inc
++++ b/llvm/lib/Support/Unix/Path.inc
+@@ -130,7 +130,7 @@ const file_t kInvalidFile = -1;
+     defined(__CYGWIN__) || defined(__DragonFly__) || defined(_AIX) ||          \
+     defined(__GNU__) ||                                                        \
+     (defined(__sun__) && defined(__svr4__) || defined(__HAIKU__)) ||           \
+-    defined(__managarm__)
++    defined(__managarm__) || defined(__FossAi__)
+ static int test_dir(char ret[PATH_MAX], const char *dir, const char *bin) {
+   struct stat sb;
+   char fullpath[PATH_MAX];
+@@ -287,7 +287,9 @@ std::string getMainExecutable(const char *argv0, void *MainAddr) {
+   // Fall back to the classical detection.
+   if (getprogpath(exe_path, argv0))
+     return exe_path;
+-#elif defined(__OpenBSD__) || defined(__HAIKU__)
++#elif defined(__OpenBSD__) || defined(__HAIKU__) || defined(__FossAi__)
++  // FossAi: no /proc/self/exe for native programs and no dladdr - argv[0]
++  // (a path, or a name searched in PATH), as the shell started the program.
+   char exe_path[PATH_MAX];
+   // argv[0] only
+   if (getprogpath(exe_path, argv0) != NULL)
+@@ -569,6 +571,10 @@ static bool is_local_impl(struct STATVFS &Vfs) {
+   // The file system can have an arbitrary structure on z/OS; must go with the
+   // conservative answer.
+   return false;
++#elif defined(__FossAi__)
++  // FossAi: every volume is a local disk (no network file systems mounted
++  // as volumes; SMB is a program).
++  return true;
+ #else
+   return !!(STATVFS_F_FLAG(Vfs) & MNT_LOCAL);
+ #endif
+diff --git a/llvm/lib/Support/Unix/Process.inc b/llvm/lib/Support/Unix/Process.inc
+index 1c0a29787..1912d13d5 100644
+--- a/llvm/lib/Support/Unix/Process.inc
++++ b/llvm/lib/Support/Unix/Process.inc
+@@ -69,7 +69,7 @@ Process::Pid Process::getProcessId() {
+ // On Cygwin, getpagesize() returns 64k(AllocationGranularity) and
+ // offset in mmap(3) should be aligned to the AllocationGranularity.
+ Expected<unsigned> Process::getPageSize() {
+-#if defined(HAVE_GETAUXVAL)
++#if defined(HAVE_GETAUXVAL) && defined(AT_PAGESZ)
+   static const int page_size = ::getauxval(AT_PAGESZ);
+ #elif defined(HAVE_GETPAGESIZE)
+   static const int page_size = ::getpagesize();
+@@ -252,6 +252,13 @@ std::error_code Process::FixupStandardFileDescriptors() {
+ }
+ 
+ std::error_code Process::SafelyCloseFileDescriptor(int FD) {
++#if defined(__FossAi__)
++  // FossAi has no signals: nothing can interrupt close(), and
++  // pthread_sigmask answers ENOSYS (libc/freeos/threads.c).
++  if (::close(FD) < 0)
++    return errnoAsErrorCode();
++  return std::error_code();
++#endif
+   // Create a signal set filled with *all* signals.
+   sigset_t FullSet, SavedSet;
+   if (sigfillset(&FullSet) < 0 || sigfillset(&SavedSet) < 0)
+@@ -320,7 +327,7 @@ static unsigned getColumns(int FileID) {
+   // instead if it isn't available.
+   unsigned Columns = 0;
+ 
+-#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__)
++#if defined(HAVE_SYS_IOCTL_H) && !defined(__sun__) && !defined(__FossAi__)
+   struct winsize ws;
+   if (ioctl(FileID, TIOCGWINSZ, &ws) == 0)
+     Columns = ws.ws_col;
+diff --git a/llvm/lib/Support/Unix/Program.inc b/llvm/lib/Support/Unix/Program.inc
+index 489ca03b3..ce1122c0d 100644
+--- a/llvm/lib/Support/Unix/Program.inc
++++ b/llvm/lib/Support/Unix/Program.inc
+@@ -331,6 +331,11 @@ static bool Execute(ProcessInfo &PI, StringRef Program,
+   return true;
+ }
+ 
++#if defined(__FossAi__)
++// FossAi: picolibc's <sys/wait.h> does not declare it; libc/freeos/spawn.c.
++extern "C" pid_t wait4(pid_t pid, int *status, int options, struct rusage *usage);
++#endif
++
+ namespace llvm {
+ namespace sys {
+ 
+@@ -460,7 +465,7 @@ ProcessInfo llvm::sys::Wait(const ProcessInfo &PI,
+     std::chrono::microseconds UserT = toDuration(Info.ru_utime);
+     std::chrono::microseconds KernelT = toDuration(Info.ru_stime);
+     uint64_t PeakMemory = 0;
+-#if !defined(__HAIKU__) && !defined(__MVS__)
++#if !defined(__HAIKU__) && !defined(__MVS__) && !defined(__FossAi__)
+     PeakMemory = static_cast<uint64_t>(Info.ru_maxrss);
+ #endif
+     *ProcStat = ProcessStatistics{UserT + KernelT, UserT, PeakMemory};
+diff --git a/llvm/tools/llvm-driver/llvm-driver.cpp b/llvm/tools/llvm-driver/llvm-driver.cpp
+index 14ce162fa..80e4c36e1 100644
+--- a/llvm/tools/llvm-driver/llvm-driver.cpp
++++ b/llvm/tools/llvm-driver/llvm-driver.cpp
+@@ -15,6 +15,10 @@
+ #include "llvm/Support/Path.h"
+ #include "llvm/Support/WithColor.h"
+ 
++#if defined(__FossAi__)
++#include <unistd.h>
++#endif
++
+ using namespace llvm;
+ 
+ #define LLVM_DRIVER_TOOL(tool, entry)                                          \
+@@ -81,6 +85,17 @@ static int findTool(int Argc, char **Argv, const char *Argv0) {
+ }
+ 
+ int main(int Argc, char **Argv) {
++#if defined(__FossAi__)
++  // FossAi: stderr of a program whose stdout is a pipe goes to the kernel log,
++  // not into the pipe. `llvm --stderr-to-stdout <tool> ...` (ddk build) sends
++  // the diagnostics of the tool into the same pipe as its output.
++  if (Argc > 1 && StringRef(Argv[1]) == "--stderr-to-stdout") {
++    ::dup2(1, 2);
++    Argv[1] = Argv[0];
++    ++Argv;
++    --Argc;
++  }
++#endif
+   llvm::InitLLVM X(Argc, Argv);
+   return findTool(Argc, Argv, Argv[0]);
+ }

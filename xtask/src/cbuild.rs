@@ -167,7 +167,7 @@ pub struct CProgram {
 }
 
 /// Программы на C, которые едут в `/bin`.
-pub const C_PROGRAMS: [CProgram; 12] = [
+pub const C_PROGRAMS: [CProgram; 13] = [
     CProgram { name: "cdemo", needs: None, libs: &[], includes: &[] },
     // Переполняет свой стек нарочно: доказывает, что канарейка стека есть и у
     // программ на C. См. `libc/examples/csmash.c` и `__stack_chk_fail` в `crt0.c`.
@@ -181,6 +181,9 @@ pub const C_PROGRAMS: [CProgram; 12] = [
     // Слой POSIX под чужую среду: текущий каталог, каталоги, канал с `poll`,
     // пределы, таблица сигналов (фаза 58b). См. `libc/examples/cposix.c`.
     CProgram { name: "cposix", needs: None, libs: &[], includes: &[] },
+    // posix_spawn и waitpid поверх SYS_SPAWN/SYS_WAIT (21.12, родной clang
+    // запускает ими компоновщик). См. `libc/examples/cspawn.c`.
+    CProgram { name: "cspawn", needs: None, libs: &[], includes: &[] },
     // Сеть из C через сокеты BSD: клиент, сервер, имена (фаза 65b). См.
     // `libc/examples/cnet.c`.
     CProgram { name: "cnet", needs: None, libs: &[], includes: &[] },
@@ -827,7 +830,7 @@ pub fn build_c_programs(arch: Arch) -> Result<Vec<(&'static str, PathBuf)>> {
     // Слой ОС и стартовый код собираются один раз на архитектуру: они одни и те
     // же для всех программ.
     let mut common = Vec::new();
-    for name in ["crt0", "syscalls", "threads", "posix", "files", "socket", "malloc"] {
+    for name in ["crt0", "syscalls", "threads", "posix", "files", "socket", "malloc", "spawn"] {
         let source = libc_dir().join("freeos").join(format!("{name}.c"));
         let object = work.join(format!("{name}.o"));
         compile(arch, &source, &object, &includes)?;

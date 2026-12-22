@@ -14,6 +14,10 @@
 /* Перевести отрицательный код ядра в `errno` и вернуть -1 (`syscalls.c`). */
 int freeos_set_errno(long code);
 
+/* Маска прав новых файлов процесса (`umask`, files.c). */
+#include <sys/types.h>
+mode_t freeos_umask_value(void);
+
 /* Путь, который можно отдать ядру (фаза 58b, `files.c`): абсолютный — как есть,
  * относительный — приклеенный к текущему каталогу в `buf` (не короче
  * `FREEOS_PATH_LIMIT + 1`), со свёрнутыми `.` и `..`. `NULL` и `errno` — если

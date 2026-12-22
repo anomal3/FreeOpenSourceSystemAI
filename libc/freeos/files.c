@@ -444,6 +444,9 @@ mode_t umask(mode_t mask) {
     return old;
 }
 
+/* Маска для `open` с `O_CREAT` (syscalls.c, 22.12). */
+mode_t freeos_umask_value(void) { return file_mask; }
+
 /* Родителя процесса ядро не называет: вызова нет. 1 — «init», как у
  * осиротевшего процесса в Linux (7-Zip смешивает его в имя временного файла). */
 pid_t getppid(void) { return 1; }

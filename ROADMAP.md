@@ -104,7 +104,6 @@
 ### Мосты через слой Linux (заменить на родное)
 Правило «всё системное — родное» - [AGENTS.md](AGENTS.md), пункт 7. Строка = мост, чем заменить, ссылка.
 - Утилиты оболочки: родные `/bin/coreutils` (coreutils, find/xargs, diff/cmp, sed, awk, grep, file) сделаны; на Debian остались procps (`ps top free pgrep pkill uptime watch` - нужен список процессов ядра для родного procps), `less`, `which`, `env` (нужно окружение у родных программ), `curl` (есть родной `/bin/curl`), `tar`, `unzip` - [21.12](docs/roadmap/2026-12-21.md), раздел «Родные утилиты оболочки».
-- clang/lld в DDK (C для драйверов) через слой Linux -> родные clang/lld - [21.12](docs/roadmap/2026-12-21.md).
 - rustc/cargo в DDK на Rust через слой Linux -> родные rustc/cargo - [21.12](docs/roadmap/2026-12-21.md).
 - .NET через слой Linux -> родной CoreCLR - [21.12](docs/roadmap/2026-12-21.md), раздел «Настоящий .NET 10».
 - `/bin/dotnet` запускает CoreCLR через bash Debian (`from-native.sh`) -> запуск без bash (заменит родной CoreCLR, путь 2) - [21.12](docs/roadmap/2026-12-21.md), раздел «Настоящий .NET 10».

@@ -28,8 +28,9 @@
 //! `ddk_shim.c`/`ddk_shim.h` (чего не хватает слою linux-compat) и
 //! `include/` (однострочные заголовки), сборка — в `build/`.
 //!
-//! Компилятор — clang/lld 19 Debian 12 в `/opt/ddk/llvm` (программы слоя
-//! Linux, запуск через bash корня Debian). Сама эта программа — GPL-3.0 и
+//! Компилятор — родные clang/ld.lld FossAi (LLVM 23.1, одна программа
+//! `/opt/ddk/llvm/bin/llvm`, `ports/llvm`; до 21.12 — clang 19 Debian в слое
+//! Linux). Сама эта программа — GPL-3.0 и
 //! ничего из драйвер-хоста (GPL-2.0-only) в себя не линкует: она только
 //! зовёт компилятор и раскладывает файлы.
 //!
@@ -72,6 +73,9 @@ use user_progs::{
 };
 
 const DDK: &str = "/opt/ddk";
+/// The native clang/ld.lld (ports/llvm): `llvm --stderr-to-stdout clang ...`
+/// - the diagnostics into the pipe of `run_tool`, not the kernel log.
+const LLVM: &str = "/opt/ddk/llvm/bin/llvm --stderr-to-stdout";
 /// The component ddk-rust (stage 2): rustc, cargo, fossai-driver.
 const DDK_RUST: &str = "/opt/ddk-rust";
 /// The target of drivers in Rust.
@@ -836,7 +840,7 @@ fn compile(p: &Project, rsp_dir: &str, source: &str, object: &str, args: &[Strin
     let short = source.strip_prefix(&p.dir).unwrap_or(source).trim_start_matches('/');
     println(&format!("ddk: cc {short}"));
     log.push_str(&format!("== cc {short}\n"));
-    let code = run_tool(&format!("{BASH} {DDK}/bin/ddk-cc @{rsp}"), log);
+    let code = run_tool(&format!("{LLVM} clang @{rsp}"), log);
     if code != 0 {
         let _ = remove(object);
         return Err(format!("{short} did not compile (clang {code}); the full log: {}/build.log", p.build_dir()));
@@ -857,6 +861,7 @@ fn build(p: &Project) -> Res {
     mkdir_p(&objects_dir)?;
     mkdir_p(&rsp_dir)?;
     let mut log = format!("ddk build {} at {}\n", p.name, time_now());
+    let build_started = uptime_ms();
     let modules = modules_of(p)?;
     let cflags: Vec<String> = read_text(&format!("{DDK}/host/cflags"))
         .unwrap_or_default()
@@ -967,7 +972,7 @@ fn build(p: &Project) -> Res {
     // No dynamic linker: an undefined weak symbol (`ldh_late_init_<module>`
     // of a module without late_initcall) resolves to 0 instead of a dynamic
     // relocation against it - the self-relocation of the host knows only
-    // RELATIVE ones (lld 19 makes R_X86_64_64 for it in a plain -pie).
+    // RELATIVE ones (lld makes R_X86_64_64 for it in a plain -pie).
     link.push_str("--no-dynamic-linker\n");
     link.push_str(&format!("--script\n{}\n-o\n{}\n", quoted(&format!("{DDK}/host/ldhost.ld")), quoted(&p.binary())));
     for (name, _) in list_dir(&format!("{DDK}/host/lib/rust")) {
@@ -993,7 +998,7 @@ fn build(p: &Project) -> Res {
     println(&format!("ddk: ld ldhost-{}", p.name));
     log.push_str("== ld\n");
     let _ = remove(&p.binary());
-    let code = run_tool(&format!("{BASH} {DDK}/bin/ddk-ld @{link_rsp}"), &mut log);
+    let code = run_tool(&format!("{LLVM} ld.lld @{link_rsp}"), &mut log);
     append_file(&format!("{out}/build.log"), &log);
     if code != 0 || !exists(&p.binary()) {
         return Err(format!(
@@ -1015,7 +1020,13 @@ fn build(p: &Project) -> Res {
     let text: Vec<String> = claims.iter().map(|(v, d)| format!("{v:04x}:{d:04x}")).collect();
     write_file(&format!("{out}/claims"), format!("{}\n", text.join(" ")).as_bytes(), 0o644)?;
     let size = read_file(&p.binary()).map_or(0, |b| b.len());
-    println(&format!("ddk: built {} ({} KiB, {compiled} file(s) compiled); the driver claims {} card(s)", p.binary(), size / 1024, claims.len()));
+    println(&format!(
+        "ddk: built {} ({} KiB, {compiled} file(s) compiled in {} s); the driver claims {} card(s)",
+        p.binary(),
+        size / 1024,
+        uptime_ms().saturating_sub(build_started) / 1000,
+        claims.len()
+    ));
     for id in &p.pci {
         if !claims.contains(id) {
             return Err(format!(

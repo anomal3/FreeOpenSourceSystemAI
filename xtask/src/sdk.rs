@@ -208,6 +208,10 @@ fn populate_sysroot(arch: Arch) -> Result<()> {
     // память назад; см. `libc/freeos/malloc.c`.
     let malloc = work.join("malloc.o");
     cbuild::compile(arch, &cbuild::libc_dir().join("freeos/malloc.c"), &malloc, &includes)?;
+    // posix_spawn, waitpid/wait4 поверх SYS_SPAWN/SYS_WAIT (21.12): ими
+    // запускает компоновщик родной clang (ports/llvm). См. `libc/freeos/spawn.c`.
+    let spawn = work.join("spawn.o");
+    cbuild::compile(arch, &cbuild::libc_dir().join("freeos/spawn.c"), &spawn, &includes)?;
     let archive = lib.join("libfreeos.a");
     // Архив пересоздаётся, а не дополняется: `llvm-ar r` в существующий файл
     // оставил бы там объектник от прошлой архитектуры, если каталог когда-то
@@ -225,6 +229,7 @@ fn populate_sysroot(arch: Arch) -> Result<()> {
         .arg(&window)
         .arg(&socket)
         .arg(&malloc)
+        .arg(&spawn)
         .status()
         .with_context(|| format!("не удалось запустить {}", ar.display()))?;
     if !status.success() {

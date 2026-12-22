@@ -332,7 +332,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 93] = [
+const PROGRAMS: [(&CStr16, &str); 94] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -466,6 +466,7 @@ const PROGRAMS: [(&CStr16, &str); 93] = [
     (cstr16!("\\FREEOS\\BIN\\COREUTIL"), "coreutils"),
     // Слой POSIX под чужую среду исполнения (фаза 58b).
     (cstr16!("\\FREEOS\\BIN\\CPOSIX"), "cposix"),
+    (cstr16!("\\FREEOS\\BIN\\CSPAWN"), "cspawn"),
     (cstr16!("\\FREEOS\\BIN\\CNET"), "cnet"),
     // Звук из C (фаза 67f).
     (cstr16!("\\FREEOS\\BIN\\CSOUND"), "csound"),

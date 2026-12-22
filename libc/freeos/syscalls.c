@@ -187,6 +187,30 @@ int open(const char *path, int flags, ...) {
         return fd < 0 ? freeos_set_errno(fd) : (int)fd;
     }
 
+    /* `O_CREAT` без `O_EXCL` (22.12): права `mode` - у файла, которого ещё
+     * нет, как у POSIX. Родной ld.lld пишет программу так (0777), а `fchmod`
+     * у нас нет - без этого собранная программа выходила 0644 и не
+     * запускалась («permission denied»). Нового файла нет - `SYS_CREATE` с
+     * правами (без `umask`); имя занято - обычное открытие ниже (с `O_TRUNC`). */
+    if (flags & O_CREAT) {
+        va_list args;
+        va_start(args, flags);
+        mode_t mode = (mode_t)va_arg(args, int);
+        va_end(args);
+        char cbuf[FREEOS_PATH_LIMIT + 1];
+        const char *cfull = freeos_path(path, cbuf);
+        if (cfull == NULL) {
+            return -1;
+        }
+        long fd = freeos_syscall(SYS_CREATE, (long)cfull, (long)strlen(cfull), (long)(mode & ~freeos_umask_value() & 07777));
+        if (fd >= 0) {
+            return (int)fd;
+        }
+        if (fd != FREEOS_ERR_EXISTS) {
+            return freeos_set_errno(fd);
+        }
+    }
+
     long os_flags = 0;
     if ((flags & O_ACCMODE) == O_WRONLY || (flags & O_ACCMODE) == O_RDWR) {
         os_flags |= FREEOS_O_WRITE;

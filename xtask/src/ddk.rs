@@ -7,10 +7,10 @@
 //!
 //! ```text
 //!   bin/ddk              утилита (crates/user-progs/src/bin/ddk.rs)
-//!   bin/ddk-cc, ddk-ld   сценарии bash: clang и ld.lld со своими библиотеками
-//!   llvm/bin/clang       clang 19 Debian 12 (snapshot 20261020, SHA-256 ниже)
-//!   llvm/bin/ld.lld      lld 19 (имя файла выбирает вид компоновщика)
-//!   llvm/lib/*.so*       libLLVM, libclang-cpp и то, чего нет в корне Debian
+//!   llvm/bin/llvm        родные clang, ld.lld, llvm-ar, llvm-nm, llvm-objcopy
+//!                        LLVM 23.1 одной программой (`llvm clang ...`,
+//!                        `llvm ld.lld ...`), ports/llvm (21.12)
+//!   llvm/lib/clang/23/include  заголовки компилятора (stddef.h, stdarg.h...)
 //!   host/cflags          флаги компиляции драйвера (ldhost_c::device_flags)
 //!   host/link-flags      флаги компоновки хоста (из --reproduce lld)
 //!   host/ldhost.ld       компоновочный сценарий хоста
@@ -23,8 +23,11 @@
 //!   share/licenses/      GPL-2.0 (ldhost, Linux), лицензии LLVM и библиотек Debian
 //! ```
 //!
-//! Компилятор - Debian, а не свой: clang/lld Debian 12 работают в слое Linux
-//! FossAi как есть (glibc корня `debian-12`), а Rust-часть хоста берётся
+//! Компилятор - родной (21.12, правило «всё системное - родное»): clang и
+//! lld - программа FossAi `llvm` на своей libc, собранная `ports/llvm/build.sh`
+//! из того же дерева LLVM, что у rustc закреплённой ночной сборки
+//! (`ports/llvm/LLVM_REV`), без слоя Linux и корня Debian. До 21.12 здесь
+//! были clang/lld 19 Debian 12 в слое Linux. Rust-часть хоста берётся
 //! готовой из того же выпуска системы - `ddk build` компилирует только файлы
 //! драйвера и линкует новый бинарь хоста `ldhost-<имя>` (решение 21.12).
 //!
@@ -48,9 +51,8 @@ use fpk::Kind;
 use fpk::build::{Builder, Entry};
 
 use crate::arch::Arch;
-use crate::chromium::needed;
-use crate::debian::{Node, follow, read_tar, unpack};
-use crate::{build, paths, sdk};
+use crate::debian::{Node, follow, read_tar};
+use crate::{build, paths};
 
 /// Имя пакета и компонента.
 pub const PACKAGE: &str = "ddk";
@@ -64,37 +66,11 @@ pub fn package_path() -> PathBuf {
     paths::build_dir().join("pkg").join(PACKAGE_FILE)
 }
 
-/// clang, lld и их библиотеки: Debian 12 (bookworm), тот же снимок, что у
-/// корня (`crate::debian`), хеши - из `Packages` того же дня.
-const PACKAGES: [(&str, &str); 13] = [
-    ("pool/main/l/llvm-toolchain-19/clang-19_19.1.7-3~deb12u1_amd64.deb", "89ab931a9bbfd567a76df3141af5d5ec67b01d800150e614f2c9bf4671da9b08"),
-    ("pool/main/l/llvm-toolchain-19/libclang-cpp19_19.1.7-3~deb12u1_amd64.deb", "5daa784e1d747db320c16604729ffa805e6bfd72d3ac0b7cb0ee5f1a7ebc8aae"),
-    ("pool/main/l/llvm-toolchain-19/libllvm19_19.1.7-3~deb12u1_amd64.deb", "6edf3a8b28495cdba883d9760e0dca1a81983fc497a5f989dc64d0d96d23b4aa"),
-    ("pool/main/l/llvm-toolchain-19/lld-19_19.1.7-3~deb12u1_amd64.deb", "416e084363a16a7060eaa6343ed641dfe864b8208c39170ee00a5679e4b486a2"),
-    ("pool/main/libx/libxml2/libxml2_2.9.14+dfsg-1.3~deb12u6_amd64.deb", "4460e39dda10a815881374217cde08474747cfa018358cd8612c14b390eff53b"),
-    ("pool/main/i/icu/libicu72_72.1-3+deb12u1_amd64.deb", "f7f6f99c6d7b025914df2447fc93e11d22c44c0c8bdd8b6f36691c9e7ddcef88"),
-    ("pool/main/z/z3/libz3-4_4.8.12-3.1_amd64.deb", "6221ca25ad5abcfbe1965801029d85a88b4775320384b4b716de8fab7a4d2f7a"),
-    ("pool/main/x/xz-utils/liblzma5_5.4.1-1+deb12u1_amd64.deb", "f96d8876b53ec89d76a992bc199679b818cf518225a768954d9451fb556a4eb7"),
-    ("pool/main/libf/libffi/libffi8_3.4.4-1_amd64.deb", "6d9f6c25c30efccce6d4bceaa48ea86c329a3432abb360a141f76ac223a4c34a"),
-    ("pool/main/libe/libedit/libedit2_3.1-20221030-2_amd64.deb", "1cf14abf2716d3279db12d0657a5737cf70074a1e71d3bdf73206625e3c89ce6"),
-    ("pool/main/libb/libbsd/libbsd0_0.11.7-2_amd64.deb", "bb31cc8b40f962a85b2cec970f7f79cc704a1ae4bad24257a822055404b2c60b"),
-    ("pool/main/libm/libmd/libmd0_1.0.4-2_amd64.deb", "03539fd30c509e27101d13a56e52eda9062bdf1aefe337c07ab56def25a13eab"),
-    ("pool/main/libz/libzstd/libzstd1_1.5.4+dfsg2-5_amd64.deb", "6315b5ac38b724a710fb96bf1042019398cb656718b1522279a5185ed39318fa"),
-];
-
-/// Где в пакетах Debian ищутся библиотеки (`DT_NEEDED`).
-const LIB_DIRS: [&str; 5] = ["usr/lib/llvm-19/lib", "usr/lib/x86_64-linux-gnu", "lib/x86_64-linux-gnu", "usr/lib", "lib"];
-
-/// Лицензии пакетов Debian, которые едут в DDK (`usr/share/doc/<пакет>/copyright`).
-const COPYRIGHTS: [&str; 13] = [
-    "clang-19", "libclang-cpp19", "libllvm19", "lld-19", "libxml2", "libicu72", "libz3-4", "liblzma5", "libffi8", "libedit2",
-    "libbsd0", "libmd0", "libzstd1",
-];
-
-/// `bin/ddk-cc`: clang со своими библиотеками.
-const DDK_CC: &str = "#!/bin/bash\n# clang 19 (Debian 12) of the FossAi DDK.\nexport LD_LIBRARY_PATH=/opt/ddk/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\nexec /opt/ddk/llvm/bin/clang \"$@\"\n";
-/// `bin/ddk-ld`: ld.lld со своими библиотеками.
-const DDK_LD: &str = "#!/bin/bash\n# ld.lld 19 (Debian 12) of the FossAi DDK.\nexport LD_LIBRARY_PATH=/opt/ddk/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\nexec /opt/ddk/llvm/bin/ld.lld \"$@\"\n";
+/// Где `ports/llvm/build.sh stage` кладёт родной LLVM: `bin/llvm`,
+/// `lib/clang/<N>/include`, `LICENSE.TXT`, `VERSION`.
+pub fn native_llvm_dir() -> PathBuf {
+    paths::build_dir().join("llvm-native")
+}
 
 /// Каталог DDK в дереве: шаблоны, инструкция агенту (GPL-2.0-only).
 fn source_dir() -> PathBuf {
@@ -133,57 +109,27 @@ fn add_tree(files: &mut Vec<File>, dir: &Path, prefix: &str) -> Result<usize> {
     Ok(count)
 }
 
-/// Компилятор: clang, ld.lld и библиотеки по `DT_NEEDED`, кроме тех, что
-/// уже есть в корне Debian (пакет `debian`, `requires`).
+/// Компилятор: родная программа `llvm` (clang, ld.lld, llvm-ar, llvm-nm,
+/// llvm-objcopy) и заголовки clang.
 fn toolchain(files: &mut Vec<File>) -> Result<()> {
-    let cache = sdk::root().join("thirdparty/debian");
-    fs::create_dir_all(&cache)?;
-    let mut base: BTreeMap<String, Node> = BTreeMap::new();
-    unpack(&cache, &crate::debian::PACKAGES, &mut base)?;
-    let mut deb: BTreeMap<String, Node> = BTreeMap::new();
-    unpack(&cache, &PACKAGES, &mut deb)?;
-    let in_base = |name: &str| LIB_DIRS.iter().any(|dir| follow(&base, &format!("{dir}/{name}"), 0).is_some());
-
-    let mut todo: Vec<(String, String)> = Vec::new();
-    for (from, to) in [("usr/lib/llvm-19/bin/clang", "llvm/bin/clang"), ("usr/lib/llvm-19/bin/lld", "llvm/bin/ld.lld")] {
-        let Some((data, _)) = follow(&deb, from, 0) else {
-            bail!("в пакетах Debian нет {from}");
-        };
-        todo.extend(needed(data).with_context(|| format!("{from}: не разобран ELF"))?.into_iter().map(|name| (name, to.to_string())));
-        add(files, to, data.clone(), 0o755);
+    let root = native_llvm_dir();
+    let llvm = root.join("bin/llvm");
+    if !llvm.is_file() {
+        bail!(
+            "нет {}: родной LLVM не собран. Собрать (Docker, том fossai-llvm):\n  \
+             docker build -t fossai-llvm-builder ports/llvm\n  \
+             docker run --rm -v <проект>:/work -v fossai-llvm:/llvm fossai-llvm-builder bash /work/ports/llvm/build.sh all",
+            llvm.display()
+        );
     }
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    let mut missing = Vec::new();
-    let mut own = 0;
-    while let Some((name, by)) = todo.pop() {
-        if !seen.insert(name.clone()) {
-            continue;
-        }
-        if in_base(&name) || name.starts_with("ld-linux") {
-            continue;
-        }
-        match LIB_DIRS.iter().find_map(|dir| follow(&deb, &format!("{dir}/{name}"), 0)) {
-            Some((data, _)) => {
-                todo.extend(needed(data).with_context(|| format!("{name}: не разобран ELF"))?.into_iter().map(|next| (next, name.clone())));
-                add(files, format!("llvm/lib/{name}"), data.clone(), 0o644);
-                own += 1;
-            }
-            None => missing.push(format!("{name} (нужна {by})")),
-        }
-    }
-    if !missing.is_empty() {
-        bail!("DDK: не нашлись библиотеки: {}", missing.join(", "));
-    }
-    say!("ddk: clang и ld.lld 19 + {own} библиотек из пакетов Debian");
-    for name in COPYRIGHTS {
-        match follow(&deb, &format!("usr/share/doc/{name}/copyright"), 0) {
-            Some((data, _)) => add(files, format!("share/licenses/{name}/copyright"), data.clone(), 0o644),
-            None if name.starts_with("lib") && !name.contains("llvm") => {}
-            None => bail!("DDK: в пакете {name} нет copyright"),
-        }
-    }
-    add(files, "bin/ddk-cc", DDK_CC.as_bytes().to_vec(), 0o755);
-    add(files, "bin/ddk-ld", DDK_LD.as_bytes().to_vec(), 0o755);
+    let data = fs::read(&llvm)?;
+    let size = data.len();
+    add(files, "llvm/bin/llvm", data, 0o755);
+    let headers = add_tree(files, &root.join("lib/clang"), "llvm/lib/clang")?;
+    add(files, "share/licenses/llvm/LICENSE.TXT", fs::read(root.join("LICENSE.TXT")).context("нет LICENSE.TXT родного LLVM")?, 0o644);
+    let version = fs::read_to_string(root.join("VERSION")).unwrap_or_default();
+    add(files, "share/ddk/llvm-version", version.clone().into_bytes(), 0o644);
+    say!("ddk: родной LLVM {} - bin/llvm {} МиБ, заголовков clang {headers}", version.trim(), size >> 20);
     Ok(())
 }
 
@@ -324,7 +270,7 @@ pub fn build(arch: Arch) -> Result<PathBuf> {
 /// То же, утилита `ddk` - из сборки `release` или отладочной.
 pub fn build_with(arch: Arch, release: bool) -> Result<PathBuf> {
     if arch != Arch::X86_64 {
-        bail!("DDK есть только у x86-64: компилятор - clang Debian 12 amd64 в слое Linux");
+        bail!("DDK есть только у x86-64: родной LLVM (ports/llvm) собран только под x86-64");
     }
     let tool = match build::packaged_program(arch, release, "ddk") {
         Ok(path) => path,
@@ -355,11 +301,10 @@ pub fn build_with(arch: Arch, release: bool) -> Result<PathBuf> {
     say!("ddk: шаблонов {templates}");
 
     let mut builder = Builder::new(Kind::Package, PACKAGE, VERSION);
-    builder.field("summary", "FossAi DDK: build, run and test a driver of Linux (C, the Linux driver host) on this machine and send it to FossAi; clang/lld 19 of Debian 12");
+    builder.field("summary", "FossAi DDK: build, run and test a driver of Linux (C, the Linux driver host) on this machine and send it to FossAi; native clang/lld of LLVM 23.1");
     builder.field("caption", "Набор для драйверов (DDK)");
     builder.field("about", "перенос драйвера Linux на C, сборка, запуск и проверка на этой машине, отправка разработчикам FossAi (ddk new/build/run/test/submit)");
     builder.field("permissions", "files net");
-    builder.requires("debian");
     let mut seen = BTreeSet::new();
     let mut bytes = 0usize;
     for file in &files {

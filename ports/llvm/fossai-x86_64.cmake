@@ -1,0 +1,16 @@
+# Набор CMake для кросс-сборки под FossAi x86-64 внутри fossai-llvm-builder:
+# обёртка freeos-cc (собрана build.sh под Linux) и копия sysroot в томе.
+list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/cmake")
+set(CMAKE_SYSTEM_NAME FossAi)
+set(CMAKE_SYSTEM_PROCESSOR x86_64)
+set(CMAKE_C_COMPILER /opt/freeos/bin/x86_64-freeos-cc)
+set(CMAKE_CXX_COMPILER /opt/freeos/bin/x86_64-freeos-c++)
+set(CMAKE_ASM_COMPILER /opt/freeos/bin/x86_64-freeos-cc)
+set(CMAKE_AR /usr/lib/llvm-22/bin/llvm-ar)
+set(CMAKE_RANLIB /usr/lib/llvm-22/bin/llvm-ranlib)
+set(CMAKE_FIND_ROOT_PATH /llvm/sysroot/x86_64)
+set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+set(CMAKE_FIND_ROOT_PATH_MODE_PACKAGE ONLY)
+set(CMAKE_TRY_COMPILE_TARGET_TYPE EXECUTABLE)

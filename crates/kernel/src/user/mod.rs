@@ -837,6 +837,10 @@ pub struct Program {
     pub stdin: Option<pipe::Reader>,
     /// Куда уходит стандартный вывод. `None` — в окно оболочки.
     pub stdout: Option<pipe::Writer>,
+    /// `dup2(1, 2)` родной программы (21.12, родной clang `llvm
+    /// --stderr-to-stdout` у `ddk build`): stderr идёт туда же, куда stdout,
+    /// а не в журнал ядра.
+    pub stderr_to_stdout: bool,
     /// Области, выданные по запросу, по возрастанию адреса.
     ///
     /// В фазе 40 здесь стоял массив, и стоял он там по названной причине: куча
@@ -4288,6 +4292,7 @@ fn run(
             path: alloc::string::String::from(path),
             stdin,
             stdout,
+            stderr_to_stdout: false,
             mappings: loaded.mappings,
             mmap_start: layout.mmap_start,
             devices: [const { None }; user_abi::MAX_DEVICES],
@@ -5103,6 +5108,7 @@ impl Program {
             jit_allowed: self.jit_allowed,
             linux: self.linux,
             brk: self.brk,
+            stderr_to_stdout: self.stderr_to_stdout,
             linux_cwd: self.linux_cwd.clone(),
             linux_view: self.linux_view,
             linux_umask: self.linux_umask,
