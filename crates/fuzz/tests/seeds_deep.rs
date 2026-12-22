@@ -134,3 +134,10 @@ fn sftp_seeds_are_not_bad_messages() {
         }
     }
 }
+
+#[test]
+fn ntfs_seed_mounts_and_lists() {
+    for seed in freeos_fuzz::ntfs::seeds() {
+        assert!(freeos_fuzz::ntfs::root_entries(&seed) >= 10, "образец NTFS не разбирается");
+    }
+}

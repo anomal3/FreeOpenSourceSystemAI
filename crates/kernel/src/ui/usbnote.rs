@@ -94,6 +94,20 @@ pub fn tick(desktop: &mut Compositor) {
 fn card_for(event: &Event) -> Option<Card> {
     let id = alloc::format!("{:04x}:{:04x}", event.vendor, event.product);
     match (event.change, event.kind) {
+        // NTFS, который Windows не закрыла (22.12): открыт, но только на
+        // чтение — сказать почему и что сделать (`detail` = «метка\u{1}причина»).
+        (Change::Mounted, "NTFS-ro") => {
+            let (label, why) = event.detail.split_once('\u{1}').unwrap_or((event.detail.as_str(), ""));
+            let label = if label.is_empty() { "без метки" } else { label };
+            Some(Card {
+                head: "USB-накопитель",
+                title: String::from("Открыт только для чтения"),
+                text: alloc::format!("«{label}» (NTFS) открыт как {}: {why}", event.place),
+                open: "Открыть",
+                start: alloc::format!("/bin/files {}", event.place),
+                art: Art::Tile(Icon::Removable, Tone::Muted),
+            })
+        }
         (Change::Mounted, fs) => {
             let label = if event.detail.is_empty() { String::from("без метки") } else { event.detail.clone() };
             Some(Card {

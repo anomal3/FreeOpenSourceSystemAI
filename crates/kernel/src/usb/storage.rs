@@ -267,6 +267,7 @@ fn bring_up(handle: StorageHandle) {
     }
     for (first_lba, count, origin) in found {
         if let Some((kind, label, fs, writable)) = open_volume(&device, first_lba, count) {
+            let fs_note = if kind == "NTFS" { ntfs_reason(&device, first_lba) } else { None };
             let path = MOUNT_POINTS[point];
             crate::fs::mount_volume_at(path, fs);
             MOUNTED.lock()[point] = Some(handle);
@@ -277,7 +278,10 @@ fn bring_up(handle: StorageHandle) {
             kprintln!(
                 "  usb-storage : {kind} volume '{label}' ({origin}, LBA {first_lba}) mounted {how} at {path}"
             );
-            event(super::events::Change::Mounted, kind, path, label);
+            match read_only_why(&fs_note, writable) {
+                Some(why) => event(super::events::Change::Mounted, "NTFS-ro", path, alloc::format!("{label}\u{1}{why}")),
+                None => event(super::events::Change::Mounted, kind, path, label),
+            }
             live_packages(path);
             if !mount_iso(&device, point, handle) {
                 mount_iso_file(path, point, handle);
@@ -304,12 +308,12 @@ fn bring_up(handle: StorageHandle) {
             );
         }
         None => {
-            kprintln!("  usb-storage : no FAT32, exFAT or ext2 volume on the device");
+            kprintln!("  usb-storage : no FAT32, exFAT, NTFS or ext2 volume on the device");
             event(
                 super::events::Change::Failed,
                 "storage",
                 "",
-                String::from("На накопителе нет тома FAT32, exFAT или ext2 (NTFS система пока не читает)"),
+                String::from("На накопителе нет тома FAT32, exFAT, NTFS или ext2"),
             );
         }
     }
@@ -579,7 +583,7 @@ fn volumes(device: &mut Shared) -> Vec<(u64, u64, &'static str)> {
     found
 }
 
-/// Открыть том: FAT32, exFAT или ext2. Возвращает формат, метку, файловую
+/// Открыть том: FAT32, exFAT, NTFS или ext2. Возвращает формат, метку, файловую
 /// систему и открыт ли том на запись.
 fn open_volume(
     device: &Shared,
@@ -616,11 +620,48 @@ fn open_volume(
         Err(disk::exfat::Error::NotExfat) => {}
         Err(err) => kprintln!("  usb-storage : exFAT volume at LBA {first_lba} not mounted: {err}"),
     }
+    // NTFS (22.12): флешки и диски Windows. Том, который Windows не закрыла
+    // (быстрый запуск, гибернация, сбой), — только на чтение.
+    match crate::fs::NtfsFs::mount(device.clone(), first_lba, count, device.is_read_only()) {
+        Ok(ntfs) => {
+            let label = ntfs.label();
+            let label = if label.is_empty() { String::from("<unlabelled>") } else { label };
+            let writable = !ntfs.read_only();
+            if let Some(reason) = ntfs.read_only_reason() {
+                kprintln!("  usb-storage : NTFS volume '{label}' is read-only: {reason:?}");
+                NTFS_REASONS.lock().push((device.clone(), first_lba, reason));
+            }
+            return Some(("NTFS", label, Arc::new(ntfs), writable));
+        }
+        Err(disk::ntfs::Error::NotNtfs) => {}
+        Err(err) => kprintln!("  usb-storage : NTFS volume at LBA {first_lba} not mounted: {err}"),
+    }
     // ext2 опознаёт себя сам: монтирование не своего тома отказывает на
     // суперблоке, ничего не записав (на чтение редактор не открывается).
     crate::fs::Ext2Fs::mount(Box::new(device.clone()), first_lba, false)
         .ok()
         .map(|mount| ("ext2", String::from("-"), Arc::new(mount) as Arc<dyn vfs::FileSystem>, false))
+}
+
+/// Почему NTFS-тома открыты только на чтение (22.12): `open_volume`
+/// оставляет здесь причину, `mount_disk` забирает её для уведомления.
+static NTFS_REASONS: crate::sync::SpinLock<Vec<(Shared, u64, disk::ntfs::ReadOnlyReason)>> =
+    crate::sync::SpinLock::new(Vec::new());
+
+fn ntfs_reason(device: &Shared, first_lba: u64) -> Option<disk::ntfs::ReadOnlyReason> {
+    let mut reasons = NTFS_REASONS.lock();
+    let at = reasons.iter().position(|(known, lba, _)| known.same(device) && *lba == first_lba)?;
+    Some(reasons.remove(at).2)
+}
+
+/// Что сказать человеку о томе только для чтения (защищённую от записи
+/// флешку он защитил сам — об этом молчим).
+fn read_only_why(reason: &Option<disk::ntfs::ReadOnlyReason>, writable: bool) -> Option<&'static str> {
+    match reason {
+        Some(disk::ntfs::ReadOnlyReason::Asked) | None => None,
+        Some(reason) if !writable => Some(reason.explain()),
+        Some(_) => None,
+    }
 }
 
 /// A volume the system cannot mount, named by its boot sector (21.12).
@@ -632,9 +673,6 @@ fn foreign_volume(device: &Shared, first_lba: u64) -> Option<&'static str> {
     let mut boot = alloc::vec![0u8; sector];
     let mut device = device.clone();
     device.read(first_lba, &mut boot).ok()?;
-    if &boot[3..11] == b"NTFS    " {
-        return Some("NTFS");
-    }
     if &boot[54..62] == b"FAT16   " {
         return Some("FAT16");
     }

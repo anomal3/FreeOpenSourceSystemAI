@@ -69,6 +69,19 @@ pub fn build_exfat(path: &Path) -> Result<()> {
     std::fs::write(path, bytes).map_err(|err| anyhow!("{}: {err}", path.display()))
 }
 
+/// NTFS stick for `ntfs-stick` (22.12): the image Windows made (Windows PE,
+/// `format fs=ntfs`, MBR, partition from sector 128; see
+/// `crates/disk/src/ntfs/tests.rs`), unpacked afresh - the guest writes to it.
+pub fn build_ntfs(path: &Path) -> Result<()> {
+    use std::io::Read as _;
+    const IMAGE: &[u8] = include_bytes!("../../../crates/disk/testdata/ntfs-win.img.gz");
+    let mut bytes = Vec::new();
+    flate2::read::GzDecoder::new(IMAGE)
+        .read_to_end(&mut bytes)
+        .map_err(|err| anyhow!("образ NTFS не распаковывается: {err}"))?;
+    std::fs::write(path, bytes).map_err(|err| anyhow!("{}: {err}", path.display()))
+}
+
 /// A Ventoy stick for the scenario `iso-ventoy` (11.12, ThinkPad P52): MBR,
 /// partition 1 exFAT `Ventoy` from sector 2048 with ISO files, partition 2 a
 /// small `VTOYEFI` (type 0xEF; Ventoy's own FAT16 boot files - here zeros:
