@@ -21215,7 +21215,7 @@ pub const ALL: &[Scenario] = &[
     },
     Scenario {
         name: "native-utils-linux",
-        about: "Родные утилиты оболочки из слоя Linux (21.12): bash корня Debian находит awk/grep/sed/find/xargs в /usr/lib/coreutils/bin (PATH ядра раньше /usr/bin), родная программа после execve видит пути глазами Linux (/tmp - раздел состояния, текущий каталог bash) и пишет в канал bash; /usr/bin/awk по полному пути - родной. Символьные ссылки родных программ (22.12, SYS_SYMLINK): ln -s, readlink, ls -l, cp -P, find -type l, realpath из оболочки FossAi и из bash; ссылку родного ln читают readlink/stat Debian, cp -RP копирует ссылки ссылками, ссылку ln Debian - родные; rm снимает ссылку, а не цель.",
+        about: "Родные утилиты оболочки из слоя Linux (21.12): bash корня Debian находит awk/grep/sed/find/xargs в /usr/lib/coreutils/bin (PATH ядра раньше /usr/bin), родная программа после execve видит пути глазами Linux (/tmp - раздел состояния, текущий каталог bash) и пишет в канал bash; /usr/bin/awk по полному пути - родной. Символьные ссылки родных программ (22.12, SYS_SYMLINK): ln -s, readlink, ls -l, cp -P, find -type l, realpath из оболочки FossAi и из bash; ссылку родного ln читают readlink/stat Debian, cp -RP копирует ссылки ссылками, ссылку ln Debian - родные; rm снимает ссылку, а не цель. Времена файлов (22.12): родные touch -d, cp -p, cp --preserve=timestamps, cp -a каталога со ссылкой - stat Debian видит те же mtime.",
         target: Target::Installed,
         usb_only: false,
         tablet: false,
@@ -21260,6 +21260,9 @@ pub const ALL: &[Scenario] = &[
             // Символьные ссылки (22.12). Оболочка FossAi: системные пути
             // (`/var/tmp` - это `/tmp` слоя Linux); ls и cp - её встроенные,
             // родные - через `coreutils`.
+            // Остатки прерванного прогона (диск цепочки переживает прогоны).
+            Step::Line("coreutils rm -rf /var/tmp/ns /var/tmp/nscopy /var/tmp/nsa"),
+            Step::Wait(1_000),
             Step::Line("coreutils mkdir -p /var/tmp/ns/d"),
             Step::Wait(1_000),
             Step::Line("printf ns-%s-%d\\n payload 41 | tee /var/tmp/ns/d/f.txt"),
@@ -21304,7 +21307,23 @@ pub const ALL: &[Scenario] = &[
             // rm снимает ссылку, а не то, на что она указывает.
             Step::Line("bash -c \"rm /tmp/ns/nsdir2 && test ! -e /tmp/ns/nsdir2 && test -f /tmp/ns/d/f.txt && echo gone-$((6*7))\""),
             Step::Await("gone-42", 60_000),
-            Step::Line("bash -c \"rm -rf /tmp/ns /tmp/nscopy; /usr/bin/readlink /tmp/ns/lnk; echo rc-$?\""),
+            // Времена файлов (22.12, SYS_UTIMES из std): родные touch -d,
+            // cp -p, cp -a; время видит stat Debian.
+            Step::Line("bash -c \"touch -d @981173106 /tmp/ns/d/f.txt && /usr/bin/stat -c tmd-%Y /tmp/ns/d/f.txt\""),
+            Step::Await("tmd-981173106", 60_000),
+            Step::Line("bash -c \"cp -p /tmp/ns/d/f.txt /tmp/ns/fp.txt && /usr/bin/stat -c cpp-%Y /tmp/ns/fp.txt\""),
+            Step::Await("cpp-981173106", 60_000),
+            Step::Line("bash -c \"cp --preserve=timestamps /tmp/ns/d/f.txt /tmp/ns/fq.txt && /usr/bin/stat -c cpt-%Y /tmp/ns/fq.txt\""),
+            Step::Await("cpt-981173106", 60_000),
+            // cp -a каталога со ссылкой: время файла, ссылка ссылкой, время
+            // каталога то же; время ссылки не хранится - utimensat с
+            // AT_SYMLINK_NOFOLLOW на ссылке ничего не делает (цель не трогает).
+            Step::Line("bash -c \"touch -d @981173000 /tmp/ns/d && cp -a /tmp/ns/d /tmp/nsa && /usr/bin/stat -c cpad-%Y /tmp/nsa/f.txt /tmp/nsa && /usr/bin/readlink /tmp/nsa/zq | sed s/^/cpal-/\""),
+            Step::Await("cpad-981173106", 60_000),
+            Step::Await("cpad-981173000", 60_000),
+            Step::Await("cpal-f.txt", 60_000),
+            Step::Absent("preserving times"),
+            Step::Line("bash -c \"rm -rf /tmp/ns /tmp/nscopy /tmp/nsa; /usr/bin/readlink /tmp/ns/lnk; echo rc-$?\""),
             Step::Await("rc-1", 60_000),
             Step::Absent("Function not implemented"),
             Step::Absent("command not found"),

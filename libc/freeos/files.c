@@ -468,12 +468,25 @@ static int set_times(long target, long len, const struct timespec times[2]) {
     return code < 0 ? freeos_set_errno(code) : 0;
 }
 
+static long link_text(const char *full, char *buf, size_t size);
+
+/* `AT_SYMLINK_NOFOLLOW` (22.12, `cp -a`, `touch -h`, `std::fs::set_times_nofollow`):
+ * если последнее имя - символьная ссылка, времени у неё нет (таблица ссылок
+ * ядра хранит только текст, `lstat` показывает нули) - вызов ничего не
+ * делает и возвращает 0, как будто время поставлено. Иначе ядро пошло бы по
+ * ссылке и переставило время чужого файла (цели), а `EPERM` ломал бы `cp -a`
+ * каталога со ссылками. Не ссылка - то же, что без флага. */
 int utimensat(int dir, const char *path, const struct timespec times[2], int flags) {
-    (void)flags;
     char buf[FREEOS_PATH_LIMIT + 1];
     const char *full = at_path(dir, path, buf);
     if (full == NULL) {
         return -1;
+    }
+    if (flags & AT_SYMLINK_NOFOLLOW) {
+        char text[FREEOS_PATH_LIMIT + 1];
+        if (link_text(full, text, sizeof text) >= 0) {
+            return 0;
+        }
     }
     return set_times((long)full, (long)strlen(full), times);
 }

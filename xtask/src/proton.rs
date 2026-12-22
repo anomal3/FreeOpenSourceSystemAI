@@ -545,11 +545,10 @@ pub fn build(arch: Arch) -> Result<()> {
         # Своя glibc (2.41) первой: модули GE собраны под 2.38+.\n\
         export LD_LIBRARY_PATH=$P/glibc:$P/lib/x86_64-linux-gnu:$P/lib\n\
         export WINEDLLPATH=$P/lib/vkd3d:$P/lib/wine\n\
-        # `/bin` корня Debian - раньше родных утилит (22.12): ядро ставит\n\
-        # /usr/lib/coreutils/bin перед /usr/bin, а родные `ln -s` и `readlink`\n\
-        # символьных ссылок не умеют (ENOSYS) - префикс оставался без\n\
-        # dosdevices/c:, и Wine не находил kernel32.dll.\n\
-        export PATH=$P/bin:/bin:$PATH\n\
+        # Утилиты - родные (/usr/lib/coreutils/bin раньше /usr/bin): с 22.12\n\
+        # они умеют символьные ссылки (ln -s, readlink - dosdevices/c:) и\n\
+        # времена файлов (cp -p/-a, --preserve=timestamps живой флешки).\n\
+        export PATH=$P/bin:$PATH\n\
         export FONTCONFIG_FILE=$P/share/wine/fonts.conf\n\
         export XDG_RUNTIME_DIR=/run/user/0\n\
         export WAYLAND_DISPLAY=wayland-0\n\

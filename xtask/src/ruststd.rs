@@ -355,8 +355,11 @@ const NEXT_TO_HORIZON: &[(&str, &[usize])] = &[
     ("sys/process/unix/mod.rs", &[2, 16]),
     // current_exe и домашний каталог через getpwuid_r — нет.
     ("sys/paths/unix.rs", &[386, 442, 456]),
-    // stat со st_atim/st_mtim, без openat/unlinkat/futimens.
-    ("sys/fs/unix.rs", &[271, 572, 600, 612, 640, 985, 1560, 1627, 1948, 2024, 2314, 2330]),
+    // stat со st_atim/st_mtim, без openat/unlinkat. Времена файла (22.12) -
+    // общая ветка unix: `File::set_times` - futimens, `fs::set_times` и
+    // `set_times_nofollow` - utimensat libc/freeos (строки 1560, 1627, 2024
+    // здесь больше не правятся).
+    ("sys/fs/unix.rs", &[271, 572, 600, 612, 640, 985, 1948, 2314, 2330]),
 ];
 
 fn patch_std(library: &Path) -> Result<()> {
