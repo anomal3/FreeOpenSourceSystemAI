@@ -74,17 +74,30 @@ const struct pci_device_id *pci_match_id(const struct pci_device_id *ids, struct
 	return NULL;
 }
 
-const char *ldh_pci_claims(u16 vendor, u16 device)
+/* Which driver claims vendor:device of class `class` (base, sub, interface;
+ * LDH_CLASS_UNKNOWN - not known: entries that match by class alone are left
+ * out, 22.12 - sdhci-pci takes every SD host controller by its class, and
+ * without the class it would claim any card). */
+const char *ldh_pci_claims_class(u16 vendor, u16 device, u32 class)
 {
 	struct pci_driver *drv;
 	const struct pci_device_id *id;
 
 	list_for_each_entry(drv, &drivers, ldh_list)
-		for (id = drv->id_table; id && !id_is_end(id); id++)
+		for (id = drv->id_table; id && !id_is_end(id); id++) {
+			if (id->class_mask && (class == LDH_CLASS_UNKNOWN ? id->vendor == (u32)PCI_ANY_ID && id->device == (u32)PCI_ANY_ID
+									: ((id->class ^ class) & id->class_mask) != 0))
+				continue;
 			if ((id->vendor == (u32)PCI_ANY_ID || id->vendor == vendor) &&
 			    (id->device == (u32)PCI_ANY_ID || id->device == device))
 				return drv->name;
+		}
 	return NULL;
+}
+
+const char *ldh_pci_claims(u16 vendor, u16 device)
+{
+	return ldh_pci_claims_class(vendor, device, LDH_CLASS_UNKNOWN);
 }
 
 /* ---- The function --------------------------------------------------------------- */

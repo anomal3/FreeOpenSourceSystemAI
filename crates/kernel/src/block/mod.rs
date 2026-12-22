@@ -34,6 +34,8 @@
 
 pub mod ahci;
 pub mod cache;
+/// Card readers of the Linux driver host (22.12).
+pub mod ldhost;
 pub mod nvme;
 
 use alloc::boxed::Box;

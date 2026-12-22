@@ -657,6 +657,8 @@ struct class {
 	const void *(*namespace)(const struct device *dev);
 	void (*get_ownership)(const struct device *dev, kuid_t *uid, kgid_t *gid);
 	const struct kobj_ns_type_operations *ns_type;
+	/* 22.12 (mmc_host_class): the machine never goes down under the host. */
+	int (*shutdown_pre)(struct device *dev);
 };
 struct kobj_uevent_env { char buf[256]; int buflen; };
 #define add_uevent_var(env, fmt, ...) 0
@@ -682,7 +684,14 @@ void device_destroy(const struct class *cls, u32 devt);
 #define device_find_child(dev, data, match) NULL
 #define dev_pm_set_driver_flags(dev, f) do { } while (0)
 #define MKDEV(ma, mi) (((ma) << 20) | (mi))
-struct platform_device { const char *name; int id; struct device dev; };
+struct mfd_cell;
+struct platform_device {
+	const char *name;
+	int id;
+	struct device dev;
+	/* 22.12: the cell of a multi-function device (mfd_add_devices, blk.c). */
+	const struct mfd_cell *mfd_cell;
+};
 struct platform_device_id { char name[20]; unsigned long driver_data; };
 struct platform_driver {
 	int (*probe)(struct platform_device *);

@@ -462,6 +462,42 @@ impl Program {
         Ok((name, radio))
     }
 
+    /// Make the held device `handle` a card reader of the system through the
+    /// block ring `LDB1` at `ring_phys` (`SYS_NETDEV`, `NETDEV_BLOCK_REGISTER`,
+    /// 22.12; see `block::ldhost`).
+    pub fn netdev_block_register(&mut self, handle: usize, ring_phys: u64) -> Result<&'static str, DriverError> {
+        use user_abi::{BLKRING_BYTES, BLKRING_MAGIC, BLKRING_MAGIC_AT, BLKRING_NAME_AT, BLKRING_NAME_BYTES};
+        let held = self.devices.get(handle).and_then(Option::as_ref).ok_or(DriverError::BadHandle)?;
+        let (slot, address) = (held.slot, held.device.address);
+        let buffer = self.dma.iter().find(|buffer| buffer.phys().as_u64() == ring_phys).ok_or(DriverError::NotFound)?;
+        if buffer.len() < BLKRING_BYTES {
+            return Err(DriverError::Invalid);
+        }
+        let base = buffer.virt().as_usize();
+        // SAFETY: the buffer is the caller's own, mapped for the kernel, and
+        // at least `BLKRING_BYTES` long (checked above).
+        let (magic, raw) = unsafe {
+            (
+                ((base + BLKRING_MAGIC_AT) as *const u32).read_volatile(),
+                core::array::from_fn::<u8, BLKRING_NAME_BYTES, _>(|at| ((base + BLKRING_NAME_AT + at) as *const u8).read_volatile()),
+            )
+        };
+        if magic != BLKRING_MAGIC {
+            return Err(DriverError::Invalid);
+        }
+        let len = raw.iter().position(|&byte| byte == 0).ok_or(DriverError::Invalid)?;
+        let name = &raw[..len];
+        if name.is_empty() || !name.iter().all(|&byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-') {
+            return Err(DriverError::Invalid);
+        }
+        let name = hosted_name(core::str::from_utf8(name).map_err(|_| DriverError::Invalid)?, "linux");
+        if !crate::block::ldhost::attach(base, slot, name) {
+            return Err(DriverError::Taken);
+        }
+        crate::devices::reclaim(address, name);
+        Ok(name)
+    }
+
     /// The place of the held device `handle` (for `NETDEV_UNREGISTER`).
     pub fn netdev_slot(&self, handle: usize) -> Option<usize> {
         self.devices.get(handle).and_then(Option::as_ref).map(|held| held.slot)
@@ -607,6 +643,7 @@ impl Program {
             // be given back, and the stack must not touch it any more.
             crate::net::ldhost::detach(held.slot);
             crate::wifi::ldhost::detach(held.slot);
+            crate::block::ldhost::detach(held.slot);
             // SAFETY: устройство принадлежало программе, и она кончилась.
             unsafe { held.device.quiesce() };
             // Линия гаснет со стороны устройства (`quiesce` ставит `Interrupt

@@ -110,7 +110,7 @@ const HIDDEN: [(&str, &[&str]); 2] = [("debian", &["debian-12.fpk"]), ("craftupd
 
 /// Small packages every system gets: sample packages and the edu driver
 /// (`drvd` looks for drivers in `/media`).
-const ALWAYS: [&str; 13] = [
+const ALWAYS: [&str; 14] = [
     "hello-1.0.fpk",
     "extra-1.0.fpk",
     "orphan-1.0.fpk",
@@ -134,6 +134,9 @@ const ALWAYS: [&str; 13] = [
     // a network.
     "ldhost-wifi-1.0.fpk",
     "ldhost-wifi-firmware-20261124.fpk",
+    // The host of the card readers (22.12): an SD card in a Realtek reader or
+    // an SD host controller, without a network.
+    "ldhost-storage-1.0.fpk",
 ];
 
 /// Index of the component with this id.

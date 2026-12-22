@@ -25,6 +25,7 @@ unsafe extern "C" {
     fn ldh_modules_init() -> c_int;
     fn ldh_wl_selftest() -> c_int;
     fn ldh_pci_claims(vendor: u16, device: u16) -> *const c_char;
+    fn ldh_pci_claims_class(vendor: u16, device: u16, class: u32) -> *const c_char;
     fn ldh_pci_probe(handle: c_long, address: *const c_char) -> c_int;
     fn ldh_netdev_first() -> *mut c_void;
     fn ldh_netdev_name(netdev: *mut c_void) -> *const c_char;
@@ -35,6 +36,52 @@ unsafe extern "C" {
     fn ldh_netdev_rx_frames(netdev: *mut c_void) -> u64;
     fn ldh_netdev_tx_frames(netdev: *mut c_void) -> u64;
     fn ldh_poll(irqs: c_long) -> u32;
+    fn ldh_blk_state(info: *mut BlkInfo) -> c_int;
+    fn ldh_blk_rw(write: c_int, lba: u64, count: u32, buf: *mut c_void) -> c_int;
+    fn ldh_blk_max_sectors() -> u32;
+    fn ldh_blk_host() -> c_int;
+}
+
+/// `struct ldh_blk_info` of `compat/include/ldhost/blk.h` (22.12): the card
+/// the block bridge serves.
+#[repr(C)]
+pub struct BlkInfo {
+    pub generation: u32,
+    pub present: u32,
+    pub read_only: u32,
+    pub sector_size: u32,
+    pub sectors: u64,
+    pub name: [u8; 64],
+    pub driver: [u8; 24],
+}
+
+/// The card of the block bridge (the storage host; the others say "none").
+pub fn blk_state() -> BlkInfo {
+    let mut info = BlkInfo { generation: 0, present: 0, read_only: 0, sector_size: 0, sectors: 0, name: [0; 64], driver: [0; 24] };
+    // SAFETY: the structure is the layer's, filled in place.
+    unsafe { ldh_blk_state(&mut info) };
+    info
+}
+
+/// Read or write `buf.len() / 512` sectors at `lba` through the MMC core: 0 or
+/// -errno of Linux.
+pub fn blk_rw(write: bool, lba: u64, buf: &mut [u8]) -> i32 {
+    // SAFETY: the buffer is the caller's, `count` sectors long; the layer
+    // copies through its own DMA buffer.
+    unsafe { ldh_blk_rw(c_int::from(write), lba, (buf.len() / 512) as u32, buf.as_mut_ptr().cast()) }
+}
+
+/// Is this the storage host (`ldhost-storage`, the layer built with
+/// `LDH_STORAGE`): the device is a card reader, not a network card.
+pub fn storage_host() -> bool {
+    // SAFETY: no arguments.
+    unsafe { ldh_blk_host() != 0 }
+}
+
+/// The most sectors the card's host takes in one request.
+pub fn blk_max_sectors() -> u32 {
+    // SAFETY: no arguments.
+    unsafe { ldh_blk_max_sectors() }
 }
 
 /// A text of C as `&str` ("?" if it is not UTF-8).
@@ -64,6 +111,15 @@ pub fn wl_selftest() -> i32 {
 pub fn claims(vendor: u16, device: u16) -> Option<&'static str> {
     // SAFETY: numbers in, a static name or null out.
     let name = unsafe { ldh_pci_claims(vendor, device) };
+    (!name.is_null()).then(|| text(name))
+}
+
+/// The same with the class of the card (`base << 16 | sub << 8 | interface`,
+/// 22.12): drivers that take a whole class (sdhci-pci - every SD host
+/// controller) are asked too.
+pub fn claims_class(vendor: u16, device: u16, class: u32) -> Option<&'static str> {
+    // SAFETY: numbers in, a static name or null out.
+    let name = unsafe { ldh_pci_claims_class(vendor, device, class) };
     (!name.is_null()).then(|| text(name))
 }
 

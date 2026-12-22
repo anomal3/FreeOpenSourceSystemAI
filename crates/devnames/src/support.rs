@@ -143,4 +143,15 @@ mod tests {
         assert_eq!(note(0x14e4, 0x43a3, None), None);
         assert_eq!(note(0x10ec, 0x5209, None), None);
     }
+
+    #[test]
+    fn realtek_card_readers_have_a_driver_now() {
+        // 22.12: the Sony VAIO's RTS5209 and the other Realtek PCIe readers
+        // are rtsx_pci's in the storage host (package `ldhost-storage`): no
+        // "no driver" note for any of them.
+        for device in [0x5209, 0x5227, 0x5228, 0x5229, 0x522a, 0x5249, 0x524a, 0x525a, 0x5260, 0x5261, 0x5287, 0x5289] {
+            assert_eq!(support(0x10ec, device, None), None, "{device:04x}");
+            assert_eq!(note(0x10ec, device, None), None, "{device:04x}");
+        }
+    }
 }

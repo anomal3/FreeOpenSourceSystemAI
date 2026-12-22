@@ -452,3 +452,90 @@ e1e430ccbd3be73efc5cd224815606c26ef59a373c269a3a2946de1d1d40f585  include/uapi/l
 ```
 
 `include/uapi/linux/wireless.h` (типы Wireless Extensions) - для открытой части Broadcom wl (`../broadcom-wl`): `compat/include/linux/wireless.h` подключает его через `#include_next`.
+
+## Кардридеры: MMC-ядро, sdhci-pci, rtsx_pci (22.12)
+
+Хост `ldhost-storage` (`MODULES.storage`, пакет `ldhost-storage`): MMC-ядро Linux (`drivers/mmc/core`, без `block.c`/`queue.c` - вместо `mmc_block` свой мост `../compat/src/blk.c`), `sdhci` + `sdhci-pci` (SD-контроллеры по классу `0805`), `rtsx_pci` (ядро кардридеров Realtek PCIe, MFD) + `rtsx_pci_sdmmc`. Заголовки подсистемы - `include/linux/mmc/*`, `include/linux/rtsx_{pci,common}.h`, `include/linux/mfd/core.h`, `include/trace/events/mmc.h` - из того же тега без правок.
+
+| Модуль | Каталог | Проверено |
+|---|---|---|
+| `mmc_core` | `drivers/mmc/core` | QEMU `-device sdhci-pci -device sd-card`, сценарий `ldhost-block` |
+| `sdhci`, `sdhci_pci` | `drivers/mmc/host` (`sdhci*`, `cqhci.h`) | там же |
+| `rtsx_pci` | `drivers/misc/cardreader` (`rtsx_pcr.*`, `rts5*`, `rtl8411.c`) | сборка, `ldhost --claims 10ec:5209` |
+| `rtsx_pci_sdmmc` | `drivers/mmc/host/rtsx_pci_sdmmc.c` | сборка |
+
+SHA-256 файлов (v6.12):
+
+```text
+42f74ac28ee6940c696013e99e3f72e34aa16ede693375a3528656ff52c2107d  drivers/misc/cardreader/Makefile
+8ac8796757aa545841563409161d4c3ac116883423355182aa2eb9890d902737  drivers/misc/cardreader/rtl8411.c
+6a4b486a0ba4cd78d80ed08997239e54981ebff7a300f6596fc1bbe5b1f03f54  drivers/misc/cardreader/rts5209.c
+54a9a89335b7283c1075f75ebfe53a89cbb4d7e364e3b69a9770151841880201  drivers/misc/cardreader/rts5227.c
+135ae6b66649cc6bcf3dc33d9175446e8d5211aa7c9fac81e2b3f695ccc4cf87  drivers/misc/cardreader/rts5228.c
+a385d4db05a1aeaf3b2dda34942880b51d1441e817a4dcf04e650cfbbd9eab89  drivers/misc/cardreader/rts5228.h
+fd352fcd7ff00a8557ae8eafc57ceaa71ad5a2053aa597059db92edced7fb591  drivers/misc/cardreader/rts5229.c
+59977a82718c1b54c71ed0cb67c8ce62a1ac943cce650c1e1d99c3bb63e83809  drivers/misc/cardreader/rts5249.c
+a3851e976764537969628e275420af41758506e3cfa377683fb1dd6e5566db4f  drivers/misc/cardreader/rts5260.c
+9a1164cffe3254b84174e8f3a08226a0402323a772840b8ebf45bf55a5a6d34c  drivers/misc/cardreader/rts5260.h
+e843d953f039672c04951f62680960c6e8d5a912748b01254152a1606116d534  drivers/misc/cardreader/rts5261.c
+ac9f62949093505c3b999122232893c6e4ac0abc18c2bc1270dc7c31c528bad7  drivers/misc/cardreader/rts5261.h
+dcdcb79654ba43f94629ca8fefbf117579f7d701d7a8e44802f0b1ccf1cac1d2  drivers/misc/cardreader/rts5264.c
+8a293474e8be57b0478d7be71b10adc7b8cc94af7b5f4b9fb0e736e927516a15  drivers/misc/cardreader/rts5264.h
+68fb18eee5ac81fb4fc89c0be9c9931327736aef4640b4e2fd79523669de4297  drivers/misc/cardreader/rtsx_pcr.c
+1795f6356528a6c7313836e27f1a8374099f0bd8e5ba189ea0169ded6936566f  drivers/misc/cardreader/rtsx_pcr.h
+597ba07dce6d38da17ac068496e6341c8ae4d4aadbb70bbb45efea0f5264480c  drivers/mmc/core/Makefile
+8996a623d36c1051c5633330d3ee8f83867fa00071797c82801bb5e8dcd598b7  drivers/mmc/core/bus.c
+bea2339b580d977a468f1421d42db322eae9001dd69ed818b24d94a3f1caf50f  drivers/mmc/core/bus.h
+af7288209a62b3c0ffb47490f3f73d0cff1641289348c692e826030608e68ec0  drivers/mmc/core/card.h
+c17b20f781a8f630aaf0c9f3bcfeb106838e123bbbf509ad46657b1906e705d0  drivers/mmc/core/core.c
+023791e7b61ab939732bb154008819baef5a333e17a3358fa3c49628f80a6927  drivers/mmc/core/core.h
+d72e9d095c95e50e33c25f76d91e15d12086670d834664622200c6d4f9768836  drivers/mmc/core/crypto.h
+3670eaf5bf60eaade5fb5461266624b6a2f019a2afc5ee08ff8db8d6063d1e0a  drivers/mmc/core/host.c
+f64e5d2b7b7e418427d3016ff6e5da18dfe475bc9da5a2a936536215c4b82212  drivers/mmc/core/host.h
+0fd7f3f2df4561ccdbfd215bd50c078a2454f1653a8a3f1a77908606a250df96  drivers/mmc/core/mmc.c
+4e42bfe626bbad9ae01a4e32bdffe7543eadf6c23ac02c88191a614f8a62f0c4  drivers/mmc/core/mmc_ops.c
+5d166e093b627fbe367ee8ff3c5a095c74b59dfcccc48ce14cd39eed096de647  drivers/mmc/core/mmc_ops.h
+0be2f4881479e0bdf7b3c5bc48aa825dfe54e4a1ca3dad8ccf3656493d2d15a6  drivers/mmc/core/pwrseq.h
+fe1fb358da9b5a9d381a621f31bc92cbe7fbffa5a6b8ed34a46e28f9652eb0f3  drivers/mmc/core/quirks.h
+e1f76dc225cc162d6d8f3828061a50477e51f4f97f65735662aafd6d4a2fe9ad  drivers/mmc/core/regulator.c
+5ea1db39583424d71a75b47ce6e63c2aa5ace8fe41edc4ab52c599286b58421c  drivers/mmc/core/sd.c
+1cc2af546d717c5aa6c160579151a1692eecb1d5cf889c41d0d43e0959d57f29  drivers/mmc/core/sd.h
+0875042e7ee9deb24752db74986fb2874cbef649de13b076a012a1d8911123b9  drivers/mmc/core/sd_ops.c
+1d88160d957dcda1a85baa027863b9764614c2f67e49c1073ccf1c521eb08773  drivers/mmc/core/sd_ops.h
+8d987907e9ec106d3b3eab4b99bd8f368448acd0af62244b486d25205044b5f7  drivers/mmc/core/sdio.c
+c76709c59e844a70e359f3e3c3a207c84270c7f7fe859fc9a5466ca8d083c3ba  drivers/mmc/core/sdio_bus.c
+90fff82db1ddfb51a507a0034e3b6e655f00ba276505d97e34d61b7902457175  drivers/mmc/core/sdio_bus.h
+5ff82f36a6c15fb9bb8836ec54bb53c44a0be9210e898a0db647bc702716d118  drivers/mmc/core/sdio_cis.c
+2f1c2c20a5f297b75251306d48bcbc819b7cfb76361341b22bac566b1e85ac6a  drivers/mmc/core/sdio_cis.h
+2f9db1b81f01d359faa689fb7609c04d6a9fdd7d833d16e201f74d7201e51e44  drivers/mmc/core/sdio_io.c
+fd5785b240e66db8f658eaaedc22cd647535ea305a9179e7f66b9ae2527deabe  drivers/mmc/core/sdio_irq.c
+23e6cd52c802263e69e95eacc4054a9afcd751da746ef6fa53f8312f93a7aa29  drivers/mmc/core/sdio_ops.c
+d03784b8dae3b5ce7de79a0d3b253756ffa29c3d77fd686bd6af20682530f341  drivers/mmc/core/sdio_ops.h
+27ba1d708e3fe8cf6803d775160b4b547c9d9bdab5872e3bf9f5badfc8c7e665  drivers/mmc/core/slot-gpio.c
+35237d9f6ec7c01f97cd7f2a864889f33b914bdf090adb12a2df61228367a63e  drivers/mmc/core/slot-gpio.h
+e22319406349844945b235dc69f0213f6586878f81735da3dbeb4ea13c5fc16e  drivers/mmc/host/Makefile
+4ec437d2e7709adf685bb821b2d8bb9aa63035818ba2b81b54c8875f63b46be7  drivers/mmc/host/cqhci.h
+73cc3257562823bd5216f73b02742e0e4d14c9e4b0e92ce6dafc35520cdfe895  drivers/mmc/host/rtsx_pci_sdmmc.c
+f6fd45be226640adb257d3a2ab8230bc9cf8c40a88ba13f4a720a42239d9e54c  drivers/mmc/host/sdhci-cqhci.h
+335114f8d76ec98c35492b283a0e6d2176fb35734032f7f1f4b22769032e9fb7  drivers/mmc/host/sdhci-pci-arasan.c
+1f881b973a7d424f9b02d31fcb84849add981637591d142bb074d4d5e17374e1  drivers/mmc/host/sdhci-pci-core.c
+550b33f32e2f514f7eec89620d40dc933642fa9fd1ec8c83d35ad3b05d824a23  drivers/mmc/host/sdhci-pci-dwc-mshc.c
+5f708632f26e7e1119dd9bdb889d99c207aa4b0dc77a539396c0fca62f242ef4  drivers/mmc/host/sdhci-pci-gli.c
+8381112b6f6754a45e14c56df43fe364083c6de3abe732c03b8b73865ad5bf01  drivers/mmc/host/sdhci-pci-o2micro.c
+00e00b7f114cb6d9c458bf2a53ce19a7254d4a0c9ffc6b284eb955ff731276e5  drivers/mmc/host/sdhci-pci.h
+362b77b92cab1daacf1585caaea6a3c51c4912dd06b1341f1355d4c70f2efad0  drivers/mmc/host/sdhci.c
+07d7cf26124a46c3a3bae77a379b389177b838c98c8febfbcf5c766b8ea956ea  drivers/mmc/host/sdhci.h
+b453ddb89ee8069671ac103803c1377b6363013b69850bdb6655de9499e976af  include/linux/mfd/core.h
+2b3dc5ad3b10f230a5155fc4b401cf48bdb6e465c379bb84069a440cd6a8ee25  include/linux/mmc/card.h
+6e6a0551c2499a00a106add2d13f3187581d9ef702672effe8fdb6c06ee153ee  include/linux/mmc/core.h
+a167650e0d02c821d89ebe016290f38378c38b4b8fef366bf4ccca9fc9495597  include/linux/mmc/host.h
+50a03b69f2a0c19c7c24d69d5a537fa76defdfc6a9cc7738a1c7d8751bdd5775  include/linux/mmc/mmc.h
+7ae8b662b02f756ab782c500c648b42a320a1e43db8d66f5822668c35a18d073  include/linux/mmc/pm.h
+4fcb402eb44225ddaafe8a1993daff0e107183f82144be925150548d0c31fae5  include/linux/mmc/sd.h
+c2657f975c3f38c5c1071c63c7638913cc227296794010d3745d15e1fe414cbe  include/linux/mmc/sdio.h
+35a4f06a40c80d425eb459d00a6fedce6963ab2b5a9c12b386465ebd2d0b6b79  include/linux/mmc/sdio_func.h
+6de142c5057c4442ce36fa2fd6965b3b9177b31bd1924237d43e969ddbd345ee  include/linux/mmc/slot-gpio.h
+fe2c727bffa4fdcd771636dd207f80329a52b12d4d2b2f949278f005f848b782  include/linux/rtsx_common.h
+4dc7225b325a8a06473be33a877734db0f18b7d5e130990b9e59b6ac5399384e  include/linux/rtsx_pci.h
+f400133f0699151e96bc2fcebdffb6ce67b143887d214b0259164cced5953114  include/trace/events/mmc.h
+```

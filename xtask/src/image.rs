@@ -757,6 +757,8 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     String::from(crate::package::LDHOST_NET_ESP)
                 } else if package.file_name == crate::package::LDHOST_WIFI_FILE {
                     String::from(crate::package::LDHOST_WIFI_ESP)
+                } else if package.file_name == crate::package::LDHOST_STORAGE_FILE {
+                    String::from(crate::package::LDHOST_STORAGE_ESP)
                 } else if package.file_name == crate::ldwififw::file_name() {
                     String::from(crate::ldwififw::ESP_NAME)
                 } else if package.file_name == crate::ldnetfw::file_name() {

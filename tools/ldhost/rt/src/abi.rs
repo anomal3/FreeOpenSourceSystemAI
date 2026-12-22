@@ -203,6 +203,64 @@ pub const WIFIDEV_DRIVER_RTLWIFI: u32 = 10;
 pub const WIFIDEV_DRIVER_BRCMSMAC: u32 = 11;
 pub const WIFIDEV_DRIVER_BROADCOM_WL: u32 = 12;
 
+// --- The block ring (SYS_NETDEV, NETDEV_BLOCK_REGISTER; 22.12) --------------------
+//
+// A card reader in the host is a removable disk of the kernel: a page of
+// header (the medium, its size, one request at a time), then the data of the
+// request. The kernel writes the request (op, lba, count; the data of a
+// write), then bumps the request sequence and kicks the host (as a frame of
+// the network ring does); the host does it, writes the status (0 or -errno)
+// and the data of a read, then sets the done sequence to the request's and
+// rings `NETDEV_DOORBELL`. The medium fields and the generation (bumped on
+// every insert and removal) are the host's; it rings the doorbell after
+// changing them.
+
+/// [`SYS_NETDEV`]: register the block ring of the held device.
+pub const NETDEV_BLOCK_REGISTER: usize = 5;
+/// First word of the header: `LDB1`.
+pub const BLKRING_MAGIC: u32 = 0x3142_444C;
+pub const BLKRING_MAGIC_AT: usize = 0;
+/// `u32`: [`BLKRING_FLAG_MEDIA`], [`BLKRING_FLAG_READ_ONLY`].
+pub const BLKRING_FLAGS_AT: usize = 4;
+/// `u32`: bytes of a sector (512).
+pub const BLKRING_SECTOR_SIZE_AT: usize = 8;
+/// `u32`: bumped on every insert and removal of the medium.
+pub const BLKRING_GENERATION_AT: usize = 12;
+/// `u64`: sectors of the medium.
+pub const BLKRING_SECTORS_AT: usize = 16;
+/// `u32`: the most sectors of one request (the data area or less).
+pub const BLKRING_MAX_SECTORS_AT: usize = 24;
+/// The driver's name, zero-terminated (`rtsx_pci`, `sdhci-pci`).
+pub const BLKRING_NAME_AT: usize = 32;
+pub const BLKRING_NAME_BYTES: usize = 24;
+/// The medium, UTF-8, zero-terminated (`SDHC SC16G 14.8 GiB`).
+pub const BLKRING_PRODUCT_AT: usize = 64;
+pub const BLKRING_PRODUCT_BYTES: usize = 64;
+/// `u32` request sequence (the kernel writes).
+pub const BLKRING_REQ_SEQ_AT: usize = 256;
+/// `u32` [`BLK_OP_READ`], [`BLK_OP_WRITE`], [`BLK_OP_FLUSH`].
+pub const BLKRING_REQ_OP_AT: usize = 260;
+/// `u32` sectors of the request.
+pub const BLKRING_REQ_COUNT_AT: usize = 264;
+/// `u64` first sector of the request.
+pub const BLKRING_REQ_LBA_AT: usize = 272;
+/// `u32` done sequence (the host writes).
+pub const BLKRING_DONE_SEQ_AT: usize = 320;
+/// `i32` status of the done request: 0 or -errno of Linux.
+pub const BLKRING_DONE_STATUS_AT: usize = 324;
+pub const BLKRING_HEADER_BYTES: usize = 4096;
+/// The data of one request.
+pub const BLKRING_DATA_BYTES: usize = 65536;
+/// The whole ring.
+pub const BLKRING_BYTES: usize = BLKRING_HEADER_BYTES + BLKRING_DATA_BYTES;
+/// A medium is in.
+pub const BLKRING_FLAG_MEDIA: u32 = 1;
+/// It must not be written.
+pub const BLKRING_FLAG_READ_ONLY: u32 = 2;
+pub const BLK_OP_READ: u32 = 1;
+pub const BLK_OP_WRITE: u32 = 2;
+pub const BLK_OP_FLUSH: u32 = 3;
+
 // --- Errors (negative answers) --------------------------------------------------
 
 /// Not allowed.

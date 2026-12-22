@@ -61,6 +61,9 @@ const ISO_POINTS: [&str; 4] = ["/iso-usb", "/iso-usb1", "/iso-usb2", "/iso-usb3"
 pub enum StorageHandle {
     Xhci(xhci::StorageHandle),
     Ehci(ehci::StorageHandle),
+    /// 22.12: a card in a reader of the Linux driver host (rtsx_pci,
+    /// sdhci-pci; `block::ldhost`) - mounted the same way, not a USB disk.
+    Hosted(crate::block::ldhost::HostedHandle),
 }
 
 impl StorageHandle {
@@ -69,6 +72,7 @@ impl StorageHandle {
         match self {
             Self::Xhci(h) => xhci::storage_window(h),
             Self::Ehci(h) => ehci::storage_window(h),
+            Self::Hosted(_) => None,
         }
     }
 
@@ -77,6 +81,7 @@ impl StorageHandle {
         match self {
             Self::Xhci(h) => xhci::with_storage_buffers(h, f),
             Self::Ehci(h) => ehci::with_storage_buffers(h, f),
+            Self::Hosted(_) => None,
         }
     }
 
@@ -84,6 +89,7 @@ impl StorageHandle {
         match self {
             Self::Xhci(h) => xhci::storage_bulk(h, dir_in, buffer, len),
             Self::Ehci(h) => ehci::storage_bulk(h, dir_in, buffer, len),
+            Self::Hosted(_) => Err(BulkError::Gone),
         }
     }
 
@@ -92,6 +98,7 @@ impl StorageHandle {
         match self {
             Self::Xhci(h) => xhci::storage_reset(h),
             Self::Ehci(h) => ehci::storage_reset(h),
+            Self::Hosted(_) => {}
         }
     }
 
@@ -100,6 +107,7 @@ impl StorageHandle {
         match self {
             Self::Xhci(_) => "xHCI",
             Self::Ehci(_) => "EHCI",
+            Self::Hosted(_) => "card reader",
         }
     }
 }
@@ -177,7 +185,22 @@ pub fn arrived(handle: StorageHandle) {
 
 /// Накопитель выдернут; размонтирует его [`settle`].
 pub fn gone(handle: StorageHandle) {
+    // A card that came and went before anybody mounted it (22.12, card
+    // readers: in and out within a doorbell) - nothing to unmount.
+    let mut arrived = ARRIVED.lock();
+    if let Some(at) = arrived.iter().position(|known| *known == handle) {
+        arrived.remove(at);
+        return;
+    }
+    drop(arrived);
     GONE.lock().push(handle);
+}
+
+/// Something waits for [`settle`] (22.12: the task of the card readers looks
+/// once more before it ends).
+#[must_use]
+pub fn pending() -> bool {
+    !ARRIVED.lock().is_empty() || !GONE.lock().is_empty()
 }
 
 /// Опросить подключённые накопители и смонтировать их тома; размонтировать
@@ -233,6 +256,22 @@ pub fn settle() {
 
 /// Опросить накопитель и смонтировать первый том, какой откроется.
 fn bring_up(handle: StorageHandle) {
+    // 22.12: a card of a reader in the driver host - already a disk.
+    if let StorageHandle::Hosted(hosted) = handle {
+        let Some(disk) = crate::block::ldhost::open(hosted) else {
+            kprintln!("  usb-storage : the card is gone before it was mounted");
+            return;
+        };
+        kprintln!(
+            "  usb-storage : card reader: card '{}', {} sectors of 512 B ({} MiB){}",
+            disk.name,
+            disk.sectors(),
+            disk.sectors() / 2048,
+            if disk.is_read_only() { ", write-protected" } else { "" }
+        );
+        mount_disk(handle, Shared::new(crate::block::ldhost::boxed(disk)), "sd");
+        return;
+    }
     let disk = match UsbDisk::open(handle) {
         Ok(disk) => disk,
         Err(err) => {
@@ -249,8 +288,12 @@ fn bring_up(handle: StorageHandle) {
         sectors * u64::from(sector) / (1024 * 1024),
         if disk.read_only { ", write-protected" } else { "" }
     );
-    let mut device = Shared::new(Box::new(disk));
-    crate::diskmgr::register("usb", 0, device.clone(), true);
+    mount_disk(handle, Shared::new(Box::new(disk)), "usb");
+}
+
+/// Register the disk that came up and mount the first volume it has.
+fn mount_disk(handle: StorageHandle, mut device: Shared, kind: &'static str) {
+    crate::diskmgr::register(kind, 0, device.clone(), true);
     DISKS.lock().push((handle, device.clone()));
 
     let Some(point) = MOUNTED.lock().iter().position(Option::is_none) else {

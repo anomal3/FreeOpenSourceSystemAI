@@ -2004,6 +2004,10 @@ fn play(
                 hmp.device_del(id).with_context(|| format!("шаг {index}"))?;
             }
             Step::Hmp(command) => {
+                // `{stick}` (22.12, `ldhost-block`): the run's stick image -
+                // the SD card goes back in with `change`.
+                let stick = paths::test_dir().join(format!("{prefix}-stick.img"));
+                let command = &command.replace("{stick}", &crate::util::qemu_path(&stick)?);
                 say!("  [{at:>6} мс] шаг {index}: монитор QEMU: {command}");
                 hmp.command(command).with_context(|| format!("шаг {index}"))?;
             }
@@ -4963,6 +4967,11 @@ fn prepare_drives(
                     crate::package::ldhost_net(arch, built.release, firmware.is_some())?
                 };
                 crate::package::place_media_file(&disk, crate::package::LDHOST_NET_FILE, &bytes)?;
+                // ldhost-block (22.12): the card readers' host of this build.
+                if scenario.name == "ldhost-block" {
+                    let bytes = crate::package::ldhost_storage(arch, built.release)?;
+                    crate::package::place_media_file(&disk, crate::package::LDHOST_STORAGE_FILE, &bytes)?;
+                }
             }
             // Обновление кладётся в образ **до** запуска — так же, как человек
             // положил бы его туда с флешки. Почему не через установочный

@@ -1138,6 +1138,17 @@ fn names_eq(left: &str, right: &str) -> bool {
 // Публичный интерфейс
 // -----------------------------------------------------------------------------
 
+/// The mode of every name of the volume. FAT keeps no owner; a volume mounted
+/// for writing (a USB stick, an SD card, a data volume of «Управление
+/// дисками») is everybody's, as exFAT volumes are (`exfatfs::MODE`) and as
+/// Linux desktops mount removable vfat for the person at the machine (22.12:
+/// with `0755` of root the person on the Live system or the installed one
+/// could not save a file to a stick or a card). Read-only volumes (the ESP
+/// of the system) keep `0755`.
+fn mode_of(volume: &Volume) -> u16 {
+    if volume.writable { 0o777 } else { crate::vfs::Metadata::defaults(crate::vfs::NodeKind::File, 0).mode }
+}
+
 /// Смонтированный том FAT32, только для чтения.
 pub struct Fat32 {
     volume: Arc<Volume>,
@@ -1274,7 +1285,7 @@ impl FatNode {
 impl Node for FatNode {
     fn metadata(&self) -> Metadata {
         let (_, size, mtime) = self.state();
-        Metadata { mtime, ..Metadata::defaults(self.kind, size) }
+        Metadata { mtime, mode: mode_of(&self.volume), ..Metadata::defaults(self.kind, size) }
     }
 
     fn times(&self) -> crate::vfs::Times {
@@ -1339,7 +1350,7 @@ impl Node for FatNode {
                 name: entry.name.clone(),
                 kind: entry.kind(),
                 size: entry.size(),
-                mode: defaults.mode,
+                mode: mode_of(&self.volume),
                 uid: defaults.uid,
                 gid: defaults.gid,
                 // The write time of the entry (24.11; before that the reader

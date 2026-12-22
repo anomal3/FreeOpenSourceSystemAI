@@ -1061,6 +1061,19 @@ pub fn forgotten_on_state(name: &str) -> &'static [&'static str] {
         // `/media`, the next run installs it again (13.12: `ldhost-net` and
         // its firmware package).
         "ldhost-wifi-hwsim" => ldhost_wifi_leftovers(),
+        // 22.12: the card readers' host, installed from `/media` every run.
+        "ldhost-block" => &[
+            "opt/ldhost-storage/bin/ldhost",
+            "opt/ldhost-storage/share/licenses/ldhost/LICENSE",
+            "opt/ldhost-storage/share/licenses/ldhost",
+            "opt/ldhost-storage/share/licenses",
+            "opt/ldhost-storage/share",
+            "opt/ldhost-storage/bin",
+            "opt/ldhost-storage",
+            "var/lib/pkg/ldhost-storage.pkg",
+            "var/lib/drvd/declined",
+            "var/lib/drvd/negative",
+        ],
         "ldhost-e1000" | "ldhost-e1000e" | "ldhost-igb" => ldhost_net_leftovers(),
         // 21.12: a run that stopped half-way leaves the developer mode and
         // the developer package; the next run starts from ldhost-net.
@@ -26707,6 +26720,109 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(2_000),
             Step::Line("ping 10.0.2.2 2"),
             Step::Await("reply from 10.0.2.2, seq 2", 30_000),
+            Step::Absent("drvd: pkg refused"),
+            Step::Absent("KERNEL PANIC"),
+        ],
+    },
+    // Card readers through the Linux driver host (22.12): QEMU has no Realtek
+    // RTS5209, so the same path - the MMC core of Linux, the block bridge of
+    // the host, the block ring of the kernel, the mount as a stick - runs on
+    // QEMU's standard SD host controller (`sdhci-pci`, 1b36:0007, driven by
+    // sdhci-pci of Linux) with an SD card that is the FAT32 stick image.
+    // rtsx_pci is in the same host: `ldhost --claims` shows its module_init
+    // registered its table and it claims 10ec:5209 (the friend's VAIO).
+    Scenario {
+        name: "ldhost-block",
+        about: "Кардридеры через драйвер-хост Linux (22.12): в QEMU нет RTS5209, поэтому тот же путь проверяется на стандартном SD-контроллере QEMU (sdhci-pci 1b36:0007) с картой SD (образ флешки FAT32). drvd ставит с /media пакет ldhost-storage (MMC-ядро Linux v6.12, sdhci + sdhci-pci, rtsx_pci + rtsx_pci_sdmmc) и запускает хост; sdhci-pci Linux поднимает контроллер, MMC-ядро Linux находит и инициализирует карту, мост хоста отдаёт её ядру блочным кольцом LDB1, ядро монтирует FAT32 в /usb: чтение (crc32 8 МиБ), запись файла и копии 256 КиБ, извлечение карты на ходу (монитор QEMU eject) и вставка обратно (change) - записанное на месте; убитый хост перезапускается, карта монтируется снова. rtsx_pci: ldhost --claims 10ec:5209 - модуль собран, module_init зарегистрировал его таблицу pci_device_id.",
+        // Installed system: the package comes from `/media`, as every
+        // `ldhost-*` scenario's (the installer puts it there).
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        // The SD card is the stick image (FAT32 'FREEOSUSB', 64 MiB - a power
+        // of two, as QEMU's sd-card wants); no lock, so the monitor's
+        // `change` can open it again after `eject`.
+        extra: &[
+            "-device",
+            "sdhci-pci,id=sdhci",
+            "-drive",
+            "if=none,id=sdcard,format=raw,file={stick},file.locking=off",
+            "-device",
+            "sd-card,drive=sdcard",
+        ],
+        steps: &[
+            // Nobody installs anything by hand: the census says "no driver"
+            // for the SD host controller, `drvd` finds the package on `/media`.
+            Step::AwaitAny("drvd: 1b36:0007 is driven by /media/ldhost-storage-1.0.fpk; installing it", BOOT),
+            Step::AwaitAny("pkg: installed ldhost-storage 1.0", 120_000),
+            Step::AwaitAny("drvd: started /opt/ldhost-storage/bin/ldhost for 1b36:0007", 60_000),
+            Step::AwaitAny("ldhost: linux driver sdhci-pci claims", 30_000),
+            // sdhci_add_host() of Linux and the MMC core's own line about the card.
+            Step::AwaitAny("SDHCI controller on PCI", 30_000),
+            Step::AwaitAny("card at address", 30_000),
+            // The block bridge of the host has the card and the kernel took the ring.
+            Step::AwaitAny("ldhost: block: mmc0 card SD QEMU!, 131072 sectors of 512 B (64 MiB)", 30_000),
+            Step::AwaitAny("ldhost: sdhci-pci (linux) is a card reader of the system (a card is in", 30_000),
+            Step::AwaitAny("usb-storage : FAT32 volume 'FREEOSUSB' (MBR, LBA 2048) mounted read-write at /usb", 60_000),
+            Step::AwaitAny(PROMPT, BOOT),
+            Step::Line("cat /usb/HELLO.TXT"),
+            Step::Await("hello from a usb stick", 15_000),
+            Step::Line("sum /usb/DOCS/BIG.BIN"),
+            Step::Await("8388608 bytes crc32 7fb5cd75", 240_000),
+            Step::Line("cd /usb"),
+            Step::Line("echo written over the card reader > NOTE.TXT"),
+            Step::Line("mkdir LongName2026"),
+            Step::Line("cp DOCS/MID.BIN LongName2026/CopyOfMid.bin"),
+            Step::Await("cp: 262144 bytes copied to /usb/LongName2026/CopyOfMid.bin", 120_000),
+            Step::Line("sum LongName2026/CopyOfMid.bin"),
+            Step::Await("262144 bytes crc32 db349b24", 120_000),
+            // The census: the controller's driver is `sdhci-pci (linux)`.
+            Step::Line("run -b /bin/devmgr"),
+            Step::Await("devmgr: origin ", 30_000),
+            Step::Await("sdhci-pci (linux) linux-layer", 30_000),
+            Step::Line("cd /"),
+            Step::Wait(2_000),
+            // The card out and in again, as a hand would do it: the controller
+            // interrupts, the MMC core of Linux removes and finds the card,
+            // the kernel unmounts and mounts.
+            Step::Hmp("eject -f sdcard"),
+            Step::Await("ldhost: sdhci-pci (linux): card out", 30_000),
+            Step::Await("/usb unmounted, the device is gone", 30_000),
+            Step::Hmp("change sdcard {stick} raw"),
+            Step::Await("ldhost: sdhci-pci (linux): card in", 30_000),
+            Step::Await("mounted read-write at /usb", 60_000),
+            Step::Line("cat /usb/NOTE.TXT"),
+            Step::Await("written over the card reader", 15_000),
+            Step::Line("sum /usb/LongName2026/CopyOfMid.bin"),
+            Step::Await("262144 bytes crc32 db349b24", 120_000),
+            Step::Line("rm /usb/NOTE.TXT"),
+            // The host dies: the card goes away with it, `drvd` starts it
+            // again, the card is mounted again.
+            Step::Line("kill ldhost"),
+            Step::Await("the card reader of place", 30_000),
+            Step::Await("drvd: /opt/ldhost-storage/bin/ldhost for 1b36:0007 stopped", 30_000),
+            Step::Await("mounted read-write at /usb", 90_000),
+            Step::Line("ls /usb"),
+            Step::Await("LongName2026", 15_000),
+            // rtsx_pci (the RTS5209 of the friend's Sony VAIO): built into the
+            // same host, its module_init registered the table that claims it.
+            Step::Line("run /opt/ldhost-storage/bin/ldhost --claims 10ec:5209"),
+            Step::Await("ldhost: rtsx_pci claims 10ec:5209", 30_000),
             Step::Absent("drvd: pkg refused"),
             Step::Absent("KERNEL PANIC"),
         ],

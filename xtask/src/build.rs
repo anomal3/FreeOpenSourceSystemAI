@@ -228,6 +228,7 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
                     // of the medium only (`\FREEOS\PKG\LDHOSTNT.FPK`, `LDHNETFW.FPK`).
                     || package.file_name == crate::package::LDHOST_NET_FILE
                     || package.file_name == crate::package::LDHOST_WIFI_FILE
+                    || package.file_name == crate::package::LDHOST_STORAGE_FILE
                     || package.file_name == crate::ldwififw::file_name()
                     || package.file_name == crate::ldnetfw::file_name()
                 {

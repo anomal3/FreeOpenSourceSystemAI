@@ -720,7 +720,9 @@ static struct device_driver *ldh_bus_drivers[LDH_BUS_DRIVERS];
 
 static bool ldh_on_bus(const struct device *dev)
 {
-	return dev->bus && dev->bus->match;
+	/* A bus without match() but with probe() matches every driver, as in
+	 * Linux (22.12: the MMC bus - its cards go to the block bridge). */
+	return dev->bus && (dev->bus->match || dev->bus->probe);
 }
 
 static void ldh_bind(struct device *dev, struct device_driver *drv)
@@ -728,7 +730,7 @@ static void ldh_bind(struct device *dev, struct device_driver *drv)
 	const struct bus_type *bus = dev->bus;
 	int err;
 
-	if (dev->driver || drv->bus != bus || !bus->match(dev, drv))
+	if (dev->driver || drv->bus != bus || (bus->match && !bus->match(dev, drv)))
 		return;
 	dev->driver = drv;
 	if (!dev->ldh_driver_name)
@@ -882,6 +884,9 @@ void platform_device_unregister(struct platform_device *pdev)
 		kfree(pdev);
 }
 
+/* The storage host (22.12) has a real platform bus for the cells of rtsx_pci
+ * (blk.c); the others register nothing on it. */
+#ifndef LDH_STORAGE
 int platform_driver_register(struct platform_driver *drv)
 {
 	(void)drv;
@@ -892,6 +897,7 @@ void platform_driver_unregister(struct platform_driver *drv)
 {
 	(void)drv;
 }
+#endif
 
 // ---- rfkill: one switch per radio, never thrown by hardware ------------------------------
 

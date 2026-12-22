@@ -4401,6 +4401,9 @@ fn finish(slot: usize, code: i64) -> i64 {
     if with_current(Program::release_devices) == Some(true) {
         crate::devices::changed();
     }
+    // 22.12: the card of a reader that ended with its program is unmounted
+    // by a task started here, outside the lock of the programs.
+    crate::block::ldhost::settle_later();
 
     // Программа забирается из таблицы и уничтожается здесь: `Drop` её
     // пространства возвращает окно в пул кадров, а таблица дескрипторов

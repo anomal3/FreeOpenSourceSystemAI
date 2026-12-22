@@ -49,6 +49,7 @@
 
 extern crate alloc;
 
+mod block;
 mod clock;
 mod dma;
 mod linux;
@@ -278,6 +279,31 @@ fn main(args: Args) -> ! {
         clock::calibrate();
         exit(i64::from(linux::wl_selftest()))
     }
+    // 22.12: `ldhost --claims vvvv:dddd` - which driver of this host would
+    // take the card, without the card: module_init of every module runs (as
+    // at the start of the host), then the id tables are asked. The scenario
+    // `ldhost-block` checks rtsx_pci this way (QEMU has no RTS5209).
+    if args.get(1) == Some("--claims") {
+        let Some((vendor, device)) = args.get(2).and_then(parse_id) else {
+            println("usage: ldhost --claims vvvv:dddd");
+            exit(2)
+        };
+        clock::calibrate();
+        let drivers = linux::modules_init();
+        let mut b1 = [0u8; 16];
+        let mut b2 = [0u8; 16];
+        let id = (hex(u64::from(vendor), 4, &mut b1), hex(u64::from(device), 4, &mut b2));
+        match linux::claims(vendor, device) {
+            Some(driver) => {
+                Line::new().str("ldhost: ").str(driver).str(" claims ").str(id.0).str(":").str(id.1).str(" (").num(drivers as u64).str(" drivers registered)").end();
+                exit(0)
+            }
+            None => {
+                Line::new().str("ldhost: no driver of this host claims ").str(id.0).str(":").str(id.1).str(" (").num(drivers as u64).str(" drivers registered)").end();
+                exit(1)
+            }
+        }
+    }
     let Some((vendor, device)) = args.get(1).and_then(parse_id) else {
         println("usage: ldhost vvvv:dddd [place]");
         exit(2)
@@ -312,7 +338,10 @@ fn main(args: Args) -> ! {
     // boot of Linux; the id tables decide who gets the device.
     let drivers = linux::modules_init();
     wifi::late_init();
-    let Some(driver) = linux::claims(vendor, device) else {
+    // The class too (22.12): sdhci-pci claims SD host controllers by it.
+    let class = device_config_read(handle, 0x08, 4);
+    let class = if class < 0 { u32::MAX } else { (class as u32) >> 8 };
+    let Some(driver) = linux::claims_class(vendor, device, class) else {
         Line::new()
             .str("ldhost: no Linux driver in this host claims the device (")
             .num(drivers as u64)
@@ -349,6 +378,11 @@ fn main(args: Args) -> ! {
     let code = linux::probe(handle, place);
     if code < 0 {
         fail("the Linux driver did not take the device", i64::from(code));
+    }
+    // 22.12: a card reader (the storage host) - its driver registered an MMC
+    // host, not a network interface.
+    if linux::storage_host() {
+        block::run(handle, driver);
     }
     wait_for_interface(handle);
     // A wireless card: cfg80211 has its station interface now.

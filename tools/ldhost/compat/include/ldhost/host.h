@@ -74,6 +74,8 @@ int ldh_modules_init(void);
 /* The name of a registered PCI driver that claims vendor:device (by its
  * pci_device_id table, subsystem ids unknown yet), or NULL. */
 const char *ldh_pci_claims(u16 vendor, u16 device);
+#define LDH_CLASS_UNKNOWN 0xFFFFFFFFu
+const char *ldh_pci_claims_class(u16 vendor, u16 device, u32 class);
 /* Build the pci_dev of the held function `handle` at `address`
  * ("0000:00:04.0"), find its driver by the id table and call probe(). 0, or a
  * negative errno. */

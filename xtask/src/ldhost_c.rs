@@ -58,7 +58,8 @@ thread_local! {
 static VARIANT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// Run `build` with the Wi-Fi modules `mode` (`None` - the wired host,
-/// `Some("hwsim")`, `Some("1")`) whatever `FOSSAI_LDHOST_WIFI` says (18.12):
+/// `Some("hwsim")`, `Some("1")`; `Some("storage")` since 22.12 - the card
+/// readers' host of `MODULES.storage`) whatever `FOSSAI_LDHOST_WIFI` says (18.12):
 /// the harness builds the `ldhost-net` of `ldhost-wifi-hwsim` itself, so the
 /// scenario runs from the ordinary build (CI, a regression run) and leaves
 /// the wired host to the other `ldhost-*` scenarios. Builds of the host
@@ -208,12 +209,20 @@ fn modules() -> Result<Vec<Module>> {
     let linux = host_dir().join("linux");
     let list = linux.join("MODULES");
     let mut text = std::fs::read_to_string(&list).with_context(|| format!("нет {}", list.display()))?;
+    // `storage` (22.12): the host of the card readers - the MMC core of Linux
+    // and its SD host drivers (`MODULES.storage`) instead of the wired ones.
+    if wifi_mode().as_deref() == Some("storage") {
+        let storage = linux.join("MODULES.storage");
+        text = std::fs::read_to_string(&storage).with_context(|| format!("нет {}", storage.display()))?;
+    }
     // 21.12: drivers sent by people (`ddk submit`, `cargo xtask ddk-import`).
-    if let Ok(contrib) = std::fs::read_to_string(linux.join("MODULES.contrib")) {
+    if wifi_mode().as_deref() == Some("storage") {
+        // The storage host takes none of them (they are network drivers).
+    } else if let Ok(contrib) = std::fs::read_to_string(linux.join("MODULES.contrib")) {
         text.push('\n');
         text.push_str(&contrib);
     }
-    if let Some(mode) = wifi_mode() {
+    if let Some(mode) = wifi_mode().filter(|mode| mode != "storage") {
         let wifi = std::fs::read_to_string(linux.join("MODULES.wifi")).context("нет MODULES.wifi")?;
         // `wl` (21.12): the host of the non-free component broadcom-wl - the
         // stack of the hwsim host and the modules of broadcom-wl/MODULES.
@@ -371,9 +380,12 @@ fn common_flags(arch: Arch, release: bool) -> Vec<String> {
         .map(String::from),
     );
     flags.push(if release { "-O2" } else { "-O1" }.to_string());
-    // The bridge of compat/src/wifi.c is real only with cfg80211 linked in.
-    if wifi_mode().is_some() {
-        flags.push("-DLDH_WIFI=1".to_string());
+    // The bridge of compat/src/wifi.c is real only with cfg80211 linked in;
+    // the block bridge of compat/src/blk.c only with the MMC core (22.12).
+    match wifi_mode().as_deref() {
+        None => {}
+        Some("storage") => flags.push("-DLDH_STORAGE=1".to_string()),
+        Some(_) => flags.push("-DLDH_WIFI=1".to_string()),
     }
     let include = host_dir().join("compat/include");
     flags.push(format!("-I{}", include.display()));
@@ -394,7 +406,7 @@ fn common_flags(arch: Arch, release: bool) -> Vec<String> {
 pub fn device_flags(arch: Arch) -> Vec<String> {
     common_flags(arch, true)
         .into_iter()
-        .filter(|flag| !flag.starts_with("-I") && flag != "-DLDH_WIFI=1")
+        .filter(|flag| !flag.starts_with("-I") && flag != "-DLDH_WIFI=1" && flag != "-DLDH_STORAGE=1")
         .collect()
 }
 
@@ -413,6 +425,7 @@ fn out_dir(arch: Arch, release: bool) -> PathBuf {
         None => "ldhost/c",
         Some("hwsim") => "ldhost/c-hwsim",
         Some("wl") => "ldhost/c-wl",
+        Some("storage") => "ldhost/c-storage",
         Some(_) => "ldhost/c-wifi",
     };
     paths::target_dir()

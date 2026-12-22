@@ -142,6 +142,19 @@
 - Сценарий `ldhost-e1000`.
 - Лицензия рантайма решена: свой рантайм `tools/ldhost/rt` под GPL-2.0-only, хост - отдельное рабочее пространство без крейтов FossAi под GPL-3.0 (раздел 5).
 
+## 6а. Блочные устройства: кардридеры (22.12)
+
+Вариант хоста `storage` (`MODULES.storage`, пакет `ldhost-storage`): MMC-ядро Linux (`drivers/mmc/core`) с SD-драйверами `sdhci-pci` и `rtsx_pci`/`rtsx_pci_sdmmc`. Блочной части Linux (`mmc_block`: blk-mq, gendisk) в хосте нет: карту на шине MMC берёт свой драйвер моста (`compat/src/blk.c`) и читает/пишет секторы через `mmc_wait_for_req()` (CMD17/18/24/25, CMD12, ожидание CMD13 после записи, три попытки).
+
+| Что | Где |
+|---|---|
+| Вызов | `SYS_NETDEV`, действие `NETDEV_BLOCK_REGISTER` (5): кольцо `LDB1` в памяти `SYS_DMA_ALLOC`, только root и право `devices`, как у сети |
+| Кольцо | страница заголовка (носитель: флаги, секторы, поколение, наибольший запрос, имя драйвера, название карты; один запрос: op/lba/count/seq; ответ: done seq/status) + 64 КиБ данных; `BLKRING_*` в `user-abi` и `tools/ldhost/rt/src/abi.rs` |
+| Ядро | `crates/kernel/src/block/ldhost.rs` (`HostedDisk` = `disk::BlockDevice`, звонок хоста -> карта вставлена/вынута), монтирование - `usb/storage.rs` (`StorageHandle::Hosted`, `/usb*`, «Извлечь»), короткая задача `cardreader` по требованию |
+| Хост | `tools/ldhost/src/block.rs` (цикл: прерывание -> `ldh_poll` -> запрос ядра -> мост), `compat/src/blk.c` (мост, платформенная шина, `mfd_add_devices` для ячеек `rtsx_pci`, scatterlist, `sg_miter`) |
+
+Смерть хоста: кольцо снимается до возврата памяти DMA (`Program::release_devices`), карта размонтируется, `drvd` запускает хост снова. Память в простое: хост живёт, пока есть кардридер (как сетевой); без кардридера `drvd` его не запускает.
+
 ## 7. Следующие сетевые драйверы: чего им не хватает (v6.12)
 
 Проверено компиляцией их исходников v6.12 против слоя (11.12, `gcc -fsyntax-only`): общий механизм (модуль, таблица id, probe, net_device, NAPI, sk_buff, DMA, ethtool, PCI) у всех уже работает; не хватает следующего.

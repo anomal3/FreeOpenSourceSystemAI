@@ -39,7 +39,14 @@ typedef struct pm_message { int event; } pm_message_t;
  * so a driver whose handlers are under #ifdef CONFIG_PM_SLEEP compiles. */
 #define SET_SYSTEM_SLEEP_PM_OPS(s, r)
 #define RUNTIME_PM_OPS(s, r, i) .runtime_suspend = (s), .runtime_resume = (r), .runtime_idle = (i),
+/* As in Linux: without CONFIG_PM there are no runtime callbacks (22.12: the
+ * MMC core, sdhci-pci and rtsx_pci define them only under CONFIG_PM). The
+ * other hosts keep what they were built with. */
+#if defined(LDH_STORAGE) && !defined(CONFIG_PM)
+#define SET_RUNTIME_PM_OPS(s, r, i)
+#else
 #define SET_RUNTIME_PM_OPS(s, r, i) RUNTIME_PM_OPS(s, r, i)
+#endif
 #define NOIRQ_SYSTEM_SLEEP_PM_OPS(s, r) .suspend_noirq = (s), .resume_noirq = (r),
 #define SET_NOIRQ_SYSTEM_SLEEP_PM_OPS(s, r) NOIRQ_SYSTEM_SLEEP_PM_OPS(s, r)
 #define DEFINE_SIMPLE_DEV_PM_OPS(name, s, r) const struct dev_pm_ops name = { SYSTEM_SLEEP_PM_OPS(s, r) }
@@ -64,9 +71,17 @@ struct device_driver {
 	const struct acpi_device_id *acpi_match_table;
 	/* sysfs "coredump" of the device (brcmfmac, 21.12): nobody calls it. */
 	void (*coredump)(struct device *dev);
+	/* 22.12 (MMC hosts): asynchronous probing - the host probes in order. */
+	int probe_type;
 };
 
-struct device_type { const char *name; };
+struct attribute_group;
+struct device_type {
+	const char *name;
+	/* 22.12 (MMC cards): sysfs attributes - nobody reads them. */
+	const struct attribute_group **groups;
+	void (*release)(struct device *dev);
+};
 /* A bus with its own devices and drivers (21.12, bcma: the cores of a
  * Broadcom chip): device_add() and driver_register() of kmore.c bind them by
  * match() and call probe(), as the driver core of Linux does. */
@@ -79,10 +94,18 @@ struct bus_type {
 	int (*probe)(struct device *dev);
 	void (*remove)(struct device *dev);
 	void (*shutdown)(struct device *dev);
+	/* 22.12 (the MMC bus): power management of the bus - never called. */
+	const struct dev_pm_ops *pm;
 };
 struct kobject { const char *name; };
 struct attribute { const char *name; umode_t mode; };
-struct attribute_group { const char *name; struct attribute **attrs; };
+struct kobject;
+struct attribute_group {
+	const char *name;
+	struct attribute **attrs;
+	/* 22.12 (MMC cards): which attribute sysfs shows - nobody asks. */
+	umode_t (*is_visible)(struct kobject *kobj, struct attribute *attr, int n);
+};
 struct device_attribute { struct attribute attr; };
 #define DEVICE_ATTR_RO(n) struct device_attribute dev_attr_##n = { .attr = { .name = #n, .mode = 0444 } }
 #define DEVICE_ATTR_RW(n) struct device_attribute dev_attr_##n = { .attr = { .name = #n, .mode = 0644 } }
@@ -117,6 +140,8 @@ struct device {
 	const struct class *class;
 	const struct attribute_group **groups;
 	u32 devt;
+	/* 22.12 (sdhci-pci of Intel): the latency tolerance hook - never called. */
+	struct { void (*set_latency_tolerance)(struct device *dev, s32 value); } power;
 };
 
 static inline const char *dev_name(const struct device *dev)

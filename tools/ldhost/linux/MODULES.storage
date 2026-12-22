@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+#
+# Modules of the storage host `ldhost-storage` (22.12, card readers): built
+# instead of MODULES when xtask builds the variant "storage"
+# (`ldhost_c::with_wifi(Some("storage"))`, `package::ldhost_storage`). Same
+# format as MODULES. Order is the order of module_init: the MMC core first
+# (its subsys_initcall registers the MMC and SDIO buses and the host class).
+# The block side of Linux (mmc_block: blk-mq, gendisk) is not here - the
+# host's own driver on the MMC bus (compat/src/blk.c) gives the card to the
+# kernel.
+
+mmc_core drivers/mmc/core
+# sdhci-pci selects MMC_SDHCI_IO_ACCESSORS in Kconfig: struct sdhci_ops has
+# the accessors in both modules.
+sdhci drivers/mmc/host sdhci.o cflag=-DCONFIG_MMC_SDHCI_IO_ACCESSORS
+sdhci_pci drivers/mmc/host sdhci-pci-core.o sdhci-pci-o2micro.o sdhci-pci-arasan.o sdhci-pci-dwc-mshc.o sdhci-pci-gli.o cflag=-DCONFIG_MMC_SDHCI_IO_ACCESSORS
+# Realtek PCIe card readers: the core (an MFD - its SD cell is a platform
+# device, compat/src/blk.c) and the SD host driver of the cell.
+rtsx_pci drivers/misc/cardreader
+rtsx_pci_sdmmc drivers/mmc/host rtsx_pci_sdmmc.o

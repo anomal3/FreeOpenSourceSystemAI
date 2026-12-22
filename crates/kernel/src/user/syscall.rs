@@ -3013,6 +3013,8 @@ fn netdev(op: usize, handle: usize, ring_phys: usize) -> i64 {
             Some(Some(slot)) => {
                 crate::net::ldhost::detach(slot);
                 crate::wifi::ldhost::detach(slot);
+                crate::block::ldhost::detach(slot);
+                crate::block::ldhost::settle_later();
                 0
             }
             Some(None) => user_abi::ERR_BAD_FD,
@@ -3021,8 +3023,24 @@ fn netdev(op: usize, handle: usize, ring_phys: usize) -> i64 {
         user_abi::NETDEV_DOORBELL => {
             crate::net::ldhost::doorbell();
             crate::wifi::ldhost::doorbell();
+            // 22.12: a card came or went in a reader of the driver host.
+            crate::block::ldhost::doorbell();
             0
         }
+        // 22.12: the block ring `LDB1` of a card reader (`block::ldhost`).
+        user_abi::NETDEV_BLOCK_REGISTER => match super::with_current(|program| program.netdev_block_register(handle, ring_phys as u64)) {
+            Some(Ok(name)) => {
+                // The reader is named by its driver now - the census moved.
+                crate::devices::changed();
+                crate::kprintln!("  ldhost      : {name} is a card reader now (block ring of the program)");
+                // Outside the program's lock: a card that is in already is
+                // queued for mounting, which runs in a task of its own.
+                crate::block::ldhost::doorbell();
+                0
+            }
+            Some(Err(err)) => driver_error(err),
+            None => user_abi::ERR_NO_PROGRAM,
+        },
         // 13.12: the Wi-Fi ring `LDW1` (`wifi::ldhost`).
         user_abi::NETDEV_WIFI_REGISTER => {
             match super::with_current(|program| program.netdev_wifi_register(handle, ring_phys as u64)) {

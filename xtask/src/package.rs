@@ -178,6 +178,12 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         samples.push((Box::leak(crate::ldnetfw::file_name().into_boxed_str()), firmware));
     }
     samples.push((LDHOST_NET_FILE, ldhost_net(arch, release, with_firmware)?));
+    // The host of the card readers (22.12): the MMC core of Linux with
+    // rtsx_pci and sdhci-pci - an SD card without a network too. x86-64: the
+    // storage modules are not built for aarch64 (no board needs them yet).
+    if arch == Arch::X86_64 {
+        samples.push((LDHOST_STORAGE_FILE, ldhost_storage(arch, release)?));
+    }
     // The host with the Wi-Fi drivers of Linux (19.12): x86-64, when asked.
     if arch == Arch::X86_64 && ldhost_wifi_wanted() {
         samples.push((Box::leak(crate::ldwififw::file_name().into_boxed_str()), crate::ldwififw::package()?));
@@ -733,6 +739,79 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
     package.field("driver", "bin/ldhost");
     package.requires(crate::iwlfw::PACKAGE);
     package.requires(crate::ldwififw::PACKAGE);
+    package.file(&Entry { path: String::from("bin/ldhost"), mode: 0o755, uid: 0, gid: 0, data: host_bytes });
+    package.file(&Entry { path: String::from("share/licenses/ldhost/LICENSE"), mode: 0o644, uid: 0, gid: 0, data: license });
+    let mut bytes = package.finish();
+    crate::keys::sign(&mut bytes, &crate::keys::release()?);
+    Ok(bytes)
+}
+
+/// The Linux driver host of the card readers (22.12).
+pub const LDHOST_STORAGE: &str = "ldhost-storage";
+/// Its file name and 8.3 name on the medium.
+pub const LDHOST_STORAGE_FILE: &str = "ldhost-storage-1.0.fpk";
+pub const LDHOST_STORAGE_ESP: &str = "LDHOSTST";
+
+/// Cards the storage host takes besides those of the id tables: QEMU's SD host
+/// controller `-device sdhci-pci` (`1b36:0007`, the scenario `ldhost-block`).
+/// sdhci-pci claims it - and every standard SD host controller - by its class
+/// (`PCI_CLASS_SYSTEM_SDHCI`), which `drives` cannot name.
+const STORAGE_EXTRA_DRIVES: [&str; 1] = ["1b36:0007"];
+
+/// The `vendor:device` pairs the storage host claims: the id tables of
+/// rtsx_pci (Realtek RTS5209, 5227, 5229, 522A, 5249, 524A, 525A, 5260,
+/// 5261, 5228, 5264, RTL8411/8411B) and sdhci-pci (Ricoh, O2 Micro/BayHub,
+/// Genesys, JMicron, Intel, AMD, ...), from their objects of the last build.
+fn ldhost_storage_drives(arch: Arch, release: bool) -> Result<Vec<fpk::Drive>> {
+    let mut drives = Vec::new();
+    for module in crate::ldhost_c::pci_ids(arch, release)? {
+        for id in module.ids {
+            if !drives.contains(&id) {
+                drives.push(id);
+            }
+        }
+    }
+    for extra in STORAGE_EXTRA_DRIVES {
+        let id = fpk::Drive::parse(extra).ok_or_else(|| anyhow::anyhow!("плохой id {extra}"))?;
+        if !drives.contains(&id) {
+            drives.push(id);
+        }
+    }
+    crate::ldhost_c::plain_wins(&mut drives);
+    Ok(drives)
+}
+
+/// The Linux driver host of the card readers as a driver package (22.12):
+/// the MMC core of Linux v6.12 with rtsx_pci + rtsx_pci_sdmmc (Realtek PCIe
+/// card readers - a friend's Sony VAIO has RTS5209) and sdhci + sdhci-pci (SD
+/// host controllers), and the host's block bridge: a card is a removable disk
+/// of the kernel, mounted as `/usb*`. A package of its own, not `ldhost-net`:
+/// another set of modules (the MMC core instead of the network drivers) - one
+/// binary of the host would carry both for every network card, and the two
+/// kinds of devices never share a process. On every medium, like
+/// `ldhost-net`: `drvd` installs it from `/media` for a reader without a
+/// network and starts it only while the reader is there.
+pub fn ldhost_storage(arch: Arch, release: bool) -> Result<Vec<u8>> {
+    let (host_bytes, drives) = crate::ldhost_c::with_wifi(Some("storage"), || {
+        let host = build::build_ldhost(arch, release)?;
+        let bytes = fs::read(&host).with_context(|| format!("не удалось прочитать {}", host.display()))?;
+        Ok((bytes, ldhost_storage_drives(arch, release)?))
+    })?;
+    // The binary of the run back to what the environment says (a relink).
+    crate::ldhost_c::with_wifi_env(|| build::build_ldhost(arch, release))?;
+    if drives.is_empty() {
+        bail!("драйвер-хост кардридеров: ни один модуль MODULES.storage не назвал карт (pci_device_id)");
+    }
+    let license_path = paths::workspace_root().join("tools/ldhost/LICENSE");
+    let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
+    let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
+    let mut package = Builder::new(Kind::Package, LDHOST_STORAGE, "1.0");
+    package.field("summary", "The Linux driver host with the MMC core and SD card reader drivers of Linux v6.12 (rtsx_pci with rtsx_pci_sdmmc, sdhci-pci): an SD card is a removable disk of the system; they run in a program, outside the kernel (GPL-2.0-only)");
+    package.field("caption", "Драйверы кардридеров из Linux");
+    package.field("about", "кардридеры Realtek (RTS5209, RTS5227, RTS5229, RTS522A, RTS5249, RTS524A, RTS525A, RTS5260, RTS5261, RTS5228, RTL8411) и SD-контроллеры SDHCI драйверами Linux в отдельной программе; карта SD видна как флешка");
+    package.field("permissions", "devices");
+    package.field("drives", &drives.join(" "));
+    package.field("driver", "bin/ldhost");
     package.file(&Entry { path: String::from("bin/ldhost"), mode: 0o755, uid: 0, gid: 0, data: host_bytes });
     package.file(&Entry { path: String::from("share/licenses/ldhost/LICENSE"), mode: 0o644, uid: 0, gid: 0, data: license });
     let mut bytes = package.finish();

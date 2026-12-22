@@ -39,7 +39,7 @@ pub use start::Args;
 use core::panic::PanicInfo;
 
 use abi::{
-    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, DEVICE_MAP_SIZE, DEVICE_PORT_WIDTH_SHIFT, DEVICE_PORT_WRITE, FD_STDERR, FD_STDOUT, NETDEV_DOORBELL, NETDEV_REGISTER, NETDEV_UNREGISTER, NETDEV_WIFI_REGISTER, SYS_CLOSE, SYS_DEVICE_CONFIG, SYS_DEVICE_MAP, SYS_DEVICE_OPEN, SYS_DEVICE_PORT, SYS_DEVICE_WAIT, SYS_DMA_ALLOC, SYS_EXIT, SYS_MMAP, SYS_MUNMAP, SYS_NETDEV, SYS_OPEN, SYS_READ, SYS_SLEEP, SYS_UPTIME, SYS_WRITE, SYS_YIELD,
+    DEVICE_CONFIG_WIDTH_SHIFT, DEVICE_CONFIG_WRITE, DEVICE_MAP_SIZE, DEVICE_PORT_WIDTH_SHIFT, DEVICE_PORT_WRITE, FD_STDERR, FD_STDOUT, NETDEV_BLOCK_REGISTER, NETDEV_DOORBELL, NETDEV_REGISTER, NETDEV_UNREGISTER, NETDEV_WIFI_REGISTER, SYS_CLOSE, SYS_DEVICE_CONFIG, SYS_DEVICE_MAP, SYS_DEVICE_OPEN, SYS_DEVICE_PORT, SYS_DEVICE_WAIT, SYS_DMA_ALLOC, SYS_EXIT, SYS_MMAP, SYS_MUNMAP, SYS_NETDEV, SYS_OPEN, SYS_READ, SYS_SLEEP, SYS_UPTIME, SYS_WRITE, SYS_YIELD,
 };
 
 /// A system call: `number` and three arguments; the answer (negative - an
@@ -235,6 +235,13 @@ pub fn netdev_register(handle: usize, ring_phys: u64) -> i64 {
 pub fn wifidev_register(handle: usize, ring_phys: u64) -> i64 {
     // SAFETY: numbers.
     unsafe { syscall(SYS_NETDEV, NETDEV_WIFI_REGISTER, handle, ring_phys as usize) }
+}
+
+/// The held device is a removable disk of the system (22.12): its block ring
+/// (`BLKRING_*`, physical address from [`dma_alloc`]).
+pub fn blockdev_register(handle: usize, ring_phys: u64) -> i64 {
+    // SAFETY: numbers.
+    unsafe { syscall(SYS_NETDEV, NETDEV_BLOCK_REGISTER, handle, ring_phys as usize) }
 }
 
 /// Take the interface away.
