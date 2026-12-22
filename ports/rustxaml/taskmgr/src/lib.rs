@@ -49,12 +49,12 @@ const TITLE: &str = "Task Manager\x1fДиспетчер задач";
 const POINTS: usize = 120;
 
 const PAGES: [(&str, &str, &str); 6] = [
-    ("processes", "▤", "Процессы"),
-    ("performance", "∿", "Производительность"),
-    ("history", "◷", "История"),
-    ("startup", "⏻", "Автозагрузка и службы"),
-    ("ports", "⇄", "Сеть и порты"),
-    ("files", "🗎", "Кто держит файл"),
+    ("processes", "M4,6 H20 M4,12 H20 M4,18 H20", "Процессы"),
+    ("performance", "M2,13 H7 L10,5 L14,19 L17,11 H22", "Производительность"),
+    ("history", "M12,3 A9,9 0 1 0 12.01,3 Z M12,7 V12 L15,14", "История"),
+    ("startup", "M12,3 V12 M6.3,6.8 A8,8 0 1 0 17.7,6.8", "Автозагрузка и службы"),
+    ("ports", "M4,8 H19 M15,4 L19,8 L15,12 M20,16 H5 M9,12 L5,16 L9,20", "Сеть и порты"),
+    ("files", "M6,3 H14 L19,8 V21 H6 Z M14,3 V8 H19", "Кто держит файл"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -77,7 +77,8 @@ impl View {
 
 #[derive(Default, PartialEq, Clone, ViewModel)]
 struct NavRow {
-    glyph: String,
+    /// Значок раздела: контур 24 x 24 (общий набор линейных значков).
+    icon: String,
     title: String,
 }
 
@@ -226,6 +227,7 @@ struct TaskModel {
     meter_model: String,
     meter_axis: String,
     meter_graph: String,
+    meter_line: String,
     meter_color: String,
     stats: Vec<StatRow>,
     volumes: Vec<VolumeRow>,
@@ -282,6 +284,10 @@ struct TaskmgrWindow {
     view: View,
     /// PID каждой строки таблицы процессов (в порядке модели).
     pids: Vec<u32>,
+    /// Номер группы у строки-заголовка «Приложений» (иначе `None`).
+    headers: Vec<Option<usize>>,
+    /// Свёрнутые группы «Приложений».
+    collapsed: Vec<usize>,
     /// Строки «Приложений»: группа процессов на строку.
     groups: Vec<Vec<u32>>,
     detail_pid: Option<u32>,
@@ -306,6 +312,10 @@ struct TaskmgrWindow {
     shown_page: i32,
     timer: Option<TimerId>,
     ticks: u64,
+    /// Снимок идёт от таймера (а не от действия человека).
+    timed: bool,
+    /// Мс за последние десять снимков: сбор данных, сборка модели.
+    spent: [u64; 2],
     /// Выбранный процесс, о котором уже сказано в журнал.
     said_selected: u32,
     /// Выбранные процессы (PID) — выбор переживает смену строк.
@@ -331,11 +341,32 @@ fn area(values: &[f64], max: f64, points: usize) -> String {
     out
 }
 
+/// Линия графика (без заливки) для `Path` с `Stretch="Fill"`: две крошечные
+/// точки в углах держат границы 0..n-1 по ширине и 0..100 по высоте.
+fn line(values: &[f64], max: f64, points: usize) -> String {
+    let n = points.max(2);
+    let pad = n.saturating_sub(values.len());
+    let tail = &values[values.len().saturating_sub(n)..];
+    let max = if max > 0.0 { max } else { 1.0 };
+    let mut out = format!("M0,0 L0.01,0 M{},100 L{},100.01 M0,100", n - 1, n - 1);
+    for i in 0..n {
+        let v = if i < pad { 0.0 } else { tail[i - pad] };
+        let y = 100.0 - (v / max * 100.0).clamp(0.0, 100.0);
+        out.push_str(&format!(" L{i},{y:.1}"));
+    }
+    out
+}
+
 fn push(history: &mut Vec<f64>, value: f64) {
     history.push(value);
     if history.len() > POINTS {
         history.remove(0);
     }
+}
+
+/// Скорость в ячейке таблицы: ноль - прочерк (строка из нулей - шум).
+fn rate_cell(bytes_per_s: u64) -> String {
+    if bytes_per_s == 0 { String::from("—") } else { rate_text(bytes_per_s) }
 }
 
 fn pct(v: f64) -> String {
@@ -384,9 +415,17 @@ impl TaskmgrWindow {
     }
 
     /// Снимок раз в секунду: данные, история, модель.
+    fn tick_timer(&mut self) {
+        self.timed = true;
+        self.tick();
+        self.timed = false;
+    }
+
     fn tick(&mut self) {
         self.ticks += 1;
+        let began = sys::uptime_ms();
         self.mon.refresh();
+        self.spent[0] += sys::uptime_ms() - began;
         // Датчики и сеть — только пока открыта «Производительность» (ноль в простое).
         if self.page_name() == "performance" {
             self.sensors = sys::sensors();
@@ -416,7 +455,19 @@ impl TaskmgrWindow {
             self.select_by_name(&name);
         }
         self.drive_elevation();
-        self.project();
+        let projected = sys::uptime_ms();
+        // «Процессы» по таймеру - раз в две секунды (как «Обычная» скорость
+        // в Windows): таблица - самое дорогое место окна; данные и история
+        // собираются каждую секунду, действия человека обновляют сразу.
+        if !(self.timed && self.page_name() == "processes" && self.ticks % 2 == 1) {
+            self.project();
+        }
+        self.spent[1] += sys::uptime_ms() - projected;
+        // Своя цена за десять снимков: сбор данных и сборка модели, мс (для стенда).
+        if self.ticks % 10 == 0 {
+            println(&format!("taskmgr: cost of 10 ticks on page {}: refresh {} ms, project {} ms", self.page_name(), self.spent[0], self.spent[1]));
+            self.spent = [0; 2];
+        }
     }
 
     // ------------------------------------------------------------------
@@ -523,9 +574,9 @@ impl TaskmgrWindow {
             cpu_v: p.cpu,
             mem: if p.mem_bytes > 0 { size_text(p.mem_bytes) } else { String::from("—") },
             mem_v: p.mem_bytes as f64,
-            disk: rate_text(p.disk_rate),
+            disk: rate_cell(p.disk_rate),
             disk_v: p.disk_rate as f64,
-            net: rate_text(p.net_rate),
+            net: rate_cell(p.net_rate),
             net_v: p.net_rate as f64,
             threads: p.threads.len().to_string(),
             threads_v: p.threads.len() as f64,
@@ -616,21 +667,22 @@ impl TaskmgrWindow {
                     } else {
                         "Фоновый"
                     };
+                    // Имя по-русски, без имени файла в скобках (файл - в подробностях).
                     let title = p.window.as_ref().map(|(t, _)| t.clone()).filter(|t| !t.is_empty());
-                    let mut name = match title {
-                        Some(title) => format!("{title} ({})", p.label()),
-                        None => p.label(),
+                    let mut name = match model::app_title(&p.label()) {
+                        Some(known) => known.to_string(),
+                        None => title.unwrap_or_else(|| p.label()),
                     };
                     if all.len() > 1 {
-                        name = format!("{name} — процессов: {}", all.len());
+                        name = format!("{name} ({})", all.len());
                     }
                     let mut row = self.row_of(&sum, name);
-                    // «Фоновый · Служба» — просто «Служба»; Linux и Proton — с родом.
-                    if row.kind != group && !(group == "Фоновый" && row.kind == "Служба") {
-                        row.kind = format!("{group} · {}", row.kind);
-                    } else if group == "Фоновый" && row.kind == "Служба" {
-                        row.kind = String::from("Служба");
-                    }
+                    row.kind = match p.flavor {
+                        Flavor::Linux => format!("{group} · Linux"),
+                        Flavor::Proton => format!("{group} · Proton"),
+                        _ if p.service && group == "Фоновый" => String::from("Служба"),
+                        _ => group.to_string(),
+                    };
                     rows.push(row);
                     pids.push(lead);
                     groups.push(members);
@@ -660,6 +712,49 @@ impl TaskmgrWindow {
             pids = order.iter().map(|&i| pids[i]).collect();
             groups = order.iter().map(|&i| groups[i].clone()).collect();
         }
+        // «Приложения», «Фоновые», «Система» со сворачиванием: строка-заголовок
+        // (PID 0) перед каждой непустой группой; свёрнутая группа - только заголовок.
+        let mut headers: Vec<Option<usize>> = vec![None; rows.len()];
+        if self.view == View::Apps && self.vm.query.trim().is_empty() {
+            const TITLES: [&str; 3] = ["Приложения", "Фоновые", "Система"];
+            let rank = |row: &ProcRow| -> usize {
+                if row.kind.starts_with("Приложение") {
+                    0
+                } else if row.kind.starts_with("Ядро") {
+                    2
+                } else {
+                    1
+                }
+            };
+            let (mut out_rows, mut out_pids, mut out_groups, mut out_heads) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            for group in 0..3 {
+                let members: Vec<usize> = (0..rows.len()).filter(|&i| rank(&rows[i]) == group).collect();
+                if members.is_empty() {
+                    continue;
+                }
+                let closed = self.collapsed.contains(&group);
+                let mut head = ProcRow::default();
+                head.name = format!("{} {} ({})", if closed { "▶" } else { "▼" }, TITLES[group].to_uppercase(), members.len());
+                head.cpu = pct(members.iter().map(|&i| rows[i].cpu_v).sum());
+                head.mem = size_text(members.iter().map(|&i| rows[i].mem_v as u64).sum());
+                out_rows.push(head);
+                out_pids.push(0);
+                out_groups.push(Vec::new());
+                out_heads.push(Some(group));
+                if !closed {
+                    for i in members {
+                        out_rows.push(rows[i].clone());
+                        out_pids.push(pids[i]);
+                        out_groups.push(groups[i].clone());
+                        out_heads.push(None);
+                    }
+                }
+            }
+            rows = out_rows;
+            pids = out_pids;
+            groups = out_groups;
+            headers = out_heads;
+        }
         let vm = &mut self.vm;
         let mark = |on: bool, text: &str| if on { format!("● {text}") } else { text.to_string() };
         vm.view_apps = mark(self.view == View::Apps, "Приложения");
@@ -687,6 +782,7 @@ impl TaskmgrWindow {
             self.pids = pids;
             self.groups = groups;
         }
+        self.headers = headers;
         let index = self.wanted.first().and_then(|pid| self.pids.iter().position(|p| p == pid)).map_or(-1, |i| i as i32);
         self.vm.proc_selected = index;
         self.shown_index = index;
@@ -904,6 +1000,12 @@ impl TaskmgrWindow {
                 }
             }
         }
+        let (series, scale) = match meter {
+            2 => (&self.graphs[2], max_disk),
+            3 => (&self.graphs[3], max_net),
+            n => (&self.graphs[n], 100.0),
+        };
+        vm.meter_line = line(series, scale, POINTS);
         if !self.gpus.is_empty() && meter == 0 {
             stat(&mut stats, "Видеокарты", self.gpus.join("; "));
         }
@@ -1278,6 +1380,21 @@ impl TaskmgrWindow {
     }
 
     fn open_details(&mut self) {
+        // Строка-заголовок группы: Enter и двойной щелчок сворачивают и разворачивают.
+        self.sync_selection();
+        let at = self.vm.proc_selected;
+        if at >= 0
+            && let Some(Some(group)) = self.headers.as_slice().get(at as usize).copied()
+        {
+            match self.collapsed.iter().position(|g| *g == group) {
+                Some(i) => {
+                    self.collapsed.remove(i);
+                }
+                None => self.collapsed.push(group),
+            }
+            self.project();
+            return;
+        }
         let rows = self.chosen_rows();
         let Some(&pid) = rows.first().and_then(|i| self.pids.as_slice().get(*i)) else { return };
         self.detail_pid = Some(pid);
@@ -1329,7 +1446,7 @@ impl TaskmgrWindow {
         if self.page_name() == "processes" {
             self.procs.focus();
         }
-        self.timer = Some(self.window.every(Duration::from_millis(1000), |me: &mut TaskmgrWindow| me.tick()));
+        self.timer = Some(self.window.every(Duration::from_millis(1000), |me: &mut TaskmgrWindow| me.tick_timer()));
     }
 
     fn nav_changed(&mut self, _: &RoutedArgs) {
@@ -1782,7 +1899,7 @@ pub fn main(args: Vec<String>) {
     window.cpu_model = sys::cpu_model();
     window.gpus = model::gpus();
     window.select_name = value("--select");
-    window.vm.nav_rows = PAGES.iter().map(|(_, g, t)| NavRow { glyph: (*g).to_string(), title: (*t).to_string() }).collect();
+    window.vm.nav_rows = PAGES.iter().map(|(_, g, t)| NavRow { icon: (*g).to_string(), title: (*t).to_string() }).collect();
     window.vm.page = value("--page").and_then(|p| PAGES.iter().position(|(n, _, _)| *n == p)).unwrap_or(0) as i32;
     if let Some(find) = value("--find") {
         window.vm.query = find;

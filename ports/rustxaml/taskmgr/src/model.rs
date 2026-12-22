@@ -525,14 +525,58 @@ pub fn package_of(path: &str) -> Option<(String, String, String)> {
 }
 
 /// Видеокарты из переписи устройств: класс `display`/`vga`.
+/// Название программы по-русски (для строк «Приложений»); `None` - своего нет.
+pub fn app_title(file: &str) -> Option<&'static str> {
+    Some(match file {
+        "taskmgr" => "Диспетчер задач",
+        "sysmon" => "Монитор системы",
+        "files" => "Файлы",
+        "notepad" => "Блокнот",
+        "calc" => "Калькулятор",
+        "settings" => "Параметры",
+        "devmgr" => "Диспетчер устройств",
+        "compmgmt" => "Управление компьютером",
+        "control" => "Панель управления",
+        "regedit" => "Редактор реестра",
+        "appwiz" => "Программы и компоненты",
+        "eventlog" => "Журнал событий",
+        "services" => "Службы",
+        "photos" => "Фотографии",
+        "mstsc" => "Подключение к удалённому рабочему столу",
+        "7zz" | "archiver" => "Архиватор 7-Zip",
+        "startup" => "Автозагрузка",
+        "cleanmgr" => "Очистка диска",
+        "sysinfo" => "Сведения о системе",
+        "charmap" => "Таблица символов",
+        "screenrec" => "Запись экрана",
+        "ncpa" => "Сетевые подключения",
+        "cfgedit" => "Редактор конфигурации",
+        "run" => "Выполнить",
+        _ => return None,
+    })
+}
+
 pub fn gpus() -> Vec<String> {
     sys::devices_text()
         .lines()
         .filter_map(|line| {
             let f: Vec<&str> = line.split('\t').collect();
             let what = f.get(3)?.to_ascii_lowercase();
-            (what.contains("display") || what.contains("vga") || what.contains("3d controller"))
-                .then(|| format!("{} ({}, {})", f.get(3).unwrap_or(&""), f.get(2).unwrap_or(&""), f.get(4).unwrap_or(&"нет драйвера")))
+            // Человеческое имя по производителю; номера и драйвер - в скобках после.
+            (what.contains("display") || what.contains("vga") || what.contains("3d controller")).then(|| {
+                let ids = f.get(2).copied().unwrap_or("");
+                let vendor = match ids.split(':').next().unwrap_or("").to_ascii_lowercase().as_str() {
+                    "10de" => "NVIDIA",
+                    "1002" => "AMD",
+                    "8086" => "Intel",
+                    "1234" => "Виртуальный адаптер QEMU",
+                    "15ad" => "Виртуальный адаптер VMware",
+                    "1af4" => "Виртуальный адаптер virtio",
+                    "80ee" => "Виртуальный адаптер VirtualBox",
+                    _ => "Видеоадаптер",
+                };
+                format!("{vendor} (драйвер: {}; {ids})", f.get(4).filter(|d| !d.is_empty()).unwrap_or(&"нет"))
+            })
         })
         .collect()
 }
