@@ -1208,6 +1208,10 @@ pub const UINT8_MAX: u8 = 255;
 pub const UINTPTR_MAX: usize = (-1i64) as usize;
 pub const UINT_FAST16_MAX: c_int = 65535;
 pub const UINT_FAST8_MAX: c_int = 255;
+/// `utimensat`/`futimens` (22.12): «сейчас» и «не трогать» - значения Linux,
+/// `sys/utime.h` libc/freeos.
+pub const UTIME_NOW: c_long = (1 << 30) - 1;
+pub const UTIME_OMIT: c_long = (1 << 30) - 2;
 pub const UINT_LEAST16_MAX: c_int = 65535;
 pub const UINT_LEAST8_MAX: c_int = 255;
 pub const VEOF: usize = 0;
