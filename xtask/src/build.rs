@@ -162,6 +162,15 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
             Ok(path) => programs.push((crate::nativeutils::PROGRAM, path)),
             Err(err) => say!("родные утилиты оболочки пропущены: {err:#}"),
         }
+        // «Программы и компоненты» на RustXaml (22.12, `ports/rustxaml`):
+        // `/bin/appwiz` - программа на std Rust с RustXaml из снимка RustForms.
+        match crate::rustxaml::build(opts.arch) {
+            Ok(path) => {
+                programs.retain(|(name, _)| *name != crate::rustxaml::PROGRAM);
+                programs.push((crate::rustxaml::PROGRAM, path));
+            }
+            Err(err) => say!("программы на RustXaml пропущены: {err:#}"),
+        }
         // vDSO программ Linux (01.11.2026) — в `/bin`, как программы.
         match crate::cbuild::build_linux_vdso(opts.arch) {
             Ok(Some(vdso)) => programs.push((crate::cbuild::LINUX_VDSO, vdso)),
@@ -396,7 +405,7 @@ fn user_triple(arch: Arch) -> &'static str {
 }
 
 /// Имена пользовательских программ. Они же — имена файлов в `/bin`.
-pub const USER_PROGRAMS: [&str; 74] = [
+pub const USER_PROGRAMS: [&str; 73] = [
     "hello", "crash", "peek", "perms", "count", "spin", "forever", "nap", "save", "wc", "ls",
     "ask", "vec", "mc", "pkg", "init", "svclog", "svcbad", "dhcp", "echod", "echoc", "sockfd", "sshd",
     "cat", "sysupdate", "fetch", "memtest", "filemap", "posix", "winshow", "sysmon", "files",
@@ -434,8 +443,8 @@ pub const USER_PROGRAMS: [&str; 74] = [
     "mstsc",
     // Error reports and the hardware profile to the bug tracker (29.11).
     "bugreport",
-    // «Программы и компоненты»: удаление программ со следами (21.12).
-    "appwiz",
+    // «Программы и компоненты» (`appwiz`) с 22.12 - программа на RustXaml,
+    // `xtask/src/rustxaml.rs`, `ports/rustxaml/appwiz`.
 ];
 
 /// Программы, которые в `/bin` **не** едут.
@@ -1113,6 +1122,8 @@ mod tests {
             // едет одна `rstd` (сценарий `rust-std` на установленной системе).
             .chain(crate::ruststd::PROGRAMS.iter().copied().filter(|name| *name == "rstd"))
             .chain([crate::nativeutils::PROGRAM])
+            // 22.12: «Программы и компоненты» на RustXaml (`xtask/src/rustxaml.rs`).
+            .chain([crate::rustxaml::PROGRAM])
             // 21.12: `/bin/dotnet-lite` - the installer copies `DOTNET` once more.
             .chain(["dotnet-lite"])
             .collect();

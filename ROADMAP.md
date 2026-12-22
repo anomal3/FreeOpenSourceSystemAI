@@ -82,6 +82,7 @@
 - Правка по словам: перевести свои однострочные поля программ (run, taskmgr, eventlog, charmap, cfgedit) на `filedlg::Line`/`words`; мультивыбор файлов в `filedlg` — [29.11](docs/roadmap/2026-11-29.md).
 - Свой трей для программ Wine (winewayland в панель задач) — [29.11](docs/roadmap/2026-11-29.md).
 - Хвосты Chromium и стола (`rename` поверх открытого файла) — [29.11](docs/roadmap/2026-11-29.md).
+- RustXaml/appwiz: шаг CI с клоном RustForms на `ports/rustxaml/RUSTFORMS_REV` (без него в образе CI нет `/bin/appwiz`); ядро: `ui pin/unpin/pins` из `SYS_KERNEL_COMMAND` отвечает «no framebuffer» во время сборки кадра (`shell::ui_status`, `ui::is_active`) - [22.12](docs/roadmap/2026-12-22.md), раздел «Программы и компоненты» на RustXaml.
 
 ### ИИ-агенты и терминал
 - DDK, этап 2: rustc и cargo компонента `ddk-rust` - **временный мост** (официальный дистрибутив Linux x86-64 через слой Linux); заменить родными программами FossAi (rustc на порте std freeos + родной LLVM - общий результат с «clang/lld родными»); крейт `fossai-driver`, шаблоны и `ddk ... --lang rust` остаются - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK этап 2: драйверы на Rust».

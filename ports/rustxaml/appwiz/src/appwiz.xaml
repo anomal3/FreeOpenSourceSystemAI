@@ -1,0 +1,116 @@
+<Window x:Class="AppwizWindow" x:DataType="AppwizModel" Title="Programs and Features" Width="940" Height="620" MinWidth="720" MinHeight="460"
+        xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        PreviewKeyDown="key" Loaded="loaded">
+  <Grid>
+    <Grid RowDefinitions="Auto,Auto,*,Auto,Auto" RowSpacing="12">
+      <!-- Заголовок: значок, имя, сводка, поиск. -->
+      <Grid Margin="24,20,24,0" ColumnDefinitions="Auto,*,Auto" ColumnSpacing="14">
+        <Border Width="44" Height="44" CornerRadius="10" Background="{DynamicResource AccentFillColorDefaultBrush}">
+          <Path Data="M4,8 L12,4 L20,8 L20,16 L12,20 L4,16 Z M4,8 L12,12 L20,8 M12,12 L12,20" Stroke="White" StrokeThickness="1.5" Width="24" Height="24"
+                HorizontalAlignment="Center" VerticalAlignment="Center"/>
+        </Border>
+        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+          <TextBlock Text="{Binding Heading}" Style="{StaticResource SubtitleTextBlockStyle}" TextTrimming="CharacterEllipsis"/>
+          <TextBlock Text="{Binding Summary}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+        </StackPanel>
+        <TextBox x:Name="Search" Grid.Column="2" Width="300" VerticalAlignment="Center" PlaceholderText="Поиск программ"
+                 Text="{Binding Query}" TextChanged="search_changed" Visibility="{Binding ListPage}"/>
+      </Grid>
+
+      <!-- Над списком: сколько показано и сортировка; над следами — подсказка. -->
+      <Grid Grid.Row="1" Margin="24,0" ColumnDefinitions="*,Auto" Visibility="{Binding ListPage}">
+        <TextBlock Text="{Binding Found}" VerticalAlignment="Center" Style="{StaticResource BodyStrongTextBlockStyle}"/>
+        <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="4">
+          <TextBlock Text="Сортировка:" VerticalAlignment="Center" Margin="0,0,4,0" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+          <Button Content="{Binding SortName}" Click="sort_name" Style="{StaticResource SubtleButtonStyle}"/>
+          <Button Content="{Binding SortSize}" Click="sort_size" Style="{StaticResource SubtleButtonStyle}"/>
+          <Button Content="{Binding SortDate}" Click="sort_date" Style="{StaticResource SubtleButtonStyle}"/>
+        </StackPanel>
+      </Grid>
+      <TextBlock Grid.Row="1" Margin="24,0" Text="{Binding TracesHint}" TextWrapping="Wrap" Visibility="{Binding TracesPage}"
+                 Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+
+      <!-- Установленное. -->
+      <ListBox x:Name="Programs" Grid.Row="2" Margin="16,0" ItemsSource="{Binding Rows}" SelectedIndex="{Binding Selected}"
+               Visibility="{Binding ListPage}" MouseDoubleClick="row_double">
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="ProgramRow">
+            <Grid ColumnDefinitions="Auto,*,200,96,90" ColumnSpacing="12" Margin="0,6">
+              <Border Width="36" Height="36" CornerRadius="8" Background="{DynamicResource ControlFillColorSecondaryBrush}"
+                      BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" BorderThickness="1">
+                <TextBlock Text="{Binding Initial}" FontWeight="SemiBold" HorizontalAlignment="Center" VerticalAlignment="Center"
+                           Foreground="{DynamicResource AccentTextFillColorPrimaryBrush}"/>
+              </Border>
+              <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock Text="{Binding Caption}" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Text="{Binding Sub}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+              </StackPanel>
+              <TextBlock Grid.Column="2" Text="{Binding Publisher}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                         Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+              <TextBlock Grid.Column="3" Text="{Binding Date}" VerticalAlignment="Center"
+                         Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+              <TextBlock Grid.Column="4" Text="{Binding Size}" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,8,0"/>
+            </Grid>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+      <TextBlock Grid.Row="2" Margin="28,8" Text="{Binding Empty}" Visibility="{Binding ShowEmpty}" Foreground="{DynamicResource TextFillColorTertiaryBrush}"/>
+
+      <!-- Следы: флажок, что это и где, права, размер. -->
+      <ListBox x:Name="Traces" Grid.Row="2" Margin="16,0" ItemsSource="{Binding TraceRows}" SelectedIndex="{Binding TraceSelected}"
+               Visibility="{Binding TracesPage}">
+        <ListBox.ItemTemplate>
+          <DataTemplate x:DataType="TraceRow">
+            <Grid ColumnDefinitions="Auto,*,Auto,80" ColumnSpacing="12" Margin="0,4">
+              <CheckBox IsChecked="{Binding Checked}" Click="check_click" VerticalAlignment="Center"/>
+              <StackPanel Grid.Column="1" VerticalAlignment="Center">
+                <TextBlock Text="{Binding Head}" TextTrimming="CharacterEllipsis"/>
+                <TextBlock Text="{Binding Place}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+              </StackPanel>
+              <Border Grid.Column="2" Visibility="{Binding Admin}" CornerRadius="4" Padding="8,2" VerticalAlignment="Center"
+                      Background="{DynamicResource SystemFillColorCautionBrush}">
+                <TextBlock Text="Администратор" Style="{StaticResource CaptionTextBlockStyle}" Foreground="Black"/>
+              </Border>
+              <TextBlock Grid.Column="3" Text="{Binding Size}" VerticalAlignment="Center" HorizontalAlignment="Right" Margin="0,0,8,0"/>
+            </Grid>
+          </DataTemplate>
+        </ListBox.ItemTemplate>
+      </ListBox>
+
+      <!-- Кнопки. -->
+      <Grid Grid.Row="3" Margin="24,0" ColumnDefinitions="Auto,*,Auto">
+        <Button Content="{Binding LeftButton}" Click="left_click" MinWidth="120"/>
+        <Button Grid.Column="2" Content="{Binding RightButton}" Click="right_click" MinWidth="140" Style="{StaticResource AccentButtonStyle}"/>
+      </Grid>
+
+      <!-- Строка состояния. -->
+      <Border Grid.Row="4" Padding="24,6" BorderThickness="0,1,0,0" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
+              Background="{DynamicResource LayerFillColorDefaultBrush}">
+        <TextBlock Text="{Binding Status}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+      </Border>
+    </Grid>
+
+    <!-- Вопрос, ход работы и итог — карточкой поверх окна, как ContentDialog WinUI. -->
+    <Grid Visibility="{Binding DialogShown}" Background="#4D000000">
+      <Border Width="580" HorizontalAlignment="Center" VerticalAlignment="Center" CornerRadius="8" BorderThickness="1"
+              BorderBrush="{DynamicResource SurfaceStrokeColorFlyoutBrush}" Background="{DynamicResource SolidBackgroundFillColorTertiaryBrush}"
+              BoxShadow="0 8 32 #40000000">
+        <StackPanel>
+          <StackPanel Margin="24,22,24,20" Spacing="12">
+            <TextBlock Text="{Binding DialogTitle}" Style="{StaticResource SubtitleTextBlockStyle}" TextWrapping="Wrap"/>
+            <TextBlock Text="{Binding DialogText}" TextWrapping="Wrap" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+            <ProgressBar IsIndeterminate="True" Visibility="{Binding Busy}"/>
+          </StackPanel>
+          <Border Padding="24,18" CornerRadius="0,0,8,8" Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"
+                  BorderThickness="0,1,0,0" BorderBrush="{DynamicResource CardStrokeColorDefaultBrush}" Visibility="{Binding !Busy}">
+            <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="8">
+              <Button x:Name="DialogPrimary" Content="{Binding PrimaryText}" MinWidth="130" Click="dialog_primary" Style="{StaticResource AccentButtonStyle}"/>
+              <Button Content="{Binding SecondaryText}" MinWidth="130" Click="dialog_secondary" Visibility="{Binding HasSecondary}"/>
+            </StackPanel>
+          </Border>
+        </StackPanel>
+      </Border>
+    </Grid>
+  </Grid>
+</Window>

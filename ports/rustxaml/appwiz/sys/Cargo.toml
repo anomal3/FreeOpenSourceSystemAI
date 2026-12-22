@@ -1,0 +1,17 @@
+[package]
+name = "appwiz-sys"
+description = "The calls of user-progs that the logic of appwiz uses, for a std program (x86_64-unknown-freeos)"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Named `user_progs`: the logic files of «Программы и компоненты» (act, fsops,
+# inv, scan) were written against `user_progs` of the no_std programs and stay
+# word for word the same.
+[lib]
+name = "user_progs"
+path = "src/lib.rs"
+
+[dependencies]
+user-abi = { path = "../../../../crates/user-abi" }

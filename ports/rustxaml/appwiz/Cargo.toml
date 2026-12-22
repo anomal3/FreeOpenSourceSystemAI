@@ -1,0 +1,37 @@
+[package]
+name = "appwiz"
+description = "«Программы и компоненты» FossAi на RustXaml: удаление программ со следами"
+version = "0.2.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Свой workspace: программа на std Rust (`<арх>-unknown-freeos`) собирается
+# своей целью и своим -Zbuild-std (`xtask/src/rustxaml.rs`).
+[workspace]
+members = [".", "sys"]
+
+[[bin]]
+name = "appwiz"
+path = "src/main.rs"
+
+[dependencies]
+# RustXaml из снимка RustForms на ревизии `../RUSTFORMS_REV` (xtask готовит
+# его в build/rustxaml/rustforms из локального клона, без сети): только
+# процессорная отрисовка, без wgpu и wry.
+rustxaml = { path = "../../../build/rustxaml/rustforms/crates/rustxaml", default-features = false }
+# Логика удаления — та же, что у ядра и прочих программ FossAi.
+sysconf = { path = "../../../crates/sysconf" }
+calendar = { path = "../../../crates/calendar" }
+user-abi = { path = "../../../crates/user-abi" }
+# Предел манифеста пакета при разборе описи (`inv.rs`).
+fpk = { path = "../../../crates/fpk" }
+# Вызовы `user_progs`, которыми пользуется логика (act, fsops, inv, scan).
+user_progs = { package = "appwiz-sys", path = "sys" }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = "debuginfo"

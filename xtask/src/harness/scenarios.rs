@@ -15278,8 +15278,10 @@ pub const ALL: &[Scenario] = &[
             Step::Await("appwiz: deleting 11 checked trace(s) of 'Demo'", 15_000),
             Step::Await("appwiz: registry backup to the trash as 'Резервная копия реестра", 15_000),
             Step::Await("appwiz: 3 system trace(s) need the administrator", 30_000),
-            // Одобрение UAC действует минуту: второго окна нет.
-            Step::Await("appwiz: the system helper started", 30_000),
+            // Одобрение UAC действует минуту: второго окна нет. Помощник
+            // (отдельная задача от root) успевает закончить раньше, чем окно
+            // напечатает «the system helper started» (22.12, RustXaml): ждём
+            // его итог, а не порядок строк двух задач.
             Step::Await("appwiz: system job done", 60_000),
             Step::Await("appwiz: removed 11 of 11 trace(s), freed ", 30_000),
             Step::Wait(2_000),

@@ -60,6 +60,7 @@ mod proton;
 mod tmnf;
 mod vlc;
 mod nativeutils;
+mod rustxaml;
 mod nodejs;
 mod dotnet;
 mod dotnet_native;

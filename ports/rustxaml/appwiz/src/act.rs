@@ -145,9 +145,21 @@ pub fn apply_here(trace: &Trace, trash: &str) -> Outcome {
         What::WineReg { file, roots } => cut_wine(file, roots),
         What::Pin(pin) => {
             let mut buffer = alloc::vec![0u8; user_abi::KERNEL_COMMAND_OUT];
-            let got = user_progs::kernel_command(&format!("ui unpin {pin}"), &mut buffer);
-            let answer = if got > 0 { String::from_utf8_lossy(&buffer[..got as usize]).trim().to_string() } else { String::new() };
-            println(&format!("appwiz: ui unpin {pin} -> {got} {answer}"));
+            // 22.12: на время сборки кадра стол вынут из-под замка, и `ui`
+            // отвечает «no framebuffer» (`shell::ui_status`, `ui::is_active`);
+            // окно RustXaml перерисовывается чаще прежнего, и это случалось -
+            // спросить ещё раз через 50 мс, до 2 с.
+            let mut tries = 0;
+            let (got, answer) = loop {
+                let got = user_progs::kernel_command(&format!("ui unpin {pin}"), &mut buffer);
+                let answer = if got > 0 { String::from_utf8_lossy(&buffer[..got as usize]).trim().to_string() } else { String::new() };
+                tries += 1;
+                if !answer.contains("no framebuffer") || tries >= 100 {
+                    break (got, answer);
+                }
+                user_progs::sleep_ms(50);
+            };
+            println(&format!("appwiz: ui unpin {pin} -> {got} {answer}{}", if tries > 1 { format!(" (attempt {tries})") } else { String::new() }));
             if got >= 0 { Outcome::Done { bytes: 0, trash: String::new() } } else { Outcome::Failed(format!("стол не открепил (код {got})")) }
         }
         What::Autostart(line) => drop_autostart(line),
