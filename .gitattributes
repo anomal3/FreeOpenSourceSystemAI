@@ -8,4 +8,7 @@
 *.fd  binary
 *.img binary
 
-# GitHub language statistics: drivers copied unchanged from Linux v6.12 (run by the\n# Linux driver host) are third-party code, not FossAi's own C.\ntools/ldhost/linux/** linguist-vendored\ntools/ldhost/broadcom-wl/** linguist-vendored\n
+# GitHub language statistics: drivers copied unchanged from Linux v6.12 (run by the
+# Linux driver host) are third-party code, not FossAi's own C.
+tools/ldhost/linux/** linguist-vendored
+tools/ldhost/broadcom-wl/** linguist-vendored
