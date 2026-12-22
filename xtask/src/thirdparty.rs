@@ -141,6 +141,9 @@ enum How {
     /// Node.js 24 LTS with npm, git, ripgrep and OpenSSH for AI coding agents
     /// (29.11) - see [`crate::nodejs`].
     Nodejs,
+    /// The real .NET 10 (CoreCLR linux-x64, ASP.NET Core) and its SDK (21.12)
+    /// - see [`crate::dotnet`].
+    Dotnet,
 }
 
 /// Что распаковывать из архива LLVM для [`How::LlvmRuntimes`]: сборка
@@ -208,7 +211,7 @@ struct Project {
 /// проверка компилятора, `Makefile`, работа с файлами и с памятью, и никакой
 /// зависимости от Linux. Ровно тот класс проекта, ради которого набор и
 /// существует.
-const PROJECTS: [Project; 30] = [
+const PROJECTS: [Project; 31] = [
     Project {
         name: "zlib",
         version: "1.3.1",
@@ -758,6 +761,18 @@ const PROJECTS: [Project; 30] = [
         how: How::Nodejs,
         installs: &[],
     },
+    // .NET 10 (21.12): the official ASP.NET Core Runtime and SDK archives for
+    // linux-x64 (`crate::dotnet`: versions and SHA-512 of releases.json) -
+    // network components `dotnet` and `dotnet-sdk`; only by name.
+    Project {
+        name: "dotnet",
+        version: crate::dotnet::RUNTIME_VERSION,
+        url: crate::dotnet::RUNTIME_URL,
+        sha256: crate::dotnet::RUNTIME_SHA256,
+        unpacked: "dotnet",
+        how: How::Dotnet,
+        installs: &[],
+    },
 ];
 
 /// Собрать чужие проекты под все указанные архитектуры: все или только
@@ -845,6 +860,16 @@ pub fn build_all(arches: &[Arch], refresh: bool, only: &[String]) -> Result<()> 
             }
             for &arch in arches {
                 crate::rupor::build(arch)?;
+            }
+            continue;
+        }
+        if project.how == How::Dotnet {
+            if only.is_empty() {
+                say!("dotnet skipped: --only dotnet (network components dotnet, dotnet-sdk)");
+                continue;
+            }
+            for &arch in arches {
+                crate::dotnet::build(arch)?;
             }
             continue;
         }
@@ -1224,7 +1249,7 @@ fn build(project: &Project, source: &Path, arch: Arch) -> Result<()> {
         }
         // Файлы не собираются: их кладёт `build_all`, один раз на обе
         // архитектуры.
-        How::Files(_) | How::Games(_) | How::Model | How::Debian | How::Chromium | How::Java | How::Proton | How::Obs | How::Vlc | How::SevenZip | How::Rupor | How::Nodejs => {
+        How::Files(_) | How::Games(_) | How::Model | How::Debian | How::Chromium | How::Java | How::Proton | How::Obs | How::Vlc | How::SevenZip | How::Rupor | How::Nodejs | How::Dotnet => {
             return Ok(());
         }
         How::NetSurf => crate::netsurf::build(source, &work, arch)?,

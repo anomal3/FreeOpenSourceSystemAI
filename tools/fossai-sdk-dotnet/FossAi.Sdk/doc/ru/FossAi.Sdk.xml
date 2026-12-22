@@ -19,9 +19,70 @@
         </member>
         <member name="P:FossAi.FossAiRuntime.IsFossAi">
             <summary>
-            <c>true</c>, если программу исполняет среда FossAi (<c>/bin/dotnet</c>);
-            на Windows и в обычном .NET - <c>false</c>, и все члены SDK работают заглушками, а не падают.
+            <c>true</c>, если программа работает в FossAi - на малой среде FossAi <c>dotnet-lite</c>
+            или на настоящем .NET компонента <c>dotnet</c>; на Windows и в обычном .NET вне FossAi - <c>false</c>,
+            и все члены SDK работают заглушками, а не падают.
             </summary>
+        </member>
+        <member name="P:FossAi.FossAiRuntime.Kind">
+            <summary>
+            Какая среда исполняет программу (<see cref="F:FossAi.FossAiRuntimeKind.None"/> вне FossAi).
+            </summary>
+        </member>
+        <member name="T:FossAi.FossAiRuntimeKind">
+            <summary>
+            Какая среда исполняет программу в FossAi.
+            </summary>
+        </member>
+        <member name="F:FossAi.FossAiRuntimeKind.None">
+            <summary>Не FossAi: Windows, Visual Studio, обычный .NET в другой системе. Члены SDK - заглушки.</summary>
+        </member>
+        <member name="F:FossAi.FossAiRuntimeKind.Lite">
+            <summary>Малая среда FossAi <c>dotnet-lite</c> (<c>crates/clr-vm</c>): программы WinForms и небольшие утилиты.</summary>
+        </member>
+        <member name="F:FossAi.FossAiRuntimeKind.CoreClr">
+            <summary>Настоящий .NET (CoreCLR) компонента <c>dotnet</c>: SDK говорит с ядром через <c>libfossai.so</c> (P/Invoke).</summary>
+        </member>
+        <member name="T:FossAi.Internal.Host">
+            <summary>
+            Одна дверь для всех членов SDK: малая среда <c>dotnet-lite</c> идёт через <see cref="T:FossAi.Internal.Interop"/>
+            (<c>InternalCall</c>), настоящий .NET - через <see cref="T:FossAi.Internal.NativeMethods"/> (P/Invoke в
+            <c>libfossai.so</c>). Каждый путь - в своём методе, чтобы среда не компилировала чужой вызов.
+            </summary>
+        </member>
+        <member name="P:FossAi.Internal.Host.Kind">
+            <summary>Какая среда исполняет программу (проверяется один раз).</summary>
+        </member>
+        <member name="M:FossAi.Internal.Host.Notify(System.String,System.String)">
+            <summary>Карточка на столе; номер карточки или минус один.</summary>
+        </member>
+        <member name="M:FossAi.Internal.Host.SystemText(System.Int32)">
+            <summary>Строка о системе по ключу; <c>null</c> - нет.</summary>
+        </member>
+        <member name="M:FossAi.Internal.Host.Syscall(System.Int32,System.Int64,System.Int64,System.Int64)">
+            <summary>Сырой системный вызов; <c>long.MinValue</c> - вызовов нет, <c>long.MinValue + 1</c> - номер не пропущен.</summary>
+        </member>
+        <member name="M:FossAi.Internal.Host.AppName">
+            <summary>Кто шлёт карточку: файл программы без <c>.dll</c>, как его называет <c>dotnet-lite</c>.</summary>
+        </member>
+        <member name="T:FossAi.Internal.NativeMethods">
+            <summary>
+            P/Invoke в <c>libfossai.so</c> - SDK FossAi на настоящем .NET (CoreCLR). Библиотека приходит с компонентом
+            <c>dotnet</c> (<c>/opt/dotnet/lib</c>) и сама делает родной вызов FossAi (под слоем Linux - через шлюз SDK
+            <c>/dev/fossai-sdk</c>). Имена и подписи менять нельзя без правки <c>libc/linux/libfossai.c</c>.
+            </summary>
+        </member>
+        <member name="M:FossAi.Internal.NativeMethods.IsHost">
+            <summary><c>1</c>, когда библиотека достаёт до ядра FossAi.</summary>
+        </member>
+        <member name="M:FossAi.Internal.NativeMethods.Notify(System.String,System.String,System.String)">
+            <summary>Карточка на столе от программы <paramref name="app"/>; номер карточки или минус один.</summary>
+        </member>
+        <member name="M:FossAi.Internal.NativeMethods.SystemText(System.Int32,System.Byte[],System.Int32)">
+            <summary>Строка о системе по ключу в <paramref name="buffer"/>; её полная длина или отрицательное число.</summary>
+        </member>
+        <member name="M:FossAi.Internal.NativeMethods.Syscall(System.Int32,System.Int64,System.Int64,System.Int64)">
+            <summary>Родной вызов FossAi; <c>long.MinValue</c> - нет FossAi, <c>long.MinValue + 1</c> - шлюз не пропускает номер.</summary>
         </member>
         <member name="T:FossAi.Internal.Interop">
             <summary>
@@ -53,6 +114,11 @@
             <see cref="F:FossAi.FossAiRuntime.ApiVersion"/> и версией ОС. Адреса (указатели) передать нельзя:
             среда не показывает C# адресов памяти, только числа.
             </para>
+            <para>
+            На настоящем .NET (<see cref="F:FossAi.FossAiRuntimeKind.CoreClr"/>) вызов идёт через шлюз SDK
+            <c>libfossai.so</c>, который пропускает только вызовы самого SDK
+            (<c>SYS_NOTIFY</c>, <c>SYS_SYSTEXT</c>, <c>SYS_CLIPBOARD</c>).
+            </para>
             </summary>
         </member>
         <member name="M:FossAi.Native.Syscall.Invoke(System.Int32,System.Int64,System.Int64,System.Int64)">
@@ -65,6 +131,7 @@
             <param name="a2">Третий аргумент.</param>
             <returns>Ответ ядра (отрицательное значение - код ошибки <c>user_abi::ERR_*</c>).</returns>
             <exception cref="T:System.PlatformNotSupportedException">Программа работает не в FossAi.</exception>
+            <exception cref="T:System.UnauthorizedAccessException">На настоящем .NET: шлюз SDK не пропускает этот вызов.</exception>
         </member>
         <member name="M:FossAi.Native.Syscall.TryInvoke(System.Int32,System.Int64@,System.Int64,System.Int64,System.Int64)">
             <summary>

@@ -14,6 +14,8 @@ Raw FossAi kernel call - the counterpart of `DllImport` to a system library.
 
 **Unstable.** Numbers and the meaning of arguments belong to the kernel (`crates/user-abi`) and change together with it; use this only when `FossAi.*` has nothing for your need, and check `FossAiRuntime.ApiVersion` and the OS version. Addresses (pointers) cannot be passed: the runtime does not expose memory addresses to C#, only numbers.
 
+On the real .NET (`FossAiRuntimeKind.CoreClr`) the call goes through the SDK gate of `libfossai.so`, which lets through only the calls the SDK itself makes (`SYS_NOTIFY`, `SYS_SYSTEXT`, `SYS_CLIPBOARD`).
+
 ### Methods
 
 #### `Invoke(int number, long a0, long a1, long a2)`
@@ -30,6 +32,8 @@ Invokes system call `number` with three numeric arguments.
 **Returns** The kernel's answer (a negative value is an error code `user_abi::ERR_*`).
 
 **Exceptions** `PlatformNotSupportedException` - The program is not running in FossAi.
+
+**Exceptions** `UnauthorizedAccessException` - On the real .NET: the SDK gate does not let this call through.
 
 #### `TryInvoke(int number, out long result, long a0, long a1, long a2)`
 

@@ -2,7 +2,8 @@
 
   <!-- FossAi.Sdk: the FossAi namespaces for C# programs (NuGet package).
        net10.0 is exactly the target that FossAi programs are built for
-       (the FossAi runtime /bin/dotnet resolves its references). On Windows (debugging
+       (the FossAi runtime dotnet-lite resolves its references; the real .NET 10 of the
+       dotnet component runs it as is, the SDK then calls libfossai.so through P/Invoke). On Windows (debugging
        in Visual Studio) members do not fail: see FossAiRuntime.IsFossAi.
        IntelliSense: English comments come from the code (lib/net10.0/FossAi.Sdk.xml);
        Russian ones live in doc/ru/FossAi.Sdk.xml and are packed to lib/net10.0/ru and ru-RU.
@@ -17,11 +18,13 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
     <GenerateDependencyFile>false</GenerateDependencyFile>
+    <!-- 1.1.0: LibraryImport into libfossai.so on the real .NET (CoreCLR) generates pointer code. -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
 
     <PackageId>FossAi.Sdk</PackageId>
-    <Version>1.0.0</Version>
+    <Version>1.1.0</Version>
     <Authors>FossAi</Authors>
-    <Description>FossAi SDK for C#: notifications, tray icon, system information, current package, raw system call. Works as stubs on Windows.</Description>
+    <Description>FossAi SDK for C#: notifications, tray icon, system information, current package, raw system call. Works on both FossAi runtimes: dotnet-lite (InternalCall) and the real .NET 10 (CoreCLR, P/Invoke into libfossai.so). Works as stubs on Windows.</Description>
     <PackageTags>fossai;sdk</PackageTags>
     <PackageReadmeFile>README.md</PackageReadmeFile>
     <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>

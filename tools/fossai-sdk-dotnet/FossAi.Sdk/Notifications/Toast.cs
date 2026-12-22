@@ -23,7 +23,7 @@ namespace FossAi.Notifications
             text ??= string.Empty;
             if (FossAiRuntime.IsFossAi)
             {
-                return Interop.Notify(title, text) > 0;
+                return Host.Notify(title, text) > 0;
             }
             Fallback(title, text);
             return false;

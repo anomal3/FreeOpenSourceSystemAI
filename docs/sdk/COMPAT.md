@@ -49,9 +49,19 @@
 
 ## Программы на C# (.NET)
 
-Одна среда - своя (`/bin/dotnet`), она запускает программу из пакета (`start=/bin/dotnet ...`):
+Две среды, одна команда `dotnet` (`start=/bin/dotnet X.dll` в пакете), подробности - [DOTNET.md](DOTNET.md):
 
-- **Своя среда** (`runtime = "clr"`, `crates/clr-vm`, `crates/clr-meta`): сборки, собранные обычным
+- **Настоящий .NET 10** (с 21.12; сетевые компоненты `dotnet` - среда и ASP.NET Core 10.0.16 - и `dotnet-sdk` -
+  SDK 10.0.405): официальный CoreCLR linux-x64 через слой Linux, как Node.js и Java. Работает всё .NET 10 -
+  потоки (`Thread`, `Parallel`, `Task`), сокеты и `HttpClient` по HTTPS, ASP.NET Core на Kestrel, JIT,
+  P/Invoke к библиотекам Linux (libc, OpenSSL, `libfossai.so` FossAi.Sdk), NuGet-пакеты со своими библиотеками
+  (`runtimes/linux-x64/native`, например `Microsoft.Data.Sqlite`), `System.Reflection.Emit`, ICU; с `dotnet-sdk` -
+  `dotnet new`, `dotnet run`, `dotnet build` прямо в системе. Цель - `net10.0` (переносимая сборка или
+  `-r linux-x64`). Сценарии `dotnet-core-console`, `dotnet-aspnet`, `dotnet-sdk-new`. Окон у него пока нет:
+  сборки WinForms (`net10.0-windows`, `UseWindowsForms`) `dotnet` сам отдаёт своей среде.
+- **Своя среда `dotnet-lite`** (заморожена) - для WinForms и малых программ:
+
+  (`runtime = "clr"`, `crates/clr-vm`, `crates/clr-meta`): сборки, собранные обычным
   .NET SDK, выполняются без переделки. Цель - `net10.0` или `net10.0-windows`; для окон -
   `UseWindowsForms`. Рабочий состав - образцы [`tools/dotnet/samples`](../../tools/dotnet/samples)
   (каждый проверяется `cargo xtask clr-check` против настоящего dotnet и сценарием `dotnet`):

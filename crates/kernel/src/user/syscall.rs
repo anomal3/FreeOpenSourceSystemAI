@@ -1557,7 +1557,40 @@ fn live_keys(ptr: usize, len: usize) -> i64 {
     count as i64
 }
 
-/// `SYS_CLIPBOARD`: положить текст в буфер обмена стола или забрать его.
+/// 21.12: the native calls a Linux program may make through the SDK gate
+/// `/dev/fossai-sdk` (`linux::fossaisdk`, `libfossai.so` of `FossAi.Sdk` on
+/// the real .NET). Only these: a desktop card, a line about the system, the
+/// clipboard, the counters of `SYS_SYSINFO` and (gate 2) the program's own
+/// windows; `None` - the gate does not let the number through.
+pub(crate) fn sdk_gateway(number: usize, a0: usize, a1: usize, a2: usize) -> Option<i64> {
+    match number {
+        user_abi::SYS_NOTIFY => Some(notify(a0, a1, a2)),
+        user_abi::SYS_SYSTEXT => Some(systext(a0, a1, a2)),
+        user_abi::SYS_CLIPBOARD => Some(clipboard(a0, a1, a2)),
+        // 21.12 (gate 2, Avalonia.FossAi and WinForms on CoreCLR): the
+        // program's own windows. `winopen`/`winpopup` check the `windows`
+        // right of the package themselves; the rest act only on windows of
+        // the calling task (`own_window`), so a program without windows has
+        // nothing to name. One thread of the program makes all these calls
+        // (the window belongs to the task that opened it).
+        // Pixel format, screen size, scale and dark theme for the windows.
+        SYS_SYSINFO => Some(sysinfo(a0)),
+        SYS_WINOPEN => Some(winopen(a0, a1)),
+        SYS_WINCOMMIT => Some(wincommit(a0 as i64, a1, a2)),
+        SYS_WINEVENT => Some(winevent(a0 as i64, a1)),
+        SYS_WINCLOSE => Some(winclose(a0 as i64)),
+        user_abi::SYS_WINRESIZE => Some(winresize(a0 as i64, a1)),
+        user_abi::SYS_WINSTYLE => Some(winstyle(a0 as i64, a1)),
+        user_abi::SYS_WINLIMITS => Some(winlimits(a0 as i64, a1, a2)),
+        user_abi::SYS_WINCURSOR => Some(wincursor(a0 as i64, a1, a2)),
+        user_abi::SYS_WINTITLE => Some(wintitle(a0 as i64, a1, a2)),
+        user_abi::SYS_WINOWNER => Some(winowner(a0 as i64, a1 as i64, a2)),
+        user_abi::SYS_WINPOPUP => Some(winpopup(a0, a1 as i64, a2)),
+        user_abi::SYS_WINPLACE => Some(winplace(a0 as i64, a1)),
+        _ => None,
+    }
+}
+
 /// `SYS_NOTIFY`: `title\ntext` as a card of the desktop.
 fn notify(ptr: usize, len: usize, app_len: usize) -> i64 {
     if len > user_abi::NOTIFY_MAX {
@@ -1624,6 +1657,7 @@ fn clipboard(action: usize, ptr: usize, len: usize) -> i64 {
             if len > user_abi::CLIP_MAX || (len > 0 && !space::user_can(ptr, len, PageFlags::READ)) {
                 return ERR_BAD_ADDRESS;
             }
+/// `SYS_CLIPBOARD`: положить текст в буфер обмена стола или забрать его.
             // Копия — до замка: страница программы может прийти по касанию.
             let bytes = if len == 0 { &[][..] } else {
                 // SAFETY: диапазон проверен по таблицам программы на чтение.

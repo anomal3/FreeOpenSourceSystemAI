@@ -53,6 +53,9 @@ pub fn heavy() -> Vec<Heavy> {
         Heavy { id: "proton", title: "Proton", file: crate::proton::PACKAGE_FILE, path: crate::proton::package_path() },
         Heavy { id: "obs", title: "OBS Studio", file: crate::obs::PACKAGE_FILE, path: crate::obs::package_path() },
         Heavy { id: "vlc", title: "VLC", file: crate::vlc::PACKAGE_FILE, path: crate::vlc::package_path() },
+        // 21.12: the real .NET 10 (CoreCLR linux-x64) and its SDK - `crate::dotnet`.
+        Heavy { id: "dotnet", title: ".NET 10 (ASP.NET Core)", file: crate::dotnet::PACKAGE_FILE, path: crate::dotnet::package_path() },
+        Heavy { id: "dotnet-sdk", title: ".NET 10 SDK", file: crate::dotnet::SDK_PACKAGE_FILE, path: crate::dotnet::sdk_package_path() },
     ]
 }
 
@@ -195,7 +198,12 @@ pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
             }
             let bytes = fs::read(&heavy.path).with_context(|| format!("не удалось прочитать {}", heavy.path.display()))?;
             let data = packed(heavy.id, &heavy.path, &bytes)?;
-            records.push(record(heavy.id, heavy.title, arch, &bytes, Some(data), dir)?);
+            let mut entry = record(heavy.id, heavy.title, arch, &bytes, Some(data), dir)?;
+            // 21.12: the .NET SDK stands on the runtime component.
+            if heavy.id == "dotnet-sdk" {
+                entry.needs = "dotnet";
+            }
+            records.push(entry);
         }
         // 21.12: the DDK (`crate::ddk`) - built here: it carries objects of
         // this very build of the driver host.

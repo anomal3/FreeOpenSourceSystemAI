@@ -178,6 +178,12 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
             .iter()
             .map(|(name, path)| (format!("bin/{name}"), path.clone()))
             .collect();
+        // 21.12: the own CLR also as `/bin/dotnet-lite` (the same file; by
+        // its name it never hands over to the real .NET of the `dotnet`
+        // component, see `user-progs/src/bin/dotnet.rs`).
+        if let Some((_, path)) = programs.iter().find(|(name, _)| *name == "dotnet") {
+            extra.push((String::from("bin/dotnet-lite"), path.clone()));
+        }
         // Шрифты (фаза 61) — всегда, если подготовлены.
         extra.extend(crate::cbuild::foreign_files().into_iter().map(|file| (file.image, file.host)));
         // Имена родных утилит (21.12) - заглушки `#!/bin/coreutils`.
@@ -1107,6 +1113,8 @@ mod tests {
             // едет одна `rstd` (сценарий `rust-std` на установленной системе).
             .chain(crate::ruststd::PROGRAMS.iter().copied().filter(|name| *name == "rstd"))
             .chain([crate::nativeutils::PROGRAM])
+            // 21.12: `/bin/dotnet-lite` - the installer copies `DOTNET` once more.
+            .chain(["dotnet-lite"])
             .collect();
 
         let missing: Vec<&&str> = expected

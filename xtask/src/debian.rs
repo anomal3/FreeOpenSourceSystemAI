@@ -273,6 +273,12 @@ fn pack(root: &BTreeMap<String, Node>) -> Result<()> {
     let mut builder = Builder::new(Kind::Package, "debian", "12");
     builder.field("summary", "Debian 12 (bookworm) root for Linux programs: glibc, bash, coreutils");
     builder.field("about", "корень для программ Linux из пакетов Debian 12");
+    // 21.12: bash of the root stands between a launcher and the program it
+    // runs (`/bin/dotnet` -> `bash from-native.sh` -> CoreCLR), and the kernel
+    // narrows the rights by the package of every file it starts: without a
+    // list the root gave `none` and the program lost its windows. Rights only
+    // intersect, so this widens nothing; `jit` stays the program's own.
+    builder.field("permissions", "windows files net");
     let (mut files, mut bytes, mut links) = (0usize, 0usize, 0usize);
     for (path, node) in root {
         if SKIP.iter().any(|skip| path.starts_with(skip)) {

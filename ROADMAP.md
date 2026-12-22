@@ -97,12 +97,17 @@
 - Телефон (Redmi 9C, MediaTek): [docs/PHONE.md](docs/PHONE.md), [docs/PHONE_PORTING.md](docs/PHONE_PORTING.md).
 - **Android-приложения (APK) на ARM** — только aarch64 (телефон, Raspberry Pi), родные ARM-APK без перевода x86: контейнер AOSP по образцу Waydroid — Binder (и ashmem/memfd, dma-buf) в ядре FossAi, пользовательская часть Android через слой Linux, SurfaceFlinger → окна композитора FossAi, GPU через Mesa (Panfrost на Mali телефона), HAL звука/ввода/сети/датчиков на наши драйверы, установка `.apk` двойным щелчком (`pm install`) и значки в «Пуске», microG вместо Google Play Services. Зависит от: сборки aarch64, Binder в ядре, Mesa на телефоне. Оценка: месяцы. Решение владельца 21.12, исполнителя пока нет.
 
+### .NET
+- WinForms на CoreCLR: своя `System.Windows.Forms`/`System.Drawing` поверх настоящей BCL, окна через `libfossai.so`, общий каркас `Microsoft.WindowsDesktop.App` в пакете `dotnet`, DPI (`DeviceDpi`, `AutoScaleMode.Dpi`) - [21.12](docs/roadmap/2026-12-21.md), раздел «Настоящий .NET 10».
+- Права программ на рантаймах (.NET, Node.js, Java, Python): сейчас программа получает права рантайма (`/opt/dotnet` — windows files net jit), а не своего пакета. Нужно: запускатель (`/bin/dotnet`, node, java) сообщает ядру пакет программы, и права = манифест пакета программы (пересечённые с правами рантайма) - [21.12](docs/roadmap/2026-12-21.md), раздел «Настоящий .NET 10».
+
 ### Мосты через слой Linux (заменить на родное)
 Правило «всё системное — родное» - [AGENTS.md](AGENTS.md), пункт 7. Строка = мост, чем заменить, ссылка.
 - Утилиты оболочки: родные `/bin/coreutils` (coreutils, find/xargs, diff/cmp, sed, awk, grep, file) сделаны; на Debian остались procps (`ps top free pgrep pkill uptime watch` - нужен список процессов ядра для родного procps), `less`, `which`, `env` (нужно окружение у родных программ), `curl` (есть родной `/bin/curl`), `tar`, `unzip` - [21.12](docs/roadmap/2026-12-21.md), раздел «Родные утилиты оболочки».
 - clang/lld в DDK (C для драйверов) через слой Linux -> родные clang/lld - [21.12](docs/roadmap/2026-12-21.md).
 - rustc/cargo в DDK на Rust через слой Linux -> родные rustc/cargo - [21.12](docs/roadmap/2026-12-21.md).
-- .NET через слой Linux -> родной CoreCLR - [21.12](docs/roadmap/2026-12-21.md).
+- .NET через слой Linux -> родной CoreCLR - [21.12](docs/roadmap/2026-12-21.md), раздел «Настоящий .NET 10».
+- `/bin/dotnet` запускает CoreCLR через bash Debian (`from-native.sh`) -> запуск без bash (заменит родной CoreCLR, путь 2) - [21.12](docs/roadmap/2026-12-21.md), раздел «Настоящий .NET 10».
 - Java через слой Linux -> **родной OpenJDK** (как .NET: musl-подобная сборка HotSpot на своей libc); исполнителя нет, решение владельца - пока TODO.
 - bash как интерпретатор `#!/bin/sh` -> родная оболочка / родной sh - [21.12](docs/roadmap/2026-12-21.md), раздел «Родные утилиты оболочки».
 
@@ -119,7 +124,7 @@
 
 Все записи по дням и индекс: [docs/roadmap/README.md](docs/roadmap/README.md). Свежие файлы:
 
-- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) и brcmfmac (Broadcom FullMAC PCIe: BCM4350, 4356, 43602, 4366, 4371...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`; хост ждёт интерфейс после `probe`; выпуск 0.9.1292 (GitHub Latest + зеркало); сетевые компоненты (Proton, Wine, Chromium, OBS, VLC из интернета, ISO 0,63 ГиБ); DDK - драйверы на C в системе (`ddk new/build/run/test/submit`, `xtask ddk-import`); DDK этап 2 - драйверы на Rust (крейт `fossai-driver`, компонент `ddk-rust`, `ddk new --lang rust`, `drivers/contrib`); без Mono и отдельного Wine (всё Windows - Proton)
+- [2026-12-21](docs/roadmap/2026-12-21.md): ath10k (Qualcomm Atheros 802.11ac PCIe: QCA6174, QCA9377, QCA988x...) и rtlwifi (Realtek RTL8192CE/SE/DE/EE, RTL8723AE/BE, RTL8188EE, RTL8821AE) и iwldvm (старые Intel 100-6300: 1000, 2200/2230, 5100/5300, 6200/6205/6230/6235...) и brcmfmac (Broadcom FullMAC PCIe: BCM4350, 4356, 43602, 4366, 4371...) в драйвер-хосте Linux, их прошивки в `ldhost-wifi-firmware`; хост ждёт интерфейс после `probe`; выпуск 0.9.1292 (GitHub Latest + зеркало); сетевые компоненты (Proton, Wine, Chromium, OBS, VLC из интернета, ISO 0,63 ГиБ); DDK - драйверы на C в системе (`ddk new/build/run/test/submit`, `xtask ddk-import`); DDK этап 2 - драйверы на Rust (крейт `fossai-driver`, компонент `ddk-rust`, `ddk new --lang rust`, `drivers/contrib`); без Mono и отдельного Wine (всё Windows - Proton); настоящий .NET 10 (CoreCLR, ASP.NET Core, SDK) сетевыми компонентами, P/Invoke-шлюз SDK
 - [2026-12-20](docs/roadmap/2026-12-20.md): ath9k (Atheros 802.11n PCI) , rtw89 (Realtek Wi-Fi 6/6E/7 PCIe) и mt76 (MediaTek MT7921/MT7922/MT7925 PCIe) в драйвер-хосте Linux, пакет `ldhost-wifi`; пакет прошивок `ldhost-wifi-firmware` (rtw88, rtw89, mt76)
 - [2026-12-19](docs/roadmap/2026-12-19.md): запасной сервер обновлений - `update.fossai.blueboxproduction.ru` (GitHub первым), `game.*` - только баг-трекер
 - [2026-12-18](docs/roadmap/2026-12-18.md): `pkg remove` терялся при выключении (пропущенная фиксация btrfs в `sync`), остатки без пакета; btrfs при обрыве питания (тесты, `btrfs-powercut`), фиксация по концу сеанса (`persist`)

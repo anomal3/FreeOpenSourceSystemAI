@@ -32,6 +32,6 @@ namespace FossAi.SystemInfo
         public static string UserName =>
             FossAiRuntime.IsFossAi ? Text(KeyUser, "root") : Environment.UserName;
 
-        private static string Text(int key, string fallback) => Interop.SystemText(key) ?? fallback;
+        private static string Text(int key, string fallback) => Host.SystemText(key) ?? fallback;
     }
 }

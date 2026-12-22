@@ -14,6 +14,8 @@ _Сгенерировано из FossAi.Sdk.xml. Не правьте вручн�
 
 **Нестабильно.** Номера и смысл аргументов принадлежат ядру (`crates/user-abi`) и меняются вместе с ним; пользуйтесь этим, только если нужного нет в `FossAi.*`, и сверяйтесь с `FossAiRuntime.ApiVersion` и версией ОС. Адреса (указатели) передать нельзя: среда не показывает C# адресов памяти, только числа.
 
+На настоящем .NET (`FossAiRuntimeKind.CoreClr`) вызов идёт через шлюз SDK `libfossai.so`, который пропускает только вызовы самого SDK (`SYS_NOTIFY`, `SYS_SYSTEXT`, `SYS_CLIPBOARD`).
+
 ### Методы
 
 #### `Invoke(int number, long a0, long a1, long a2)`
@@ -30,6 +32,8 @@ _Сгенерировано из FossAi.Sdk.xml. Не правьте вручн�
 **Возвращает** Ответ ядра (отрицательное значение - код ошибки `user_abi::ERR_*`).
 
 **Исключения** `PlatformNotSupportedException` - Программа работает не в FossAi.
+
+**Исключения** `UnauthorizedAccessException` - На настоящем .NET: шлюз SDK не пропускает этот вызов.
 
 #### `TryInvoke(int number, out long result, long a0, long a1, long a2)`
 

@@ -48,6 +48,8 @@ pub(crate) mod evdev;
 mod fossaicap;
 // Desktop notifications for Linux programs (29.11).
 mod fossainote;
+// 21.12: the FossAi SDK gateway (`/dev/fossai-sdk`, `libfossai.so`).
+mod fossaisdk;
 pub mod ntsync;
 pub mod perfdiag;
 mod process;
@@ -116,6 +118,10 @@ mod nr {
     pub const PRLIMIT64: usize = 302;
     pub const GETRANDOM: usize = 318;
     pub const RSEQ: usize = 334;
+    // 21.12, CoreCLR (`dotnet`): NUMA policy and the debugger's FIFOs.
+    pub const MKNOD: usize = 133;
+    pub const GET_MEMPOLICY: usize = 239;
+    pub const MKNODAT: usize = 259;
     pub const PREAD64: usize = 17;
     pub const ACCESS: usize = 21;
     pub const DUP: usize = 32;
@@ -749,6 +755,27 @@ unsafe fn dispatch(number: usize, args: [usize; 6], frame: &mut crate::arch::Tra
             nr::EXIT_GROUP => thread::exit_group(a0),
             // `rseq` — оптимизация glibc; `ENOSYS` она понимает и обходится без.
             nr::RSEQ => -e::ENOSYS,
+            // 21.12: CoreCLR asks the NUMA policy of its heap - one node,
+            // `MPOL_DEFAULT` (0) and no node mask.
+            nr::GET_MEMPOLICY => {
+                if a0 != 0 && ipc::put(a0, 0i32).is_err() {
+                    -e::EFAULT
+                } else {
+                    if a1 != 0 && a2 > 0 {
+                        let words = a2.div_ceil(64).min(16);
+                        for word in 0..words {
+                            if ipc::put(a1 + word * 8, 0u64).is_err() {
+                                return -e::EFAULT;
+                            }
+                        }
+                    }
+                    0
+                }
+            }
+            // 21.12: device nodes and FIFOs are not made here; CoreCLR's
+            // debugger transport (`clr-debug-pipe-*`) then goes without -
+            // `EPERM`, as for an unprivileged process in a container.
+            nr::MKNOD | nr::MKNODAT => -e::EPERM,
             _ => unknown(number),
         }
     }
@@ -1028,6 +1055,9 @@ fn open_at(dir: usize, ptr: usize, flags: usize, mode: usize) -> i64 {
     }
     // Захват экрана для программ Linux (OBS, 23.11.2026).
     if let Some(answer) = fossainote::open(&linux, flags) {
+        return answer;
+    }
+    if let Some(answer) = fossaisdk::open(&linux, flags) {
         return answer;
     }
     if let Some(answer) = fossaicap::open(&linux, flags) {
@@ -1330,7 +1360,7 @@ fn stat_path(dir: usize, ptr: usize, out: usize, follow: bool) -> i64 {
     if ipc::shm_exists(&linux) {
         return put_stat(out, S_IFREG, 0o600, 0, 0, 0, 0, ino_of(&linux));
     }
-    if fossaicap::exists(&linux) || fossainote::exists(&linux) {
+    if fossaicap::exists(&linux) || fossainote::exists(&linux) || fossaisdk::exists(&linux) {
         return put_stat(out, S_IFCHR, 0o666, 0, 0, 0, 0, ino_of(&linux));
     }
     if snd::exists(&linux) {
@@ -1496,7 +1526,7 @@ fn access(dir: usize, ptr: usize, mode: usize) -> i64 {
         Err(err) => return err,
     };
     // `/dev/fossai-capture` (24.11): `[ -r … ]` сценария `fossai-obs`.
-    if special::exists(&linux) || fossaicap::exists(&linux) || fossainote::exists(&linux) {
+    if special::exists(&linux) || fossaicap::exists(&linux) || fossainote::exists(&linux) || fossaisdk::exists(&linux) {
         return 0;
     }
     let path = crate::linux_path::resolve(&linux, crate::user::credentials());
@@ -2522,6 +2552,9 @@ unsafe fn ioctl(fd: usize, request: usize, arg: usize) -> i64 {
         return answer;
     }
     if let Some(answer) = fossainote::ioctl(fd, request, arg) {
+        return answer;
+    }
+    if let Some(answer) = fossaisdk::ioctl(fd, request, arg) {
         return answer;
     }
     if let Some(answer) = fossaicap::ioctl(fd, request, arg) {

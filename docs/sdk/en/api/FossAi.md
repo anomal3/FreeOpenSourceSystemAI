@@ -22,4 +22,28 @@ Version of this SDK's API. It grows when new members appear; old members stay. I
 
 #### `IsFossAi`
 
-`true` if the program is executed by the FossAi runtime (`/bin/dotnet`); on Windows and in regular .NET it is `false`, and every SDK member works as a stub instead of failing.
+`true` if the program runs in FossAi - on the FossAi runtime `dotnet-lite` or on the real .NET of the `dotnet` component; on Windows and in regular .NET elsewhere it is `false`, and every SDK member works as a stub instead of failing.
+
+#### `Kind`
+
+Which runtime executes the program (`FossAiRuntimeKind.None` outside FossAi).
+
+## FossAiRuntimeKind
+
+`FossAi.FossAiRuntimeKind`
+
+Which runtime executes the program in FossAi.
+
+### Constants and fields
+
+#### `CoreClr`
+
+The real .NET (CoreCLR) of the `dotnet` component: the SDK talks to the kernel through `libfossai.so` (P/Invoke).
+
+#### `Lite`
+
+The small FossAi runtime `dotnet-lite` (`crates/clr-vm`): WinForms programs and small tools.
+
+#### `None`
+
+Not FossAi: Windows, Visual Studio, regular .NET elsewhere. SDK members are stubs.

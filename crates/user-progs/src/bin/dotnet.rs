@@ -615,7 +615,15 @@ extern "C" fn run(start: usize) -> ! {
 
     // SAFETY: значения пришли от ядра в том виде, в каком их описывает договор.
     let args = unsafe { Args::new(argc, argv) };
-    let Some(given) = args.get(1) else {
+    // 21.12: `/bin/dotnet-lite` (the same file) and `dotnet --lite X.dll` are
+    // always this runtime; plain `dotnet` hands everything but WinForms over
+    // to the real .NET of the `dotnet` component, when it is installed.
+    let lite_name = args.get(0).is_some_and(|zero| zero.rsplit('/').next() == Some("dotnet-lite"));
+    let first = if args.get(1) == Some("--lite") { 2 } else { 1 };
+    if !lite_name && first == 1 {
+        hand_over(&args);
+    }
+    let Some(given) = args.get(first) else {
         error("usage: dotnet <assembly.dll> [arguments]\n");
         exit(2)
     };
@@ -643,7 +651,7 @@ extern "C" fn run(start: usize) -> ! {
     }
 
     let mut program_args = Vec::new();
-    let mut index = 2;
+    let mut index = first + 1;
     while let Some(arg) = args.get(index) {
         program_args.push(arg);
         index += 1;
@@ -718,6 +726,74 @@ extern "C" fn run(start: usize) -> ! {
             exit(RUNTIME_FAILED)
         }
     }
+}
+
+/// The host of the real .NET (`dotnet` component, `xtask/src/dotnet.rs`).
+const CORECLR_HOST: &str = "/opt/dotnet/dotnet";
+/// bash of the Debian root and the package's script that takes the directory
+/// first (`share/fossai/from-native.sh`).
+const CORECLR_BASH: &str = "/opt/debian/bin/bash";
+const CORECLR_FROM_NATIVE: &str = "/opt/dotnet/share/fossai/from-native.sh";
+
+/// 21.12: hand the command over to the real .NET (CoreCLR linux-x64 of the
+/// `dotnet` component) and leave with its code. Returns - this runtime runs
+/// the program: the component is not installed (and the command is a `.dll`
+/// or nothing), or the assembly is WinForms (`System.Windows.Forms`), which
+/// only `dotnet-lite` draws for now.
+fn hand_over(args: &Args) {
+    let mut info = user_abi::Stat::default();
+    let installed = user_progs::stat(CORECLR_HOST, &mut info) >= 0;
+    let command = args.get(1);
+    let is_dll = command.is_some_and(|word| word.len() > 4 && word[word.len() - 4..].eq_ignore_ascii_case(".dll"));
+    if !installed {
+        if is_dll || command.is_none() {
+            return;
+        }
+        error(&format!(
+            "dotnet: error: `dotnet {}` needs the real .NET: install the network component dotnet-sdk (or dotnet to run apps), `pkg install dotnet-sdk`\n",
+            command.unwrap_or_default()
+        ));
+        exit(2)
+    }
+    let cwd = user_progs::system_text(user_abi::SYSTEXT_CWD).unwrap_or_default();
+    if let (true, Some(given)) = (is_dll, command) {
+        let dir = if cwd.starts_with('/') { cwd.clone() } else { home_directory(&system_settings()) };
+        if let Ok(data) = load(&absolute(given, &dir)) {
+            let winforms = is_managed(&data)
+                && clr_vm::assembly_references(&data).is_ok_and(|names| names.iter().any(|name| name == "System.Windows.Forms"));
+            if winforms {
+                error("dotnet: WinForms assembly - dotnet-lite runs it\n");
+                return;
+            }
+        }
+    }
+    let quote = |word: &str| -> Option<String> {
+        if word.contains('"') {
+            return None;
+        }
+        Some(if word.is_empty() || word.contains(char::is_whitespace) { format!("\"{word}\"") } else { String::from(word) })
+    };
+    let mut line = format!("{CORECLR_BASH} {CORECLR_FROM_NATIVE} {}", quote(&cwd).unwrap_or_default());
+    let mut index = 1;
+    while let Some(word) = args.get(index) {
+        let Some(word) = quote(word) else {
+            error("dotnet: error: an argument with a double quote cannot be handed to the real .NET\n");
+            exit(2)
+        };
+        line.push(' ');
+        line.push_str(&word);
+        index += 1;
+    }
+    if line.len() > 255 {
+        error("dotnet: error: the command line is longer than 255 bytes, the limit of a start\n");
+        exit(2)
+    }
+    let task = user_progs::spawn(&line);
+    if task < 0 {
+        error(&format!("dotnet: error: the real .NET did not start (code {task})\n"));
+        exit(1)
+    }
+    exit(user_progs::wait(task))
 }
 
 /// Отказ до запуска программы: строка `dotnet: error: …`, а у запущенной со

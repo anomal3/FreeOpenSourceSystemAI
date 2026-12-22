@@ -60,6 +60,7 @@ mod tmnf;
 mod vlc;
 mod nativeutils;
 mod nodejs;
+mod dotnet;
 mod rider;
 mod rupor;
 mod release;

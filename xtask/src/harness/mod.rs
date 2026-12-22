@@ -1287,7 +1287,7 @@ fn execute(
     // Проба сети Proton (`proton-net`, 22.11): те же два HTTPS-сервера (корень
     // гостя и чужой) на маленьком каталоге - без репозитория обновлений и без
     // `/etc/update.cfg`, чтобы гость с Proton не начал обновляться.
-    let _netprobe_tls = if scenario.name == "proton-net" {
+    let _netprobe_tls = if matches!(scenario.name, "proton-net" | "dotnet-core-console") {
         let root = netprobe_site()?;
         Some((
             start_host_tls12_site(root.clone(), ports.tls, tlskeys::trusted()?)?,
@@ -2977,7 +2977,10 @@ impl HostPorts {
             Arch::X86_64 => 0,
             Arch::Aarch64 => 2,
         } + u16::from(release);
-        let base = 2000 + 10 * slot;
+        // `FOSSAI_PORT_BASE` (21.12): agents on one PC run the same
+        // configuration at once, and the fixed four ports collided ("port 2013
+        // is taken"); each takes its own base (a multiple of 10, < 60000).
+        let base = std::env::var("FOSSAI_PORT_BASE").ok().and_then(|value| value.parse::<u16>().ok()).filter(|base| *base < 60000).unwrap_or(2000) + 10 * slot;
         Self {
             echo: 0,
             site: 0,
@@ -4483,6 +4486,35 @@ fn netprobe_site() -> Result<PathBuf> {
     Ok(dir)
 }
 
+/// 21.12, `dotnet-*`: the packages of the real .NET in /var/tmp of the
+/// state partition - `dotnet-10.fpk`, the checks `dotnet-tests-1.fpk` (built
+/// now from `tools/dotnet-core-tests`) and, for `dotnet-sdk-new`, the SDK. A
+/// file of an earlier run is replaced.
+fn place_dotnet(disk_path: &std::path::Path, with_sdk: bool) -> Result<()> {
+    let mut files: Vec<(&str, PathBuf)> = vec![(crate::dotnet::PACKAGE_FILE, crate::dotnet::package_path())];
+    if with_sdk {
+        files.push((crate::dotnet::SDK_PACKAGE_FILE, crate::dotnet::sdk_package_path()));
+    } else {
+        files.push((crate::dotnet::TESTS_PACKAGE_FILE, crate::dotnet::build_tests()?));
+    }
+    // The Debian root of this build in /media (`pkg install debian` by name):
+    // the one the disk was installed with may predate its `permissions`.
+    let debian = crate::debian::package_path();
+    if debian.is_file() {
+        let bytes = std::fs::read(&debian).with_context(|| format!("{}: не читается", debian.display()))?;
+        crate::package::place_media_file(disk_path, crate::debian::PACKAGE_FILE, &bytes)?;
+    }
+    let mut fs = crate::statefs::StateVolume::open(disk_path)?;
+    for (name, path) in files {
+        let bytes = std::fs::read(&path).with_context(|| format!("{}: нет пакета - cargo xtask thirdparty -a x86_64 --only dotnet", path.display()))?;
+        let target = format!("var/tmp/{name}");
+        fs.remove_path(&target)?;
+        fs.write_file_path(&target, &bytes, 0o644, 0, 0)?;
+        say!("стенд: гостю положен /{target} ({} байт)", bytes.len());
+    }
+    fs.finish()
+}
+
 /// Корень стенда - гостю в `/etc/ca.pem` (без `/etc/update.cfg`): ядро
 /// добавляет его к корням Mozilla в `/etc/ssl/certs/ca-certificates.crt`
 /// программ Linux, и Wine ему доверяет.
@@ -4923,8 +4955,12 @@ fn prepare_drives(
                     place_components_mirror(&disk, ports)?;
                 }
             }
-            if scenario.name == "proton-net" {
+            if matches!(scenario.name, "proton-net" | "dotnet-core-console") {
                 place_ca_root(&disk)?;
+            }
+            // 21.12: the real .NET (`crate::dotnet`) - its packages in /var/tmp.
+            if matches!(scenario.name, "dotnet-core-console" | "dotnet-aspnet" | "dotnet-sdk-new") {
+                place_dotnet(&disk, scenario.name == "dotnet-sdk-new")?;
             }
             if scenario.name == "btrfs-churn" {
                 churn_state(&disk)?;

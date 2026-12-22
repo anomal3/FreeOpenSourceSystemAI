@@ -5,6 +5,29 @@
 Цель сборки - `net10.0`, тот же, что у программ FossAi. Подсказки IntelliSense есть у каждого открытого члена на английском (`///` в исходниках) и на русском
 (`doc/ru/FossAi.Sdk.xml`); для сторонних разработчиков есть установщик без дерева FossAi - [docs/sdk/ru](ru/README.md).
 
+## Две среды: настоящий .NET 10 и `dotnet-lite` (21.12)
+
+| | Настоящий .NET 10 (CoreCLR) | `dotnet-lite` (своя среда) |
+|---|---|---|
+| Откуда | сетевые компоненты `dotnet` (10.0.16: .NET + ASP.NET Core, 139 МиБ, сжатый ~50 МиБ) и `dotnet-sdk` (10.0.405, 615 МиБ, сжатый ~240 МиБ) | в образе (`/bin/dotnet-lite`, 0,8 МБ) |
+| Что умеет | всё .NET 10: потоки, сеть, Kestrel/ASP.NET, JIT, P/Invoke, NuGet с родным кодом, `Reflection.Emit`, ICU; с SDK - `dotnet new/run/build` в системе | базовая библиотека и WinForms из [`tools/dotnet`](../../tools/dotnet) (заморожена: новых возможностей не будет) |
+| Как идёт | официальный linux-x64 (glibc) через слой Linux, как Node.js и Java; в будущем - родной CoreCLR FossAi | интерпретатор IL `crates/clr-vm` |
+| Окна | пока нет (WinForms на CoreCLR - в работе, см. ROADMAP) | WinForms |
+
+Команда одна - `dotnet` (`/bin/dotnet`): стоит компонент `dotnet` - всё, кроме сборок WinForms (ссылка на
+`System.Windows.Forms`), уходит в CoreCLR (`/opt/dotnet/share/fossai/from-native.sh <каталог> <аргументы>`),
+`/bin/dotnet` ждёт его и выходит с его кодом; `dotnet new`, `dotnet run`, `dotnet build` - с компонентом
+`dotnet-sdk`. Без компонентов `dotnet X.dll` - своя среда, а `dotnet new` подсказывает поставить компонент.
+Всегда своя среда: `dotnet-lite X.dll` или `dotnet --lite X.dll`. Поэтому пакеты `.fpk` со `start=/bin/dotnet X.dll`
+работают на обеих средах и переживут переход на родной CoreCLR без пересборки.
+
+Настоящий .NET в простое ничего не держит в памяти: ни службы, ни посредника - процесс есть, только пока
+идёт программа. Сборки - [`xtask/src/dotnet.rs`](../../xtask/src/dotnet.rs) (`cargo xtask thirdparty -a x86_64
+--only dotnet`; версии и SHA-512 - из `releases.json` Microsoft), право пакетов - `windows files net jit`
+(JIT - по пути `/opt/dotnet/dotnet`, программам `.fpk` своё `jit` не нужно). Глобализация - ICU 72 из Debian 12
+(`/opt/dotnet/lib`), TLS - OpenSSL 3 корня `debian`, корни сертификатов - `/etc/ssl/certs/ca-certificates.crt`
+слоя Linux.
+
 ## Установка
 
 `tools\fossai-templates\install.cmd` собирает пакет (`dotnet pack`) в `%USERPROFILE%\.fossai\nuget`,
@@ -17,7 +40,7 @@
 
 | Пространство | Что даёт |
 |---|---|
-| `FossAi` | `FossAiRuntime.IsFossAi`, `FossAiRuntime.ApiVersion` (сейчас 1) |
+| `FossAi` | `FossAiRuntime.IsFossAi`, `FossAiRuntime.Kind` (`None`/`Lite`/`CoreClr`, с 1.1.0), `FossAiRuntime.ApiVersion` (сейчас 2) |
 | `FossAi.Notifications` | `Toast.Show(title, text)` - карточка в правом нижнем углу стола |
 | `FossAi.Shell` | `TrayIcon` - **заглушка**: `TrayIcon.IsSupported == false`, пока в столе нет вызова |
 | `FossAi.SystemInfo` | `Machine.OsName/OsVersion/Architecture/MachineName/UserName` |
@@ -40,6 +63,20 @@ if (CurrentPackage.HasPermission("net")) { /* показать «Обновит�
 `Syscall.Invoke` бросает `PlatformNotSupportedException` (`TryInvoke` отвечает `false`).
 
 ## Как работает связь с ядром
+
+**На настоящем .NET (FossAi.Sdk 1.1.0)** - P/Invoke: `FossAi.Internal.NativeMethods` (`[LibraryImport("fossai")]`)
+зовёт `libfossai.so` компонента `dotnet` ([`libc/linux/libfossai.c`](../../libc/linux/libfossai.c): `fossai_is_host`,
+`fossai_notify`, `fossai_systext`, `fossai_syscall`, `fossai_api_version`, `fossai_gate_version`). Процесс слоя Linux
+родной вызов FossAi сделать не может, поэтому библиотека открывает шлюз SDK `/dev/fossai-sdk`
+([`linux/fossaisdk.rs`](../../crates/kernel/src/linux/fossaisdk.rs)) и шлёт `ioctl FOSSAI_SDK_CALL` (`_IOWR('S', 1,
+{u64 номер; u64 арг[3]; i64 ответ})`, версия шлюза - `_IO('S', 2)`). Шлюз узкий: пропускает только вызовы из
+`user::syscall::sdk_gateway` (`SYS_NOTIFY`, `SYS_SYSTEXT`, `SYS_CLIPBOARD`; окна - для процессов с правом `windows`),
+остальное - `EPERM` (`Syscall.Invoke` бросает `UnauthorizedAccessException`). Адреса в аргументах - адреса самого
+процесса, их проверяет код родного вызова. Родной CoreCLR FossAi получит свою `libfossai` с теми же функциями -
+C# не изменится. Какая среда исполняет программу, SDK узнаёт сам (`FossAiRuntime.Kind`): сначала `InternalCall`
+своей среды, затем `fossai_is_host`; на Windows обе пробы отказывают, и члены - заглушки.
+
+**На своей среде (`dotnet-lite`)** - как раньше:
 
 1. Методы SDK, которые делает ОС, объявлены в `FossAi.Internal.Interop` как
    `[MethodImpl(MethodImplOptions.InternalCall)] static extern`. На Windows у них реализации нет,
@@ -67,7 +104,7 @@ if (CurrentPackage.HasPermission("net")) { /* показать «Обновит�
 
 ## Что стабильно
 
-- Стабильно в пределах `ApiVersion = 1`: имена и сигнатуры открытых членов `FossAi.*` (кроме `Native`).
+- Стабильно в пределах `ApiVersion = 2` (1.1.0; всё из 1.0.0 на месте): имена и сигнатуры открытых членов `FossAi.*` (кроме `Native`).
 - Нестабильно: `FossAi.Native.Syscall` (номера и смысл принадлежат ядру), всё в `FossAi.Internal`.
 - Известные ограничения: значка в трее нет; `Toast` не требует разрешений; в шапке карточки - имя
   программы (имя главной сборки); указатели в `Syscall.Invoke` передать нельзя - у C# нет адресов памяти.
