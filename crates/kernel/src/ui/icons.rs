@@ -78,6 +78,72 @@ pub fn set_icon_size(size: u8) -> bool {
     ICON_SIZE.swap(size.min(2), core::sync::atomic::Ordering::Relaxed) != size.min(2)
 }
 
+/// «Вид › Выровнять значки по сетке» (22.12, Роман: «вдруг в куче я хочу
+/// их использовать»): выключено — значок лежит там, куда его бросили, с
+/// точностью до точки (в точках макета от угла сетки, `@x,y=ключ` в
+/// `icon_places`), может перекрывать соседей. Kept as `icon_grid`.
+static ALIGN_GRID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+/// «Вид › Упорядочить значки автоматически» (22.12): значки идут подряд с
+/// первой ячейки, перенос только меняет их порядок. Включает и сетку, как в
+/// Windows. Kept as `icon_auto`.
+static AUTO_ARRANGE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// «Вид › Отображать значки рабочего стола» (22.12). Kept as `icons_shown`.
+static SHOW_ICONS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// Значки стоят по сетке.
+#[must_use]
+pub fn align_grid() -> bool {
+    ALIGN_GRID.load(core::sync::atomic::Ordering::Relaxed) || auto_arrange()
+}
+
+/// Значки упорядочиваются сами.
+#[must_use]
+pub fn auto_arrange() -> bool {
+    AUTO_ARRANGE.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Значки стола видны.
+#[must_use]
+pub fn icons_shown() -> bool {
+    SHOW_ICONS.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Флажки «Вида» из настроек при загрузке (без пересчёта мест: стол ещё не
+/// собран). `None` — ключа нет.
+pub fn adopt_view(grid: Option<bool>, auto: Option<bool>, shown: Option<bool>) {
+    use core::sync::atomic::Ordering;
+    if let Some(on) = grid {
+        ALIGN_GRID.store(on, Ordering::Relaxed);
+    }
+    if let Some(on) = auto {
+        AUTO_ARRANGE.store(on, Ordering::Relaxed);
+    }
+    if let Some(on) = shown {
+        SHOW_ICONS.store(on, Ordering::Relaxed);
+    }
+}
+
+/// «Сортировка ›» стола (22.12): по имени, размеру, типу, дате изменения.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SortBy {
+    Name,
+    Size,
+    Type,
+    Date,
+}
+
+impl SortBy {
+    #[must_use]
+    pub const fn tag(self) -> &'static str {
+        match self {
+            SortBy::Name => "name",
+            SortBy::Size => "size",
+            SortBy::Type => "type",
+            SortBy::Date => "date",
+        }
+    }
+}
+
 /// Cell width of the grid at the icon size (layout points).
 fn cell_w() -> u32 {
     [86, theme::ICON_CELL_W, 140][usize::from(icon_size())]
@@ -333,6 +399,32 @@ pub struct Icons {
     /// Icons took cells they were dropped on (27.11): the places are to be
     /// saved (see [`Icons::take_places`]).
     places_changed: bool,
+    /// Свободные места значков (22.12, сетка выключена): левый верхний угол
+    /// ячейки в точках макета от [`Icons::origin`]. `None` — значок стоит в
+    /// своей ячейке [`Icons::slots`]. При включённой сетке все `None`.
+    free: Vec<Option<(i32, i32)>>,
+    /// Видимые области мониторов (рабочие, без панелей) в координатах стола:
+    /// свободный значок не уходит за них — после смены разрешения или
+    /// монитора он поджимается к краю ближайшего (22.12).
+    screens: Vec<Rect>,
+}
+
+/// Запомненное место значка в `icon_places`: ячейка (`5=ключ`) или точка
+/// (`@x,y=ключ`, 22.12, сетка выключена).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Saved {
+    Slot(usize),
+    At(i32, i32),
+}
+
+fn parse_saved(text: &str) -> Option<Saved> {
+    if let Some(point) = text.strip_prefix('@') {
+        let (x, y) = point.split_once(',')?;
+        let (x, y) = (x.trim().parse::<i32>().ok()?, y.trim().parse::<i32>().ok()?);
+        // Испорченная запись не уводит значок за тридевять земель.
+        return (x.abs() < 100_000 && y.abs() < 100_000).then_some(Saved::At(x, y));
+    }
+    text.parse::<usize>().ok().filter(|slot| *slot < MAX_SLOT).map(Saved::Slot)
 }
 
 /// Места значков, запомненные в `desktop.cfg` (`место=ключ` через `|`).
@@ -578,6 +670,8 @@ impl Icons {
             origin: (0, 0),
             packages: String::new(),
             places_changed: false,
+            free: Vec::new(),
+            screens: Vec::new(),
         };
         icons.items = system_items();
         icons.place_items();
@@ -620,33 +714,289 @@ impl Icons {
             }
         }
         let places = PLACES.lock();
+        let grid = align_grid();
+        // Точки свободных значков (22.12): при сетке они станут ячейками
+        // ниже, когда известна вся раскладка.
+        let mut points: Vec<Option<(i32, i32)>> = alloc::vec![None; count];
         for (index, item) in self.items.iter().enumerate() {
             if self.slots[index] != usize::MAX {
                 continue;
             }
             let key = key_of(item);
             let saved = places.split('|').find_map(|entry| {
-                let (slot, name) = entry.split_once('=')?;
-                (name == key).then(|| slot.parse::<usize>().ok()).flatten()
+                let (place, name) = entry.split_once('=')?;
+                (name == key).then(|| parse_saved(place)).flatten()
             });
-            if let Some(slot) = saved.filter(|slot| *slot < MAX_SLOT && !taken.contains(slot)) {
-                self.slots[index] = slot;
-                taken.push(slot);
+            match saved {
+                Some(Saved::Slot(slot)) if !taken.contains(&slot) => {
+                    self.slots[index] = slot;
+                    taken.push(slot);
+                }
+                Some(Saved::At(x, y)) => points[index] = Some((x, y)),
+                _ => {}
             }
         }
         drop(places);
         self.places_changed |= placed_new;
+        self.free = alloc::vec![None; count];
+        if grid {
+            // Точка — в ячейку под серединой значка (сетку включили, а места
+            // остались свободными с прошлого раза).
+            for index in 0..count {
+                let Some((x, y)) = points[index] else { continue };
+                let mut slot = self.slot_near(self.free_rect((x, y)));
+                while taken.contains(&slot) && slot < MAX_SLOT - 1 {
+                    slot += 1;
+                }
+                self.slots[index] = slot;
+                taken.push(slot);
+            }
+        } else {
+            // Без сетки: точка — как была; ячейка из файла — её угол.
+            for index in 0..count {
+                if let Some(point) = points[index] {
+                    self.free[index] = Some(point);
+                } else if self.slots[index] != usize::MAX {
+                    self.free[index] = Some(self.point_of(self.place(self.slots[index])));
+                }
+            }
+        }
         let mut next = 0;
         for index in 0..count {
-            if self.slots[index] != usize::MAX {
+            if self.slots[index] != usize::MAX || self.free[index].is_some() {
                 continue;
             }
-            while taken.contains(&next) {
-                next += 1;
+            if grid {
+                while taken.contains(&next) {
+                    next += 1;
+                }
+                self.slots[index] = next;
+                taken.push(next);
+            } else {
+                // Новый значок без сетки — в первую ячейку, которую не
+                // задевает ни один значок (не поверх чужих).
+                let slot = self.first_clear_slot();
+                self.slots[index] = slot;
+                self.free[index] = Some(self.point_of(self.place(slot)));
+                self.places_changed = true;
             }
-            self.slots[index] = next;
-            taken.push(next);
         }
+        for index in 0..count {
+            if self.slots[index] == usize::MAX {
+                self.slots[index] = index;
+            }
+        }
+        if auto_arrange() {
+            self.compact();
+        }
+    }
+
+    /// «Упорядочить автоматически» (22.12): значки подряд с первой ячейки в
+    /// порядке их ячеек.
+    fn compact(&mut self) {
+        let mut order: Vec<usize> = (0..self.items.len()).collect();
+        order.sort_by_key(|index| self.slots[*index]);
+        for (slot, index) in order.into_iter().enumerate() {
+            if self.slots[index] != slot {
+                self.slots[index] = slot;
+                self.places_changed = true;
+            }
+        }
+    }
+
+    /// Первая ячейка, которую не задевает ни один значок со свободным местом
+    /// (22.12).
+    fn first_clear_slot(&self) -> usize {
+        let placed: Vec<Rect> = (0..self.items.len()).filter(|index| self.free.get(*index).is_some_and(Option::is_some)).map(|index| self.cell(index)).collect();
+        (0..MAX_SLOT).find(|slot| {
+            let cell = self.place(*slot);
+            placed.iter().all(|rect| rect.intersect(&cell).is_empty())
+        }).unwrap_or(0)
+    }
+
+    /// Точка макета (от угла сетки) левого верхнего угла прямоугольника.
+    fn point_of(&self, rect: Rect) -> (i32, i32) {
+        let pct = self.scale.pct().max(1) as i32;
+        let to = |v: i32| if v < 0 { -((-v * 100 + pct / 2) / pct) } else { (v * 100 + pct / 2) / pct };
+        (to(rect.x - self.origin.0), to(rect.y - self.origin.1))
+    }
+
+    /// Ячейка на столе для свободной точки (до поджатия к мониторам).
+    fn free_rect(&self, (x, y): (i32, i32)) -> Rect {
+        let ctx = self.ctx();
+        Rect::new(self.origin.0 + self.scale.pxi(x), self.origin.1 + self.scale.pxi(y), ctx.px(cell_w()), ctx.px(cell_h()))
+    }
+
+    /// Ячейка сетки под серединой прямоугольника; левее и выше сетки — с края.
+    fn slot_near(&self, rect: Rect) -> usize {
+        let ctx = self.ctx();
+        let margin = ctx.px(theme::ICON_MARGIN) as i32;
+        let step_x = ctx.px(cell_w() + theme::ICON_GAP).max(1) as i32;
+        let step_y = ctx.px(cell_h() + theme::ICON_GAP).max(1) as i32;
+        let (cx, cy) = (rect.x + rect.w as i32 / 2 - self.origin.0 - margin, rect.y + rect.h as i32 / 2 - self.origin.1 - margin);
+        let rows = self.rows.max(1) as i32;
+        let column = (cx.max(0) / step_x).max(0);
+        let row = (cy.max(0) / step_y).min(rows - 1);
+        usize::try_from(column * rows + row).unwrap_or(0).min(MAX_SLOT - 1)
+    }
+
+    /// Поджать прямоугольник значка в видимую часть монитора под его
+    /// серединой; середина вне мониторов — к ближайшему (22.12).
+    fn fit(&self, rect: Rect) -> Rect {
+        let (cx, cy) = (rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2);
+        let distance = |s: &Rect| -> i64 {
+            let dx = i64::from((s.x - cx).max(0).max(cx - s.right()));
+            let dy = i64::from((s.y - cy).max(0).max(cy - s.bottom()));
+            dx * dx + dy * dy
+        };
+        let Some(screen) = self.screens.iter().filter(|s| !s.is_empty()).min_by_key(|s| distance(s)) else {
+            return rect;
+        };
+        let x = rect.x.min(screen.right() - rect.w as i32).max(screen.x);
+        let y = rect.y.min(screen.bottom() - rect.h as i32).max(screen.y);
+        Rect::new(x, y, rect.w, rect.h)
+    }
+
+    /// Видимые области мониторов (22.12): основной — без панели. Зовётся до
+    /// [`Self::set_area`].
+    pub fn set_screens(&mut self, screens: Vec<Rect>) {
+        self.screens = screens;
+    }
+
+    /// Порядок рисования (22.12): выделенные — поверх остальных, иначе
+    /// значок из кучи нельзя было бы увидеть выбранным.
+    fn order(&self) -> Vec<usize> {
+        let count = self.items.len();
+        let mut order: Vec<usize> = (0..count).filter(|at| !self.is_marked(*at)).collect();
+        order.extend((0..count).filter(|at| self.is_marked(*at)));
+        order
+    }
+
+    /// Включить или выключить «Выровнять значки по сетке» (22.12). Сетка
+    /// включена — каждый значок встаёт в ячейку под своей серединой (занятая
+    /// — следующая свободная); выключена — значки остаются, где стояли, но
+    /// дальше лежат с точностью до точки. Возвращает строку мест.
+    pub fn set_align(&mut self, on: bool) -> String {
+        ALIGN_GRID.store(on, core::sync::atomic::Ordering::Relaxed);
+        if !on {
+            AUTO_ARRANGE.store(false, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.apply_layout();
+        self.places_text()
+    }
+
+    /// Включить или выключить «Упорядочить значки автоматически» (22.12);
+    /// включение включает и сетку. Возвращает строку мест.
+    pub fn set_auto(&mut self, on: bool) -> String {
+        AUTO_ARRANGE.store(on, core::sync::atomic::Ordering::Relaxed);
+        if on {
+            ALIGN_GRID.store(true, core::sync::atomic::Ordering::Relaxed);
+        }
+        self.apply_layout();
+        self.places_text()
+    }
+
+    /// Свести места к нынешнему режиму: свободные — в ячейки (по
+    /// середине, по очереди рисования), ячейки — в точки, подряд при
+    /// «Упорядочить».
+    fn apply_layout(&mut self) {
+        if theme::is_mobile() {
+            return;
+        }
+        let count = self.items.len();
+        self.free.resize(count, None);
+        if align_grid() {
+            let mut taken: Vec<usize> = (0..count).filter(|at| self.free[*at].is_none()).map(|at| self.slots[at]).collect();
+            // Сначала значки, стоящие ближе к углу: куча раскладывается по
+            // порядку, а не случайно.
+            let mut loose: Vec<usize> = (0..count).filter(|at| self.free[*at].is_some()).collect();
+            loose.sort_by_key(|at| {
+                let rect = self.cell(*at);
+                (rect.x, rect.y)
+            });
+            let wanted: Vec<(usize, usize)> = loose.iter().map(|at| (*at, self.slot_near(self.cell(*at)))).collect();
+            for (at, mut slot) in wanted {
+                while taken.contains(&slot) && slot < MAX_SLOT - 1 {
+                    slot += 1;
+                }
+                self.slots[at] = slot;
+                self.free[at] = None;
+                taken.push(slot);
+            }
+            if auto_arrange() {
+                self.compact();
+            }
+        } else {
+            for at in 0..count {
+                if self.free[at].is_none() {
+                    self.free[at] = Some(self.point_of(self.place(self.slots[at])));
+                }
+            }
+        }
+        self.rebuild();
+    }
+
+    /// «Отображать значки рабочего стола» (22.12).
+    pub fn set_shown(&mut self, on: bool) {
+        SHOW_ICONS.store(on, core::sync::atomic::Ordering::Relaxed);
+        if !on {
+            self.band = None;
+            self.lift = None;
+            self.edit = None;
+            self.selected = None;
+            self.marked.iter_mut().for_each(|mark| *mark = false);
+        }
+        self.rebuild();
+    }
+
+    /// «Сортировка ›» (22.12): системные значки и ярлыки программ — первыми,
+    /// как стояли; затем папки и файлы стола (папки впереди) по имени,
+    /// размеру, типу (расширению) или дате изменения (новые первыми) — подряд
+    /// с первой ячейки. Без сетки значки тоже встают в ячейки (точками).
+    /// Возвращает строку мест.
+    pub fn sort(&mut self, by: SortBy) -> String {
+        let count = self.items.len();
+        // Размер и дата — из каталога стола одним списком.
+        let mut facts: Vec<(String, u64, u32)> = Vec::new();
+        if matches!(by, SortBy::Size | SortBy::Date) {
+            if let Some(Ok(entries)) = crate::fs::list(&super::context::desktop_dir()) {
+                facts = entries.into_iter().map(|entry| (entry.name, entry.size, entry.mtime)).collect();
+            }
+        }
+        let fact = |item: &Item| facts.iter().find(|(name, ..)| *name == item.label).map_or((0, 0), |(_, size, mtime)| (*size, *mtime));
+        let mut system: Vec<usize> = (0..count).filter(|at| !matches!(self.items[*at].kind, Kind::Folder | Kind::File)).collect();
+        system.sort_by_key(|at| self.slots[*at]);
+        let mut entries: Vec<usize> = (0..count).filter(|at| matches!(self.items[*at].kind, Kind::Folder | Kind::File)).collect();
+        let lower = |at: usize| self.items[at].label.to_lowercase();
+        let ext = |at: usize| match self.items[at].label.rsplit_once('.') {
+            Some((stem, ext)) if !stem.is_empty() && matches!(self.items[at].kind, Kind::File) => ext.to_lowercase(),
+            _ => String::new(),
+        };
+        entries.sort_by(|a, b| {
+            let folders = matches!(self.items[*b].kind, Kind::Folder).cmp(&matches!(self.items[*a].kind, Kind::Folder));
+            let (fa, fb) = (fact(&self.items[*a]), fact(&self.items[*b]));
+            let key = match by {
+                SortBy::Name => core::cmp::Ordering::Equal,
+                SortBy::Size => fa.0.cmp(&fb.0),
+                SortBy::Type => ext(*a).cmp(&ext(*b)),
+                SortBy::Date => fb.1.cmp(&fa.1),
+            };
+            folders.then(key).then_with(|| lower(*a).cmp(&lower(*b)))
+        });
+        let grid = align_grid();
+        self.free.resize(count, None);
+        for (slot, at) in system.into_iter().chain(entries).enumerate() {
+            self.slots[at] = slot;
+            self.free[at] = (!grid).then(|| self.point_of(self.place(slot)));
+        }
+        self.rebuild();
+        self.places_text()
+    }
+
+    /// Где стоит значок (22.12, стенд и журнал): подпись и ячейка на столе.
+    #[must_use]
+    pub fn spots(&self) -> Vec<(String, Rect)> {
+        (0..self.items.len()).map(|at| (self.items[at].label.clone(), self.cell(at))).collect()
     }
 
     /// The places to save when dropped files took their cells or renamed
@@ -707,7 +1057,10 @@ impl Icons {
             if !text.is_empty() {
                 text.push('|');
             }
-            text.push_str(&alloc::format!("{}={key}", self.slots[index]));
+            match self.free.get(index).copied().flatten() {
+                Some((x, y)) => text.push_str(&alloc::format!("@{x},{y}={key}")),
+                None => text.push_str(&alloc::format!("{}={key}", self.slots[index])),
+            }
         }
         text
     }
@@ -747,7 +1100,15 @@ impl Icons {
     pub fn set_area(&mut self, work_bottom: i32) {
         let ctx = self.ctx();
         let usable = (work_bottom - ctx.px(theme::ICON_MARGIN) as i32).max(0) as u32;
-        self.rows = (usable / ctx.px(cell_h() + theme::ICON_GAP).max(1)).max(1);
+        let rows = (usable / ctx.px(cell_h() + theme::ICON_GAP).max(1)).max(1);
+        let changed = rows != self.rows;
+        self.rows = rows;
+        // Столбец стал другой длины (22.12): свободные места из файла,
+        // поставленные в ячейки при другом числе строк, — заново (ячейки по
+        // номеру остаются теми же, что и раньше).
+        if changed && !theme::is_mobile() && !self.items.is_empty() {
+            self.place_items();
+        }
         self.rebuild();
     }
 
@@ -935,6 +1296,10 @@ impl Icons {
         if theme::is_mobile() {
             return self.cell_mobile(index, ctx);
         }
+        // Без сетки (22.12) — своя точка, поджатая к видимому.
+        if let Some(point) = self.free.get(index).copied().flatten() {
+            return self.fit(self.free_rect(point));
+        }
         self.place(self.slots.get(index).copied().unwrap_or(index))
     }
 
@@ -999,6 +1364,13 @@ impl Icons {
                 rows * cell_h + gap * rows.saturating_sub(1),
             );
         }
+        if !icons_shown() {
+            return Rect::EMPTY;
+        }
+        // Без сетки (22.12) — всё, что занимают значки.
+        if self.free.iter().any(Option::is_some) {
+            return (0..self.items.len()).fold(Rect::EMPTY, |area, at| area.union(&self.cell(at)));
+        }
         let ctx = self.ctx();
         // По самому дальнему занятому месту, а не по числу значков: значок,
         // перенесённый в пятый столбец, тоже должен попасть в картинку сетки.
@@ -1031,7 +1403,11 @@ impl Icons {
     /// Какой значок лежит под точкой экрана.
     #[must_use]
     pub fn at(&self, x: i32, y: i32) -> Option<usize> {
-        (0..self.items.len()).find(|index| self.cell(*index).contains(x, y))
+        if !icons_shown() {
+            return None;
+        }
+        // Верхний из кучи (22.12): последний в порядке рисования.
+        self.order().into_iter().rev().find(|index| self.cell(*index).contains(x, y))
     }
 
     /// Значок с этим номером.
@@ -1240,7 +1616,7 @@ impl Icons {
         if let Some(band) = band {
             damage = damage.union(&band);
             let mut changed = false;
-            for at in 0..self.items.len() {
+            for at in (0..self.items.len()).filter(|_| icons_shown()) {
                 let on = add.contains(&at) || !self.cell(at).intersect(&band).is_empty();
                 if self.marked[at] != on {
                     self.marked[at] = on;
@@ -1357,6 +1733,23 @@ impl Icons {
         let shift_c = (dx + dx.signum() * step_x / 2) / step_x.max(1);
         let shift_r = (dy + dy.signum() * step_y / 2) / step_y.max(1);
         let moving = self.marked();
+        // Без сетки (22.12): каждый значок — ровно туда, куда донесли
+        // (поджатым к видимому), поверх соседей, если так бросили.
+        if !align_grid() && !theme::is_mobile() {
+            if moving.is_empty() || (dx == 0 && dy == 0) {
+                self.rebuild();
+                return (damage, None);
+            }
+            self.free.resize(self.items.len(), None);
+            let mut area = damage;
+            for &at in &moving {
+                let target = self.fit(self.cell(at).translate(dx, dy));
+                self.free[at] = Some(self.point_of(target));
+                area = area.union(&self.cell(at));
+            }
+            self.rebuild();
+            return (area, Some(self.places_text()));
+        }
         if moving.is_empty() || (shift_c == 0 && shift_r == 0) {
             self.rebuild();
             return (damage, None);
@@ -1367,11 +1760,20 @@ impl Icons {
             let column = (slot / rows + shift_c).max(0);
             let row = (slot % rows + shift_r).clamp(0, rows - 1);
             let mut target = (column * rows + row) as usize;
-            while taken.contains(&target) && target < MAX_SLOT {
+            while !auto_arrange() && taken.contains(&target) && target < MAX_SLOT {
                 target += 1;
             }
             self.slots[at] = target.min(MAX_SLOT - 1);
             taken.push(self.slots[at]);
+        }
+        // «Упорядочить автоматически» (22.12): перенос меняет только порядок.
+        // Брошенный на занятую ячейку встаёт перед её хозяином.
+        if auto_arrange() {
+            let mut order: Vec<usize> = (0..self.items.len()).collect();
+            order.sort_by_key(|at| (self.slots[*at], !self.marked[*at]));
+            for (slot, at) in order.into_iter().enumerate() {
+                self.slots[at] = slot;
+            }
         }
         self.rebuild();
         let mut area = damage;
@@ -1439,7 +1841,10 @@ impl Icons {
             }
             return;
         }
-        for index in 0..self.items.len() {
+        if !icons_shown() {
+            return;
+        }
+        for index in self.order() {
             let cell = self.cell(index);
             if cell.intersect(&band).is_empty() {
                 continue;
@@ -1468,7 +1873,7 @@ impl Icons {
         let Some(mut face) = Surface::new(area.w, area.h, under) else {
             return;
         };
-        for index in 0..self.items.len() {
+        for index in self.order() {
             let cell = self.cell(index);
             let local = cell.translate(-area.x, -area.y);
             let item = &self.items[index];

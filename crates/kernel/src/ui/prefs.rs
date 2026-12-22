@@ -89,6 +89,25 @@ pub fn adopt() {
         super::icons::set_icon_size(size as u8);
         crate::kprintln!("  desktop     : icon size {} from {}", super::icons::ICON_SIZE_TAGS[size], path);
     }
+    // «Вид ›» стола (22.12): сетка, «Упорядочить автоматически», «Отображать
+    // значки».
+    let flag = |key: &str| sysconf::value(text, key).and_then(|value| match value.trim() {
+        "on" => Some(true),
+        "off" => Some(false),
+        _ => None,
+    });
+    let (grid, auto, shown) = (flag("icon_grid"), flag("icon_auto"), flag("icons_shown"));
+    if grid.is_some() || auto.is_some() || shown.is_some() {
+        super::icons::adopt_view(grid, auto, shown);
+        let on = |value: bool| if value { "on" } else { "off" };
+        crate::kprintln!(
+            "  desktop     : icon view grid {} auto {} shown {} from {}",
+            on(super::icons::align_grid()),
+            on(super::icons::auto_arrange()),
+            on(super::icons::icons_shown()),
+            path
+        );
+    }
     // Громкость (02.11, трей).
     if let Some(volume) = sysconf::value(text, "volume").and_then(|value| value.trim().parse::<u8>().ok()) {
         crate::sound::set_volume(volume);
@@ -227,6 +246,14 @@ pub fn store_scale(choice: u32) -> Result<(), crate::vfs::VfsError> {
 /// Remember the size of the desktop icons (29.11).
 pub fn store_icon_size(size: u8) -> Result<(), crate::vfs::VfsError> {
     store_key("icon_size", super::icons::ICON_SIZE_TAGS[usize::from(size.min(2))])
+}
+
+/// Remember the view of the desktop icons (22.12, «Вид ›»).
+pub fn store_icon_view(grid: bool, auto: bool, shown: bool) -> Result<(), crate::vfs::VfsError> {
+    let on = |value: bool| if value { "on" } else { "off" };
+    store_key("icon_grid", on(grid))?;
+    store_key("icon_auto", on(auto))?;
+    store_key("icons_shown", on(shown))
 }
 
 /// Запомнить места значков стола (`место=ключ` через `|`).

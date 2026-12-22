@@ -3752,6 +3752,7 @@ fn icon_gesture_end(desktop: &mut Compositor, x: i32, y: i32) {
         IconGesture::Carry { moved: true, .. } => {
             if !icons_to_window(desktop, x, y) {
                 desktop.drop_icons();
+                log_icon_spots(desktop);
             }
             // Перенос — не щелчок: следующий щелчок не должен стать вторым
             // щелчком двойного.
@@ -6929,12 +6930,30 @@ fn context_action(desktop: &mut Compositor, action: context::Action, status: &St
             }
             desktop.refresh_panel(status);
         }
+        // «Вид ›» стола (22.12, как в Windows 11): размер значков и флажки,
+        // всё запоминается в `desktop.cfg`.
+        context::Action::ViewLarge | context::Action::ViewMedium | context::Action::ViewSmall => {
+            desktop.close_context();
+            let size = match action {
+                context::Action::ViewLarge => 2,
+                context::Action::ViewMedium => 1,
+                _ => 0,
+            };
+            desktop.set_icon_size_to(size);
+            desktop.present();
+        }
+        context::Action::ViewAutoArrange | context::Action::ViewAlignGrid | context::Action::ViewShowIcons => {
+            desktop.close_context();
+            let flip = !context::view_checked(action);
+            match action {
+                context::Action::ViewAutoArrange => desktop.set_icon_view(None, Some(flip), None),
+                context::Action::ViewAlignGrid => desktop.set_icon_view(Some(flip), None, None),
+                _ => desktop.set_icon_view(None, None, Some(flip)),
+            }
+            log_icon_spots(desktop);
+            desktop.present();
+        }
         context::Action::NewShortcut
-        | context::Action::ViewLarge
-        | context::Action::ViewMedium
-        | context::Action::ViewSmall
-        | context::Action::SortType
-        | context::Action::SortDate
         | context::Action::RunAsAdmin
         | context::Action::PinStart
         | context::Action::PinQuick
@@ -6962,17 +6981,20 @@ fn context_action(desktop: &mut Compositor, action: context::Action, status: &St
             }
             desktop.refresh_panel(status);
         }
-        // «Сортировка → По имени»: значки по порядку, запомненные места
-        // забыты.
-        context::Action::SortName => {
+        // «Сортировка ›» (22.12: по имени, размеру, типу, дате): значки
+        // подряд с первой ячейки, системные первыми.
+        context::Action::SortName | context::Action::SortSize | context::Action::SortType | context::Action::SortDate => {
             desktop.close_context();
-            icons::set_places("");
-            if let Err(err) = prefs::store_icon_places("") {
-                kprintln!("  desktop     : icon places not saved: {err}");
-            }
-            desktop.reload_icons();
+            let by = match action {
+                context::Action::SortSize => icons::SortBy::Size,
+                context::Action::SortType => icons::SortBy::Type,
+                context::Action::SortDate => icons::SortBy::Date,
+                _ => icons::SortBy::Name,
+            };
+            desktop.sort_icons(by);
             log_icons(desktop);
-            kprintln!("  desktop     : icons sorted by name");
+            log_icon_spots(desktop);
+            desktop.present();
         }
         context::Action::Open => {
             desktop.close_context();
@@ -7921,6 +7943,14 @@ fn human_size(bytes: u64) -> String {
 /// снимок экрана доказательством не считается — он показывает последний
 /// нарисованный кадр. Эта строка — единственный способ проверить, что созданный
 /// файл появился на столе, а удалённый исчез.
+/// Где стоят значки стола (22.12, стенд `desk-freeplace` целится по этим
+/// строкам): `desktop     : icon 'подпись' at X,Y WxH`.
+fn log_icon_spots(desktop: &Compositor) {
+    for (label, rect) in desktop.icon_spots() {
+        kprintln!("  desktop     : icon '{label}' at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h);
+    }
+}
+
 fn log_icons(desktop: &Compositor) {
     let (total, entries) = desktop.icon_counts();
     kprintln!(

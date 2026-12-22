@@ -146,6 +146,11 @@ pub enum Aim {
     SubLabel(&'static str),
     /// Середина окна.
     Middle(&'static str),
+    /// Середина плитки значка стола с этой подписью (22.12, сетку можно
+    /// выключить — место по номеру не считается): из последней строки
+    /// `icon '<подпись>' at X,Y WxH` (стол после переноса и `ui deskicons
+    /// where`). Значки обычного размера.
+    DeskIcon(&'static str),
     /// Вкладка терминала в полосе-заголовке окна с таким именем (20.11):
     /// номер слева с нуля и сколько вкладок в полосе - ширина вкладки
     /// зависит от их числа (как `Window::strip_layout`).
@@ -584,6 +589,17 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
         Aim::Middle(title) => {
             let rect = window(log, title)?;
             (rect.x + rect.w / 2, rect.y + rect.h / 2)
+        }
+        Aim::DeskIcon(label) => {
+            let marker = format!("icon '{label}' at ");
+            let rect = log
+                .lines()
+                .filter_map(|line| line.split(marker.as_str()).nth(1))
+                .filter_map(parse_placement)
+                .last()
+                .with_context(|| format!("в журнале нет места значка '{label}'"))?;
+            let scale = ui_scale(log)?;
+            (rect.x + rect.w / 2, rect.y + (10 + ICON_TILE / 2) * scale)
         }
         Aim::Tab(title, index, count) => {
             let rect = window(log, title)?;

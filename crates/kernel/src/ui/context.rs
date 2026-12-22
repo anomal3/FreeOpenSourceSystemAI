@@ -161,6 +161,14 @@ pub enum Action {
     ViewSmall,
     SortType,
     SortDate,
+    /// «Сортировка › По размеру» (22.12).
+    SortSize,
+    /// «Вид › Упорядочить значки автоматически» — флажок (22.12).
+    ViewAutoArrange,
+    /// «Вид › Выровнять значки по сетке» — флажок (22.12).
+    ViewAlignGrid,
+    /// «Вид › Отображать значки рабочего стола» — флажок (22.12).
+    ViewShowIcons,
     RunAsAdmin,
     PinTaskbar,
     PinStart,
@@ -267,7 +275,7 @@ pub fn zip_available() -> bool {
 
 impl Action {
     /// Все пункты, какие бывают, — по ним считается размер поверхности.
-    const ALL: [Action; 44] = [
+    const ALL: [Action; 48] = [
         Action::Submenu(Sub::SevenZip),
         Action::HideIcon,
         Action::Manage,
@@ -303,6 +311,10 @@ impl Action {
         Action::ViewSmall,
         Action::SortType,
         Action::SortDate,
+        Action::SortSize,
+        Action::ViewAutoArrange,
+        Action::ViewAlignGrid,
+        Action::ViewShowIcons,
         Action::RunAsAdmin,
         Action::PinTaskbar,
         Action::PinStart,
@@ -479,6 +491,10 @@ impl Action {
             Action::ViewSmall => "Мелкие значки",
             Action::SortType => "По типу",
             Action::SortDate => "По дате изменения",
+            Action::SortSize => "По размеру",
+            Action::ViewAutoArrange => "Упорядочить значки автоматически",
+            Action::ViewAlignGrid => "Выровнять значки по сетке",
+            Action::ViewShowIcons => "Отображать значки рабочего стола",
             Action::RunAsAdmin => "Запуск от имени администратора",
             Action::PinTaskbar => "Закрепить на панели задач",
             Action::PinStart => "Закрепить в «Пуске»",
@@ -539,7 +555,9 @@ impl Action {
             Action::ChooseProgram => 11,
             Action::RecentHeader | Action::Recent(_) => 13,
             Action::ViewLarge | Action::ViewMedium | Action::ViewSmall => 12,
-            Action::SortName | Action::SortType | Action::SortDate => 12,
+            Action::SortName | Action::SortSize | Action::SortType | Action::SortDate => 12,
+            Action::ViewAutoArrange | Action::ViewAlignGrid => 20,
+            Action::ViewShowIcons => 21,
             Action::SwitchLayout => 3,
             Action::NetworkSettings | Action::ClockSettings => 2,
             Action::TaskManager => 4,
@@ -588,8 +606,11 @@ impl Action {
             Action::Personalize => Some(Icon::Settings),
             Action::OpenNewWindow => Some(Icon::Maximize),
             Action::NewShortcut => Some(Icon::Forward),
-            Action::ViewLarge | Action::ViewMedium | Action::ViewSmall => Some(Icon::Grid),
-            Action::SortName | Action::SortType | Action::SortDate => None,
+            // Точка у выбранного размера и галки флажков рисует меню
+            // (`ContextMenu::icon_of`, `redraw_sub`), 22.12.
+            Action::ViewLarge | Action::ViewMedium | Action::ViewSmall => None,
+            Action::ViewAutoArrange | Action::ViewAlignGrid | Action::ViewShowIcons => None,
+            Action::SortName | Action::SortSize | Action::SortType | Action::SortDate => None,
             Action::RunAsAdmin => Some(Icon::Shield),
             Action::PinTaskbar | Action::PinStart | Action::PinQuick => None,
             Action::Compress => Some(Icon::Package),
@@ -651,17 +672,38 @@ impl Action {
         !matches!(
             self,
             Action::NewShortcut
-                | Action::ViewLarge
-                | Action::ViewMedium
-                | Action::ViewSmall
-                | Action::SortType
-                | Action::SortDate
                 | Action::RunAsAdmin
                 | Action::PinStart
                 | Action::PinQuick
                 | Action::Compress
                 | Action::RecentHeader
         )
+    }
+}
+
+/// «Вид ›» стола (22.12, как в Windows 11): размеры, черта, «Упорядочить» и
+/// «Выровнять», черта, «Отображать значки».
+const VIEW_ITEMS: [Action; 6] = [
+    Action::ViewLarge,
+    Action::ViewMedium,
+    Action::ViewSmall,
+    Action::ViewAutoArrange,
+    Action::ViewAlignGrid,
+    Action::ViewShowIcons,
+];
+
+/// Отмечен ли пункт «Вида» точкой (размер значков) или галкой (флажок).
+#[must_use]
+pub fn view_checked(action: Action) -> bool {
+    use super::icons;
+    match action {
+        Action::ViewLarge => icons::icon_size() == 2,
+        Action::ViewMedium => icons::icon_size() == 1,
+        Action::ViewSmall => icons::icon_size() == 0,
+        Action::ViewAutoArrange => icons::auto_arrange(),
+        Action::ViewAlignGrid => icons::align_grid(),
+        Action::ViewShowIcons => icons::icons_shown(),
+        _ => false,
     }
 }
 
@@ -792,7 +834,7 @@ impl ContextMenu {
         longest_sub[6] = Action::ChooseProgram;
         // 25.11: «7-Zip ▸» of an archive has ten rows with file names in
         // them — wider and longer than «Открыть с помощью».
-        let sub_h = rows_height(ctx, &longest_sub).max(rows_height(ctx, &[Action::Zip(Zip::Open); 10]));
+        let sub_h = rows_height(ctx, &longest_sub).max(rows_height(ctx, &[Action::Zip(Zip::Open); 10])).max(rows_height(ctx, &VIEW_ITEMS));
         let sub_surface = Surface::new(width.max(ctx.px(ZIP_SUB_W)), sub_h, theme::wall_average(theme::palette()))?;
         let sub2_surface = Surface::new(ctx.px(220), rows_height(ctx, &[Action::Zip(Zip::Open); ZIP_TYPES.len()]), theme::wall_average(theme::palette()))?;
         Some(Self {
@@ -848,8 +890,9 @@ impl ContextMenu {
     /// Пункты подменю.
     fn sub_items_for(&self, sub: Sub) -> Vec<Action> {
         match sub {
-            Sub::View => alloc::vec![Action::ViewLarge, Action::ViewMedium, Action::ViewSmall],
-            Sub::Sort => alloc::vec![Action::SortName, Action::SortType, Action::SortDate],
+            // Как в Windows 11 (22.12): размеры точкой, флажки галкой.
+            Sub::View => VIEW_ITEMS.to_vec(),
+            Sub::Sort => alloc::vec![Action::SortName, Action::SortSize, Action::SortType, Action::SortDate],
             Sub::New => alloc::vec![Action::NewFolder, Action::NewTextFile, Action::NewShortcut],
             Sub::OpenWith => {
                 let mut items: Vec<Action> = (0..self.handlers.len().min(6)).map(|index| Action::OpenWith(index as u8)).collect();
@@ -1081,6 +1124,14 @@ impl ContextMenu {
         draw_lines(inner, s, card, &layout.lines);
         for (index, slot) in layout.rows.iter().enumerate() {
             draw_row(inner, s, slot, &labels[index], glyphs[index], index == self.sub_selected, enabled[index]);
+            // Размер значков сейчас — точка на месте значка (22.12).
+            if matches!(slot.action, Action::ViewLarge | Action::ViewMedium | Action::ViewSmall) && view_checked(slot.action) {
+                let side = ctx.px(ICON) as i32;
+                let r = ctx.px(3).max(2) as i32;
+                let (cx, cy) = (slot.rect.x + ctx.px(ROW_PAD_L) as i32 + side / 2, slot.rect.y + slot.rect.h as i32 / 2);
+                let ink = if index == self.sub_selected { p.ink } else { p.ink2 };
+                draw::rounded(s, Rect::new(cx - r, cy - r, (r * 2) as u32, (r * 2) as u32), r as u32, ink, 255);
+            }
         }
         self.sub_damage = self.sub_damage.union(&self.sub_rect);
     }
@@ -1104,6 +1155,7 @@ impl ContextMenu {
                 Some("package" | "archive") => Some(Icon::Package),
                 _ => None,
             },
+            Action::ViewAutoArrange | Action::ViewAlignGrid | Action::ViewShowIcons => view_checked(action).then_some(Icon::Check),
             other => other.icon(),
         }
     }

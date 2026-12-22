@@ -757,6 +757,18 @@ impl Compositor {
     fn place_icon_grid(&mut self) {
         let work = self.primary_work();
         let p = self.primary;
+        // Видимые части мониторов (22.12): за них свободный значок не уходит.
+        let primary = self.primary_index();
+        let mut screens: Vec<Rect> = self
+            .output_rects()
+            .iter()
+            .enumerate()
+            .map(|(i, rect)| if i == primary { work } else { self.panel_on(i).map_or(*rect, |panel| cut_by_panel(*rect, panel)) })
+            .collect();
+        if screens.is_empty() {
+            screens.push(work);
+        }
+        self.icons.set_screens(screens);
         let Some(panel) = self.panel.as_ref().filter(|_| !theme::is_mobile()) else {
             self.icons.set_origin(work.x, work.y);
             self.icons.set_area(work.h as i32);
@@ -3017,6 +3029,66 @@ impl Compositor {
     pub fn step_icon_size(&mut self, delta: i32) {
         let now = super::icons::icon_size();
         let next = (i32::from(now) + delta).clamp(0, 2) as u8;
+        self.set_icon_size_to(next);
+    }
+
+    /// Изменить вид значков стола и запомнить (22.12, «Вид ›»): сетка,
+    /// «Упорядочить автоматически», «Отображать значки». `None` — не трогать.
+    pub fn set_icon_view(&mut self, grid: Option<bool>, auto: Option<bool>, shown: Option<bool>) {
+        self.invalidate_under();
+        let before = self.icons.bounds();
+        let mut places = None;
+        if let Some(on) = grid {
+            places = Some(self.icons.set_align(on));
+        }
+        if let Some(on) = auto {
+            places = Some(self.icons.set_auto(on));
+        }
+        if let Some(on) = shown {
+            self.icons.set_shown(on);
+        }
+        let after = self.icons.bounds();
+        self.mark_layer(before.union(&after));
+        if let Some(places) = places {
+            super::icons::set_places(&places);
+            if let Err(err) = super::prefs::store_icon_places(&places) {
+                crate::kprintln!("  desktop     : icon places not saved: {err}");
+            }
+        }
+        let on = |value: bool| if value { "on" } else { "off" };
+        let (g, a, s) = (super::icons::align_grid(), super::icons::auto_arrange(), super::icons::icons_shown());
+        match super::prefs::store_icon_view(g, a, s) {
+            Ok(()) => crate::kprintln!("  desktop     : icon view grid {} auto {} shown {}, saved", on(g), on(a), on(s)),
+            Err(err) => crate::kprintln!("  desktop     : icon view grid {} auto {} shown {}, not saved: {err}", on(g), on(a), on(s)),
+        }
+    }
+
+    /// «Сортировка ›» стола (22.12): значки подряд в этом порядке, места
+    /// запомнены.
+    pub fn sort_icons(&mut self, by: super::icons::SortBy) {
+        self.invalidate_under();
+        let before = self.icons.bounds();
+        let places = self.icons.sort(by);
+        let after = self.icons.bounds();
+        self.mark_layer(before.union(&after));
+        super::icons::set_places(&places);
+        match super::prefs::store_icon_places(&places) {
+            Ok(()) => crate::kprintln!("  desktop     : icons sorted by {}, places saved", by.tag()),
+            Err(err) => crate::kprintln!("  desktop     : icons sorted by {}, places not saved: {err}", by.tag()),
+        }
+    }
+
+    /// Где стоят значки стола: подпись и ячейка (22.12, стенд).
+    #[must_use]
+    pub fn icon_spots(&self) -> Vec<(alloc::string::String, Rect)> {
+        self.icons.spots()
+    }
+
+    /// Size of the desktop icons (22.12, «Вид › Крупные/Обычные/Мелкие»; and
+    /// Ctrl+wheel): 0 — small … 2 — large, the grid laid out again and the
+    /// choice kept.
+    pub fn set_icon_size_to(&mut self, next: u8) {
+        let next = next.min(2);
         if !super::icons::set_icon_size(next) {
             return;
         }

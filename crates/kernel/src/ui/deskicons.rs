@@ -15,7 +15,8 @@
 //! The dialog talks to the desktop through `ui deskicons …` (allowed to every
 //! user by `SYS_KERNEL_COMMAND`: it changes only the desktop icons):
 //! `ui deskicons` prints the state, `show KEY`, `hide KEY`, `icon KEY NAME`,
-//! `icon KEY default`, `label KEY default`.
+//! `icon KEY default`, `label KEY default`; `where` (22.12) — where every
+//! desktop icon stands now.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -308,6 +309,23 @@ pub fn command(words: &str) {
             true
         }
         ("", _) => false,
+        // Где стоят значки (22.12, стенд): `deskicon 'подпись' at X,Y WxH`.
+        ("where", _) => {
+            for _ in 0..500 {
+                let spots = super::with_desktop(|desktop| desktop.icon_spots());
+                if let Some(spots) = spots {
+                    for (label, rect) in spots {
+                        crate::shell::print(format_args!("deskicon '{label}' at {},{} {}x{}\n", rect.x, rect.y, rect.w, rect.h));
+                    }
+                    return;
+                }
+                if !super::graphics() {
+                    return;
+                }
+                crate::sched::sleep_ms(2);
+            }
+            return;
+        }
         _ => {
             crate::shell::print(format_args!("  deskicons: show|hide|icon|label KEY …; keys: computer user network trash control terminal about\n"));
             return;
