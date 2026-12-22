@@ -49,6 +49,15 @@ pub const ACK: u8 = 0x10;
 
 /// Опция: наибольший размер сегмента.
 const OPTION_MSS: u8 = 2;
+/// Опция: сдвиг окна (RFC 7323), только в `SYN`.
+const OPTION_WSCALE: u8 = 3;
+/// Опция: «понимаю SACK» (RFC 2018), только в `SYN`.
+const OPTION_SACK_PERMITTED: u8 = 4;
+/// Опция: блоки SACK.
+const OPTION_SACK: u8 = 5;
+
+/// Самое длинное поле опций: 40 байт (заголовок до 60).
+pub const OPTIONS_MAX: usize = 40;
 /// Опция: конец списка.
 const OPTION_END: u8 = 0;
 /// Опция: пропуск (выравнивание).
@@ -64,6 +73,10 @@ pub struct Segment<'a> {
     pub window: u16,
     /// Что объявил собеседник опцией MSS, если объявил.
     pub mss: Option<u16>,
+    /// Сдвиг окна собеседника (RFC 7323), если объявил.
+    pub wscale: Option<u8>,
+    /// Собеседник понимает SACK.
+    pub sack_permitted: bool,
     pub payload: &'a [u8],
 }
 
@@ -98,11 +111,12 @@ pub fn parse<'a>(source: Ipv4, destination: Ipv4, message: &'a [u8]) -> Option<S
         return None;
     }
 
-    // Опции разбираются только ради MSS: всё остальное, что там бывает
-    // (масштаб окна, выборочные подтверждения, отметки времени), мы не
-    // объявляли и потому получить не должны — а если получим, честно
-    // пропустим, а не сделаем вид, что поняли.
+    // Опции: MSS, сдвиг окна и «понимаю SACK» (22.12). Чужие блоки SACK и
+    // отметки времени пропускаются: отметок мы не объявляем, а отправка у нас
+    // Go-Back-N и блоками не пользуется.
     let mut mss = None;
+    let mut wscale = None;
+    let mut sack_permitted = false;
     let mut at = HEADER;
     while at < offset {
         match message[at] {
@@ -119,6 +133,12 @@ pub fn parse<'a>(source: Ipv4, destination: Ipv4, message: &'a [u8]) -> Option<S
                 if kind == OPTION_MSS && length == 4 {
                     mss = Some(u16::from_be_bytes([message[at + 2], message[at + 3]]));
                 }
+                if kind == OPTION_WSCALE && length == 3 {
+                    wscale = Some(message[at + 2]);
+                }
+                if kind == OPTION_SACK_PERMITTED && length == 2 {
+                    sack_permitted = true;
+                }
                 at += length;
             }
         }
@@ -132,6 +152,8 @@ pub fn parse<'a>(source: Ipv4, destination: Ipv4, message: &'a [u8]) -> Option<S
         flags: message[13],
         window: u16::from_be_bytes([message[14], message[15]]),
         mss,
+        wscale,
+        sack_permitted,
         payload: &message[offset..],
     })
 }
@@ -144,16 +166,53 @@ pub struct Outgoing<'a> {
     pub acknowledgement: u32,
     pub flags: u8,
     pub window: u16,
-    /// Объявить свой MSS. Делается только в сегментах с `SYN` — в остальных
-    /// опция не имеет смысла и будет отброшена собеседником.
-    pub with_mss: bool,
+    /// Поле опций, уже собранное ([`syn_options`], [`sack_options`]); длина
+    /// кратна четырём.
+    pub options: &'a [u8],
     pub payload: &'a [u8],
+}
+
+/// Опции `SYN`/`SYN-ACK`: MSS, сдвиг окна `shift` (если `Some`) и «понимаю
+/// SACK» (если `sack`). Возвращает длину, кратную четырём.
+pub fn syn_options(out: &mut [u8; OPTIONS_MAX], shift: Option<u8>, sack: bool) -> usize {
+    out[0] = OPTION_MSS;
+    out[1] = 4;
+    out[2..4].copy_from_slice(&(MSS as u16).to_be_bytes());
+    let mut at = 4;
+    if let Some(shift) = shift {
+        out[at..at + 4].copy_from_slice(&[OPTION_NOP, OPTION_WSCALE, 3, shift]);
+        at += 4;
+    }
+    if sack {
+        out[at..at + 4].copy_from_slice(&[OPTION_NOP, OPTION_NOP, OPTION_SACK_PERMITTED, 2]);
+        at += 4;
+    }
+    at
+}
+
+/// Опция SACK с блоками `[левый, правый)` (не больше четырёх). Длина кратна
+/// четырём; ноль — блоков нет.
+pub fn sack_options(out: &mut [u8; OPTIONS_MAX], blocks: &[(u32, u32)]) -> usize {
+    let blocks = &blocks[..blocks.len().min(4)];
+    if blocks.is_empty() {
+        return 0;
+    }
+    out[0] = OPTION_NOP;
+    out[1] = OPTION_NOP;
+    out[2] = OPTION_SACK;
+    out[3] = (2 + 8 * blocks.len()) as u8;
+    let mut at = 4;
+    for (left, right) in blocks {
+        out[at..at + 4].copy_from_slice(&left.to_be_bytes());
+        out[at + 4..at + 8].copy_from_slice(&right.to_be_bytes());
+        at += 8;
+    }
+    at
 }
 
 /// Собрать сегмент в буфер и вернуть его длину.
 pub fn write(buffer: &mut [u8], source: Ipv4, destination: Ipv4, out: &Outgoing<'_>) -> usize {
-    let options = if out.with_mss { 4 } else { 0 };
-    let offset = HEADER + options;
+    let offset = HEADER + out.options.len();
     let length = offset + out.payload.len();
 
     buffer[0..2].copy_from_slice(&out.source_port.to_be_bytes());
@@ -170,11 +229,7 @@ pub fn write(buffer: &mut [u8], source: Ipv4, destination: Ipv4, out: &Outgoing<
     // мы не ставим, поэтому поле всегда ноль.
     buffer[18..20].copy_from_slice(&[0, 0]);
 
-    if out.with_mss {
-        buffer[HEADER] = OPTION_MSS;
-        buffer[HEADER + 1] = 4;
-        buffer[HEADER + 2..HEADER + 4].copy_from_slice(&(MSS as u16).to_be_bytes());
-    }
+    buffer[HEADER..offset].copy_from_slice(out.options);
     buffer[offset..length].copy_from_slice(out.payload);
 
     let sum = checksum(source, destination, &buffer[..length]);

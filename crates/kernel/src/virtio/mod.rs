@@ -508,9 +508,14 @@ const DESC_F_WRITE: u16 = 2;
 /// про опрос). Шестнадцать здесь ради сети: у приёмной очереди буферы выставлены
 /// заранее и все сразу, и их число — это то, сколько кадров устройство успеет
 /// сложить между двумя обходами очереди задачей-приёмником. Размер обязан быть
-/// степенью двойки, а битовая маска свободных дескрипторов ниже — `u16`, и это
-/// же её предел.
+/// степенью двойки. Сеть с 22.12 просит больше ([`Queue::with_size`]).
 const QUEUE_SIZE: u16 = 16;
+
+/// Самая длинная очередь, которую мы заводим: столько бит в маске свободных.
+pub const QUEUE_MAX: u16 = 256;
+
+/// Флаг кольца `used`: устройство не ждёт уведомлений (virtio 1.0, 2.4.7.2).
+const USED_F_NO_NOTIFY: u16 = 1;
 
 /// На сколько засыпать за раз, ожидая завершения от устройства.
 ///
@@ -548,18 +553,25 @@ pub struct Queue {
     avail_index: u16,
     /// Сколько завершений уже забрано из `used`.
     used_index: u16,
-    /// По биту на дескриптор: единица — свободен.
+    /// По биту на дескриптор: единица — свободен (до [`QUEUE_MAX`]).
     ///
     /// Диск обходится без него (он всегда занимает дескрипторы 0, 1 и 2), а сети
     /// он необходим: у неё в полёте столько буферов, сколько влезло, и вернуть
     /// дескриптор в оборот можно только тогда, когда устройство сообщило о нём в
     /// кольце `used`.
-    free: u16,
+    free: [u64; 4],
 }
 
 impl Queue {
     /// Создать очередь и сообщить её адреса устройству.
     pub fn new(transport: &Transport, index: u16) -> Result<Self, VirtioError> {
+        Self::with_size(transport, index, QUEUE_SIZE)
+    }
+
+    /// То же с длиной очереди `want` (степень двойки, не больше [`QUEUE_MAX`];
+    /// устройство вправе дать меньше). Сеть (22.12): 16 приёмных буферов
+    /// кончались за 23 КиБ пачки, и устройство придерживало кадры.
+    pub fn with_size(transport: &Transport, index: u16, want: u16) -> Result<Self, VirtioError> {
         // SAFETY: окно общей конфигурации отображено в `Transport::open`.
         unsafe { write16(transport.common, COMMON_QUEUE_SELECT, index) };
         // Смещение уведомления читается сразу за выбором очереди, а не в конце
@@ -573,7 +585,7 @@ impl Queue {
         if max == 0 {
             return Err(VirtioError::NoQueue(index));
         }
-        let size = QUEUE_SIZE.min(max);
+        let size = want.clamp(1, QUEUE_MAX).min(max);
 
         // Раскладка колец в памяти. Выравнивание — требование спецификации
         // virtio 1.0: дескрипторы на 16 байт, `avail` на 2, `used` на 4.
@@ -671,7 +683,13 @@ impl Queue {
             // Свободны все, что существуют. Дескрипторы сверх `size` помечены
             // занятыми навсегда: очередь, которую устройство урезало до восьми,
             // не должна выдать девятый.
-            free: if size >= 16 { u16::MAX } else { (1u16 << size) - 1 },
+            free: {
+                let mut free = [0u64; 4];
+                for bit in 0..usize::from(size) {
+                    free[bit / 64] |= 1 << (bit % 64);
+                }
+                free
+            },
         })
     }
 
@@ -738,12 +756,10 @@ impl Queue {
 
     /// Занять свободный дескриптор.
     pub fn alloc_descriptor(&mut self) -> Option<u16> {
-        if self.free == 0 {
-            return None;
-        }
-        let index = self.free.trailing_zeros() as u16;
-        self.free &= !(1 << index);
-        Some(index)
+        let word = self.free.iter().position(|word| *word != 0)?;
+        let bit = self.free[word].trailing_zeros() as usize;
+        self.free[word] &= !(1 << bit);
+        Some((word * 64 + bit) as u16)
     }
 
     /// Вернуть дескриптор в оборот.
@@ -753,7 +769,8 @@ impl Queue {
     /// устройство ещё пишет.
     pub fn free_descriptor(&mut self, index: u16) {
         if index < self.size {
-            self.free |= 1 << index;
+            let index = usize::from(index);
+            self.free[index / 64] |= 1 << (index % 64);
         }
     }
 
@@ -795,6 +812,21 @@ impl Queue {
                 .write_volatile(self.avail_index);
         }
         fence(Ordering::SeqCst);
+    }
+
+    /// Толкнуть устройство, только если оно об этом просит (22.12): флаг
+    /// `NO_NOTIFY` в кольце `used` — «очередь и так смотрю». Уведомление —
+    /// запись в окно устройства, в виртуальной машине это выход в гипервизор,
+    /// а приём возвращает буфер на каждый кадр.
+    pub fn kick_if_needed(&self) {
+        fence(Ordering::SeqCst);
+        // SAFETY: смещение внутри выделенного буфера; флаги — первое поле `used`.
+        let flags = unsafe {
+            self.memory.as_ptr::<u8>().add(self.used_offset).cast::<u16>().read_volatile()
+        };
+        if flags & USED_F_NO_NOTIFY == 0 {
+            self.kick();
+        }
     }
 
     /// Толкнуть устройство: в окно уведомлений пишется номер очереди.

@@ -162,8 +162,12 @@ impl VirtioNet {
             return Err(VirtioError::NoMac);
         }
 
-        let rx = Queue::new(&transport, QUEUE_RX)?;
-        let tx = Queue::new(&transport, QUEUE_TX)?;
+        // 256 приёмных буферов (22.12; было 16, общий размер с диском): пачка
+        // окна собеседника ложится целиком, пока сетевая задача просыпается.
+        // На aarch64 — 64: окно DMA там 4 МиБ на всё (`mm::DMA_SIZE`).
+        let rx_size = if cfg!(target_arch = "x86_64") { 256 } else { 64 };
+        let rx = Queue::with_size(&transport, QUEUE_RX, rx_size)?;
+        let tx = Queue::with_size(&transport, QUEUE_TX, 64)?;
 
         let rx_pool = dma::alloc(usize::from(rx.size()) * BUFFER).map_err(VirtioError::NoMemory)?;
         let tx_pool = dma::alloc(usize::from(tx.size()) * BUFFER).map_err(VirtioError::NoMemory)?;
@@ -327,7 +331,7 @@ impl VirtioNet {
         // очередь, из которой забрали буфер и не вернули, кончается за десяток
         // кадров, а кончившись, начинает терять их молча.
         self.offer_receive_buffer(id);
-        self.rx.kick();
+        self.rx.kick_if_needed();
 
         result
     }

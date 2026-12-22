@@ -207,8 +207,21 @@ const TX_CMD_IFCS: u8 = 1 << 1;
 /// Команда: отчитаться о завершении, поставив `DD`.
 const TX_CMD_RS: u8 = 1 << 3;
 
-/// Сколько дескрипторов в каждом кольце.
-const RING: usize = 16;
+/// Сколько дескрипторов в кольце приёма.
+///
+/// 256, как у Linux (22.12; было 16). Шестнадцать кадров — 23 КиБ: окно
+/// собеседника в сотни килобайт приходит пачкой быстрее, чем сетевая задача
+/// успевает проснуться, и кольцо переполнялось — карта теряла кадры, а
+/// отправитель ждал повторов (VM 130 Романа на Proxmox — именно e1000).
+/// На aarch64 — 64: окно DMA там 4 МиБ на всё ([`crate::mm::DMA_SIZE`]).
+const RX_RING: usize = if cfg!(target_arch = "x86_64") { 256 } else { 64 };
+/// Сколько дескрипторов в кольце передачи: у нас уходят в основном
+/// подтверждения, им хватает и этого.
+const TX_RING: usize = 64;
+/// Хвост приёма карте — не на каждый кадр, а раз в столько (как Linux
+/// `E1000_RX_BUFFER_WRITE`): запись регистра в виртуальной машине — выход в
+/// гипервизор, а на 100 МБ/с кадров семьдесят тысяч в секунду.
+const RX_TAIL_BATCH: usize = 32;
 /// Размер дескриптора обоих колец.
 const DESC_SIZE: usize = 16;
 /// Сколько места отводится под один кадр.
@@ -256,7 +269,7 @@ impl core::fmt::Display for E1000Error {
 pub struct E1000 {
     /// Окно регистров.
     regs: VirtAddr,
-    /// Кольцо приёма: `RING` дескрипторов по 16 байт.
+    /// Кольцо приёма: `RX_RING` дескрипторов по 16 байт.
     rx_ring: DmaBuffer,
     /// Кольцо передачи.
     tx_ring: DmaBuffer,
@@ -265,6 +278,8 @@ pub struct E1000 {
     tx_pool: DmaBuffer,
     /// Какой дескриптор приёма разбирать следующим.
     rx_next: usize,
+    /// Сколько разобранных дескрипторов ещё не возвращено карте хвостом.
+    rx_unreturned: usize,
     /// Куда класть следующий исходящий кадр.
     tx_next: usize,
     mac: [u8; 6],
@@ -336,10 +351,10 @@ impl E1000 {
         // SAFETY: окно отображено, карта сброшена.
         let mac = unsafe { hardware_address(regs) }?;
 
-        let rx_ring = dma::alloc(RING * DESC_SIZE).map_err(E1000Error::NoMemory)?;
-        let tx_ring = dma::alloc(RING * DESC_SIZE).map_err(E1000Error::NoMemory)?;
-        let rx_pool = dma::alloc(RING * BUFFER).map_err(E1000Error::NoMemory)?;
-        let tx_pool = dma::alloc(RING * BUFFER).map_err(E1000Error::NoMemory)?;
+        let rx_ring = dma::alloc(RX_RING * DESC_SIZE).map_err(E1000Error::NoMemory)?;
+        let tx_ring = dma::alloc(TX_RING * DESC_SIZE).map_err(E1000Error::NoMemory)?;
+        let rx_pool = dma::alloc(RX_RING * BUFFER).map_err(E1000Error::NoMemory)?;
+        let tx_pool = dma::alloc(TX_RING * BUFFER).map_err(E1000Error::NoMemory)?;
         rx_ring.zero();
         tx_ring.zero();
 
@@ -350,6 +365,7 @@ impl E1000 {
             rx_pool,
             tx_pool,
             rx_next: 0,
+            rx_unreturned: 0,
             tx_next: 0,
             mac,
             stats: Stats::default(),
@@ -443,7 +459,7 @@ impl E1000 {
         }
 
         // Кольцо приёма: каждому дескриптору — свой буфер.
-        for index in 0..RING {
+        for index in 0..RX_RING {
             let buffer = self.rx_pool.phys().as_u64() + (index * BUFFER) as u64;
             // SAFETY: дескриптор внутри выделенного кольца.
             unsafe {
@@ -458,17 +474,17 @@ impl E1000 {
         unsafe {
             write(regs, REG_RDBAL, self.rx_ring.phys().as_u64() as u32);
             write(regs, REG_RDBAH, (self.rx_ring.phys().as_u64() >> 32) as u32);
-            write(regs, REG_RDLEN, (RING * DESC_SIZE) as u32);
+            write(regs, REG_RDLEN, (RX_RING * DESC_SIZE) as u32);
             write(regs, REG_RDH, 0);
             // Хвост — на последнем дескрипторе: карте принадлежит всё, что
             // между головой и хвостом, а равные голова и хвост означают пустое
             // кольцо и потерянный первый же кадр.
-            write(regs, REG_RDT, (RING - 1) as u32);
+            write(regs, REG_RDT, (RX_RING - 1) as u32);
             write(regs, REG_RCTL, RCTL_EN | RCTL_BAM | RCTL_SECRC);
 
             write(regs, REG_TDBAL, self.tx_ring.phys().as_u64() as u32);
             write(regs, REG_TDBAH, (self.tx_ring.phys().as_u64() >> 32) as u32);
-            write(regs, REG_TDLEN, (RING * DESC_SIZE) as u32);
+            write(regs, REG_TDLEN, (TX_RING * DESC_SIZE) as u32);
             write(regs, REG_TDH, 0);
             write(regs, REG_TDT, 0);
             write(regs, REG_TIPG, TIPG_DEFAULT);
@@ -483,8 +499,19 @@ impl E1000 {
 
     /// Адрес дескриптора приёма.
     fn rx_desc(&self, index: usize) -> *mut u8 {
-        // SAFETY: кольцо выделено на `RING * DESC_SIZE` байт, индекс меньше `RING`.
+        // SAFETY: кольцо выделено на `RX_RING * DESC_SIZE` байт, индекс меньше `RX_RING`.
         unsafe { self.rx_ring.as_ptr::<u8>().add(index * DESC_SIZE) }
+    }
+
+    /// Сдвинуть хвост приёма на последний разобранный дескриптор.
+    fn return_rx(&mut self) {
+        if self.rx_unreturned == 0 {
+            return;
+        }
+        self.rx_unreturned = 0;
+        let last = (self.rx_next + RX_RING - 1) % RX_RING;
+        // SAFETY: окно отображено; дескрипторы до `last` разобраны и обнулены.
+        unsafe { write(self.regs, REG_RDT, last as u32) };
     }
 
     /// Адрес дескриптора передачи.
@@ -546,8 +573,8 @@ impl Card for E1000 {
             return Err(CardError::Busy);
         }
 
-        // SAFETY: буфер выделен на `RING * BUFFER` байт, индекс меньше `RING`,
-        // длина кадра проверена выше.
+        // SAFETY: буфер выделен на `TX_RING * BUFFER` байт, индекс меньше
+        // `TX_RING`, длина кадра проверена выше.
         unsafe {
             let buffer = self.tx_pool.as_ptr::<u8>().add(index * BUFFER);
             core::ptr::copy_nonoverlapping(frame.as_ptr(), buffer, frame.len());
@@ -567,7 +594,7 @@ impl Card for E1000 {
             desc.add(14).cast::<u16>().write_volatile(0);
         }
 
-        self.tx_next = (index + 1) % RING;
+        self.tx_next = (index + 1) % TX_RING;
         // SAFETY: окно отображено.
         unsafe { write(self.regs, REG_TDT, self.tx_next as u32) };
 
@@ -582,6 +609,8 @@ impl Card for E1000 {
         // SAFETY: дескриптор внутри кольца.
         let status = unsafe { desc.add(12).read_volatile() };
         if status & DESC_STATUS_DD == 0 {
+            // Кольцо разобрано — вернуть карте всё разобранное разом.
+            self.return_rx();
             return None;
         }
 
@@ -607,12 +636,14 @@ impl Card for E1000 {
 
         // Дескриптор возвращается карте в обоих случаях: статус снимается, а
         // хвост двигается на него — теперь этот буфер снова принадлежит карте.
-        // SAFETY: дескриптор внутри кольца, окно отображено.
-        unsafe {
-            desc.add(12).write_volatile(0);
-            write(self.regs, REG_RDT, index as u32);
+        // Хвост пишется пачкой ([`RX_TAIL_BATCH`]) или когда кольцо разобрано.
+        // SAFETY: дескриптор внутри кольца.
+        unsafe { desc.add(12).write_volatile(0) };
+        self.rx_next = (index + 1) % RX_RING;
+        self.rx_unreturned += 1;
+        if self.rx_unreturned >= RX_TAIL_BATCH {
+            self.return_rx();
         }
-        self.rx_next = (index + 1) % RING;
         taken
     }
 

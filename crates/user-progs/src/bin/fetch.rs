@@ -4,7 +4,13 @@
 //!   fetch <адрес>            напечатать содержимое
 //!   fetch <адрес> <файл>     записать в файл
 //!   fetch <адрес> -          сосчитать байты и выбросить их
+//!   fetch --ca <файл> ...    доверять корням из этого файла (а не /etc/ca.pem)
+//!   fetch --sha256 ...       посчитать SHA-256 по дороге, как sysupdate
 //! ```
+//!
+//! В конце печатается средняя скорость (`fetch: average N KiB/s`) — по ней
+//! сценарий `update-speed` (22.12) меряет сеть, TLS, хеш и запись на диск по
+//! отдельности.
 //!
 //! Третья форма нужна ровно затем, зачем и вся программа: спросить «достаёт ли
 //! эта машина до того сервера и с какой скоростью», не занимая места на диске и
@@ -39,11 +45,12 @@ use user_progs::{
 /// Имя файла с доверенными корнями. Тот же, что читает `sysupdate`.
 const CA: &str = "ca.pem";
 
-/// Буфер под расшифрованное содержимое.
-static mut BODY: [u8; 8 * 1024] = [0; 8 * 1024];
+/// Буфер под расшифрованное содержимое (по HTTP - прямо из сокета): 64 КиБ
+/// с 22.12, было 8 - вызов на каждые восемь килобайт.
+static mut BODY: [u8; 64 * 1024] = [0; 64 * 1024];
 
-/// Буфер под байты с провода.
-static mut WIRE: [u8; 4 * 1024] = [0; 4 * 1024];
+/// Буфер под байты с провода: запись TLS (до 16 КиБ) - одним вызовом.
+static mut WIRE: [u8; 32 * 1024] = [0; 32 * 1024];
 
 /// Буфер записи в файл (фаза 65f): на диск — кусками по 64 КиБ, целыми
 /// блоками ext2, а не по сегменту сети.
@@ -61,17 +68,34 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // SAFETY: пара (argc, argv) приходит от ядра, которое собрало её из
     // командной строки и держит живой всё время работы программы.
     let args = unsafe { Args::new(argc, argv) };
-    let Some(url) = args.get(1) else {
-        println("usage: fetch <url> [file|-]");
+    let mut at = 1;
+    let mut ca = None;
+    let mut sha = false;
+    loop {
+        match args.get(at) {
+            Some("--ca") => {
+                ca = args.get(at + 1);
+                at += 2;
+            }
+            Some("--sha256") => {
+                sha = true;
+                at += 1;
+            }
+            _ => break,
+        }
+    }
+    let Some(url) = args.get(at) else {
+        println("usage: fetch [--ca file] [--sha256] <url> [file|-]");
         println("  '-' counts the bytes and throws them away");
-        println("  http:// and https:// ; the roots come from /etc/ca.pem");
+        println("  http:// and https:// ; the roots come from /etc/ca.pem or --ca");
+        println("  --sha256 hashes the body on the way, as sysupdate does");
         exit(2);
     };
-    exit(fetch(url, args.get(2)));
+    exit(fetch(url, args.get(at + 1), ca, sha));
 }
 
-fn fetch(url: &str, target: Option<&str>) -> i64 {
-    let mut trust = roots().map(|roots| {
+fn fetch(url: &str, target: Option<&str>, ca: Option<&str>, sha: bool) -> i64 {
+    let mut trust = roots(ca).map(|roots| {
         // SAFETY: статик принадлежит этой задаче: программа однопоточная, а до
         // второй копии себя ей не дотянуться.
         let buffers = unsafe { &mut *core::ptr::addr_of_mut!(TLS_IO) };
@@ -117,8 +141,12 @@ fn fetch(url: &str, target: Option<&str>) -> i64 {
     // SAFETY: то же самое.
     let mut output = fd.map(|fd| FileWriter::new(fd, unsafe { &mut *core::ptr::addr_of_mut!(OUTPUT) }));
 
+    let mut hasher = sha.then(fpk::Hasher::new);
     let mut result = http::get(url, trust.as_mut(), &mut io, &mut |chunk: &[u8]| {
         total += chunk.len() as u64;
+        if let Some(hasher) = hasher.as_mut() {
+            hasher.update(chunk);
+        }
         match output.as_mut() {
             Some(output) => {
                 if !output.push(chunk) {
@@ -164,6 +192,17 @@ fn fetch(url: &str, target: Option<&str>) -> i64 {
                 .num(total * 1000 / elapsed / 1024)
                 .str(" KiB/s)")
                 .end();
+            if let Some(hasher) = hasher.take() {
+                let digest = hasher.finish();
+                let mut line = Line::new();
+                line.str("fetch: sha256 ");
+                for pair in digest.chunks(2) {
+                    line.hex4(u16::from_be_bytes([pair[0], pair[1]]));
+                }
+                line.end();
+            }
+            // One number for the bench (`update-speed`): KiB/s, whole.
+            Line::new().str("fetch: average ").num(total * 1000 / elapsed / 1024).str(" KiB/s").end();
             0
         }
         Err(err) => {
@@ -193,9 +232,11 @@ fn fetch(url: &str, target: Option<&str>) -> i64 {
 }
 
 /// Прочитать `ca.pem` и построить хранилище корней.
-fn roots() -> Option<x509::Store<'static>> {
-    let path = config_path(CA)?;
-    let fd = open(path.as_str());
+fn roots(ca: Option<&str>) -> Option<x509::Store<'static>> {
+    let fd = match ca {
+        Some(file) => open(file),
+        None => open(config_path(CA)?.as_str()),
+    };
     if fd < 0 {
         return None;
     }

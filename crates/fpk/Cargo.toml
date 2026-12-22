@@ -19,7 +19,13 @@ publish = false
 # векторных регистров обработчик прерывания не сохраняет, поэтому их там нет
 # вовсе. Компиляция такого пути кончается не предупреждением, а падением LLVM
 # на codegen — то есть `cargo check` о нём молчит.
-sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
+#
+# С 22.12 это признак `soft-sha`, и включает его только ядро: программы вне
+# ядра собираются отдельным запуском cargo с векторами (`+sse,+sse2`), и
+# SHA-256 у них идёт через SHA-NI, когда процессор его умеет (`cpufeatures`
+# спрашивает CPUID на ходу). `sysupdate` хеширует образ обновления по дороге,
+# и программный путь был заметной долей времени загрузки (`update-speed`).
+sha2 = { version = "0.10", default-features = false }
 
 [features]
 # Сборка пакета нужна только `xtask`, и она единственная требует кучи. Разбор
@@ -27,6 +33,8 @@ sha2 = { version = "0.10", default-features = false, features = ["force-soft"] }
 # там аллокатора нет вовсе.
 default = []
 build = []
+# SHA-256 без векторных регистров (`sha2/force-soft`) - для ядра.
+soft-sha = ["sha2/force-soft"]
 
 [lints]
 workspace = true

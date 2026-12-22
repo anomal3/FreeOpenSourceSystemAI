@@ -1339,6 +1339,9 @@ pub fn stream_connect(
         // Окно собеседника ещё неизвестно; до его `SYN` мы всё равно ничего не
         // отправим, кроме самого `SYN`.
         conn.snd_wnd = 0;
+        // Наш `SYN` предлагает масштаб окна и SACK (22.12); согласуются они
+        // ответом собеседника.
+        conn.rcv_cap = stream::scaled_buffer();
         conn.state = stream::State::SynSent;
     }
     tcp_pump(iface, index);
@@ -1395,9 +1398,7 @@ pub fn stream_peek(owner: TaskId, index: usize, out: &mut [u8]) -> Result<usize,
         return Err(NetError::Stream(stream::StreamError::Reset));
     }
     let taken = out.len().min(conn.recv.len());
-    for (slot, byte) in out.iter_mut().zip(conn.recv.iter()) {
-        *slot = *byte;
-    }
+    copy_from_deque(&conn.recv, &mut out[..taken]);
     Ok(taken)
 }
 
@@ -1415,11 +1416,13 @@ pub fn stream_recv(owner: TaskId, index: usize, out: &mut [u8]) -> Result<usize,
         }
         // Окно **до** чтения: по нему решается, узнал ли собеседник, что место
         // освободилось.
-        let before = conn.window();
+        let before = conn.room();
         let taken = out.len().min(conn.recv.len());
-        for (slot, byte) in out.iter_mut().zip(conn.recv.drain(..taken)) {
-            *slot = byte;
-        }
+        // Двумя кусками памяти, а не по байту (22.12): на 100 МБ/с побайтовый
+        // `drain` — заметная доля процессора сетевой задачи.
+        copy_from_deque(&conn.recv, &mut out[..taken]);
+        conn.recv.drain(..taken);
+        stream::recv_held_sub(taken);
         // Место освободилось — отложенные сегменты «не по порядку» могли
         // теперь влезть.
         if !conn.ooo.is_empty() {
@@ -1442,11 +1445,20 @@ pub fn stream_recv(owner: TaskId, index: usize, out: &mut [u8]) -> Result<usize,
         // пять секунд, и семьдесят семь мегабайт качались со скоростью около
         // трёх килобайт в секунду. На коротких обменах (SSH, эхо) этого не видно
         // вовсе: там окно не кончается.
-        let threshold = usize::from(conn.peer_mss).max(536).min(stream::RECEIVE_BUFFER / 2);
-        let after = conn.window();
+        //
+        // С масштабом окна (22.12) порог больше: окно объявляется кусками по
+        // 128 байт, и «целый сегмент» в нём — почти ноль. Отправитель с
+        // четырёхмегабайтным окном ждёт, пока оно не откроется хотя бы на
+        // четверть, — меньшее открытие он и так увидит в ближайшем ответе.
+        let threshold = if conn.wscale_ok {
+            conn.capacity() / 4
+        } else {
+            usize::from(conn.peer_mss).max(536).min(stream::RECEIVE_BUFFER / 2)
+        };
+        let after = conn.room();
         (
             taken,
-            taken > 0 && usize::from(before) < threshold && usize::from(after) >= threshold,
+            taken > 0 && before < threshold && after >= threshold,
         )
     };
     if need_window_update {
@@ -1458,6 +1470,15 @@ pub fn stream_recv(owner: TaskId, index: usize, out: &mut [u8]) -> Result<usize,
     drop(guard);
     crate::sched::charge_net(taken);
     Ok(taken)
+}
+
+/// Скопировать начало очереди в `out` (длина `out` не больше очереди).
+fn copy_from_deque(queue: &alloc::collections::VecDeque<u8>, out: &mut [u8]) {
+    let (head, tail) = queue.as_slices();
+    let first = out.len().min(head.len());
+    out[..first].copy_from_slice(&head[..first]);
+    let rest = out.len() - first;
+    out[first..].copy_from_slice(&tail[..rest]);
 }
 
 /// Закрыть свою половину: отправить `FIN`, когда кончатся данные.
@@ -1495,10 +1516,10 @@ pub fn stream_close(owner: TaskId, index: usize) -> Result<(), NetError> {
             acknowledgement: 0,
             flags: tcp::RST,
             window: 0,
-            with_mss: false,
+            options: &[],
             payload: &[],
         };
-        let mut buffer = [0u8; tcp::HEADER + 4];
+        let mut buffer = [0u8; tcp::HEADER];
         let len = tcp::write(&mut buffer, source_for(iface, remote), remote, &out);
         if send_ipv4(iface, remote, ipv4::PROTOCOL_TCP, &buffer[..len]).is_ok() {
             iface.counters.tcp_out += 1;
@@ -1987,6 +2008,8 @@ fn handle_tcp(
                     segment.sequence,
                     segment.window,
                     segment.mss,
+                    segment.wscale,
+                    segment.sack_permitted,
                     iss,
                 ) {
                     tcp_pump(iface, index);
@@ -2017,7 +2040,21 @@ fn handle_tcp(
     let mut send_reset = false;
 
     if let Some(conn) = iface.streams.at(index) {
-        conn.snd_wnd = segment.window;
+        let syn = segment.has(tcp::SYN);
+        // Ответ на наш `SYN` решает, согласован ли масштаб окна и SACK: мы их
+        // предложили, и действуют они, только если собеседник ответил тем же
+        // (RFC 7323 §1.3, RFC 2018 §2).
+        if syn && conn.state == stream::State::SynSent {
+            if let Some(shift) = segment.wscale {
+                conn.wscale_ok = true;
+                conn.snd_shift = shift.min(14);
+            }
+            conn.sack_ok = segment.sack_permitted;
+        }
+        conn.snd_wnd = conn.peer_window(segment.window, syn);
+        if !segment.payload.is_empty() {
+            conn.rcv_at = now;
+        }
         if let Some(mss) = segment.mss {
             conn.peer_mss = mss.clamp(536, tcp::MSS as u16);
         }
@@ -2153,10 +2190,10 @@ fn tcp_reject(iface: &mut Interface, source: Ipv4, segment: &tcp::Segment<'_>) {
         acknowledgement,
         flags,
         window: 0,
-        with_mss: false,
+        options: &[],
         payload: &[],
     };
-    let mut buffer = [0u8; tcp::HEADER + 4];
+    let mut buffer = [0u8; tcp::HEADER];
     let len = tcp::write(&mut buffer, source_for(iface, source), source, &out);
     if send_ipv4(iface, source, ipv4::PROTOCOL_TCP, &buffer[..len]).is_ok() {
         iface.counters.tcp_out += 1;
@@ -2187,18 +2224,20 @@ fn tcp_pump(iface: &mut Interface, index: usize) {
 
         let state = conn.state;
         let mut flags = 0u8;
-        let mut with_mss = false;
+        let mut syn_options = None;
         let mut take = 0usize;
         let mut fin = false;
 
         match state {
+            // Свой `SYN` предлагает всё (22.12); `SYN-ACK` — то, что предложил
+            // собеседник.
             stream::State::SynSent if conn.snd_nxt == conn.snd_una => {
                 flags = tcp::SYN;
-                with_mss = true;
+                syn_options = Some((Some(stream::WINDOW_SHIFT), true));
             }
             stream::State::SynReceived if conn.snd_nxt == conn.snd_una => {
                 flags = tcp::SYN | tcp::ACK;
-                with_mss = true;
+                syn_options = Some((conn.wscale_ok.then_some(stream::WINDOW_SHIFT), conn.sack_ok));
             }
             stream::State::Established | stream::State::CloseWait => {
                 take = conn.sendable();
@@ -2230,6 +2269,21 @@ fn tcp_pump(iface: &mut Interface, index: usize) {
             _ => return,
         }
 
+        // Опции: в `SYN` — MSS, масштаб и SACK; в остальных — блоки SACK,
+        // пока в потоке дыра (22.12). Место опций вычитается из данных:
+        // сегмент обязан остаться в MTU.
+        let mut options = [0u8; tcp::OPTIONS_MAX];
+        let options_len = match syn_options {
+            Some((shift, sack)) => tcp::syn_options(&mut options, shift, sack),
+            None if flags & tcp::ACK != 0 => {
+                let mut blocks = [(0u32, 0u32); 4];
+                let count = conn.sack_blocks(&mut blocks);
+                tcp::sack_options(&mut options, &blocks[..count])
+            }
+            None => 0,
+        };
+        take = take.min(tcp::MSS - options_len);
+
         // Данные берутся из очереди отправки начиная с того места, докуда уже
         // дошли: `send` хранит всё от `snd_una`, а отправлять надо от `snd_nxt`.
         let mut payload = [0u8; tcp::MSS];
@@ -2240,7 +2294,7 @@ fn tcp_pump(iface: &mut Interface, index: usize) {
 
         let out_seq = conn.snd_nxt;
         let out_ack = conn.rcv_nxt;
-        let window = conn.window();
+        let window = conn.window_field(flags & tcp::SYN != 0);
         let local_port = conn.local_port;
         let remote = conn.remote;
         let remote_port = conn.remote_port;
@@ -2252,10 +2306,10 @@ fn tcp_pump(iface: &mut Interface, index: usize) {
             acknowledgement: out_ack,
             flags,
             window,
-            with_mss,
+            options: &options[..options_len],
             payload: &payload[..take],
         };
-        let mut buffer = [0u8; tcp::HEADER + 4 + tcp::MSS];
+        let mut buffer = [0u8; tcp::HEADER + tcp::OPTIONS_MAX + tcp::MSS];
         let source = source_for(iface, remote);
         let len = tcp::write(&mut buffer, source, remote, &out);
 
@@ -2325,6 +2379,8 @@ fn tcp_tick(iface: &mut Interface) {
         // который на исправной сети никогда не ноль, — то есть бесполезный.
         let mut counted = false;
         if let Some(conn) = iface.streams.at(index) {
+            // Quiet for a second: the receive buffer's memory goes back (22.12).
+            conn.trim(now);
             // An acknowledgement that covered only part of what is in flight
             // stops the timer (`acknowledge`), and with nothing new to send
             // nobody started it again: a lost segment at the tail then waited

@@ -13,17 +13,21 @@
 //!
 //! **Не** реализовано и названо здесь, а не спрятано:
 //!
-//! * **Очередь пересборки — простая** (10.11.2026, измерено на Wi-Fi телефона:
-//!   при ~8 % потерь выброс хвоста окна держал приём на 350 КиБ/с). Сегмент
-//!   из будущего хранится, пока не закроется дыра; на дыру сразу уходит
-//!   повторное подтверждение. SACK нет.
+//! * **Очередь пересборки** (10.11.2026, измерено на Wi-Fi телефона: при ~8 %
+//!   потерь выброс хвоста окна держал приём на 350 КиБ/с). Сегмент из будущего
+//!   хранится, пока не закроется дыра; на дыру сразу уходит повторное
+//!   подтверждение, с 22.12 — с выборочными подтверждениями (SACK, RFC 2018):
+//!   собеседник повторяет только дыры, а не всё окно.
 //! * **Нет управления перегрузкой** — ни медленного старта, ни `cwnd`.
 //!   Ограничение одно: окно, которое объявил собеседник. В локальной сети и в
 //!   эмуляторе это то же самое; на настоящем интернет-канале это означает, что
 //!   мы не умеем притормаживать, и честно сказать об этом важнее, чем сделать
 //!   вид, что умеем.
-//! * **Нет выборочных подтверждений и масштаба окна.** Мы их не объявляем,
-//!   поэтому и получить не должны.
+//! * **Масштаб окна (RFC 7323) и SACK — только на приёме** (22.12). Мы
+//!   объявляем сдвиг [`WINDOW_SHIFT`] и приёмный буфер до [`scaled_buffer`];
+//!   чужой сдвиг применяем к окну собеседника. Чужие блоки SACK о **наших**
+//!   данных не читаются: отправка по-прежнему Go-Back-N, а буфер отправки —
+//!   [`SEND_BUFFER`].
 //!
 //! # Почему `TIME_WAIT` короткий
 //!
@@ -74,7 +78,45 @@ pub const MAX_STREAMS: usize = 2048;
 /// 64 КиБ без одного (фаза 74; было 8 КиБ): окно в 16 бит без масштабирования
 /// — его предел. С 8 КиБ скачивание упиралось в восемь килобайт за круг
 /// сети: при 50 мс это 160 КБ/с, страницы Chromium грузились минутами.
+///
+/// С 22.12 это буфер только для собеседника **без** масштаба окна. Та же
+/// арифметика с 64 КиБ: при 70 мс до GitHub — 0,9 МБ/с, ровно столько
+/// Роман и видел («260 МБ качаются минут пять» при канале 200 МБ/с).
+/// Согласовавшему масштаб — [`scaled_buffer`].
 pub const RECEIVE_BUFFER: usize = 65535;
+
+/// Наш сдвиг окна (RFC 7323, 22.12): поле окна умножается на 128, предел —
+/// 8 МиБ, больше [`scaled_buffer`] и не бывает.
+pub const WINDOW_SHIFT: u8 = 7;
+
+/// Приёмный буфер соединения с масштабом окна (22.12): 4 МиБ — 40 МБ/с при
+/// 100 мс до сервера, 200 МБ/с при 20 мс, — но не больше 1/32 потолка кучи
+/// ядра (машина с 1 ГБ: 2 МиБ). Память занимается по мере прихода данных, а
+/// не при открытии, и отдаётся через секунду тишины ([`Connection::trim`]).
+pub fn scaled_buffer() -> usize {
+    (crate::mm::heap_limit() / 32).clamp(256 * 1024, 4 * 1024 * 1024)
+}
+
+/// Сколько байт лежит в приёмных буферах и очередях «не по порядку» всех
+/// соединений (22.12).
+static RECV_HELD: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Сколько всем соединениям вместе можно держать принятого: четверть потолка
+/// кучи. Десятки соединений с окном по 4 МиБ, которые программа не читает,
+/// иначе выели бы кучу ядра; сверх предела сегмент не принимается, как при
+/// полном окне, — собеседник повторит.
+fn recv_budget_left(len: usize) -> bool {
+    RECV_HELD.load(core::sync::atomic::Ordering::Relaxed) + len <= crate::mm::heap_limit() / 4
+}
+
+fn recv_held_add(len: usize) {
+    RECV_HELD.fetch_add(len, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Программа забрала `len` байт (или соединение ушло вместе с ними).
+pub fn recv_held_sub(len: usize) {
+    RECV_HELD.fetch_sub(len, core::sync::atomic::Ordering::Relaxed);
+}
 
 /// Сколько байт программа может отдать на отправку, не дожидаясь подтверждений.
 pub const SEND_BUFFER: usize = 64 * 1024;
@@ -154,8 +196,18 @@ pub struct Connection {
     pub snd_una: u32,
     /// Номер, с которого пойдут следующие отправленные данные.
     pub snd_nxt: u32,
-    /// Сколько собеседник готов принять сверх `snd_una`.
-    pub snd_wnd: u16,
+    /// Сколько собеседник готов принять сверх `snd_una` (уже со сдвигом).
+    pub snd_wnd: u32,
+    /// Масштаб окна согласован (RFC 7323): оба `SYN` несли опцию.
+    pub wscale_ok: bool,
+    /// Сдвиг окна собеседника.
+    pub snd_shift: u8,
+    /// Собеседник принимает SACK (RFC 2018): шлём ему блоки.
+    pub sack_ok: bool,
+    /// Предел приёмного буфера этого соединения.
+    pub rcv_cap: usize,
+    /// Когда пришли последние данные — для [`Connection::trim`].
+    pub rcv_at: u64,
     /// Наибольший сегмент, который согласен принять собеседник.
     pub peer_mss: u16,
 
@@ -195,8 +247,15 @@ pub struct Connection {
     pub need_ack: bool,
     /// Подтверждение не откладывать (дыра в потоке или она закрылась).
     pub ack_now: bool,
-    /// Сегменты, пришедшие раньше ожидаемого: номер и байты.
-    pub ooo: Vec<(u32, Vec<u8>)>,
+    /// Сегменты, пришедшие раньше ожидаемого: номер и байты, по порядку
+    /// номеров (22.12: и для блоков SACK, и чтобы дыра закрывалась с головы, а
+    /// не перебором тысяч сегментов четырёхмегабайтного окна).
+    pub ooo: VecDeque<(u32, Vec<u8>)>,
+    /// Сколько байт лежит в `ooo`.
+    pub ooo_held: usize,
+    /// Начало последнего сегмента «не по порядку»: первый блок SACK — тот,
+    /// где он лежит (RFC 2018 §4).
+    pub ooo_last: u32,
     /// Программа попросила закрыть отправку; `FIN` уйдёт, когда кончатся данные.
     pub closing: bool,
     /// Наш `FIN` уже в пути (и занимает один номер).
@@ -212,6 +271,14 @@ pub struct Connection {
     pub listener: Option<usize>,
 }
 
+/// Соединение уходит вместе с тем, что в нём лежало: общий счёт
+/// принятого ([`RECV_HELD`]) должен это знать.
+impl Drop for Connection {
+    fn drop(&mut self) {
+        recv_held_sub(self.recv.len() + self.ooo_held);
+    }
+}
+
 impl Connection {
     fn new(owner: TaskId, state: State, local_port: u16) -> Self {
         Self {
@@ -223,6 +290,11 @@ impl Connection {
             snd_una: 0,
             snd_nxt: 0,
             snd_wnd: 0,
+            wscale_ok: false,
+            snd_shift: 0,
+            sack_ok: false,
+            rcv_cap: RECEIVE_BUFFER,
+            rcv_at: 0,
             peer_mss: tcp::MSS as u16,
             rcv_nxt: 0,
             send: VecDeque::new(),
@@ -238,7 +310,9 @@ impl Connection {
             expires_at: 0,
             need_ack: false,
             ack_now: false,
-            ooo: Vec::new(),
+            ooo: VecDeque::new(),
+            ooo_held: 0,
+            ooo_last: 0,
             closing: false,
             fin_sent: false,
             peer_closed: false,
@@ -248,9 +322,35 @@ impl Connection {
         }
     }
 
-    /// Сколько мы готовы принять — оно же объявляемое окно.
-    pub fn window(&self) -> u16 {
-        (RECEIVE_BUFFER - self.recv.len().min(RECEIVE_BUFFER)) as u16
+    /// Предел приёмного буфера: с масштабом окна — свой, без — 64 КиБ.
+    pub fn capacity(&self) -> usize {
+        if self.wscale_ok { self.rcv_cap } else { RECEIVE_BUFFER }
+    }
+
+    /// Сколько мы готовы принять сверх `rcv_nxt`.
+    pub fn room(&self) -> usize {
+        self.capacity().saturating_sub(self.recv.len())
+    }
+
+    /// Поле окна сегмента: в `SYN` — без сдвига (RFC 7323 §2.2), дальше — со
+    /// своим сдвигом, если масштаб согласован.
+    pub fn window_field(&self, syn: bool) -> u16 {
+        let room = self.room();
+        let scaled = if self.wscale_ok && !syn { room >> WINDOW_SHIFT } else { room };
+        scaled.min(usize::from(u16::MAX)) as u16
+    }
+
+    /// Окно собеседника из поля сегмента.
+    pub fn peer_window(&self, field: u16, syn: bool) -> u32 {
+        if self.wscale_ok && !syn { u32::from(field) << self.snd_shift } else { u32::from(field) }
+    }
+
+    /// Отдать память пустого приёмного буфера после секунды тишины (22.12):
+    /// четыре мегабайта окна не должны жить в соединении, которое молчит.
+    pub fn trim(&mut self, now: u64) {
+        if self.recv.is_empty() && self.recv.capacity() > 16 * 1024 && now.saturating_sub(self.rcv_at) >= 1_000 {
+            self.recv = VecDeque::new();
+        }
     }
 
     /// Сколько байт отправлено, но не подтверждено.
@@ -267,7 +367,7 @@ impl Connection {
             return 0;
         }
         let unsent = self.send.len().saturating_sub(self.in_flight() as usize);
-        let window = usize::from(self.snd_wnd).saturating_sub(self.in_flight() as usize);
+        let window = (self.snd_wnd as usize).saturating_sub(self.in_flight() as usize);
         unsent.min(window).min(usize::from(self.peer_mss).min(tcp::MSS))
     }
 
@@ -306,6 +406,17 @@ impl Connection {
         if data.is_empty() {
             return true;
         }
+        // Повтор, начавшийся раньше ожидаемого, но несущий и новое (собеседник
+        // склеил при повторе несколько сегментов, Linux так делает): старая
+        // голова отрезается, новый хвост принимается (22.12).
+        let (sequence, data) = if tcp::before(sequence, self.rcv_nxt)
+            && tcp::after(sequence.wrapping_add(data.len() as u32), self.rcv_nxt)
+        {
+            let skip = self.rcv_nxt.wrapping_sub(sequence) as usize;
+            (self.rcv_nxt, &data[skip..])
+        } else {
+            (sequence, data)
+        };
         if sequence != self.rcv_nxt {
             // Подтверждение — сразу (повторное, «жду вот это»): по трём таким
             // собеседник повторит пропуск, не дожидаясь таймера. Сегмент из
@@ -317,9 +428,14 @@ impl Connection {
             self.keep_out_of_order(sequence, data);
             return false;
         }
-        let room = RECEIVE_BUFFER - self.recv.len().min(RECEIVE_BUFFER);
-        let taken = data.len().min(room);
+        let mut taken = data.len().min(self.room());
+        // Память кучи ядра кончилась — сегмент не принят, как при полном окне:
+        // собеседник повторит. Паника ядра из-за чужого потока хуже.
+        if !recv_budget_left(taken) || self.recv.try_reserve(taken).is_err() {
+            taken = 0;
+        }
         self.recv.extend(&data[..taken]);
+        recv_held_add(taken);
         self.rcv_nxt = self.rcv_nxt.wrapping_add(taken as u32);
         self.need_ack = true;
         if !self.ooo.is_empty() {
@@ -332,50 +448,113 @@ impl Connection {
 
     /// Сохранить сегмент, пришедший раньше ожидаемого, если он влезает в окно.
     fn keep_out_of_order(&mut self, sequence: u32, data: &[u8]) {
-        if !tcp::after(sequence, self.rcv_nxt) || self.ooo.iter().any(|(s, _)| *s == sequence) {
+        if !tcp::after(sequence, self.rcv_nxt) {
             return;
         }
         let ahead = sequence.wrapping_sub(self.rcv_nxt) as usize;
-        let room = RECEIVE_BUFFER - self.recv.len().min(RECEIVE_BUFFER);
-        let held: usize = self.ooo.iter().map(|(_, d)| d.len()).sum();
-        if ahead + data.len() > room || held + data.len() > RECEIVE_BUFFER {
+        if ahead + data.len() > self.room() || self.ooo_held + data.len() > self.capacity() {
             return;
         }
-        self.ooo.push((sequence, data.to_vec()));
+        // Место по порядку номеров. Обычно сегмент встаёт в конец (за дырой
+        // идёт поток), поэтому сначала проверяется хвост.
+        let rcv_nxt = self.rcv_nxt;
+        let offset = |seq: u32| seq.wrapping_sub(rcv_nxt);
+        let at = match self.ooo.back() {
+            Some((last, _)) if offset(*last) < offset(sequence) => self.ooo.len(),
+            _ => match self.ooo.binary_search_by_key(&offset(sequence), |(seq, _)| offset(*seq)) {
+                Ok(_) => return,
+                Err(at) => at,
+            },
+        };
+        let mut copy = Vec::new();
+        if !recv_budget_left(data.len()) || copy.try_reserve_exact(data.len()).is_err() {
+            return;
+        }
+        copy.extend_from_slice(data);
+        self.ooo.insert(at, (sequence, copy));
+        self.ooo_held += data.len();
+        recv_held_add(data.len());
+        self.ooo_last = sequence;
+    }
+
+    /// Блоки SACK (RFC 2018) для подтверждения: до `max` непрерывных
+    /// кусков очереди «не по порядку», первым — тот, где лежит последний
+    /// пришедший сегмент.
+    pub fn sack_blocks(&self, out: &mut [(u32, u32)]) -> usize {
+        if !self.sack_ok || self.ooo.is_empty() || out.is_empty() {
+            return 0;
+        }
+        let rcv_nxt = self.rcv_nxt;
+        let offset = |seq: u32| seq.wrapping_sub(rcv_nxt);
+        // Слить соседние и перекрывающиеся сегменты в блоки, по порядку.
+        let mut first: Option<(u32, u32)> = None;
+        let mut rest = 0usize;
+        let mut current: Option<(u32, u32)> = None;
+        let last = self.ooo_last;
+        let flush = |block: (u32, u32), first: &mut Option<(u32, u32)>, rest: &mut usize, out: &mut [(u32, u32)]| {
+            let has_last = offset(block.0) <= offset(last) && offset(last) < offset(block.1);
+            if has_last && first.is_none() {
+                *first = Some(block);
+            } else if *rest + 1 < out.len() {
+                out[1 + *rest] = block;
+                *rest += 1;
+            }
+        };
+        for (seq, data) in &self.ooo {
+            let end = seq.wrapping_add(data.len() as u32);
+            current = match current {
+                Some((left, right)) if offset(*seq) <= offset(right) => {
+                    Some((left, if offset(end) > offset(right) { end } else { right }))
+                }
+                Some(block) => {
+                    flush(block, &mut first, &mut rest, out);
+                    Some((*seq, end))
+                }
+                None => Some((*seq, end)),
+            };
+        }
+        if let Some(block) = current {
+            flush(block, &mut first, &mut rest, out);
+        }
+        match first {
+            Some(block) => {
+                out[0] = block;
+                1 + rest
+            }
+            None => {
+                // Последний сегмент уже слит в блок, ушедший в хвост списка
+                // (или очередь только что сдвинулась): блоки как есть.
+                out.copy_within(1..1 + rest, 0);
+                rest
+            }
+        }
     }
 
     /// Переложить из очереди «не по порядку» всё, что теперь стало по порядку.
     pub fn drain_out_of_order(&mut self) {
-        loop {
-            let mut progressed = false;
-            let mut index = 0;
-            while index < self.ooo.len() {
-                let (sequence, ref data) = self.ooo[index];
-                let end = sequence.wrapping_add(data.len() as u32);
-                if !tcp::after(end, self.rcv_nxt) {
-                    // Уже принято целиком.
-                    self.ooo.swap_remove(index);
-                    continue;
-                }
-                if !tcp::after(sequence, self.rcv_nxt) {
-                    let skip = self.rcv_nxt.wrapping_sub(sequence) as usize;
-                    let room = RECEIVE_BUFFER - self.recv.len().min(RECEIVE_BUFFER);
-                    if room < data.len() - skip {
-                        // Не влезает целиком — ждать, пока программа прочтёт
-                        // (иначе хвост сегмента потерялся бы молча).
-                        return;
-                    }
-                    let (_, data) = self.ooo.swap_remove(index);
-                    self.recv.extend(&data[skip..]);
-                    self.rcv_nxt = self.rcv_nxt.wrapping_add((data.len() - skip) as u32);
-                    progressed = true;
-                    continue;
-                }
-                index += 1;
-            }
-            if !progressed {
+        // Очередь по порядку номеров: всё, что стало по порядку, — с головы.
+        while let Some((sequence, data)) = self.ooo.front() {
+            let (sequence, len) = (*sequence, data.len());
+            let end = sequence.wrapping_add(len as u32);
+            if tcp::after(sequence, self.rcv_nxt) {
                 return;
             }
+            if tcp::after(end, self.rcv_nxt) {
+                let skip = self.rcv_nxt.wrapping_sub(sequence) as usize;
+                if self.room() < len - skip || self.recv.try_reserve(len - skip).is_err() {
+                    // Не влезает целиком — ждать, пока программа прочтёт
+                    // (иначе хвост сегмента потерялся бы молча).
+                    return;
+                }
+                self.recv.extend(&data[skip..]);
+                self.rcv_nxt = end;
+                // Из очереди в буфер: в общем счёте — только новые байты.
+                recv_held_add(len - skip);
+            }
+            // Принято сейчас или уже было принято целиком.
+            self.ooo.pop_front();
+            self.ooo_held -= len;
+            recv_held_sub(len);
         }
     }
 
@@ -608,6 +787,8 @@ impl Streams {
         sequence: u32,
         window: u16,
         mss: Option<u16>,
+        wscale: Option<u8>,
+        sack: bool,
         iss: u32,
     ) -> Option<usize> {
         let (owner, local_port, waiting) = {
@@ -627,10 +808,19 @@ impl Streams {
         conn.rcv_nxt = sequence.wrapping_add(1);
         conn.snd_una = iss;
         conn.snd_nxt = iss;
-        conn.snd_wnd = window;
+        // Окно в `SYN` — без сдвига (RFC 7323 §2.2).
+        conn.snd_wnd = u32::from(window);
         if let Some(mss) = mss {
             conn.peer_mss = mss.clamp(536, tcp::MSS as u16);
         }
+        // Масштаб и SACK — только если собеседник их предложил: тогда и наш
+        // `SYN-ACK` их несёт (`tcp_pump`).
+        if let Some(shift) = wscale {
+            conn.wscale_ok = true;
+            conn.snd_shift = shift.min(14);
+            conn.rcv_cap = scaled_buffer();
+        }
+        conn.sack_ok = sack;
         conn.listener = Some(listener);
         conn.need_ack = true;
         self.slots[index] = Some(conn);

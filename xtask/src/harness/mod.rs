@@ -1284,6 +1284,26 @@ fn execute(
     } else {
         None
     };
+    // `update-speed*` (22.12): свои HTTP- и HTTPS-сервер на портах, которые
+    // выдаёт ядро ОС, - сценарий на Live, вне цепочки установленного диска, и
+    // закреплённые за конфигурацией порты ему не положены (см. `schedule`).
+    // Отдают они только `/speed/<байт>` и `/speed-ca.pem` (`speed_body`).
+    let _speed_servers = if scenario.name.starts_with("update-speed") {
+        let root = paths::test_dir().join("speed-site");
+        std::fs::create_dir_all(&root).with_context(|| format!("не удалось создать {}", root.display()))?;
+        let free_port = || -> Result<u16> {
+            let probe = TcpListener::bind("127.0.0.1:0").context("не удалось занять порт под сервер скорости")?;
+            Ok(probe.local_addr()?.port())
+        };
+        ports.repo = free_port()?;
+        ports.tls = free_port()?;
+        Some((
+            start_host_repo(root.clone(), ports.repo, false)?,
+            start_host_tls_repo(root, ports.tls, tlskeys::trusted()?)?,
+        ))
+    } else {
+        None
+    };
     // Проба сети Proton (`proton-net`, 22.11): те же два HTTPS-сервера (корень
     // гостя и чужой) на маленьком каталоге - без репозитория обновлений и без
     // `/etc/update.cfg`, чтобы гость с Proton не начал обновляться.
@@ -3370,6 +3390,9 @@ fn start_host_repo(root: PathBuf, port: u16, stall_once: bool) -> Result<HostSer
 /// в одной строке, читает что угодно на хосте.
 fn file_for(root: &std::path::Path, target: &str) -> Option<Vec<u8>> {
     let target = target.split('?').next().unwrap_or(target);
+    if let Some(body) = speed_body(target) {
+        return Some(body);
+    }
     let mut path = root.to_path_buf();
     for part in target.split('/') {
         if part.is_empty() || part == "." {
@@ -3384,6 +3407,31 @@ fn file_for(root: &std::path::Path, target: &str) -> Option<Vec<u8>> {
         return None;
     }
     std::fs::read(path).ok()
+}
+
+/// Ответы сценария `update-speed` (22.12): `/speed/<байт>` - столько
+/// псевдослучайных байт (не больше 1 ГиБ), `/speed-ca.pem` - корень стенда,
+/// которому гость Live доверяет по `fetch --ca` (на Live нет раздела
+/// состояния, куда его положить заранее).
+fn speed_body(target: &str) -> Option<Vec<u8>> {
+    if target == "/speed-ca.pem" {
+        return tlskeys::trusted().ok().map(|material| material.root_pem.into_bytes());
+    }
+    let size: usize = target.strip_prefix("/speed/")?.parse().ok()?;
+    if size > 1 << 30 {
+        return None;
+    }
+    // xorshift64: bytes that no layer could compress or guess.
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut body = Vec::with_capacity(size + 8);
+    while body.len() < size {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        body.extend_from_slice(&state.to_le_bytes());
+    }
+    body.truncate(size);
+    Some(body)
 }
 
 /// `Range: bytes=N-` в голове запроса (14.12, докачка `sysupdate`): с какого
