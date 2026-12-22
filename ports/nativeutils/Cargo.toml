@@ -90,6 +90,10 @@ uu_yes = "=0.13.0"
 sed = "=0.3.0"
 findutils = "=0.11.0"
 diffutils = "=0.6.0"
+# rustix 1.1.6, as std's copy (22.12): 1.1.7 opened its Redox branches (the
+# ones FreeOS rides) to seekdir, preadv, mknodat, UTIME_NOW, d_off, which
+# FreeOS's libc has not. Cargo.lock is not kept: a re-prepare resolved 1.1.7.
+rustix = { version = "=1.1.6", default-features = false }
 # posixutils-rs (MIT), prepared by `xtask/src/nativeutils.rs` from a pinned
 # revision: awk, grep, file.
 posix-awk = { path = "../../build/nativeutils/src/posixutils/awk" }

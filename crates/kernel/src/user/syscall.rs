@@ -140,6 +140,7 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         SYS_MKDIR => settled(mkdir(a0, a1, a2)),
         SYS_REMOVE => settled(remove(a0, a1)),
         SYS_RENAME => settled(rename(a0, a1, a2)),
+        user_abi::SYS_SYMLINK => settled(super::symlink::call(a0, a1, a2)),
         // Размер окна — два числа в одном: столбцы в старшей половине, строки в
         // младшей. Нули означают, что окна нет, и это честный ответ, а не
         // ошибка: система работает и в серийной консоли.
@@ -445,7 +446,9 @@ fn kmsg_lines(text: &str) {
 /// `open(ptr, len, flags) -> fd`.
 fn open(ptr: usize, len: usize, flags: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_fs_path(ptr, len, &mut buffer) {
+    // Путь Linux после ссылок (22.12): каталогу — его ссылки в перечисление.
+    let mut key = alloc::string::String::new();
+    let path = match copy_fs_path_as(ptr, len, &mut buffer, true, &mut key) {
         Ok(path) => path,
         Err(err) => return err,
     };
@@ -470,7 +473,12 @@ fn open(ptr: usize, len: usize, flags: usize) -> i64 {
         }
     }
     match opened {
-        Some(Ok(fd)) => fd as i64,
+        Some(Ok(fd)) => {
+            if !key.is_empty() {
+                super::symlink::list_into(fd, &key);
+            }
+            fd as i64
+        }
         Some(Err(err)) => errno(err),
         None => ERR_NO_PROGRAM,
     }
@@ -693,10 +701,15 @@ fn settled(result: i64) -> i64 {
 
 fn mkdir(ptr: usize, len: usize, mode: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_fs_path(ptr, len, &mut buffer) {
+    let mut key = alloc::string::String::new();
+    let path = match copy_fs_path_as(ptr, len, &mut buffer, false, &mut key) {
         Ok(path) => path,
         Err(err) => return err,
     };
+    // Имя занято ссылкой (22.12) — как у Linux.
+    if !key.is_empty() && super::symlink::is_link(&key) {
+        return ERR_EXISTS;
+    }
     // Права обрезаются до девяти бит: тип узла задаёт ядро, и программа,
     // приславшая в этом аргументе что угодно, не должна получить каталог,
     // притворяющийся устройством.
@@ -711,12 +724,23 @@ fn mkdir(ptr: usize, len: usize, mode: usize) -> i64 {
 /// `remove(ptr, len) -> 0`.
 fn remove(ptr: usize, len: usize) -> i64 {
     let mut buffer = [0u8; MAX_PATH];
-    let path = match copy_fs_path(ptr, len, &mut buffer) {
+    // Ссылка (22.12) стирается сама, а не то, на что она указывает.
+    let mut key = alloc::string::String::new();
+    let path = match copy_fs_path_as(ptr, len, &mut buffer, false, &mut key) {
         Ok(path) => path,
         Err(err) => return err,
     };
+    if !key.is_empty() && super::symlink::remove(&key) {
+        return 0;
+    }
     match crate::fs::remove_as(super::credentials(), path) {
-        Some(Ok(())) => 0,
+        Some(Ok(())) => {
+            // Стёртый каталог уносит ссылки, что были в нём.
+            if !key.is_empty() {
+                super::symlink::forget_under(&key);
+            }
+            0
+        }
         Some(Err(err)) => vfs_errno(err),
         None => ERR_NO_FILESYSTEM,
     }
@@ -852,6 +876,21 @@ fn rename(ptr: usize, old_len: usize, total: usize) -> i64 {
         return ERR_BAD_PATH;
     };
 
+    // Программа, понимающая ссылки (22.12): ссылка переносится в таблице,
+    // каталог берёт свои ссылки с собой.
+    if let (Some(from), Some(to)) = (super::symlink::through(old, false), super::symlink::through(new, false)) {
+        if let Some(answer) = super::symlink::rename(&from, &to) {
+            return answer;
+        }
+        return match crate::fs::rename_as(super::credentials(), &from.system, &to.system) {
+            Some(Ok(())) => {
+                super::symlink::renamed(&from, &to);
+                0
+            }
+            Some(Err(err)) => vfs_errno(err),
+            None => ERR_NO_FILESYSTEM,
+        };
+    }
     let (old, new) = (viewed(old), viewed(new));
     match crate::fs::rename_as(super::credentials(), &old, &new) {
         Some(Ok(())) => 0,
@@ -1024,10 +1063,33 @@ fn copy_path<'a>(ptr: usize, len: usize, buffer: &'a mut [u8; MAX_PATH]) -> Resu
 /// bash or Node), the system path the Linux parent meant - the Debian root
 /// over the system, `/tmp` on the state partition (`linux_path::resolve`).
 fn copy_fs_path<'a>(ptr: usize, len: usize, buffer: &'a mut [u8; MAX_PATH]) -> Result<&'a str, i64> {
+    let mut key = alloc::string::String::new();
+    copy_fs_path_as(ptr, len, buffer, true, &mut key)
+}
+
+/// [`copy_fs_path`] with symbolic links (22.12, `SYS_SYMLINK`): for a
+/// program that understands them (`Program::native_links`) the path goes
+/// through the kernel's link table - the last name only when `follow_last`
+/// (not for `remove`, `rename`, `mkdir`) - and `key` gets the Linux path
+/// after the links (empty for other programs).
+fn copy_fs_path_as<'a>(
+    ptr: usize,
+    len: usize,
+    buffer: &'a mut [u8; MAX_PATH],
+    follow_last: bool,
+    key: &mut alloc::string::String,
+) -> Result<&'a str, i64> {
     let len = copy_path(ptr, len, buffer)?.len();
-    let system = match viewed(core::str::from_utf8(&buffer[..len]).map_err(|_| ERR_BAD_PATH)?) {
-        alloc::borrow::Cow::Owned(system) if system.len() <= MAX_PATH => Some(system),
-        _ => None,
+    let given = core::str::from_utf8(&buffer[..len]).map_err(|_| ERR_BAD_PATH)?;
+    let system = match super::symlink::through(given, follow_last) {
+        Some(seen) => {
+            *key = seen.key;
+            (seen.system != given && seen.system.len() <= MAX_PATH).then_some(seen.system)
+        }
+        None => match viewed(given) {
+            alloc::borrow::Cow::Owned(system) if system.len() <= MAX_PATH => Some(system),
+            _ => None,
+        },
     };
     let len = match system {
         Some(system) => {
@@ -1678,13 +1740,13 @@ fn systext(key: usize, ptr: usize, len: usize) -> i64 {
     text.len() as i64
 }
 
+/// `SYS_CLIPBOARD`: положить текст в буфер обмена стола или забрать его.
 fn clipboard(action: usize, ptr: usize, len: usize) -> i64 {
     match action {
         user_abi::CLIP_SET | user_abi::CLIP_SET_FILES => {
             if len > user_abi::CLIP_MAX || (len > 0 && !space::user_can(ptr, len, PageFlags::READ)) {
                 return ERR_BAD_ADDRESS;
             }
-/// `SYS_CLIPBOARD`: положить текст в буфер обмена стола или забрать его.
             // Копия — до замка: страница программы может прийти по касанию.
             let bytes = if len == 0 { &[][..] } else {
                 // SAFETY: диапазон проверен по таблицам программы на чтение.

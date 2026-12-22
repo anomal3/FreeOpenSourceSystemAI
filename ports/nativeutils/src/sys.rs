@@ -197,25 +197,8 @@ pub extern "C" fn issetugid() -> c_int {
     0
 }
 
-/// `getgroups` (id, test -G): one group per program, the primary one; the
-/// supplementary list is empty.
-#[no_mangle]
-pub extern "C" fn getgroups(_size: c_int, _list: *mut libc::gid_t) -> c_int {
-    0
-}
-
-/// `mkfifo`/`mknod`: FreeOS file systems have no named pipes or device nodes.
-#[no_mangle]
-pub unsafe extern "C" fn mkfifo(_path: *const c_char, _mode: libc::mode_t) -> c_int {
-    *libc::__errno() = libc::ENOSYS;
-    -1
-}
-
-#[no_mangle]
-pub unsafe extern "C" fn mknod(_path: *const c_char, _mode: libc::mode_t, _dev: libc::dev_t) -> c_int {
-    *libc::__errno() = libc::ENOSYS;
-    -1
-}
+// `getgroups`, `mkfifo`, `mknod` - in libc/freeos since 22.12 (`posix.c`,
+// `files.c`); defined here too, they were duplicate symbols at the link.
 
 /// `execve` (`env CMD`, nix `execvp`): a native program cannot replace its
 /// image; the command runs as a task of its own ([`crate::spawn::run`]) and

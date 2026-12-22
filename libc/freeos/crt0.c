@@ -79,6 +79,10 @@ extern void freeos_threads_start(void);
  * конструкторов — чужие конструкторы вправе спросить `getenv`. */
 extern void freeos_environ_start(void);
 
+/* Символьные ссылки (22.12, `files.c`): программа на libc их понимает —
+ * ядро идёт по ним в её вызовах с путём и показывает их в `readdir`. */
+extern void freeos_links_start(void);
+
 extern int main(int argc, char **argv);
 
 void _start(int argc, char **argv);
@@ -86,6 +90,7 @@ void _start(int argc, char **argv);
 void _start(int argc, char **argv) {
     freeos_threads_start();
     freeos_environ_start();
+    freeos_links_start();
     __libc_init_array();
     exit(main(argc, argv));
 }

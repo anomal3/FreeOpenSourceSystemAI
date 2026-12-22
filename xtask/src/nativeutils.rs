@@ -81,6 +81,19 @@ pub fn build(arch: Arch) -> Result<PathBuf> {
     if let (Ok(built), Some(newest)) = (fs::metadata(&out).and_then(|m| m.modified()), newest_lib) {
         if newest > built {
             let _ = fs::remove_file(&out);
+            // 22.12: and the package's build state (cargo's layout
+            // `build/<package>/<hash>`, before it `deps/coreutils-*`) - with
+            // its fingerprint fresh cargo only linked the old program back to
+            // `out`, and the image kept a `/bin/coreutils` of the old libc.
+            let release = out.parent().map(Path::to_path_buf).unwrap_or_default();
+            let _ = fs::remove_dir_all(release.join("build").join("nativeutils"));
+            if let Ok(entries) = fs::read_dir(release.join("deps")) {
+                for entry in entries.flatten() {
+                    if entry.file_name().to_string_lossy().starts_with(&format!("{PROGRAM}-")) {
+                        let _ = fs::remove_file(entry.path());
+                    }
+                }
+            }
         }
     }
 

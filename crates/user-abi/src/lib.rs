@@ -2020,6 +2020,47 @@ pub const SYS_STATX: usize = 99;
 /// system without stored times answers [`ERR_UNSUPPORTED`].
 pub const SYS_UTIMES: usize = 100;
 
+/// Символьные ссылки родных программ (22.12): `(действие, a1, a2)`.
+///
+/// Ссылки живут там же, где у программ Linux, — в таблице ядра по пути Linux
+/// (`linux::links`, на диске `/etc/linux-links`): ссылку, сделанную родным
+/// `ln -s`, читает `readlink` Debian, и наоборот. Пути — абсолютные, как у
+/// остальных вызовов с путём.
+///
+/// * [`SYMLINK_CREATE`]: `a1` — [`LinkRequest`] (`path` — имя новой ссылки,
+///   `text` — её текст как есть). [`ERR_EXISTS`] — имя занято,
+///   [`ERR_NOT_FOUND`] — нет каталога, [`ERR_UNSUPPORTED`] — том без ссылок
+///   (FAT, exFAT, ISO 9660, SMB вне корня системы: libc — `EPERM`, как Linux
+///   на vfat).
+/// * [`SYMLINK_READ`]: `a1` — [`LinkRequest`] (`text`/`text_len` — буфер);
+///   ответ — сколько байт текста положено. [`ERR_UNSUPPORTED`] — по пути не
+///   ссылка (libc: `EINVAL` или `ENOENT`).
+/// * [`SYMLINK_FOLLOW`]: `a1` = 1 — программа понимает ссылки (её libc при
+///   старте): её вызовы с путём идут по ссылкам (`open`, `stat`, `chmod`;
+///   `remove`, `rename`, `mkdir` — кроме последнего имени), `SYS_READDIR`
+///   показывает ссылки каталога (`Dirent::mode` с [`MODE_SYMLINK`], вид —
+///   [`KIND_FILE`]). Программы без этого (свои на `user_progs`) ссылок не видят
+///   вовсе: «Файлы», стирая папку с префиксом Wine, не уйдут по `z:` в `/`.
+pub const SYS_SYMLINK: usize = 110;
+/// [`SYS_SYMLINK`]: сделать ссылку.
+pub const SYMLINK_CREATE: usize = 1;
+/// [`SYS_SYMLINK`]: прочитать текст ссылки.
+pub const SYMLINK_READ: usize = 2;
+/// [`SYS_SYMLINK`]: процесс понимает ссылки.
+pub const SYMLINK_FOLLOW: usize = 3;
+/// Ссылка в `Dirent::mode` ([`SYS_SYMLINK`]): биты `S_IFLNK` POSIX.
+pub const MODE_SYMLINK: u32 = 0o120_000;
+
+/// Запрос [`SYS_SYMLINK`]: путь ссылки и её текст (или буфер под него).
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LinkRequest {
+    pub path: u64,
+    pub path_len: u64,
+    pub text: u64,
+    pub text_len: u64,
+}
+
 /// Remote desktop input (29.11, `/bin/rdpd`): `(action, a1, a2) -> 0`, root
 /// only ([`ERR_PERMISSION`]). The events go into the same queues as those of
 /// a real keyboard and mouse.

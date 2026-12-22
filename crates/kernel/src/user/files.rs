@@ -969,6 +969,37 @@ impl Table {
         Ok(Some(entry.clone()))
     }
 
+    /// Дописать к снимку только что открытого каталога `fd` его символьные
+    /// ссылки (22.12, таблица `linux::links`: имя и длина текста). Запись —
+    /// вид «файл» с `mode` `S_IFLNK`: программа, которая о ссылках не знает,
+    /// в такую не спустится. Имена, которые на диске уже есть, не дублируются.
+    /// Не каталог или открытый файл уже общий — ничего.
+    pub fn add_links(&mut self, fd: usize, names: Vec<(alloc::string::String, u64)>) {
+        if names.is_empty() {
+            return;
+        }
+        let Ok(Some(Slot::File(open))) = self.cell_mut(fd) else { return };
+        let Some(open) = Arc::get_mut(open) else { return };
+        let Some(entries) = open.entries.as_mut() else { return };
+        for (name, size) in names {
+            if entries.iter().any(|entry| entry.name == name) {
+                continue;
+            }
+            if entries.try_reserve(1).is_err() {
+                return;
+            }
+            entries.push(DirEntry {
+                name,
+                kind: NodeKind::File,
+                size,
+                mode: (user_abi::MODE_SYMLINK | 0o777) as u16,
+                uid: 0,
+                gid: 0,
+                mtime: 0,
+            });
+        }
+    }
+
     /// Узел за дескриптором — чтобы отобразить его в память.
     ///
     /// Отдаётся клон `Arc`, и в этом весь смысл: с этого мгновения у файла два

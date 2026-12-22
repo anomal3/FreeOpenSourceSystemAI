@@ -17,8 +17,9 @@
  *
  * `..` сворачивается по тексту пути, а не по диску: `a/../b` — это `b`, даже
  * если `a` нет. POSIX проходит путь по элементам и на несуществующем `a`
- * ответил бы `ENOENT`. Разница видна только на таком пути: символьных ссылок,
- * из-за которых текстовое сворачивание уводило бы не туда, в системе нет.
+ * ответил бы `ENOENT`. Символьные ссылки (22.12, `SYS_SYMLINK`) ядро
+ * проходит само по уже свёрнутому пути, поэтому `ссылка/..` — каталог, где
+ * лежит ссылка, а не родитель её цели; `realpath` идёт по элементам, как POSIX.
  */
 
 #define _GNU_SOURCE
@@ -243,9 +244,11 @@ struct dirent *readdir(DIR *dir) {
     size_t len = entry.name_len < FREEOS_MAX_NAME ? entry.name_len : FREEOS_MAX_NAME;
     memcpy(dir->dirent.d_name, entry.name, len);
     dir->dirent.d_name[len] = '\0';
-    dir->dirent.d_type = entry.kind == FREEOS_KIND_DIRECTORY ? DT_DIR
-                         : entry.kind == FREEOS_KIND_PIPE    ? DT_FIFO
-                                                             : DT_REG;
+    /* Ссылку (22.12) ядро помечает битами `S_IFLNK` в `mode`. */
+    dir->dirent.d_type = (entry.mode & S_IFMT) == S_IFLNK      ? DT_LNK
+                         : entry.kind == FREEOS_KIND_DIRECTORY ? DT_DIR
+                         : entry.kind == FREEOS_KIND_PIPE      ? DT_FIFO
+                                                               : DT_REG;
     dir->count++;
     dir->dirent.d_ino = (ino_t)dir->count;
     return &dir->dirent;
@@ -422,13 +425,14 @@ int mknod(const char *path, mode_t mode, dev_t dev) {
 }
 
 /* `fstatat` (24.11, 7-Zip обходит каталог `fstatat(dirfd(dir), имя)`): путь от
- * каталога — как у остальных `*at`; ссылок нет, `AT_SYMLINK_NOFOLLOW` ничего
- * не меняет. */
+ * каталога — как у остальных `*at`; `AT_SYMLINK_NOFOLLOW` (22.12) — `lstat`. */
 int fstatat(int dir, const char *path, struct stat *out, int flags) {
-    (void)flags;
     char buf[FREEOS_PATH_LIMIT + 1];
     const char *full = at_path(dir, path, buf);
-    return full == NULL ? -1 : stat(full, out);
+    if (full == NULL) {
+        return -1;
+    }
+    return (flags & AT_SYMLINK_NOFOLLOW) ? lstat(full, out) : stat(full, out);
 }
 
 /* Времена файла (24.11) — `SYS_UTIMES`: путь (или дескриптор при длине 0) и
@@ -589,30 +593,126 @@ int access(const char *path, int mode) {
     return 0;
 }
 
-/* Символьных ссылок в системе нет: ни одна из трёх файловых систем их не
- * создаёт. Значит, любой существующий путь — «не ссылка», и POSIX велит
- * ответить на это `EINVAL`. */
-ssize_t readlink(const char *path, char *buf, size_t size) {
-    (void)buf;
-    (void)size;
+/* ── Символьные ссылки (22.12) ───────────────────────────────────────────────
+ *
+ * `SYS_SYMLINK`: ссылки живут в таблице ядра, общей с программами Linux
+ * (`readlink` Debian видит ссылку родного `ln -s`, и наоборот). Ядро идёт по
+ * ним в `open`, `stat`, `chmod` и показывает их в `readdir` (`DT_LNK`), только
+ * если программа сказала, что ссылки понимает, — это делает `_start`
+ * (`freeos_links_start`). */
+
+#define SYS_SYMLINK 110
+#define FREEOS_SYMLINK_CREATE 1
+#define FREEOS_SYMLINK_READ 2
+#define FREEOS_SYMLINK_FOLLOW 3
+
+struct freeos_link_request {
+    uint64_t path;
+    uint64_t path_len;
+    uint64_t text;
+    uint64_t text_len;
+};
+
+void freeos_links_start(void) {
+    /* Старое ядро без вызова ответит `ERR_NO_SYSCALL` — ссылок просто нет. */
+    freeos_syscall(SYS_SYMLINK, FREEOS_SYMLINK_FOLLOW, 1, 0);
+}
+
+/* Текст ссылки по полному пути: длина, `FREEOS_ERR_UNSUPPORTED` — не ссылка. */
+static long link_text(const char *full, char *buf, size_t size) {
+    struct freeos_link_request request = {(uint64_t)(uintptr_t)full, strlen(full), (uint64_t)(uintptr_t)buf, size};
+    return freeos_syscall(SYS_SYMLINK, FREEOS_SYMLINK_READ, (long)&request, 0);
+}
+
+static ssize_t readlink_full(const char *full, char *buf, size_t size) {
+    if (size == 0) {
+        errno = EINVAL;
+        return -1;
+    }
+    long code = link_text(full, buf, size);
+    if (code >= 0) {
+        return (ssize_t)code;
+    }
+    if (code != FREEOS_ERR_UNSUPPORTED) {
+        return freeos_set_errno(code);
+    }
+    /* Не ссылка: есть — `EINVAL`, нет — ошибка `stat` (`ENOENT`). */
     struct stat info;
-    if (stat(path, &info) != 0) {
+    if (stat(full, &info) != 0) {
         return -1;
     }
     errno = EINVAL;
     return -1;
 }
 
+ssize_t readlink(const char *path, char *buf, size_t size) {
+    char path_buf[FREEOS_PATH_LIMIT + 1];
+    const char *full = freeos_path(path, path_buf);
+    return full == NULL ? -1 : readlink_full(full, buf, size);
+}
+
+ssize_t readlinkat(int dir, const char *path, char *buf, size_t size) {
+    char path_buf[FREEOS_PATH_LIMIT + 1];
+    const char *full = at_path(dir, path, path_buf);
+    return full == NULL ? -1 : readlink_full(full, buf, size);
+}
+
+static int symlink_full(const char *target, const char *full) {
+    if (target == NULL) {
+        errno = EFAULT;
+        return -1;
+    }
+    if (target[0] == '\0') {
+        errno = ENOENT;
+        return -1;
+    }
+    struct freeos_link_request request = {(uint64_t)(uintptr_t)full, strlen(full), (uint64_t)(uintptr_t)target, strlen(target)};
+    long code = freeos_syscall(SYS_SYMLINK, FREEOS_SYMLINK_CREATE, (long)&request, 0);
+    if (code == FREEOS_ERR_UNSUPPORTED) {
+        /* Том без ссылок (FAT, exFAT, ISO, SMB) — как Linux на vfat. */
+        errno = EPERM;
+        return -1;
+    }
+    return code < 0 ? freeos_set_errno(code) : 0;
+}
+
 int symlink(const char *target, const char *path) {
-    (void)target;
-    (void)path;
-    errno = ENOSYS;
-    return -1;
+    char buf[FREEOS_PATH_LIMIT + 1];
+    const char *full = freeos_path(path, buf);
+    return full == NULL ? -1 : symlink_full(target, full);
+}
+
+int symlinkat(const char *target, int dir, const char *path) {
+    char buf[FREEOS_PATH_LIMIT + 1];
+    const char *full = at_path(dir, path, buf);
+    return full == NULL ? -1 : symlink_full(target, full);
 }
 
 int lstat(const char *path, struct stat *out) {
-    /* Ссылок нет — `lstat` и `stat` видят одно и то же. */
-    return stat(path, out);
+    char buf[FREEOS_PATH_LIMIT + 1];
+    const char *full = freeos_path(path, buf);
+    if (full == NULL) {
+        return -1;
+    }
+    char text[FREEOS_PATH_LIMIT + 1];
+    long code = link_text(full, text, sizeof text);
+    if (code < 0) {
+        /* Не ссылка — то же, что `stat`: ссылки посреди пути ядро проходит. */
+        return stat(full, out);
+    }
+    memset(out, 0, sizeof(*out));
+    out->st_mode = S_IFLNK | 0777;
+    out->st_size = (off_t)code;
+    out->st_nlink = 1;
+    out->st_blksize = 4096;
+    /* Номера узла у ссылки нет: свой по пути (FNV-1a), со старшим битом —
+     * не совпадёт с номерами файлов ядра. */
+    uint64_t hash = 1469598103934665603ULL;
+    for (const char *at = full; *at != '\0'; at++) {
+        hash = (hash ^ (unsigned char)*at) * 1099511628211ULL;
+    }
+    out->st_ino = (ino_t)(hash | (1ULL << 62));
+    return 0;
 }
 
 /* Length of an open file (26.11.2026): `SYS_FDCTL` `FDCTL_TRUNCATE`, the
@@ -639,17 +739,74 @@ int fdatasync(int fd) { return fsync(fd); }
 /* По той же причине `sync` — пустое действие: всё записанное уже на носителе. */
 void sync(void) {}
 
-/* `realpath` — полный путь без `.` и `..` (фаза 60). Свёртка лексическая, та
- * же, что у `chdir`: символьных ссылок в системе нет, и путь по тексту — это и
- * есть путь по диску. Как требует POSIX, файл обязан существовать. */
+/* `realpath` — полный путь без `.`, `..` и ссылок (фаза 60; ссылки — 22.12).
+ * Путь проходится по элементам, как POSIX: элемент-ссылка заменяется своим
+ * текстом (абсолютный — с корня, относительный — от её каталога), не больше
+ * 40 ссылок (`ELOOP`). Файл обязан существовать. */
 char *realpath(const char *path, char *resolved) {
     char buf[FREEOS_PATH_LIMIT + 1];
     const char *full = freeos_path(path, buf);
     if (full == NULL) {
         return NULL;
     }
+    char rest[FREEOS_PATH_LIMIT + 1];
+    char out[FREEOS_PATH_LIMIT + 1] = "/";
+    char text[FREEOS_PATH_LIMIT + 1];
+    size_t out_len = 1;
+    int hops = 0;
+    strncpy(rest, full, FREEOS_PATH_LIMIT);
+    rest[FREEOS_PATH_LIMIT] = '\0';
+    const char *at = rest;
+    while (*at != '\0') {
+        while (*at == '/') {
+            at++;
+        }
+        const char *end = at;
+        while (*end != '\0' && *end != '/') {
+            end++;
+        }
+        size_t part = (size_t)(end - at);
+        if (part == 0) {
+            break;
+        }
+        int plain = !(part == 1 && at[0] == '.') && !(part == 2 && at[0] == '.' && at[1] == '.');
+        size_t before = out_len;
+        if (push_part(out, &out_len, at, part) != 0) {
+            return NULL;
+        }
+        at = end;
+        if (!plain) {
+            continue;
+        }
+        long n = link_text(out, text, FREEOS_PATH_LIMIT);
+        if (n < 0) {
+            continue;
+        }
+        if (++hops > 40) {
+            errno = ELOOP;
+            return NULL;
+        }
+        text[n] = '\0';
+        /* Остаток пути — за текстом ссылки. */
+        size_t tail = strlen(at);
+        if ((size_t)n + tail + 1 > FREEOS_PATH_LIMIT) {
+            errno = ENAMETOOLONG;
+            return NULL;
+        }
+        memmove(rest + n, at, tail + 1);
+        memcpy(rest, text, (size_t)n);
+        at = rest;
+        if (text[0] == '/') {
+            out_len = 1;
+            out[1] = '\0';
+        } else {
+            /* Относительная — от каталога ссылки: убрать её имя. */
+            out_len = before;
+            out[out_len] = '\0';
+        }
+    }
     struct stat info;
-    if (stat(full, &info) != 0) {
+    if (stat(out, &info) != 0) {
         return NULL;
     }
     if (resolved == NULL) {
@@ -659,7 +816,7 @@ char *realpath(const char *path, char *resolved) {
             return NULL;
         }
     }
-    strncpy(resolved, full, PATH_MAX - 1);
+    strncpy(resolved, out, PATH_MAX - 1);
     resolved[PATH_MAX - 1] = '\0';
     return resolved;
 }

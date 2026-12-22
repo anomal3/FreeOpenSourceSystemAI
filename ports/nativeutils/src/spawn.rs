@@ -117,6 +117,13 @@ pub fn resolve(args: &[String]) -> io::Result<Vec<String>> {
 /// hand over), else "keep": the terminal.
 fn pipe_or_keep(fd: i32) -> i64 {
     use std::os::fd::BorrowedFd;
+    // The standard streams of a native program are no places of its table:
+    // `SYS_LAUNCH` cannot take them (the launch failed, xargs said "Command
+    // not found"), "keep" hands them over. Their `dup` used to fail and gave
+    // "keep" below; since 22.12 (`dup(0..2)` of native CoreCLR) it works.
+    if (0..=2).contains(&fd) {
+        return LAUNCH_KEEP;
+    }
     // SAFETY: 0 and 1 stay open for the life of the program.
     let fd_ref = unsafe { BorrowedFd::borrow_raw(fd) };
     match fd_ref.try_clone_to_owned().map(std::fs::File::from).and_then(|f| f.metadata()) {

@@ -36,7 +36,7 @@ mod alarm;
 mod poll;
 mod fsops;
 pub(crate) mod ipc;
-mod links;
+pub(crate) mod links;
 pub mod mapnames;
 pub mod recent;
 mod net;
@@ -928,9 +928,9 @@ fn user_arg_string(ptr: usize) -> Result<Vec<u8>, i64> {
     }
 }
 
-/// Свернуть `.` и `..` в абсолютном пути. Ссылок в системе нет, и путь по
-/// тексту — это путь по диску.
-fn normalize(path: &str) -> String {
+/// Свернуть `.` и `..` в абсолютном пути — по тексту, как и раньше: ссылки
+/// таблицы (`links`) проходятся отдельно, по уже свёрнутому пути.
+pub(crate) fn normalize(path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     for part in path.split('/') {
         match part {
@@ -1163,6 +1163,12 @@ fn open_at(dir: usize, ptr: usize, flags: usize, mode: usize) -> i64 {
             if let Ok(node) = program.files.file_or_dir(fd) {
                 remember_dir(&node, &linux);
             }
+        });
+        // Ссылки каталога (22.12): до того `getdents` их не показывал, и
+        // `ls`, `find -type l`, `rm -rf` их не видели.
+        let names = links::children(&linux);
+        crate::user::with_current(|program| {
+            program.files.add_links(fd, names);
             program.linux_dirs.retain(|(other, _)| *other != fd);
             program.linux_dirs.push((fd, linux));
         });
@@ -1571,7 +1577,9 @@ fn getdents(fd: usize, buf: usize, count: usize) -> i64 {
         let name = entry.name.as_bytes();
         let name = &name[..name.len().min(255)];
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
+        // Ссылка таблицы (22.12, `links::children`) — `DT_LNK`.
         let kind: u8 = match entry.kind {
+            _ if u32::from(entry.mode) & 0o170_000 == user_abi::MODE_SYMLINK => 10,
             NodeKind::Directory => 4,
             NodeKind::File => 8,
         };

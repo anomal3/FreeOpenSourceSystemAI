@@ -90,16 +90,58 @@ pub fn symlink(target: usize, dir: usize, path: usize) -> i64 {
     if exists_on_disk(&linux) {
         return -e::EEXIST;
     }
+    // Флешка FAT/exFAT, ISO, сетевая папка (22.12): ссылок там нет, как у
+    // Linux на vfat. Таблица держала бы ссылку по пути, а не на томе: другая
+    // флешка в том же `/usb1` получила бы её себе.
+    if refused_on(&crate::linux_path::resolve(&linux, crate::user::credentials())) {
+        return -e::EPERM;
+    }
+    if add(linux, target) { 0 } else { -e::EEXIST }
+}
+
+/// Положить ссылку `linux` с текстом `text`; `false` — имя занято ссылкой.
+pub fn add(linux: String, text: String) -> bool {
     load();
     {
         let mut links = LINKS.lock();
         if links.contains_key(&linux) {
-            return -e::EEXIST;
+            return false;
         }
-        links.insert(linux, target);
+        links.insert(linux, text);
     }
     save();
-    0
+    true
+}
+
+/// Нельзя ли держать ссылку по системному пути `system` (22.12): том FAT32,
+/// exFAT, ISO 9660 или SMB, если это не том корня системы (RAM-диск FAT32
+/// живой системы: на нём ссылки программ Linux жили и раньше).
+pub fn refused_on(system: &str) -> bool {
+    let parent = match system.rsplit_once('/') {
+        Some(("", _)) | None => "/",
+        Some((parent, _)) => parent,
+    };
+    if crate::fs::same_mount(parent, "/") {
+        return false;
+    }
+    matches!(crate::fs::with_fs(parent, |fs, _| fs.name()), Some("FAT32" | "exFAT" | "ISO 9660" | "SMB"))
+}
+
+/// Ссылки прямо в каталоге `dir` (путь Linux): имя и длина текста (22.12) -
+/// их показывает перечисление каталога (`getdents`, `SYS_READDIR`).
+pub fn children(dir: &str) -> alloc::vec::Vec<(String, u64)> {
+    load();
+    let links = LINKS.lock();
+    if links.is_empty() {
+        return alloc::vec::Vec::new();
+    }
+    under(&links, dir)
+        .into_iter()
+        .filter_map(|path| {
+            let name = &path[dir.trim_end_matches('/').len() + 1..];
+            (!name.is_empty() && !name.contains('/')).then(|| (String::from(name), links.get(&path).map_or(0, |text| text.len() as u64)))
+        })
+        .collect()
 }
 
 /// Есть ли файл или каталог по пути (не ссылка).

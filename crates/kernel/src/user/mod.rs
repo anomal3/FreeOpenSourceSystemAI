@@ -73,6 +73,7 @@ pub mod signin;
 pub mod shm;
 pub mod sock;
 pub mod space;
+pub mod symlink;
 pub mod syscall;
 pub mod trace;
 
@@ -877,6 +878,11 @@ pub struct Program {
     pub linux_cwd: alloc::string::String,
     /// 21.12: a native program `execve`d by a Linux one (bash, Node running`n    /// `ls`, `grep`) - or launched by such a native program - keeps the Linux`n    /// view of paths: its path calls see the Debian root over the system and`n    /// `/tmp` on the state partition, as the Linux parent named them`n    /// (`syscall::copy_fs_path`).
     pub linux_view: bool,
+    /// 22.12: the program understands symbolic links (`SYS_SYMLINK`
+    /// `SYMLINK_FOLLOW`, set by its libc at start): its path calls go through
+    /// the kernel's link table and `SYS_READDIR` lists the links
+    /// ([`symlink`]). A new image (`execve`) starts without it.
+    pub native_links: bool,
     /// `umask` программы Linux (14.12): `open(O_CREAT)`/`mkdir` отнимают его
     /// от режима. Переживает `execve` и наследуется при `fork`, как у Linux.
     pub linux_umask: u16,
@@ -4303,6 +4309,7 @@ fn run(
             brk: (0, 0, 0),
             linux_cwd: alloc::string::String::from("/"),
             linux_view: LINUX_VIEW_NEXT[sched::current_slot()].swap(false, Ordering::AcqRel),
+            native_links: false,
             linux_umask: 0o022,
             linux_pid: sched::current().as_u32(),
             linux_ppid: 0,
@@ -5120,6 +5127,7 @@ impl Program {
             stderr_to_stdout: self.stderr_to_stdout,
             linux_cwd: self.linux_cwd.clone(),
             linux_view: self.linux_view,
+            native_links: self.native_links,
             linux_umask: self.linux_umask,
             linux_pid: 0,
             linux_ppid: self.linux_pid,
@@ -5353,6 +5361,7 @@ pub fn exec(frame: &mut arch::TrapFrame, path: &str, args: &[&[u8]], env: &[&[u8
         // A Linux program replaced by a native one: the native one keeps the
         // Linux view of paths (`Program::linux_view`).
         program.linux_view = program.linux_view || (program.linux && loaded.linux.is_none());
+        program.native_links = false;
         program.linux = loaded.linux.is_some();
         program.path = alloc::string::String::from(path);
         program.linux_stack = (layout.stack_top - MAIN_STACK_PAGES * PAGE_SIZE, layout.stack_top);
