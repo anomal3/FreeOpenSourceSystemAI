@@ -366,7 +366,7 @@ def main():
         check(st == 201 and ans["kind"] == "driver-submission" and "/driver-submissions/" in ans["url"], "driver submission accepted")
         sid = ans["id"]
         st, page = get(base, "/driver-submissions")
-        check(st == 200 and "e1000" in page and "8086:100e" in page and "7 of 7 passed" in page, "submissions page lists it")
+        check(st == 200 and "e1000" in page and "8086:100e" in page and "7 из 7" in page, "submissions page lists it")
         st, page = get(base, f"/driver-submissions/{sid}")
         check(st == 200 and "cargo xtask ddk-import" in page and "GPL-2.0-only" in page and "e1000_main.c" in page, "submission page: files, licence, import")
         req = urllib.request.urlopen(base + f"/api/driver-submissions/{sid}/file")

@@ -321,6 +321,11 @@ class Store:
         except OSError:
             return None
 
+    def set_submission_meta(self, sid, meta):
+        with self.lock:
+            self.db.execute("UPDATE submissions SET meta=? WHERE id=?", (json.dumps(meta, ensure_ascii=False), sid))
+            self.db.commit()
+
     def set_submission_issue(self, sid, url):
         with self.lock:
             self.db.execute("UPDATE submissions SET issue=? WHERE id=?", (url, sid))
@@ -669,6 +674,28 @@ def file_license(data):
     return None
 
 
+def cargo_license(data):
+    """`license = "..."` of the [package] of a Cargo.toml."""
+    package = False
+    for line in data.decode("utf-8", "replace").splitlines():
+        line = line.strip()
+        if line.startswith("["):
+            package = line == "[package]"
+        elif package:
+            m = re.match(r'license\s*=\s*"([^"]{1,100})"', line)
+            if m:
+                return m.group(1)
+    return None
+
+
+def shown_licenses(files):
+    """What the page of a driver says about each source."""
+    out = {f: file_license(d) for f, d in files.items() if f.endswith((".c", ".h", ".rs"))}
+    if "Cargo.toml" in files:
+        out["Cargo.toml"] = cargo_license(files["Cargo.toml"])
+    return out
+
+
 def validate_submission(obj):
     """(nonce, meta, files) or (None, error). `files` is {path: bytes}."""
     import base64
@@ -715,7 +742,9 @@ def validate_submission(obj):
         "census": scrub(text("census", 64 * 1024)),
         "test": scrub(text("test", MAX_TEXT)),
         "run_log": scrub(text("run_log", MAX_TEXT)),
-        "licenses": {f: file_license(d) for f, d in files.items() if f.endswith((".c", ".h"))},
+        "lang": "rust" if obj.get("lang") == "rust" else "c",
+        "notes": scrub(files.get("NOTES.md", b"")[:64 * 1024].decode("utf-8", "replace")),
+        "licenses": shown_licenses(files),
         "sizes": {f: len(d) for f, d in files.items()},
     }
     return (nonce, meta, files), None
@@ -1535,6 +1564,17 @@ section h4{margin:14px 0 6px;font-size:14px;color:var(--soft);font-weight:500}
 section dl{margin:0;display:grid;grid-template-columns:max-content minmax(0,1fr);gap:4px 18px}
 section dt{color:var(--soft)}section dd{margin:0;overflow-wrap:anywhere}
 .chips span{display:inline-block;background:#202b44;border-radius:6px;padding:0 8px;margin:0 4px 4px 0;font-size:13px}
+.chips code{font-size:12px}
+.ids{display:flex;flex-wrap:wrap;gap:4px}.ids span{margin:0;line-height:22px}
+.drv h1{overflow-wrap:anywhere}.drv .txt p{margin-top:12px}.drv .btn:hover{text-decoration:none}
+.checks{list-style:none;margin:0;padding:0;display:grid;gap:6px}
+.checks li{display:flex;gap:10px;color:var(--text);overflow-wrap:anywhere}.checks span{flex:none}
+.checks .ok span{color:var(--ok)}.checks .warn span{color:var(--warn)}
+section.fold{padding:0}.fold summary{display:flex;align-items:center;gap:10px;margin:0;padding:12px 18px;min-height:44px;color:var(--text)}
+.fold summary::before{content:"";flex:none;width:7px;height:7px;border:solid var(--muted);border-width:0 2px 2px 0;transform:rotate(-45deg);transition:transform .15s}
+.fold details[open]>summary::before{transform:rotate(45deg)}
+.fold summary::-webkit-details-marker{display:none}.fold summary .muted{font-size:13px}
+.fold pre,.fold .tw{margin:0 18px 16px}.fold pre{max-height:520px}
 .tw{overflow-x:auto}
 table{border-collapse:collapse;width:100%;font-size:13px;font-variant-numeric:tabular-nums}
 th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line2);vertical-align:top;white-space:nowrap}
@@ -1913,36 +1953,97 @@ def render_submissions(store):
         "<div id=up role=status aria-live=polite></div>"
     )
     body = ("<section>" + (table(
-        ["#", "Когда", "Драйвер", "Карты", "FossAi", "Файлов", "ddk test", "GitHub"],
-        [[f"<a href='./driver-submissions/{r['id']}'>#{r['id']}</a>", f"<time data-ts='{r['received']}'>{tm(r['received'])}</time>",
-          f"<b>{esc(r['name'])}</b>" + (" " + FILE_BADGE if r.get("source") == "file" else ""), f"<code>{esc(r['pci'])}</code>",
-          esc(r.get("os_version") or ""), esc(r["files"]), esc(r.get("test") or ""),
-          f"<a href='{esc(r['issue'])}' rel='noopener noreferrer'>issue</a>" if r.get("issue") else "—"] for r in rows])
+        ["#", "Получен", "Драйвер", "Карты", "FossAi", "Файлов", "Проверка", "GitHub"],
+        [[f"<a href='./driver-submissions/{r['id']}'>#{r['id']}</a>", tm(r["received"]),
+          f"<a href='./driver-submissions/{r['id']}'><b>{esc(r['name'])}</b></a>" + (" " + FILE_BADGE if r.get("source") == "file" else ""), pci_chips(r["pci"], 2),
+          esc((r.get("os_version") or "").removeprefix("FossAi ")), esc(r["files"]), test_badge(r.get("test")),
+          issue_link(r.get("issue"))] for r in rows])
         if rows else "<p class=muted>Пока ничего не прислали.</p>") + "</section>")
     return page("Присланные драйверы — FossAi", body, hero)
+
+
+def pci_chips(ids, keep=0):
+    """vendor:device ids as chips; `keep` - how many before "ещё N"."""
+    ids = (ids or "").split()
+    shown = ids[:keep] if keep and len(ids) > keep else ids
+    more = f"<span title='{esc(' '.join(ids))}'>ещё {len(ids) - len(shown)}</span>" if len(shown) < len(ids) else ""
+    return "<div class='chips ids'>" + "".join(f"<span><code>{esc(i)}</code></span>" for i in shown) + more + "</div>"
+
+
+def test_badge(line):
+    """"3 of 3 passed" of `ddk test` in words."""
+    m = re.match(r"(\d+) of (\d+) passed", line or "")
+    if not m:
+        return "<span class=muted>нет</span>"
+    good = m.group(1) == m.group(2)
+    return f"<span class='{'ok' if good else 'warn'}'>{m.group(1)} из {m.group(2)}</span>"
+
+
+def issue_link(url):
+    if not url:
+        return "—"
+    m = re.search(r"/issues/(\d+)$", url)
+    return f"<a href='{esc(url)}' rel='noopener noreferrer'>{'issue #' + m.group(1) if m else 'issue'}</a>"
+
+
+def folded(title, text, opened=False):
+    """A long text under its title: closed, it takes one line of the page."""
+    text = (text or "").strip()
+    if not text:
+        return ""
+    n = len(text.splitlines())
+    return (f"<section class=fold><details{' open' if opened else ''}><summary><b>{esc(title)}</b>"
+            f"<span class=muted>{n} {plural(n, 'строка', 'строки', 'строк')}</span></summary><pre>{esc(text)}</pre></details></section>")
+
+
+def size_text(n):
+    return f"{n} Б" if n < 1024 else f"{n / 1024:.1f} КБ".replace(".", ",")
 
 
 def render_submission(sub):
     meta = sub["meta"]
     lic = meta.get("licenses") or {}
     files = sorted((meta.get("sizes") or {}).items())
+    name, sid = esc(meta.get("name")), sub["id"]
+    rust = meta.get("lang") == "rust"
+    checks, log = [], []
+    for line in (meta.get("test") or "").splitlines():
+        m = re.match(r"ddk test: (ok|FAIL\w*|fail\w*)\s+(.*)", line)
+        if m and not log:
+            good = m.group(1) == "ok"
+            checks.append(f"<li class={'ok' if good else 'warn'}><span>{'✓' if good else '✗'}</span>{esc(m.group(2))}</li>")
+        elif log or line.startswith("-- "):
+            log.append(line)
+    census = [row.split("\t") for row in (meta.get("census") or "").splitlines()]
+    census = [r for r in census if len(r) >= 6]
     out = [
         "<p class=back><a href='../driver-submissions'>← к присланным драйверам</a></p>",
-        f"<h2 class=t>Драйвер {esc(meta.get('name'))} <code>{esc(meta.get('pci'))}</code></h2>",
-        dl([("Получен", f"<time data-ts='{sub['received']}'>{tm(sub['received'])}</time>"), ("FossAi", esc(meta.get("os"))),
-            ("Linux", esc(meta.get("linux"))), ("DDK", esc(meta.get("ddk"))), ("Таблица драйвера", f"<code>{esc(meta.get('claims'))}</code>"),
-            ("Wi-Fi", "да" if meta.get("wifi") else "нет"), ("ddk test", esc(test_line(meta))),
-            ("Файл", f"<a href='../api/driver-submissions/{sub['id']}/file'>FossAi-driver-{esc(meta.get('name'))}-{sub['id']}.fbr</a>"),
-            ("GitHub", f"<a href='{esc(sub['issue'])}' rel='noopener noreferrer'>{esc(sub['issue'])}</a>" if sub.get("issue") else "—"),
-            ("Принять", f"<code>cargo xtask ddk-import {sub['id']}</code>")]),
-        "<section><h3>Модули</h3><pre>" + esc(meta.get("modules")) + "</pre></section>",
-        "<section><h3>Файлы</h3>" + table(["Файл", "Байт", "Лицензия"], [[f"<code>{esc(f)}</code>", esc(n), esc(lic.get(f) or "")] for f, n in files]) + "</section>",
-        "<section><h3>ddk test</h3><pre>" + esc(meta.get("test")) + "</pre></section>",
-        "<section><h3>ddk run</h3><pre>" + esc(meta.get("run_log")) + "</pre></section>",
-        "<section><h3>Устройства машины</h3><pre>" + esc(meta.get("census")) + "</pre></section>",
-        "<section><h3>driver.cfg</h3><pre>" + esc(meta.get("config")) + "</pre></section>",
+        f"<div class='hero drv'><div class=txt><h1>{name}</h1>{pci_chips(meta.get('pci'))}"
+        f"<p>{tm(sub['received'])} · {'Rust' if rust else 'C, драйвер Linux'} · проверка {test_badge(test_line(meta))}</p></div>"
+        f"<div class=cta><a class=btn href='../api/driver-submissions/{sid}/file'>Скачать .fbr</a></div></div>",
+        "<section><h3>Сведения</h3>" + dl([
+            ("Система", esc(meta.get("os"))), ("DDK", esc(meta.get("ddk"))), ("Исходники Linux", "" if rust else esc(meta.get("linux"))),
+            ("Wi-Fi", "да" if meta.get("wifi") else ""),
+            ("Таблица драйвера", pci_chips(meta.get("claims")) if (meta.get("claims") or "").split() != (meta.get("pci") or "").split() else ""),
+            ("GitHub", issue_link(sub.get("issue"))), ("Принять в сборку", f"<code>cargo xtask ddk-import {sid}</code>")]) + "</section>",
+        f"<section><h3>Проверка на машине автора</h3><ul class=checks>{''.join(checks)}</ul></section>" if checks else "",
+        folded("Заметки автора (NOTES.md)", meta.get("notes"), True),
+        f"<section><h3>Файлы <span class=muted>{len(files)}</span></h3>" + table(["Файл", "Размер", "Лицензия"],
+            [[f"<code>{esc(f)}</code>", size_text(n), esc(lic.get(f) or "—")] for f, n in files]) + "</section>",
+        folded("Модули", meta.get("modules")),
+        folded("driver.cfg", meta.get("config")),
+        folded("Журнал проверки (ddk test)", "\n".join(log) if checks else meta.get("test")),
+        folded("Журнал запуска (ddk run)", meta.get("run_log")),
+        (f"<section class=fold><details><summary><b>Устройства машины</b><span class=muted>{len(census)}</span></summary>" + table(
+            ["Место", "vendor:device", "Устройство", "Драйвер", "Состояние"],
+            [[f"<code>{esc(r[1])}</code>", f"<code>{esc(r[2])}</code>", esc(r[3]), esc(r[4]),
+              f"<span class={'warn' if r[5] == 'none' else 'muted'}>{esc(CENSUS_STATES.get(r[5], r[5]))}</span>"] for r in census])
+         + "</details></section>") if census else "",
     ]
     return page(f"Драйвер {meta.get('name')} — FossAi", "".join(out))
+
+
+CENSUS_STATES = {"none": "нет драйвера", "active": "работает", "idle": "не используется", "not-needed": "не нужен"}
 
 
 def origin_badge(origin):
@@ -2279,7 +2380,15 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/driver-submissions/(\d+)", path)
         if m:
             sub = store.submission(int(m.group(1)))
-            return self.send(200, render_submission(sub)) if sub else self.not_found("Нет такого присланного драйвера")
+            if not sub:
+                return self.not_found("Нет такого присланного драйвера")
+            if "lang" not in sub["meta"]:
+                obj = parse_fbr(store.submission_file(sub["id"]) or b"", load_keys(self.server.keys_file), MAX_SUBMIT, MAX_SUBMIT_INFLATE)
+                got = validate_submission(obj)[0] if obj else None
+                if got:
+                    sub["meta"] = got[1]
+                    store.set_submission_meta(sub["id"], got[1])
+            return self.send(200, render_submission(sub))
         if path == "/api/driver-submissions":
             return self.json(200, store.submissions())
         m = re.fullmatch(r"/api/driver-submissions/(\d+)/file", path)
