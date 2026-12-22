@@ -169,7 +169,8 @@ fn probe(device: &Shared, first_lba: u64, sectors: u64) -> FsInfo {
         return FsInfo { kind: "exfat", label: String::new(), bytes: total, used: None, boot: false };
     }
     if &boot[3..11] == b"NTFS    " {
-        return FsInfo { kind: "ntfs", ..FsInfo::none() };
+        let total = (u64::from(u32_at(&boot, 0x28)) | (u64::from(u32_at(&boot, 0x2C)) << 32)) * u64::from(u16_at(&boot, 11));
+        return FsInfo { kind: "ntfs", label: String::new(), bytes: total, used: None, boot: false };
     }
     if signed && (&boot[54..59] == b"FAT16" || &boot[54..59] == b"FAT12") {
         let total16 = u64::from(u16_at(&boot, 19));
@@ -309,6 +310,14 @@ fn open_fs(device: &Shared, first_lba: u64, sectors: u64) -> Result<Arc<dyn File
             Arc::new(crate::fs::Fat32::mount_writable(window).map_err(|e| format!("FAT32: {e}"))?)
         }
         "exfat" => Arc::new(crate::fs::ExfatFs::mount(device.clone(), first_lba, sectors, false).map_err(|e| format!("exFAT: {e}"))?),
+        // NTFS (22.12): том, который Windows не закрыла, — только на чтение.
+        "ntfs" => {
+            let ntfs = crate::fs::NtfsFs::mount(device.clone(), first_lba, sectors, false).map_err(|e| format!("NTFS: {e}"))?;
+            if let Some(reason) = ntfs.read_only_reason() {
+                crate::kprintln!("  diskmgr     : NTFS at LBA {first_lba} is read-only: {}", reason.explain());
+            }
+            Arc::new(ntfs)
+        }
         "" => return Err(String::from("на разделе нет файловой системы")),
         other => return Err(format!("формат {other} система пока не подключает")),
     };
@@ -754,6 +763,7 @@ fn actions(device: &Shared, map: &Map, part: &Part, info: &FsInfo, used: Use, gu
             "ext2" if protected.is_none() => String::new(),
             "ext2" => String::from("ext2 расширяется только отключённым, а этот том нужен системе"),
             "fat32" | "exfat" => String::from("размер таблицы FAT задан при форматировании: расширить FAT32/exFAT нельзя (как и в Windows)"),
+            "ntfs" => String::from("NTFS расширяют в Windows («Управление дисками»)"),
             "" => String::from("на разделе нет файловой системы"),
             other => format!("{other}: расширение не поддерживается"),
         }
@@ -763,11 +773,12 @@ fn actions(device: &Shared, map: &Map, part: &Part, info: &FsInfo, used: Use, gu
         (Some(why), _) => why.clone(),
         (None, "btrfs" | "ext2") => String::new(),
         (None, "fat32" | "exfat") => String::from("FAT32 и exFAT не сжимаются (как и в Windows): сохраните файлы и создайте том заново"),
+        (None, "ntfs") => String::from("NTFS сжимают в Windows («Управление дисками»)"),
         (None, "") => String::from("на разделе нет файловой системы"),
         (None, other) => format!("{other}: сжатие не поддерживается"),
     };
     let mount = match used {
-        Use::Free if protected.is_none() && matches!(info.kind, "btrfs" | "ext2" | "fat32" | "exfat") => String::new(),
+        Use::Free if protected.is_none() && matches!(info.kind, "btrfs" | "ext2" | "fat32" | "exfat" | "ntfs") => String::new(),
         Use::Free => String::from("этот том система не подключает"),
         _ => String::from("том уже подключён"),
     };

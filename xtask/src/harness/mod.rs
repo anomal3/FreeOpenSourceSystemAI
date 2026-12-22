@@ -1322,6 +1322,15 @@ fn execute(
     } else {
         String::new()
     };
+    // `{ntfs}` — NTFS stick made by Windows (22.12), unpacked afresh: the
+    // guest writes to it; the image stays in the test dir for `chkdsk`.
+    let ntfs_arg = if scenario.extra.iter().any(|s| s.contains("{ntfs}")) {
+        let image = paths::test_dir().join(format!("{prefix}-ntfs.img"));
+        stick::build_ntfs(&image)?;
+        crate::util::qemu_path(&image)?
+    } else {
+        String::new()
+    };
     // `{blank2g}` — a blank second disk of 2 GiB (21.12, «Управление
     // дисками»): fresh every run, kept through `Step::Reset` (same file).
     let blank_arg = if scenario.extra.iter().any(|s| s.contains("{blank2g}")) {
@@ -1371,7 +1380,7 @@ fn execute(
         if *s == "base=localtime" {
             return rtc_base_utc_plus(4 * 3600);
         }
-        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{blank2g}", &blank_arg).replace("{ventoy}", &ventoy_arg).replace("{air}", &air_arg)
+        s.replace("{wav}", &wav_arg).replace("{stick}", &stick_arg).replace("{exfat}", &exfat_arg).replace("{ntfs}", &ntfs_arg).replace("{blank2g}", &blank_arg).replace("{ventoy}", &ventoy_arg).replace("{air}", &air_arg)
     }));
     // Лишние аргументы QEMU для всех сценариев разом, например `-accel whpx`:
     // гостевой код тогда исполняет настоящий процессор, а не эмулятор. Нужно
