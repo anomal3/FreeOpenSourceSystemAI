@@ -4962,6 +4962,11 @@ fn prepare_drives(
             if matches!(scenario.name, "dotnet-core-console" | "dotnet-aspnet" | "dotnet-sdk-new") {
                 place_dotnet(&disk, scenario.name == "dotnet-sdk-new")?;
             }
+            // 21.12: native CoreCLR (path 2, `crate::dotnet_native`) - its
+            // package and NativeCheck in /var/tmp.
+            if scenario.name.starts_with("dotnet-native-") {
+                crate::dotnet_native::place(&disk)?;
+            }
             if scenario.name == "btrfs-churn" {
                 churn_state(&disk)?;
             }

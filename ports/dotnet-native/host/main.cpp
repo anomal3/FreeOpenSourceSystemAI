@@ -1,0 +1,330 @@
+// Copyright (C) 2026 Виталий Ардашов, Роман Кощеев
+// Этот файл является частью FreeOpenSourceSystemAI.
+// Программа распространяется на условиях GNU General Public License v3.
+//
+// `dotnet` родного CoreCLR (путь 2, docs/DOTNET_NATIVE_PLAN.md): одна
+// статическая программа FossAi — CoreCLR, RyuJIT, GC и System.Native внутри.
+// Хост нарочно маленький, как corerun: найти каталог среды, собрать список
+// доверенных сборок (TPA), поднять CoreCLR и исполнить сборку.
+//
+//   dotnet <программа.dll> [аргументы]
+//   dotnet --info
+//
+// Раскладка компонента:
+//   <каталог dotnet>/dotnet
+//   <каталог dotnet>/shared/Microsoft.NETCore.App/<версия>/*.dll
+//
+// P/Invoke: загрузчика .so у родных программ FossAi нет, поэтому DllImport
+// в System.Native (и в будущем в libfossai, libSystem.IO.Compression.Native…)
+// разрешается таблицами, собранными в эту же программу (PINVOKE_OVERRIDE,
+// как у singlefilehost dotnet/runtime).
+
+#include <dirent.h>
+#include <pthread.h>
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#include <string>
+#include <vector>
+
+#ifndef FOSSAI_DOTNET_VERSION
+#define FOSSAI_DOTNET_VERSION "10.0.16"
+#endif
+
+extern "C" {
+int coreclr_initialize(const char *exePath, const char *appDomainFriendlyName, int propertyCount,
+                       const char **propertyKeys, const char **propertyValues, void **hostHandle,
+                       unsigned int *domainId);
+int coreclr_execute_assembly(void *hostHandle, unsigned int domainId, int argc, const char **argv,
+                             const char *managedAssemblyPath, unsigned int *exitCode);
+int coreclr_shutdown_2(void *hostHandle, unsigned int domainId, int *latchedExitCode);
+
+// Таблица DllImport System.Native (src/native/libs/System.Native/entrypoints.c).
+const void *SystemResolveDllImport(const char *name);
+void fossai_set_exe_path(const char *path);
+}
+
+static bool verbose() {
+    const char *v = getenv("FOSSAI_DOTNET_TRACE");
+    return v != nullptr && v[0] == '1';
+}
+
+static long long now_ms() {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
+
+// Имя библиотеки DllImport без каталога, приставки lib и окончаний .so/.dll/.dylib.
+static std::string bare_library(const char *library) {
+    std::string name(library);
+    size_t slash = name.find_last_of('/');
+    if (slash != std::string::npos) name = name.substr(slash + 1);
+    for (const char *suffix : {".so", ".dll", ".dylib"}) {
+        size_t n = strlen(suffix);
+        if (name.size() > n && name.compare(name.size() - n, n, suffix) == 0) {
+            name.resize(name.size() - n);
+            break;
+        }
+    }
+    if (name.compare(0, 3, "lib") == 0) name = name.substr(3);
+    return name;
+}
+
+static const void *pinvoke_override(const char *library, const char *entry) {
+    std::string name = bare_library(library);
+    const void *found = nullptr;
+    if (name == "System.Native") {
+        found = SystemResolveDllImport(entry);
+    }
+    if (verbose()) {
+        fprintf(stderr, "dotnet: pinvoke %s!%s -> %p\n", library, entry, found);
+    }
+    return found;
+}
+
+static std::string directory_of(const std::string &path) {
+    size_t slash = path.find_last_of('/');
+    if (slash == std::string::npos) return ".";
+    if (slash == 0) return "/";
+    return path.substr(0, slash);
+}
+
+static std::string absolute(const std::string &path) {
+    if (!path.empty() && path[0] == '/') return path;
+    char cwd[PATH_MAX];
+    if (getcwd(cwd, sizeof cwd) == nullptr) return path;
+    std::string base(cwd);
+    if (base.empty() || base.back() != '/') base += '/';
+    return base + path;
+}
+
+static bool is_file(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+
+static void add_dlls(const std::string &dir, std::string &tpa) {
+    DIR *d = opendir(dir.c_str());
+    if (d == nullptr) return;
+    while (struct dirent *e = readdir(d)) {
+        size_t n = strlen(e->d_name);
+        if (n > 4 && strcmp(e->d_name + n - 4, ".dll") == 0) {
+            if (!tpa.empty()) tpa += ':';
+            tpa += dir + "/" + e->d_name;
+        }
+    }
+    closedir(d);
+}
+
+static std::string own_path(const char *argv0) {
+    if (const char *forced = getenv("FOSSAI_DOTNET_ROOT")) {
+        return std::string(forced) + "/dotnet";
+    }
+    std::string a(argv0 != nullptr ? argv0 : "");
+    if (a.find('/') != std::string::npos) return absolute(a);
+    return "/opt/dotnet-native/dotnet";
+}
+
+
+// `dotnet --probe`: что libc и ядро FossAi отвечают на вызовы, на которые
+// опирается CoreCLR (разбор отказов coreclr_initialize без отладчика).
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <sys/mman.h>
+#include <ucontext.h>
+static volatile int probe_faulted = 0;
+static void probe_segv(int, siginfo_t *info, void *ctx) {
+    probe_faulted = 1;
+    // Пропустить инструкцию нельзя без разбора длины - уходим на другую страницу.
+    ucontext_t *uc = (ucontext_t *)ctx;
+    (void)info;
+    uc->uc_mcontext.gregs[REG_RIP] += 3; // movb $0, (%rax) / mov %al,(%rdx): длина 3 у probe_store
+}
+__attribute__((noinline)) static void probe_store(volatile char *p) {
+    __asm__ volatile("movb $1, (%0)\n\tnop\n\tnop\n\tnop" : : "a"(p) : "memory");
+}
+static int probe() {
+    for (int fd = 0; fd < 3; fd++) {
+        int a = fcntl(fd, F_DUPFD_CLOEXEC, 0);
+        int ea = errno;
+        int b = dup(fd);
+        int eb = errno;
+        struct stat st;
+        int c = fstat(fd, &st);
+        printf("probe: fd %d: fcntl(F_DUPFD_CLOEXEC)=%d errno %d, dup=%d errno %d, fstat=%d\n", fd, a, ea, b, eb, c);
+    }
+    void *r = mmap(nullptr, 1 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    printf("probe: mmap PROT_NONE 1 MiB = %p errno %d\n", r, errno);
+    int m = mprotect(r, 4096, PROT_READ | PROT_WRITE);
+    printf("probe: mprotect RW = %d errno %d\n", m, errno);
+    ((volatile char *)r)[0] = 1;
+    m = mprotect((char *)r + 4096, 4096, PROT_READ | PROT_WRITE | PROT_EXEC);
+    printf("probe: mprotect RWX = %d errno %d\n", m, errno);
+    void *f = mmap(r, 8192, PROT_NONE, MAP_FIXED | MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    printf("probe: mmap MAP_FIXED over own = %p (want %p) errno %d\n", f, r, errno);
+    void *x = mmap(nullptr, 65536, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    printf("probe: mmap RWX = %p errno %d\n", x, errno);
+    struct sigaction sa = {};
+    sa.sa_sigaction = probe_segv;
+    sa.sa_flags = SA_SIGINFO;
+    int s = sigaction(SIGSEGV, &sa, nullptr);
+    probe_store((volatile char *)8);
+    printf("probe: sigaction=%d, SIGSEGV handled=%d\n", s, probe_faulted);
+    struct timespec ts;
+    printf("probe: clock_gettime THREAD_CPUTIME=%d MONOTONIC=%d\n", clock_gettime(CLOCK_THREAD_CPUTIME_ID, &ts), clock_gettime(CLOCK_MONOTONIC, &ts));
+    printf("probe: sysconf NPROCESSORS_ONLN=%ld PAGESIZE=%ld PHYS_PAGES=%ld\n", sysconf(_SC_NPROCESSORS_ONLN), sysconf(_SC_PAGESIZE), sysconf(_SC_PHYS_PAGES));
+    return 0;
+}
+
+static int run(int argc, char **argv) {
+    long long started = now_ms();
+    // `dotnet --trace app.dll`: то же, что FOSSAI_DOTNET_TRACE=1 (печать P/Invoke,
+    // отказов mmap/mprotect, времени старта) - оболочке FossAi не нужен env.
+    // `dotnet --env NAME=VALUE ... app.dll`: переменные среды для CoreCLR
+    // (DOTNET_*) без env оболочки.
+    for (;;) {
+        if (argc > 1 && strcmp(argv[1], "--trace") == 0) {
+            setenv("FOSSAI_DOTNET_TRACE", "1", 1);
+            argv[1] = argv[0];
+            argv += 1;
+            argc -= 1;
+        } else if (argc > 2 && strcmp(argv[1], "--env") == 0 && strchr(argv[2], '=') != nullptr) {
+            std::string pair(argv[2]);
+            size_t eq = pair.find('=');
+            setenv(pair.substr(0, eq).c_str(), pair.substr(eq + 1).c_str(), 1);
+            argv[2] = argv[0];
+            argv += 2;
+            argc -= 2;
+        } else {
+            break;
+        }
+    }
+    std::string exe = own_path(argv[0]);
+    fossai_set_exe_path(exe.c_str());
+    std::string root = directory_of(exe);
+    std::string framework = root + "/shared/Microsoft.NETCore.App/" FOSSAI_DOTNET_VERSION;
+
+    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+        fprintf(stderr, "usage: dotnet <app.dll> [args...] | dotnet --info\n");
+        return argc < 2 ? 1 : 0;
+    }
+    if (strcmp(argv[1], "--probe") == 0) {
+        return probe();
+    }
+    if (strcmp(argv[1], "--info") == 0 || strcmp(argv[1], "--list-runtimes") == 0) {
+        printf("Microsoft.NETCore.App " FOSSAI_DOTNET_VERSION " [%s] (FossAi native CoreCLR)\n",
+               (root + "/shared/Microsoft.NETCore.App").c_str());
+        return 0;
+    }
+
+    std::string app = absolute(argv[1]);
+    if (!is_file(app)) {
+        fprintf(stderr, "dotnet: no such file: %s\n", app.c_str());
+        return 2;
+    }
+    if (!is_file(framework + "/System.Private.CoreLib.dll")) {
+        fprintf(stderr, "dotnet: runtime not found: %s/System.Private.CoreLib.dll\n", framework.c_str());
+        return 2;
+    }
+    std::string app_dir = directory_of(app);
+
+    std::string tpa;
+    add_dlls(framework, tpa);
+
+    char override_text[32];
+    snprintf(override_text, sizeof override_text, "%p", (void *)&pinvoke_override);
+
+    std::vector<const char *> keys;
+    std::vector<const char *> values;
+    std::string app_base = app_dir + "/";
+    auto put = [&](const char *k, const char *v) {
+        keys.push_back(k);
+        values.push_back(v);
+    };
+    std::string native_dirs = app_dir + ":" + framework;
+    put("TRUSTED_PLATFORM_ASSEMBLIES", tpa.c_str());
+    put("APP_PATHS", app_dir.c_str());
+    put("NATIVE_DLL_SEARCH_DIRECTORIES", native_dirs.c_str());
+    put("APP_CONTEXT_BASE_DIRECTORY", app_base.c_str());
+    put("PINVOKE_OVERRIDE", override_text);
+    // Без ICU: инвариантная глобализация (System.Globalization.Native не собран).
+    put("System.Globalization.Invariant", "true");
+    put("System.Runtime.TieredPGO", "false");
+    // EventSource у CoreLib для Linux ходит в XplatEventLogger (QCall
+    // EventSource_GetClrConfig из FEATURE_EVENTSOURCE_XPLAT - LTTng), а этой
+    // части в родной сборке нет: без этого первый же ArrayPool прыгает в ноль.
+    put("System.Diagnostics.Tracing.EventSource.IsSupported", "false");
+    put("RUNTIME_IDENTIFIER", "linux-x64");
+    // Адреса под кучу GC: по умолчанию CoreCLR берёт max(2 x память, 256 ГиБ)
+    // одним резервом, а у программы FossAi вторая половина окна (~250 ГиБ) -
+    // уже за кучей libc. Берём 4 x память, от 8 до 128 ГиБ: резерв ленивый,
+    // памяти он не стоит.
+    long pages = sysconf(_SC_PHYS_PAGES);
+    unsigned long long physical = pages > 0 ? (unsigned long long)pages * 4096ULL : (2ULL << 30);
+    unsigned long long range = physical * 4;
+    if (range < (8ULL << 30)) range = 8ULL << 30;
+    if (range > (128ULL << 30)) range = 128ULL << 30;
+    char range_text[32];
+    snprintf(range_text, sizeof range_text, "%llu", range);
+    put("System.GC.RegionRange", range_text);
+
+    void *host = nullptr;
+    unsigned int domain = 0;
+    int hr = coreclr_initialize(exe.c_str(), "dotnet", (int)keys.size(), keys.data(), values.data(), &host, &domain);
+    if (hr < 0) {
+        fprintf(stderr, "dotnet: coreclr_initialize failed: 0x%08x\n", (unsigned)hr);
+        return 3;
+    }
+    if (verbose()) fprintf(stderr, "dotnet: runtime up in %lld ms\n", now_ms() - started);
+
+    unsigned int exit_code = 0;
+    hr = coreclr_execute_assembly(host, domain, argc - 2, (const char **)argv + 2, app.c_str(), &exit_code);
+    if (hr < 0) {
+        fprintf(stderr, "dotnet: coreclr_execute_assembly failed: 0x%08x\n", (unsigned)hr);
+        return 4;
+    }
+    int latched = 0;
+    coreclr_shutdown_2(host, domain, &latched);
+    if (verbose()) fprintf(stderr, "dotnet: exit %u after %lld ms\n", exit_code, now_ms() - started);
+    return (int)exit_code;
+}
+
+// CoreCLR ждёт от главного потока 1,5 МиБ стека и сразу их трогает
+// (ENSURE_PRIMARY_STACK_SIZE, как у musl), а у главного потока программы
+// FossAi стек меньше и не растёт. Поэтому всё исполняется в своём потоке с
+// большим стеком; главный только ждёт его.
+namespace {
+struct Start {
+    int argc;
+    char **argv;
+    int code;
+};
+constexpr size_t kStack = 8u * 1024 * 1024; // предел libc FossAi (MAX_STACK)
+}
+
+static void *thread_main(void *arg) {
+    Start *start = static_cast<Start *>(arg);
+    start->code = run(start->argc, start->argv);
+    return nullptr;
+}
+
+int main(int argc, char **argv) {
+    Start start{argc, argv, 0};
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, kStack);
+    pthread_t thread;
+    if (pthread_create(&thread, &attr, thread_main, &start) != 0) {
+        fprintf(stderr, "dotnet: cannot start the main thread, running on the primary stack\n");
+        return run(argc, argv);
+    }
+    pthread_join(thread, nullptr);
+    return start.code;
+}

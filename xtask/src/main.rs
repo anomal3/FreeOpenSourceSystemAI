@@ -61,6 +61,7 @@ mod vlc;
 mod nativeutils;
 mod nodejs;
 mod dotnet;
+mod dotnet_native;
 mod rider;
 mod rupor;
 mod release;

@@ -1,0 +1,785 @@
+diff --git a/src/coreclr/CMakeLists.txt b/src/coreclr/CMakeLists.txt
+index b1433e14d..6c70c94f2 100644
+--- a/src/coreclr/CMakeLists.txt
++++ b/src/coreclr/CMakeLists.txt
+@@ -67,11 +67,17 @@ include(components.cmake)
+ #---------------------------
+ # Build the single file host
+ #---------------------------
+-if(NOT CLR_CROSS_COMPONENTS_BUILD AND NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_ARCH_WASM)
++if(NOT CLR_CMAKE_TARGET_FOSSAI AND NOT CLR_CROSS_COMPONENTS_BUILD AND NOT CLR_CMAKE_TARGET_MACCATALYST AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS AND NOT CLR_CMAKE_TARGET_ARCH_WASM)
+   set(CLR_SINGLE_FILE_HOST_ONLY 1)
+   add_subdirectory(${CLR_SRC_NATIVE_DIR}/corehost/apphost/static Corehost.Static)
+   add_dependencies(runtime singlefilehost)
+ endif()
++#--------------------------------------------------
++# FossAi: родной хост dotnet (ports/dotnet-native/host)
++#--------------------------------------------------
++if(CLR_CMAKE_TARGET_FOSSAI)
++  add_subdirectory($ENV{DOTNET_NATIVE_DIR}/host fossai-host)
++endif()
+ #-------------------------
+ # Enable C++ EH with SEH
+ #-------------------------
+diff --git a/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt b/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt
+index 8b937537c..dcda726d9 100644
+--- a/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt
++++ b/src/coreclr/dlls/mscoree/coreclr/CMakeLists.txt
+@@ -99,7 +99,7 @@ set(CORECLR_LIBRARIES
+     corguids
+     utilcode
+     v3binder
+-    System.Globalization.Native-Static
++    $<$<NOT:$<BOOL:${CLR_CMAKE_TARGET_FOSSAI}>>:System.Globalization.Native-Static>
+     ${LIB_INTEROP}
+     coreclrminipal
+     gc_pal
+diff --git a/src/coreclr/gc/unix/gcenv.unix.cpp b/src/coreclr/gc/unix/gcenv.unix.cpp
+index 59de577fb..0baf49978 100644
+--- a/src/coreclr/gc/unix/gcenv.unix.cpp
++++ b/src/coreclr/gc/unix/gcenv.unix.cpp
+@@ -31,7 +31,7 @@
+ #include <sys/swap.h>
+ #endif
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+ #include <linux/membarrier.h>
+ #include <sys/syscall.h>
+ #define membarrier(...) syscall(__NR_membarrier, __VA_ARGS__)
+@@ -143,7 +143,7 @@ static uint32_t g_totalCpuCount = 0;
+ 
+ bool CanFlushUsingMembarrier()
+ {
+-#if defined(__linux__) || HAVE_SYS_MEMBARRIER_H
++#if (defined(__linux__) || defined(__freeos__)) || HAVE_SYS_MEMBARRIER_H
+ 
+ #ifdef TARGET_ANDROID
+     // Avoid calling membarrier on older Android versions where membarrier
+@@ -263,7 +263,13 @@ bool GCToOSInterface::Initialize()
+         // Locking the page ensures that it stays in memory during the two mprotect
+         // calls in the FlushProcessWriteBuffers below. If the page was unmapped between
+         // those calls, they would not have the expected effect of generating IPI.
++        #ifdef __freeos__
++        // FossAi: безымянную память ядро не вытесняет, а mlock у libc - отказ.
++        int status = 0;
++        (void)mlock(g_helperPage, OS_PAGE_SIZE);
++#else
+         int status = mlock(g_helperPage, OS_PAGE_SIZE);
++#endif
+ 
+         if (status != 0)
+         {
+@@ -443,7 +449,7 @@ bool GCToOSInterface::CanGetCurrentProcessorNumber()
+ void GCToOSInterface::FlushProcessWriteBuffers()
+ {
+ #ifndef TARGET_WASM
+-#if defined(__linux__) || HAVE_SYS_MEMBARRIER_H
++#if (defined(__linux__) || defined(__freeos__)) || HAVE_SYS_MEMBARRIER_H
+     if (s_flushUsingMemBarrier)
+     {
+         int status = membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+diff --git a/src/coreclr/inc/pedecoder.h b/src/coreclr/inc/pedecoder.h
+index 7aac8a84a..f82f8b093 100644
+--- a/src/coreclr/inc/pedecoder.h
++++ b/src/coreclr/inc/pedecoder.h
+@@ -102,7 +102,7 @@ inline CHECK CheckOverflow(RVA value1, COUNT_T value2)
+ #define IMAGE_FILE_MACHINE_NATIVE_OS_OVERRIDE 0x4644
+ #elif defined(__FreeBSD__)
+ #define IMAGE_FILE_MACHINE_NATIVE_OS_OVERRIDE 0xADC4
+-#elif defined(__linux__)
++#elif (defined(__linux__) || defined(__freeos__))
+ #define IMAGE_FILE_MACHINE_NATIVE_OS_OVERRIDE 0x7B79
+ #elif defined(__NetBSD__)
+ #define IMAGE_FILE_MACHINE_NATIVE_OS_OVERRIDE 0x1993
+diff --git a/src/coreclr/pal/src/exception/seh-unwind.cpp b/src/coreclr/pal/src/exception/seh-unwind.cpp
+index 8b6631a52..bb448aae6 100644
+--- a/src/coreclr/pal/src/exception/seh-unwind.cpp
++++ b/src/coreclr/pal/src/exception/seh-unwind.cpp
+@@ -24,6 +24,10 @@ Abstract:
+ #include <dlfcn.h>
+ 
+ #define UNW_LOCAL_ONLY
++#ifdef __freeos__
++// picolibc <ctype.h> определяет _U, а libunwind склеивает имена из _U.
++#undef _U
++#endif
+ #include <libunwind.h>
+ #else // HOST_UNIX
+ 
+diff --git a/src/coreclr/pal/src/exception/seh.cpp b/src/coreclr/pal/src/exception/seh.cpp
+index 26c963ff3..b7b105736 100644
+--- a/src/coreclr/pal/src/exception/seh.cpp
++++ b/src/coreclr/pal/src/exception/seh.cpp
+@@ -303,7 +303,7 @@ PAL_ERROR SEHEnable(CPalThread *pthrCurrent)
+ {
+ #if HAVE_MACH_EXCEPTIONS
+     return pthrCurrent->EnableMachExceptions();
+-#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__sun) || defined(__HAIKU__) || defined(__APPLE__) || defined(__wasm__)
++#elif (defined(__linux__) || defined(__freeos__)) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__sun) || defined(__HAIKU__) || defined(__APPLE__) || defined(__wasm__)
+     return NO_ERROR;
+ #else // HAVE_MACH_EXCEPTIONS
+ #error not yet implemented
+@@ -328,7 +328,7 @@ PAL_ERROR SEHDisable(CPalThread *pthrCurrent)
+ {
+ #if HAVE_MACH_EXCEPTIONS
+     return pthrCurrent->DisableMachExceptions();
+-#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__sun) || defined(__HAIKU__) || defined(__APPLE__) || defined(__wasm__)
++#elif (defined(__linux__) || defined(__freeos__)) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__sun) || defined(__HAIKU__) || defined(__APPLE__) || defined(__wasm__)
+     return NO_ERROR;
+ #else // HAVE_MACH_EXCEPTIONS
+ #error not yet implemented
+diff --git a/src/coreclr/pal/src/exception/signal.cpp b/src/coreclr/pal/src/exception/signal.cpp
+index 19dd33f94..1178309de 100644
+--- a/src/coreclr/pal/src/exception/signal.cpp
++++ b/src/coreclr/pal/src/exception/signal.cpp
+@@ -653,7 +653,7 @@ static void sigsegv_handler(int code, siginfo_t *siginfo, void *context)
+         {
+             if (GetCurrentPalThread())
+             {
+-#if defined(TARGET_TVOS)
++#if defined(TARGET_TVOS) || !HAVE_SIGALTSTACK
+                 (void)!write(STDERR_FILENO, StackOverflowMessage, sizeof(StackOverflowMessage) - 1);
+                 PROCAbort(SIGSEGV, siginfo);
+ #else // TARGET_TVOS
+diff --git a/src/coreclr/pal/src/file/file.cpp b/src/coreclr/pal/src/file/file.cpp
+index 8d0cfa99f..a5a8741f4 100644
+--- a/src/coreclr/pal/src/file/file.cpp
++++ b/src/coreclr/pal/src/file/file.cpp
+@@ -2417,6 +2417,18 @@ static HANDLE init_std_handle(HANDLE * pStd, FILE *stream)
+     /* duplicate the FILE *, so that we can fclose() in FILECloseHandle without
+        closing the original */
+     new_fd = fcntl(fileno(stream), F_DUPFD_CLOEXEC, 0); // dup, but with CLOEXEC
++#ifdef __freeos__
++    // FossAi: терминал программы не всегда дублируется (ни fcntl, ни dup) -
++    // тогда описатель PAL держит сам стандартный поток.
++    if (-1 == new_fd)
++    {
++        new_fd = dup(fileno(stream));
++    }
++    if (-1 == new_fd)
++    {
++        new_fd = fileno(stream);
++    }
++#endif
+     if(-1 == new_fd)
+     {
+         ERROR("dup() failed; errno is %d (%s)\n", errno, strerror(errno));
+diff --git a/src/coreclr/pal/src/misc/sysinfo.cpp b/src/coreclr/pal/src/misc/sysinfo.cpp
+index 719051aca..6c2c2695a 100644
+--- a/src/coreclr/pal/src/misc/sysinfo.cpp
++++ b/src/coreclr/pal/src/misc/sysinfo.cpp
+@@ -248,7 +248,7 @@ GetSystemInfo(
+ 
+ #ifdef VM_MAXUSER_ADDRESS
+     lpSystemInfo->lpMaximumApplicationAddress = (PVOID) VM_MAXUSER_ADDRESS;
+-#elif defined(__linux__)
++#elif (defined(__linux__) || defined(__freeos__))
+     lpSystemInfo->lpMaximumApplicationAddress = (PVOID) (1ull << 47);
+ #elif defined(__sun)
+     lpSystemInfo->lpMaximumApplicationAddress = (PVOID) 0xfffffd7fffe00000ul;
+diff --git a/src/coreclr/pal/src/sharedmemory/sharedmemory.cpp b/src/coreclr/pal/src/sharedmemory/sharedmemory.cpp
+index 0b04640a7..887484379 100644
+--- a/src/coreclr/pal/src/sharedmemory/sharedmemory.cpp
++++ b/src/coreclr/pal/src/sharedmemory/sharedmemory.cpp
+@@ -248,7 +248,7 @@ bool SharedMemoryHelpers::InitializeUserSpecificSharedFilesPath()
+             return false;
+         }
+     }
+-#elif defined(__linux__)
++#elif (defined(__linux__) || defined(__freeos__))
+     const char *xdgRuntimeDirectory = getenv("XDG_RUNTIME_DIR");
+     if (xdgRuntimeDirectory != nullptr &&
+         xdgRuntimeDirectory[0] != '\0' &&
+diff --git a/src/coreclr/pal/src/thread/context.cpp b/src/coreclr/pal/src/thread/context.cpp
+index dea7a40ad..a146f0434 100644
+--- a/src/coreclr/pal/src/thread/context.cpp
++++ b/src/coreclr/pal/src/thread/context.cpp
+@@ -1373,6 +1373,12 @@ Return value :
+     information.
+ 
+ --*/
++#ifdef __freeos__
++// Ядро FossAi кладёт siginfo Linux, а у picolibc SI_USER = 1.
++#undef SI_USER
++#define SI_USER 0
++#define SI_KERNEL 0x80
++#endif
+ #ifdef ILL_ILLOPC
+ // If si_code values are available for all signals, use those.
+ DWORD CONTEXTGetExceptionCodeForSignal(const siginfo_t *siginfo,
+@@ -2168,7 +2174,7 @@ DBG_FlushInstructionCache(
+                           IN LPCVOID lpBaseAddress,
+                           IN SIZE_T dwSize)
+ {
+-#if defined(__linux__) && defined(HOST_ARM)
++#if (defined(__linux__) || defined(__freeos__)) && defined(HOST_ARM)
+     // On Linux/arm (at least on 3.10) we found that there is a problem with __do_cache_op (arch/arm/kernel/traps.c)
+     // implementing cacheflush syscall. cacheflush flushes only the first page in range [lpBaseAddress, lpBaseAddress + dwSize)
+     // and leaves other pages in undefined state which causes random tests failures (often due to SIGSEGV) with no particular pattern.
+diff --git a/src/coreclr/pal/src/thread/process.cpp b/src/coreclr/pal/src/thread/process.cpp
+index 250dcb9d1..393c61385 100644
+--- a/src/coreclr/pal/src/thread/process.cpp
++++ b/src/coreclr/pal/src/thread/process.cpp
+@@ -62,7 +62,7 @@ SET_DEFAULT_DEBUG_CHANNEL(PROCESS); // some headers have code with asserts, so d
+ #include <limits.h>
+ #include <vector>
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+ #include <linux/membarrier.h>
+ #include <sys/syscall.h>
+ #define membarrier(...) syscall(__NR_membarrier, __VA_ARGS__)
+@@ -2861,7 +2861,7 @@ InitializeFlushProcessWriteBuffers()
+     _ASSERTE(s_helperPage == 0);
+     _ASSERTE(s_flushUsingMemBarrier == 0);
+ 
+-#if defined(__linux__) || HAVE_SYS_MEMBARRIER_H
++#if (defined(__linux__) || defined(__freeos__)) || HAVE_SYS_MEMBARRIER_H
+ 
+ #ifdef TARGET_ANDROID
+     // Avoid calling membarrier on older Android versions where membarrier
+@@ -2902,7 +2902,13 @@ InitializeFlushProcessWriteBuffers()
+     // Locking the page ensures that it stays in memory during the two mprotect
+     // calls in the FlushProcessWriteBuffers below. If the page was unmapped between
+     // those calls, they would not have the expected effect of generating IPI.
+-    int status = mlock(s_helperPage, GetVirtualPageSize());
++    #ifdef __freeos__
++        // FossAi: безымянную память ядро не вытесняет, а mlock у libc - отказ.
++        int status = 0;
++        (void)mlock(s_helperPage, GetVirtualPageSize());
++#else
++        int status = mlock(s_helperPage, GetVirtualPageSize());
++#endif
+ 
+     if (status != 0)
+     {
+@@ -2941,7 +2947,7 @@ PALAPI
+ FlushProcessWriteBuffers()
+ {
+ #ifndef TARGET_WASM
+-#if defined(__linux__) || HAVE_SYS_MEMBARRIER_H
++#if (defined(__linux__) || defined(__freeos__)) || HAVE_SYS_MEMBARRIER_H
+     if (s_flushUsingMemBarrier)
+     {
+         int status = membarrier(MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0);
+diff --git a/src/coreclr/vm/ceemain.cpp b/src/coreclr/vm/ceemain.cpp
+index fedaf3327..55668558f 100644
+--- a/src/coreclr/vm/ceemain.cpp
++++ b/src/coreclr/vm/ceemain.cpp
+@@ -467,6 +467,14 @@ void InitGSCookie()
+ 
+     volatile GSCookie * pGSCookiePtr = GetProcessGSCookiePtr();
+ 
++#ifdef __freeos__
++    // FossAi: страницы образа программы ядро не перепрашивает (mprotect на
++    // них - EFAULT), и печенье остаётся постоянным нулём из .rodata. Проверка
++    // GS (переполнение буфера на стеке) работает, только значение предсказуемо.
++    (void)pGSCookiePtr;
++    return;
++#endif
++
+     // The GS cookie is stored in a read only data segment
+     DWORD oldProtection;
+     if(!ClrVirtualProtect((LPVOID)pGSCookiePtr, sizeof(GSCookie), PAGE_READWRITE, &oldProtection))
+diff --git a/src/coreclr/vm/finalizerthread.cpp b/src/coreclr/vm/finalizerthread.cpp
+index ef5949ec0..2d7800de9 100644
+--- a/src/coreclr/vm/finalizerthread.cpp
++++ b/src/coreclr/vm/finalizerthread.cpp
+@@ -16,7 +16,7 @@
+ 
+ BOOL FinalizerThread::fQuitFinalizer = FALSE;
+ 
+-#if defined(__linux__) && defined(FEATURE_EVENT_TRACE)
++#if (defined(__linux__) || defined(__freeos__)) && defined(FEATURE_EVENT_TRACE)
+ #include "minipal/time.h"
+ #define LINUX_HEAP_DUMP_TIME_OUT 10000
+ 
+@@ -311,7 +311,7 @@ void FinalizerThread::WaitForFinalizerEvent (CLREvent *event)
+             cEventsForWait,                           // # objects to wait on
+             &(MHandles[uiEventIndexOffsetForWait]),   // array of objects to wait on
+             FALSE,          // bWaitAll == FALSE, so wait for first signal
+-#if defined(__linux__) && defined(FEATURE_EVENT_TRACE)
++#if (defined(__linux__) || defined(__freeos__)) && defined(FEATURE_EVENT_TRACE)
+             LINUX_HEAP_DUMP_TIME_OUT,
+ #else
+             INFINITE,       // timeout
+@@ -340,7 +340,7 @@ void FinalizerThread::WaitForFinalizerEvent (CLREvent *event)
+             break;
+         case (WAIT_OBJECT_0 + kFinalizer):
+             return;
+-#if defined(__linux__) && defined(FEATURE_EVENT_TRACE)
++#if (defined(__linux__) || defined(__freeos__)) && defined(FEATURE_EVENT_TRACE)
+         case (WAIT_TIMEOUT + kLowMemoryNotification):
+         case (WAIT_TIMEOUT + kFinalizer):
+             if (g_TriggerHeapDump)
+@@ -401,7 +401,7 @@ VOID FinalizerThread::FinalizerThreadWorker(void *args)
+             pWork = pNext;
+         }
+ 
+-#if defined(__linux__) && defined(FEATURE_EVENT_TRACE)
++#if (defined(__linux__) || defined(__freeos__)) && defined(FEATURE_EVENT_TRACE)
+         if (g_TriggerHeapDump && (minipal_lowres_ticks() > (LastHeapDumpTime + LINUX_HEAP_DUMP_TIME_OUT)))
+         {
+             s_forcedGCInProgress = true;
+diff --git a/src/coreclr/vm/finalizerthread.h b/src/coreclr/vm/finalizerthread.h
+index f76899fc6..ddf4b3501 100644
+--- a/src/coreclr/vm/finalizerthread.h
++++ b/src/coreclr/vm/finalizerthread.h
+@@ -9,7 +9,7 @@ class FinalizerThread
+ {
+     static BOOL fQuitFinalizer;
+ 
+-#if defined(__linux__) && defined(FEATURE_EVENT_TRACE)
++#if (defined(__linux__) || defined(__freeos__)) && defined(FEATURE_EVENT_TRACE)
+     static int64_t LastHeapDumpTime;
+ #endif
+ 
+diff --git a/src/coreclr/vm/gcenv.ee.cpp b/src/coreclr/vm/gcenv.ee.cpp
+index aebced6bd..b54aafa0e 100644
+--- a/src/coreclr/vm/gcenv.ee.cpp
++++ b/src/coreclr/vm/gcenv.ee.cpp
+@@ -1798,7 +1798,7 @@ void GCToEEInterface::VerifySyncTableEntry()
+ 
+ void GCToEEInterface::UpdateGCEventStatus(int currentPublicLevel, int currentPublicKeywords, int currentPrivateLevel, int currentPrivateKeywords)
+ {
+-#if defined(__linux__) && defined(FEATURE_EVENT_TRACE)
++#if (defined(__linux__) || defined(__freeos__)) && defined(FEATURE_EVENT_TRACE)
+     LIMITED_METHOD_CONTRACT;
+     // LTTng does not have a notion of enabling events via "keyword"/"level" but we have to
+     // somehow implement a similar behavior to it.
+diff --git a/src/coreclr/vm/pinvokeoverride.cpp b/src/coreclr/vm/pinvokeoverride.cpp
+index d8f1d0972..7263fdafb 100644
+--- a/src/coreclr/vm/pinvokeoverride.cpp
++++ b/src/coreclr/vm/pinvokeoverride.cpp
+@@ -10,7 +10,14 @@
+ #include "common.h"
+ #include "pinvokeoverride.h"
+ 
++#ifdef __freeos__
++// FossAi (путь 2): ICU ещё не перенесён, среда работает в инвариантной
++// глобализации, и System.Globalization.Native не собран. Вызов из CoreLib,
++// если он всё-таки случится, получит EntryPointNotFoundException.
++static const void* GlobalizationResolveDllImport(const char* name) { (void)name; return nullptr; }
++#else
+ extern "C" const void* GlobalizationResolveDllImport(const char* name);
++#endif
+ 
+ namespace
+ {
+diff --git a/src/coreclr/vm/threadstatics.cpp b/src/coreclr/vm/threadstatics.cpp
+index de54c2c0e..4bd4a5e06 100644
+--- a/src/coreclr/vm/threadstatics.cpp
++++ b/src/coreclr/vm/threadstatics.cpp
+@@ -1105,7 +1105,12 @@ bool CanJITOptimizeTLSAccess()
+     // For linux/x64, check if compiled coreclr as .so file and not single file.
+     // For single file, the `tls_index` might not be accurate.
+     // Do not perform this optimization in such case.
++#ifdef __freeos__
++    // FossAi: программа статическая, __tls_get_addr нет — JIT зовёт помощника.
++    optimizeThreadStaticAccess = false;
++#else
+     optimizeThreadStaticAccess = GetTlsIndexObjectAddress() != nullptr;
++#endif
+ #endif // !TARGET_APPLE && TARGET_UNIX && TARGET_AMD64
+ #endif
+ 
+@@ -1232,7 +1237,11 @@ void GetThreadLocalStaticBlocksInfo(CORINFO_THREAD_STATIC_BLOCKS_INFO* pInfo)
+ 
+     // For Linux/x64, get the address of tls_get_addr system method and the base address
+     // of struct that we will pass to it.
++#ifdef __freeos__
++    pInfo->tlsGetAddrFtnPtr = nullptr;
++#else
+     pInfo->tlsGetAddrFtnPtr = reinterpret_cast<void*>(&__tls_get_addr);
++#endif
+     pInfo->tlsIndexObject = GetTlsIndexObjectAddress();
+ 
+ #elif defined(TARGET_ARM64) || defined(TARGET_LOONGARCH64) || defined(TARGET_RISCV64)
+diff --git a/src/native/corehost/hostmisc/pal.unix.cpp b/src/native/corehost/hostmisc/pal.unix.cpp
+index c65ec1bb3..e02ce7042 100644
+--- a/src/native/corehost/hostmisc/pal.unix.cpp
++++ b/src/native/corehost/hostmisc/pal.unix.cpp
+@@ -39,7 +39,7 @@
+ #define DT_LNK 10
+ #endif
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+ #define PAL_CWD_SIZE 0
+ #elif defined(MAXPATHLEN)
+ #define PAL_CWD_SIZE MAXPATHLEN
+diff --git a/src/native/external/libunwind/include/tdep-x86_64/jmpbuf.h b/src/native/external/libunwind/include/tdep-x86_64/jmpbuf.h
+index c5dd87a77..ff4ade00d 100644
+--- a/src/native/external/libunwind/include/tdep-x86_64/jmpbuf.h
++++ b/src/native/external/libunwind/include/tdep-x86_64/jmpbuf.h
+@@ -23,7 +23,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
+ 
+-#if defined __linux__ || defined __sun
++#if (defined __linux__ || defined __freeos__) || defined __sun
+ 
+ /* Use glibc's jump-buffer indices; NPTL peeks at SP:
+    https://sourceware.org/git/gitweb.cgi?p=glibc.git;a=blob;f=sysdeps/x86_64/jmpbuf-offsets.h;h=ea94a1f90554deecceaf995ca5ee485ae8bffab7;hb=HEAD */
+diff --git a/src/native/external/libunwind/include/tdep-x86_64/libunwind_i.h b/src/native/external/libunwind/include/tdep-x86_64/libunwind_i.h
+index 683b397f8..362a87af1 100644
+--- a/src/native/external/libunwind/include/tdep-x86_64/libunwind_i.h
++++ b/src/native/external/libunwind/include/tdep-x86_64/libunwind_i.h
+@@ -236,7 +236,7 @@ dwarf_put (struct dwarf_cursor *c, dwarf_loc_t loc, unw_word_t val)
+ #define tdep_get_exe_image_path         UNW_ARCH_OBJ(get_exe_image_path)
+ #define tdep_access_reg                 UNW_OBJ(access_reg)
+ #define tdep_access_fpreg               UNW_OBJ(access_fpreg)
+-#if __linux__
++#if defined(__linux__) || defined(__freeos__)
+ # define tdep_fetch_frame               UNW_OBJ(fetch_frame)
+ # define tdep_cache_frame               UNW_OBJ(cache_frame)
+ # define tdep_reuse_frame               UNW_OBJ(reuse_frame)
+@@ -283,7 +283,7 @@ extern int tdep_access_reg (struct cursor *c, unw_regnum_t reg,
+                             unw_word_t *valp, int write);
+ extern int tdep_access_fpreg (struct cursor *c, unw_regnum_t reg,
+                               unw_fpreg_t *valp, int write);
+-#if __linux__
++#if defined(__linux__) || defined(__freeos__)
+ extern void tdep_fetch_frame (struct dwarf_cursor *c, unw_word_t ip,
+                               int need_unwind_info);
+ extern int tdep_cache_frame (struct dwarf_cursor *c);
+diff --git a/src/native/external/libunwind/src/dwarf/Gfind_proc_info-lsb.c b/src/native/external/libunwind/src/dwarf/Gfind_proc_info-lsb.c
+index 7e681477d..32fc54a3c 100644
+--- a/src/native/external/libunwind/src/dwarf/Gfind_proc_info-lsb.c
++++ b/src/native/external/libunwind/src/dwarf/Gfind_proc_info-lsb.c
+@@ -46,7 +46,7 @@ struct table_entry
+ 
+ #ifndef UNW_REMOTE_ONLY
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+ #include "os-linux.h"
+ #endif
+ 
+@@ -218,7 +218,7 @@ load_debug_frame (const char *file, char **buf, size_t *bufsize, int is_local,
+ static int
+ find_binary_for_address (unw_word_t ip, char *name, size_t name_size)
+ {
+-#if defined(__linux__) && (!UNW_REMOTE_ONLY)
++#if (defined(__linux__) || defined(__freeos__)) && (!UNW_REMOTE_ONLY)
+   struct map_iterator mi;
+   int found = 0;
+   int pid = getpid ();
+diff --git a/src/native/external/libunwind/src/x86_64/getcontext.S b/src/native/external/libunwind/src/x86_64/getcontext.S
+index a08fccd6c..e8fdb985f 100644
+--- a/src/native/external/libunwind/src/x86_64/getcontext.S
++++ b/src/native/external/libunwind/src/x86_64/getcontext.S
+@@ -57,7 +57,7 @@ _Ux86_64_getcontext:
+ 	movq %rax, UC_MCONTEXT_GREGS_RAX(%rdi)
+ 	movq %rcx, UC_MCONTEXT_GREGS_RCX(%rdi)
+ 
+-#if defined __linux__ || defined __sun
++#if (defined __linux__ || defined __freeos__) || defined __sun
+ 	/* Save fp state (not needed, except for setcontext not
+ 	   restoring garbage).  */
+ 	leaq UC_MCONTEXT_FPREGS_MEM(%rdi),%r8
+diff --git a/src/native/external/libunwind/src/x86_64/init.h b/src/native/external/libunwind/src/x86_64/init.h
+index f4b7cf5dc..fb1c4e731 100644
+--- a/src/native/external/libunwind/src/x86_64/init.h
++++ b/src/native/external/libunwind/src/x86_64/init.h
+@@ -28,7 +28,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
+ #include "unwind_i.h"
+ 
+ /* Avoid a trip to x86_64_r_uc_addr() for purely local initialisation. */
+-#if defined UNW_LOCAL_ONLY && defined __linux__
++#if defined UNW_LOCAL_ONLY && (defined __linux__ || defined __freeos__)
+ # define REG_INIT_LOC(c, rlc, ruc) \
+     DWARF_LOC ((unw_word_t) &dwarf_get_uc(&c->dwarf)->uc_mcontext.gregs[REG_ ## ruc], 0)
+ 
+diff --git a/src/native/external/libunwind/src/x86_64/setcontext.S b/src/native/external/libunwind/src/x86_64/setcontext.S
+index 17c4b94ba..355709d9e 100644
+--- a/src/native/external/libunwind/src/x86_64/setcontext.S
++++ b/src/native/external/libunwind/src/x86_64/setcontext.S
+@@ -37,7 +37,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
+ 
+ _Ux86_64_setcontext:
+ 
+-#if defined __linux__ || defined __sun
++#if (defined __linux__ || defined __freeos__) || defined __sun
+         /* restore fp state */
+ #ifdef UC_MCONTEXT_FPREGS_PTR
+ 	mov    UC_MCONTEXT_FPREGS_PTR(%rdi),%r8
+diff --git a/src/native/external/libunwind/src/x86_64/siglongjmp.S b/src/native/external/libunwind/src/x86_64/siglongjmp.S
+index c75d027c0..f8426169a 100644
+--- a/src/native/external/libunwind/src/x86_64/siglongjmp.S
++++ b/src/native/external/libunwind/src/x86_64/siglongjmp.S
+@@ -30,7 +30,7 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
+ 	.globl _UI_siglongjmp_cont
+ 	.type _UI_siglongjmp_cont, @function
+ _UI_siglongjmp_cont:
+-#if defined(__linux__) || defined(__QNX__)
++#if (defined(__linux__) || defined(__freeos__)) || defined(__QNX__)
+ 	retq
+ #elif defined(__FreeBSD__)
+ 	pushq	%rax		/* return address */
+diff --git a/src/native/external/libunwind/src/x86_64/ucontext_i.h b/src/native/external/libunwind/src/x86_64/ucontext_i.h
+index a4c0d3402..df39fe0f3 100644
+--- a/src/native/external/libunwind/src/x86_64/ucontext_i.h
++++ b/src/native/external/libunwind/src/x86_64/ucontext_i.h
+@@ -22,7 +22,7 @@ LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
+ OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION
+ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.  */
+ 
+-#if defined __linux__
++#if (defined __linux__ || defined __freeos__)
+ #define UC_MCONTEXT_GREGS_R8    0x28
+ #define UC_MCONTEXT_GREGS_R9    0x30
+ #define UC_MCONTEXT_GREGS_R10   0x38
+diff --git a/src/native/libs/CMakeLists.txt b/src/native/libs/CMakeLists.txt
+index cf8b2b47f..5a1ecfb24 100644
+--- a/src/native/libs/CMakeLists.txt
++++ b/src/native/libs/CMakeLists.txt
+@@ -115,7 +115,7 @@ add_subdirectory(System.IO.Compression.Native)
+ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+     include(configure.cmake)
+ 
+-    if (NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS)
++    if (NOT CLR_CMAKE_TARGET_FOSSAI AND NOT CLR_CMAKE_TARGET_BROWSER AND NOT CLR_CMAKE_TARGET_WASI AND NOT CLR_CMAKE_TARGET_IOS AND NOT CLR_CMAKE_TARGET_TVOS)
+         add_subdirectory(System.IO.Ports.Native)
+     endif ()
+ 
+@@ -145,10 +145,17 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+         endif ()
+     endif ()
+ 
++    if (CLR_CMAKE_TARGET_FOSSAI)
++        add_compile_options(-include fossai-native.h)
++    endif ()
+     add_subdirectory(System.Native)
+-    add_subdirectory(System.Globalization.Native)
++    # FossAi (родной CoreCLR): без ICU (инвариантная глобализация), без GSSAPI и
++    # OpenSSL на первом этапе.
++    if (NOT CLR_CMAKE_TARGET_FOSSAI)
++        add_subdirectory(System.Globalization.Native)
++    endif ()
+ 
+-    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
++    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_FOSSAI)
+         # skip for now
+     elseif (CLR_CMAKE_TARGET_APPLE)
+         if (NOT CLR_CMAKE_TARGET_TVOS) # no gssapi on tvOS, see https://developer.apple.com/documentation/gss
+diff --git a/src/native/libs/System.Native/pal_io.c b/src/native/libs/System.Native/pal_io.c
+index 75539069a..cfbf2923f 100644
+--- a/src/native/libs/System.Native/pal_io.c
++++ b/src/native/libs/System.Native/pal_io.c
+@@ -70,7 +70,7 @@ extern int     getpeereid(int, uid_t *__restrict__, gid_t *__restrict__);
+ #include <procfs.h>
+ #endif
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+ #include <sys/utsname.h>
+ 
+ // Ensure FICLONE is defined for all Linux builds.
+@@ -361,6 +361,19 @@ intptr_t SystemNative_Dup(intptr_t oldfd)
+     // The main use cases for dup are setting up the classic Unix dance of setting up file descriptors in advance of performing a fork. Since WASI has no fork, these don't apply.
+     // https://github.com/bytecodealliance/wasmtime/blob/b2fefe77148582a9b8013e34fe5808ada82b6efc/docs/WASI-rationale.md#why-no-dup
+     result = oldfd;
++#endif
++#ifdef __freeos__
++    // FossAi: стандартные потоки родной программы - не места таблицы
++    // дескрипторов ядра, и dup(0..2) отвечает EBADF. Console держит сам поток
++    // (как ветка WASI выше): закроется он только с концом программы.
++    if (result < 0 && errno == EBADF && oldfd >= 0 && oldfd <= 2)
++    {
++        struct stat st;
++        if (fstat((int)oldfd, &st) == 0)
++        {
++            result = (int)oldfd;
++        }
++    }
+ #endif
+     return result;
+ }
+@@ -1284,7 +1297,7 @@ static int32_t CopyFile_ReadWrite(int inFd, int outFd)
+ #endif // !HAVE_FCOPYFILE
+ 
+ 
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+ static ssize_t CopyFileRange(int inFd, int outFd, size_t len)
+ {
+     return syscall(__NR_copy_file_range, inFd, NULL, outFd, NULL, len, 0);
+@@ -1338,7 +1351,7 @@ int32_t SystemNative_CopyFile(intptr_t sourceFd, intptr_t destinationFd, int64_t
+ 
+     // Certain files (e.g. procfs) may return a size of 0 even though reading them will
+     // produce data. We use plain read/write for those.
+-#ifdef FICLONE
++#if defined(FICLONE) && !defined(__freeos__)
+     // Try copying data using a copy-on-write clone. This shares storage between the files.
+     if (sourceLength != 0)
+     {
+@@ -1350,7 +1363,7 @@ int32_t SystemNative_CopyFile(intptr_t sourceFd, intptr_t destinationFd, int64_t
+         copied = ret == 0;
+     }
+ #endif
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+     if (SupportsCopyFileRange() && !copied && sourceLength != 0)
+     {
+         do
+diff --git a/src/native/libs/System.Native/pal_networking.c b/src/native/libs/System.Native/pal_networking.c
+index 8abf91164..0b4245c1a 100644
+--- a/src/native/libs/System.Native/pal_networking.c
++++ b/src/native/libs/System.Native/pal_networking.c
+@@ -1733,7 +1733,7 @@ int32_t SystemNative_Accept(intptr_t socket, uint8_t* socketAddress, int32_t* so
+         errno = oldErrno;
+     }
+ #endif
+-#if !defined(__linux__)
++#if !(defined(__linux__) || defined(__freeos__))
+     // On macOS and FreeBSD new socket inherits flags from accepting fd.
+     // Our socket code expects new socket to be in blocking mode by default.
+     if ((accepted != -1) && SystemNative_FcntlSetIsNonBlocking(accepted, 0) != 0)
+@@ -1796,7 +1796,7 @@ int32_t SystemNative_Connect(intptr_t socket, uint8_t* socketAddress, int32_t so
+     return err == 0 ? Error_SUCCESS : SystemNative_ConvertErrorPlatformToPal(errno);
+ }
+ 
+-#if defined(__linux__) && !defined(TCP_FASTOPEN_CONNECT)
++#if (defined(__linux__) || defined(__freeos__)) && !defined(TCP_FASTOPEN_CONNECT)
+ // fixup if compiled against old Kernel headers.
+ // Can be removed once we have at least 4.11
+ #define TCP_FASTOPEN_CONNECT 30
+@@ -3560,7 +3560,7 @@ int32_t SystemNative_Disconnect(intptr_t socket)
+     int fd = ToFileDescriptor(socket);
+     int err;
+ 
+-#if defined(__linux__)
++#if (defined(__linux__) || defined(__freeos__))
+     // On Linux, we can disconnect a socket by connecting to AF_UNSPEC.
+     // For TCP sockets, this causes an abortive close.
+ 
+diff --git a/src/native/libs/System.Native/pal_process.c b/src/native/libs/System.Native/pal_process.c
+index ca982ebbf..bfd48b333 100644
+--- a/src/native/libs/System.Native/pal_process.c
++++ b/src/native/libs/System.Native/pal_process.c
+@@ -142,7 +142,7 @@ static int compare_groups(const void * a, const void * b)
+ 
+ static int SetGroups(uint32_t* userGroups, int32_t userGroupsLength, uint32_t* processGroups)
+ {
+-#if defined(__linux__) || defined(TARGET_WASM)
++#if (defined(__linux__) || defined(__freeos__)) || defined(TARGET_WASM)
+     size_t platformGroupsLength = Int32ToSizeT(userGroupsLength);
+ #else // BSD
+     int platformGroupsLength = userGroupsLength;
+diff --git a/src/native/libs/System.Native/pal_uid.c b/src/native/libs/System.Native/pal_uid.c
+index 0f94484ca..e6e4de705 100644
+--- a/src/native/libs/System.Native/pal_uid.c
++++ b/src/native/libs/System.Native/pal_uid.c
+@@ -17,7 +17,7 @@
+ // Linux c-libraries (glibc, musl) provide a thread-safe getgrouplist.
+ // OSX man page mentions explicitly the implementation is not thread safe,
+ // due to using getgrent.
+-#ifndef __linux__
++#if !defined(__linux__) && !defined(__freeos__)
+ #define USE_GROUPLIST_LOCK
+ #endif
+ 
+@@ -45,10 +45,15 @@ static int32_t ConvertNativePasswdToPalPasswd(int error, struct passwd* nativePw
+     // 0 returned with non-null result (guaranteed to be set to pwd arg) -> success
+     assert(result == nativePwd);
+     pwd->Name = nativePwd->pw_name;
++#ifdef __freeos__
++    pwd->Password = NULL;
++    pwd->UserInfo = NULL;
++#else
+     pwd->Password = nativePwd->pw_passwd;
++    pwd->UserInfo = nativePwd->pw_gecos;
++#endif
+     pwd->UserId = nativePwd->pw_uid;
+     pwd->GroupId = nativePwd->pw_gid;
+-    pwd->UserInfo = nativePwd->pw_gecos;
+     pwd->HomeDirectory = nativePwd->pw_dir;
+     pwd->Shell = nativePwd->pw_shell;
+     return 0;
+diff --git a/src/native/minipal/cpucount.c b/src/native/minipal/cpucount.c
+index 0298724a8..6d4ffd8d3 100644
+--- a/src/native/minipal/cpucount.c
++++ b/src/native/minipal/cpucount.c
+@@ -8,7 +8,7 @@
+ 
+ int minipal_get_cpu_max_possible_count(void)
+ {
+-#if defined(__linux__)
++#if (defined(__linux__) || defined(__freeos__))
+     FILE* f = fopen("/sys/devices/system/cpu/possible", "r");
+     if (f != NULL)
+     {
+diff --git a/src/native/minipal/debugger.c b/src/native/minipal/debugger.c
+index 763f12079..85e44ad52 100644
+--- a/src/native/minipal/debugger.c
++++ b/src/native/minipal/debugger.c
+@@ -18,7 +18,7 @@
+ #if defined(_WIN32)
+ #include <windows.h>
+ #define MINIPAL_DEBUGGER_PRESENT_CHECK
+-#elif defined(__linux__)
++#elif (defined(__linux__) || defined(__freeos__))
+ #include <stdio.h>
+ #define MINIPAL_DEBUGGER_PRESENT_CHECK
+ #elif defined(__APPLE__) || defined(__FreeBSD__)
+@@ -61,7 +61,7 @@ bool minipal_is_native_debugger_present(void)
+ #if defined(_WIN32)
+     return IsDebuggerPresent();
+ 
+-#elif defined(__linux__)
++#elif (defined(__linux__) || defined(__freeos__))
+     bool debugger_present = false;
+     char buf[2048];
+ 
+diff --git a/src/native/minipal/getexepath.h b/src/native/minipal/getexepath.h
+index c06428124..e69fde247 100644
+--- a/src/native/minipal/getexepath.h
++++ b/src/native/minipal/getexepath.h
+@@ -7,6 +7,9 @@
+ #include <errno.h>
+ #include <limits.h>
+ #include <stdlib.h>
++#ifdef __freeos__
++#include <string.h>
++#endif
+ 
+ #if defined(__APPLE__)
+ #include <mach-o/dyld.h>
+@@ -82,12 +85,21 @@ static inline char* minipal_getexepath(void)
+         return NULL;
+     }
+ 
++    return strdup(path);
++#elif defined(__freeos__)
++    // FossAi: /proc/self/exe нет; путь программы знает хост (fossai_set_exe_path).
++    const char* path = fossai_get_exe_path();
++    if (path == NULL)
++    {
++        errno = ENOENT;
++        return NULL;
++    }
+     return strdup(path);
+ #elif defined(TARGET_WASM)
+     // This is a packaging convention that our tooling should enforce.
+     return strdup("/managed");
+ #else
+-#ifdef __linux__
++#if defined(__linux__) || defined(__freeos__)
+     const char* symlinkEntrypointExecutable = "/proc/self/exe";
+ #else
+     const char* symlinkEntrypointExecutable = "/proc/curproc/exe";
+diff --git a/src/native/minipal/thread.h b/src/native/minipal/thread.h
+index b5532c315..cd283ad6a 100644
+--- a/src/native/minipal/thread.h
++++ b/src/native/minipal/thread.h
+@@ -66,6 +66,8 @@ static inline size_t minipal_get_current_thread_id_no_cache(void)
+     tid = (size_t)pthread_self();
+ #elif defined(__wasm)
+     tid = (size_t)(void*)pthread_self();
++#elif defined(__freeos__)
++    tid = (size_t)pthread_getthreadid_np();
+ #else
+ #error "Unsupported platform"
+ #endif

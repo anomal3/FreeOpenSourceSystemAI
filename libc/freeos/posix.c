@@ -803,11 +803,14 @@ long sysconf(int name) {
         if (code < 0) {
             return freeos_set_errno(code);
         }
+        /* `SysInfo` считает память в байтах (`user_abi::SysInfo`), а POSIX
+         * спрашивает страницы: до 21.12 здесь отдавались байты, и программа,
+         * умножившая ответ на `_SC_PAGESIZE` (GC CoreCLR), видела терабайты. */
         if (name == _SC_PHYS_PAGES) {
-            return (long)info.frames_total;
+            return (long)(info.frames_total / 4096);
         }
         if (name == _SC_AVPHYS_PAGES) {
-            return (long)info.frames_free;
+            return (long)(info.frames_free / 4096);
         }
         return info.cpus > 0 ? (long)info.cpus : 1;
     }

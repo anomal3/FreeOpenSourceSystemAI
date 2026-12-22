@@ -691,7 +691,14 @@ void *sbrk(ptrdiff_t increment) {
  * бывает то «читать и писать», то «читать и исполнять», и переключает её ядро
  * по обращению. Без этого флага «писать и исполнять» — отказ, как и был. */
 /* Безымянная память с подсказкой; `MAP_FIXED` — только если ядро положило её
- * ровно по адресу. */
+ * ровно по адресу.
+ *
+ * `MAP_FIXED` поверх **своей же** безымянной памяти (21.12, родной CoreCLR):
+ * так GC и PAL CoreCLR «списывают» память — `mmap(addr, PROT_NONE, MAP_FIXED)`
+ * поверх выданного, и ждут, что страницы уйдут, а адреса останутся за ними.
+ * Ядро чужие области не снимает, поэтому libc снимает их сама (`munmap` того же
+ * куска — частичный `munmap` есть с фазы 56) и просит тот же адрес снова. Не
+ * вышло (адрес занят чем-то, что не снимается) — `EINVAL`, как и раньше. */
 static void *anon_map(void *addr, size_t len, long kind, int flags) {
     long got = freeos_syscall(SYS_MMAP, (long)len, kind, (long)addr);
     if (got < 0) {
@@ -700,6 +707,15 @@ static void *anon_map(void *addr, size_t len, long kind, int flags) {
     }
     if ((flags & MAP_FIXED) != 0 && (void *)got != addr) {
         freeos_syscall(SYS_MUNMAP, got, (long)len, 0);
+        if (freeos_syscall(SYS_MUNMAP, (long)addr, (long)len, 0) >= 0) {
+            got = freeos_syscall(SYS_MMAP, (long)len, kind, (long)addr);
+            if (got >= 0 && (void *)got == addr) {
+                return (void *)got;
+            }
+            if (got >= 0) {
+                freeos_syscall(SYS_MUNMAP, got, (long)len, 0);
+            }
+        }
         errno = EINVAL;
         return MAP_FAILED;
     }
@@ -718,9 +734,11 @@ void *mmap(void *addr, size_t len, int prot, int flags, int fd, off_t offset) {
         }
         return anon_map(addr, len, FREEOS_MAP_JIT, flags);
     }
-    if ((prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0) {
+    if ((prot & PROT_WRITE) != 0 && (prot & PROT_EXEC) != 0 && (flags & MAP_ANONYMOUS) == 0) {
         /* W^X — правило системы. `EACCES` — ответ POSIX на права, которых не
-         * дадут. */
+         * дадут. Безымянную память «на запись и исполнение» (21.12, родной
+         * CoreCLR) решает ядро: с правом пакета `jit` она становится памятью
+         * кода, без него `mprotect` ниже откажет тем же `EACCES`. */
         errno = EACCES;
         return MAP_FAILED;
     }

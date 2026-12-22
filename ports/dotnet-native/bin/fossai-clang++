@@ -1,0 +1,22 @@
+#!/bin/sh
+# Компилятор для сборки родного CoreCLR (путь 2): те же флаги, что у freeos-cc
+# (crates/freeos-cc: compile_flags, compile_command), но язык — по имени
+# (fossai-clang / fossai-clang++), а не по окончанию файла: CoreCLR собирает
+# предкомпилированные заголовки (-x c++-header), их freeos-cc не понимает.
+# Компоновку исполняемых файлов отдаёт freeos-cc — у него сценарий и crt0.
+SR=${FREEOS_SYSROOT:-/work/build/toolchain/sysroot}/x86_64
+case "$0" in *++) lang=cxx; FCC=x86_64-freeos-c++ ;; *) lang=c; FCC=x86_64-freeos-cc ;; esac
+link=1
+for a in "$@"; do
+    case "$a" in -c|-S|-E|-M|-MM) link=0 ;; esac
+done
+if [ $link = 1 ]; then
+    exec $FCC "$@"
+fi
+set -- --target=x86_64-unknown-linux-elf -ffreestanding -fstack-protector-strong \
+    -mstack-protector-guard=global -fPIE -D__freeos__=1 -D__FreeOS__=1 -D__FossAi__=1 \
+    -D_POSIX_THREADS=1 -D_POSIX_MONOTONIC_CLOCK=200112L \
+    -U__linux__ -U__linux -Ulinux -U__gnu_linux__ -U__unix__ -U__unix -Uunix -nostdinc \
+    $( [ $lang = cxx ] && echo "-fhosted -D_GNU_SOURCE=1 -isystem$SR/include/c++/v1" ) \
+    -isystem$SR/include -idirafter$(ls -d /usr/lib/llvm-22/lib/clang/*/include | tail -1) "$@"
+if [ $lang = cxx ]; then exec clang++ "$@"; else exec clang "$@"; fi
