@@ -1027,10 +1027,13 @@ pub fn screen_size() -> (u32, u32) {
 fn with_desktop<R>(action: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
     let mut desktop = DESKTOP.lock().take()?;
     let _held = Held::start(core::panic::Location::caller());
+    DESKTOP_HOLDER.store(u64::from(crate::sched::current().as_u32()) + 1, Ordering::Release);
     // Вывод, отложенный, пока стол был у другого, — раньше своего действия:
     // иначе строки программы встали бы на экран не в том порядке, в каком она
     // их напечатала.
     flush_deferred(&mut desktop);
+    // И действия, отложенные тем же путём (22.12, [`with_desktop_later`]).
+    run_later(&mut desktop);
     // A program the desktop starts (Start, a shortcut, a file opened) has no
     // terminal: its output goes to the kernel log, not into the first tab
     // of the terminal (29.11, `sched::detached`).
@@ -1058,13 +1061,91 @@ fn with_desktop<R>(action: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
     // очереди до следующего кадра — а следующего могло и не быть.
     loop {
         let mut slot = DESKTOP.lock();
+        if !LATER.lock().is_empty() {
+            drop(slot);
+            run_later(&mut desktop);
+            continue;
+        }
         let Some((session, text)) = take_deferred() else {
+            DESKTOP_HOLDER.store(0, Ordering::Release);
             *slot = Some(desktop);
             return Some(result);
         };
         drop(slot);
         feed_session(&mut desktop, session, &text);
         desktop.present();
+    }
+}
+
+/// Действие со столом, отложенное до его возврата ([`with_desktop_later`]).
+type Later = alloc::boxed::Box<dyn FnOnce(&mut Compositor) + Send>;
+
+/// Действия человека, пришедшие, пока стол был у другой задачи (22.12).
+///
+/// [`with_desktop`] при занятом столе отвечает `None`, и действие, чей
+/// ответ никто не проверял, пропадало молча: Ctrl+Shift+W в сценарии
+/// `terminal` не закрывал вторую вкладку, пока её оболочка печатала
+/// приглашение (та тоже задача `shell` и тоже берёт стол). Теперь такое
+/// действие ждёт здесь, и исполняет его тот, кто стол вернёт, — как вывод
+/// в [`DEFERRED`].
+static LATER: SpinLock<alloc::vec::Vec<Later>> = SpinLock::new(alloc::vec::Vec::new());
+
+/// Больше отложенных действий не копить: стола нет так долго, что дело не в
+/// гонке.
+const LATER_MAX: usize = 256;
+
+/// Задача, у которой сейчас стол: номер + 1 (0 — ни у кого). Ставит и
+/// снимает [`with_desktop`] (снимает под замком стола, до возврата).
+static DESKTOP_HOLDER: AtomicU64 = AtomicU64::new(0);
+
+/// Стол сейчас у этой же задачи: ждать его нельзя — не дождётся.
+fn desktop_held_by_me() -> bool {
+    DESKTOP_HOLDER.load(Ordering::Acquire) == u64::from(crate::sched::current().as_u32()) + 1
+}
+
+/// Исполнить отложенные действия.
+fn run_later(desktop: &mut Compositor) {
+    loop {
+        let batch = core::mem::take(&mut *LATER.lock());
+        if batch.is_empty() {
+            return;
+        }
+        for action in batch {
+            action(desktop);
+        }
+    }
+}
+
+/// [`with_desktop`] для действия человека, которое нельзя потерять (22.12):
+/// стол свободен — сразу, занят — в очередь [`LATER`], исполнит вернувший
+/// стол (или следующий взявший). Не ждёт, поэтому годится и задаче, которая
+/// сама держит стол. Проверка «стол вынут» и постановка в очередь — под
+/// замком стола, как в [`write`]: вернувший стол смотрит очередь под ним же.
+fn with_desktop_later(action: impl FnOnce(&mut Compositor) + Send + 'static) {
+    let mut action = Some(action);
+    loop {
+        if with_desktop(|desktop| (action.take().expect("действие"))(desktop)).is_some() {
+            return;
+        }
+        if !graphics() {
+            return;
+        }
+        let slot = DESKTOP.lock();
+        if slot.is_some() {
+            // Стол вернули, пока мы шли сюда: ещё раз самим.
+            continue;
+        }
+        let mut later = LATER.lock();
+        let waiting = later.len();
+        if waiting < LATER_MAX && later.try_reserve(1).is_ok() {
+            later.push(alloc::boxed::Box::new(action.take().expect("действие")));
+            return;
+        }
+        // Печатать — без замков: вывод сам берёт стол.
+        drop(later);
+        drop(slot);
+        kprintln!("  desktop     : {waiting} deferred action(s) waiting, one dropped");
+        return;
     }
 }
 
@@ -1697,7 +1778,9 @@ fn with_session_window(session: usize, action: impl FnOnce(&mut Window)) {
 /// окне, где нажали «+» (Ctrl+Shift+T), иначе в ближайшем.
 pub fn add_tab(session: usize) -> bool {
     let wanted = NEW_TAB_IN.lock().take();
-    with_desktop(|desktop| {
+    // Стол бывает занят оболочкой другой вкладки (печатает приглашение):
+    // подождать его (22.12) - иначе Ctrl+Shift+T пропадал молча.
+    with_desktop_waiting(|desktop| {
         let target = wanted.filter(|app| desktop.index_of(*app).is_some()).or_else(|| desktop.front_terminal());
         let Some(window) = target.and_then(|app| desktop.find(app)) else {
             return false;
@@ -1720,9 +1803,11 @@ pub fn add_tab(session: usize) -> bool {
 
 /// Убрать вкладку сессии `session` (её оболочка закончилась). Окно, в
 /// котором она была последней, уходит вместе с ней (20.11: так кончается
-/// унесённое окно, когда в нём набрали `exit`).
+/// унесённое окно, когда в нём набрали `exit`). Стол занят — вкладка
+/// уходит, как только его вернут (22.12, [`with_desktop_later`]): прежде
+/// закрытие пропадало молча.
 pub fn remove_tab(session: usize) {
-    with_desktop(|desktop| {
+    with_desktop_later(move |desktop| {
         let app = desktop.terminal_app_of(session);
         if let Some(window) = desktop.terminal_of(session) {
             if window.remove_tab(session) {
@@ -2508,7 +2593,8 @@ fn with_desktop_waiting<T>(mut work: impl FnMut(&mut Compositor) -> T) -> Option
         if let Some(answer) = with_desktop(&mut work) {
             return Some(answer);
         }
-        if !graphics() {
+        // Стол у самой этой задачи (зовут из-под него): не дождаться (22.12).
+        if !graphics() || desktop_held_by_me() {
             return None;
         }
         crate::sched::sleep_ms(2);

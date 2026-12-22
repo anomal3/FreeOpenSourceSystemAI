@@ -31429,8 +31429,11 @@ pub const ALL: &[Scenario] = &[
             Step::Release,
             Step::Await("desktop     : drag released over the terminal at", 15_000),
             Step::Await("terminal    : dropped 1 path(s): /root/docs/plain.txt", 15_000),
-            Step::Await("files: 1 path(s) typed into the terminal", 15_000),
+            // 22.12: строку «Файлов» печатает программа после ответа
+            // `CLIP_DROP`, «paste typed» - оболочка, набрав путь: порядок
+            // двух строк журнала не задан.
             Step::Await("terminal    : paste typed", 15_000),
+            Step::AwaitAny("files: 1 path(s) typed into the terminal", 15_000),
             Step::Wait(800),
             Step::Key("home"),
             Step::Type("cat "),
@@ -31458,8 +31461,11 @@ pub const ALL: &[Scenario] = &[
             Step::Wait(800),
             Step::Release,
             Step::Await("terminal    : dropped 2 path(s): \"/root/docs/my file.txt\" /root/docs/plain.txt", 15_000),
-            Step::Await("files: 2 path(s) typed into the terminal", 15_000),
+            // 22.12: строку «Файлов» печатает программа после ответа
+            // `CLIP_DROP`, «paste typed» - оболочка, набрав путь: порядок
+            // двух строк журнала не задан.
             Step::Await("terminal    : paste typed", 15_000),
+            Step::AwaitAny("files: 2 path(s) typed into the terminal", 15_000),
             Step::Wait(800),
             Step::Shot("05-two-paths-typed"),
             Step::Absent("files: pasted"),

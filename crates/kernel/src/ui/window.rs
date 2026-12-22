@@ -2086,6 +2086,9 @@ impl Window {
         Some(LooseTab { session, grid: tab.grid, title, renamed })
     }
 
+    /// Сессия окна, отдавшего свою вкладку ([`Self::take_last_tab`]).
+    pub const NO_SESSION: usize = usize::MAX;
+
     /// Вынуть единственную вкладку окна (её бросили на полосу другого окна):
     /// окно остаётся без вкладок и сетки - его закрывают следом.
     pub fn take_last_tab(&mut self) -> Option<LooseTab> {
@@ -2107,6 +2110,13 @@ impl Window {
         self.tab_titles.clear();
         self.renamed.clear();
         self.tab_edit = None;
+        // Вкладка ушла (22.12): окно больше не держит ни одной сессии, и
+        // его закрытие не должно закрывать ушедшую вкладку
+        // (`Compositor::forget_terminal` берёт `active_session` окна без
+        // полосы). Прежде слияние окна в другое просило закрыть только что
+        // перенесённую вкладку - и Ctrl+Shift+W через 3 с после слияния
+        // глотался защитой от повтора (`shell::session::close`).
+        self.session = Self::NO_SESSION;
         Some(LooseTab { session, grid, title, renamed })
     }
 

@@ -5667,7 +5667,8 @@ impl Compositor {
     fn forget_terminal(window: &Window) {
         if window.app.is_terminal() {
             let sessions: Vec<usize> = if window.tab_sessions().is_empty() { alloc::vec![window.active_session()] } else { window.tab_sessions().to_vec() };
-            for session in sessions {
+            // Окно, отдавшее вкладку другому, сессий не держит (22.12).
+            for session in sessions.into_iter().filter(|session| *session != Window::NO_SESSION) {
                 super::request_tab(super::TabRequest::Close(session));
             }
         }

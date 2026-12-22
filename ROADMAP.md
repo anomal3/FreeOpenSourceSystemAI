@@ -85,9 +85,10 @@
 - Диспетчер задач (RustXaml): загрузка видеокарты от ядра, модули процесса в подробностях, значок в трее, перерисовка только изменившегося (в QEMU без KVM ест ЦП) — [22.12](docs/roadmap/2026-12-22.md), раздел «Диспетчер задач на RustXaml по образцу Argus».
 - Свой трей для программ Wine (winewayland в панель задач) — [29.11](docs/roadmap/2026-11-29.md).
 - Хвосты Chromium и стола (`rename` поверх открытого файла) — [29.11](docs/roadmap/2026-11-29.md).
-- RustXaml/appwiz: шаг CI с клоном RustForms на `ports/rustxaml/RUSTFORMS_REV` (без него в образе CI нет `/bin/appwiz`); ядро: `ui pin/unpin/pins` из `SYS_KERNEL_COMMAND` отвечает «no framebuffer» во время сборки кадра (`shell::ui_status`, `ui::is_active`) - [22.12](docs/roadmap/2026-12-22.md), раздел «Программы и компоненты» на RustXaml.
+- RustXaml/appwiz: шаг CI с клоном RustForms на `ports/rustxaml/RUSTFORMS_REV` (без него в образе CI нет `/bin/appwiz`) - [22.12](docs/roadmap/2026-12-22.md), раздел «Программы и компоненты» на RustXaml.
 
 ### ИИ-агенты и терминал
+- Ввод с серийной линии теряет знаки, пока оболочка держит стол сотни мс (раскладка двух мониторов после загрузки под нагрузкой: `desk-dnd` шаг 14, `echo b > …` без `>`) - [22.12](docs/roadmap/2026-12-22.md), раздел «Вкладки терминала и занятый стол».
 - DDK, этап 2: rustc и cargo компонента `ddk-rust` - **временный мост** (официальный дистрибутив Linux x86-64 через слой Linux); заменить родными программами FossAi (rustc на порте std freeos + родной LLVM - общий результат с «clang/lld родными»); крейт `fossai-driver`, шаблоны и `ddk ... --lang rust` остаются - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK этап 2: драйверы на Rust».
 - DDK, этап 1: настоящий агент (Claude Code/Codex) проходит `/opt/ddk/AGENTS.md` на драйвере, которого в системе нет; выкладка трекера с `/api/driver-submit` - [21.12](docs/roadmap/2026-12-21.md), раздел «DDK».
 - Codex TUI (`pidfd_open`), псевдотерминалы `/dev/ptmx`, Ctrl+C в raw-режиме, ответы терминала на OSC 10/11 и DECRQM, `io_uring_setup`; Gemini CLI, Claude Code, OpenCode проверены только до первых экранов — [29.11](docs/roadmap/2026-11-29.md).

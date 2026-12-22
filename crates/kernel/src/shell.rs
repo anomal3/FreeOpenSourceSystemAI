@@ -3297,6 +3297,21 @@ fn usb_status() {
 /// перед жестом — они накопительные, и без сброса жест делился бы на кадры
 /// загрузки.
 fn ui_status(argument: &str) {
+    // 21.12, «Программы и компоненты»: `ui pins`, `ui pin start|taskbar KEY`,
+    // `ui unpin KEY`. Стол им не нужен — только его настройки, поэтому и
+    // проверка `graphics`, а не `is_active` (22.12): та отвечает «нет», пока
+    // стол занят кадром или перечитывает папку рабочего стола, и `ui unpin`
+    // из `appwiz` получал «no framebuffer».
+    if matches!(argument.trim().split_whitespace().next(), Some("pins" | "pin" | "unpin")) {
+        if !ui::graphics() {
+            sprintln!("  ui       no framebuffer; the shell runs on the serial console");
+            return;
+        }
+        for line in ui::deskcfg::pin_command(argument.trim()) {
+            sprintln!("  ui {line}");
+        }
+        return;
+    }
     if !ui::is_active() {
         sprintln!("  ui       no framebuffer; the shell runs on the serial console");
         return;
@@ -3320,14 +3335,6 @@ fn ui_status(argument: &str) {
     // Тема значков (22.11): `ui icons glossy|crisp`.
     if let Some(words) = argument.trim().strip_prefix("icons") {
         ui::appicon::command(words);
-        return;
-    }
-    // 21.12, «Программы и компоненты»: `ui pins`, `ui pin start|taskbar KEY`,
-    // `ui unpin KEY`.
-    if matches!(argument.trim().split_whitespace().next(), Some("pins" | "pin" | "unpin")) {
-        for line in ui::deskcfg::pin_command(argument.trim()) {
-            sprintln!("  ui {line}");
-        }
         return;
     }
     if let Some(words) = argument.trim().strip_prefix("start") {
