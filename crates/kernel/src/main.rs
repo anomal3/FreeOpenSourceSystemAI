@@ -965,8 +965,11 @@ fn run_session(have_input: bool) -> ! {
                 kprintln!("  spawn amd failed: {err}");
             }
         }
-        // Журнал на живую флешку (15.11): снимает кольцо с самого начала, пишет,
-        // когда найдётся `\FREEOS\LOG.TXT`.
+    }
+    // Журнал на живую флешку (15.11): снимает кольцо с самого начала, пишет,
+    // когда найдётся `\FREEOS\LOG.TXT`. 21.12: the stick may be on EHCI
+    // (Intel 6/7/8-series ports that stay there), not only on xHCI.
+    if usb::xhci::is_present() || usb::ehci::is_present() {
         if let Err(err) = sched::spawn_daemon("sticklog", usb::stick_log::task) {
             kprintln!("  spawn stick log failed: {err}");
         }
