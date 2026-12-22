@@ -1,0 +1,57 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Avalonia.FossAi (21.12.2026): the FossAi platform backend for Avalonia 11.
+       Windows, input, clipboard, cursors, file dialogs (/bin/filedlg), scale and theme of the
+       desktop - through the FossAi window calls (crates/user-abi SYS_WIN*), reached from the real
+       .NET (CoreCLR linux-x64 of the `dotnet` component) through the SDK gate /dev/fossai-sdk
+       (libfossai.so, or ioctl straight from C# when the library is not there).
+       Drawing: Avalonia.Skia into the window surface itself (no copy), on the UI thread.
+       Nothing resident: the backend lives in the program's own process.
+
+       Avalonia.FossAi: платформа Avalonia 11 для FossAi - окна, ввод, буфер обмена, курсоры,
+       окна выбора файла, масштаб и тема стола через оконные вызовы FossAi (шлюз /dev/fossai-sdk). -->
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <AssemblyName>Avalonia.FossAi</AssemblyName>
+    <RootNamespace>Avalonia.FossAi</RootNamespace>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <!-- AVP1000/AVP1001: Avalonia marks platform interfaces [PrivateApi]/[NotClientImplementable];
+         a platform backend is exactly what implements them. CS1591: internal plumbing is documented
+         in comments, the public surface is UseFossAi() and FossAiPlatformOptions. -->
+    <NoWarn>$(NoWarn);AVP1000;AVP1001;AVP1002;AVA2001;AVA3001;CS1591</NoWarn>
+    <!-- A platform backend implements Avalonia's private platform interfaces: compile against the
+         real assemblies, and pin the exact Avalonia version in the package (Avalonia's rule). -->
+    <AvaloniaAccessUnstablePrivateApis>true</AvaloniaAccessUnstablePrivateApis>
+    <Avalonia_I_Want_To_Use_Private_Apis_In_Nuget_Package_And_Promise_To_Pin_The_Exact_Avalonia_Version_In_Package_Dependency>true</Avalonia_I_Want_To_Use_Private_Apis_In_Nuget_Package_And_Promise_To_Pin_The_Exact_Avalonia_Version_In_Package_Dependency>
+
+    <PackageId>Avalonia.FossAi</PackageId>
+    <Version>1.0.0</Version>
+    <Authors>FossAi</Authors>
+    <Description>FossAi platform for Avalonia 11: windows, input, clipboard, cursors, file dialogs, desktop scale and theme. Use AppBuilder.UseFossAi() (falls back to the usual desktop platform outside FossAi with UsePlatformDetect).</Description>
+    <PackageTags>fossai;avalonia</PackageTags>
+    <PackageLicenseExpression>GPL-3.0-or-later</PackageLicenseExpression>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="[11.3.12]" />
+    <PackageReference Include="Avalonia.Skia" Version="[11.3.12]" />
+    <!-- libSkiaSharp.so without fontconfig/freetype (FossAi has neither for Linux programs):
+         fonts come embedded (Avalonia.Fonts.Inter). -->
+    <PackageReference Include="SkiaSharp.NativeAssets.Linux.NoDependencies" Version="2.88.9" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.12" />
+  </ItemGroup>
+
+  <!-- The same rule for this project's own build. -->
+  <Import Project="buildTransitive\Avalonia.FossAi.targets" />
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="buildTransitive\Avalonia.FossAi.targets" Pack="true" PackagePath="buildTransitive\;build\" />
+  </ItemGroup>
+
+</Project>

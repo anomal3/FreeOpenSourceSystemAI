@@ -5048,19 +5048,28 @@ impl Program {
     /// сигналов, текущий каталог и `brk` — как у родителя. Номер процесса
     /// новому ставит его задача, родитель — этот.
     ///
-    /// Программе с окном или устройством копии нет: их кадры принадлежат не
-    /// ей, и у двух процессов оказались бы общие чужие кадры.
+    /// Программе с устройством копии нет: его кадры принадлежат не ей, и у
+    /// двух процессов оказались бы общие чужие кадры. Окна (поверхности) у
+    /// ребёнка просто нет (22.12): родитель с окнами может `posix_spawn`.
     ///
     /// `shared_vm` — ребёнок с `CLONE_VM` ([`space::Space::duplicate`]): кадры
     /// общие с теми же правами, память кода и страницы вне таблицы областей
     /// тоже общие, а не копии.
     fn fork_copy(&mut self, shared_vm: bool) -> Result<Self, MmapError> {
-        if self.has_surface() || self.devices.iter().any(Option::is_some) || !self.dma.is_empty() {
+        if self.devices.iter().any(Option::is_some) || !self.dma.is_empty() {
             return Err(MmapError::BadRequest);
         }
         let mut mappings = Vec::new();
         mappings.try_reserve(self.mappings.len()).map_err(|_| MmapError::NoMemory)?;
         for region in &self.mappings {
+            // 22.12: the windows stay with the parent - the child gets no
+            // surface (its pages are `Dup::Skip` below, the region is not
+            // copied). A program with windows may `posix_spawn` (Avalonia
+            // and WinForms on CoreCLR start `/bin/filedlg` so); before, the
+            // whole fork was refused with ENOMEM.
+            if matches!(region.source, Source::Surface(..)) {
+                continue;
+            }
             mappings.push(region.fork_copy().ok_or(MmapError::BadRequest)?);
         }
         // Что делать со страницей, решает её область (фаза 71g): своя память

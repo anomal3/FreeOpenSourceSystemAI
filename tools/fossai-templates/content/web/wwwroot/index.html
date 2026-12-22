@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FossAiWeb</title>
+  <style>
+    body { font-family: system-ui, sans-serif; max-width: 40rem; margin: 3rem auto; padding: 0 1rem; }
+    input, button { font: inherit; padding: .4rem .7rem; }
+    #answer { margin-top: 1rem; font-weight: 600; }
+  </style>
+</head>
+<body>
+  <h1>FossAiWeb</h1>
+  <p>ASP.NET Core на FossAi.</p>
+  <input id="name" placeholder="Как вас зовут?"> <button id="hello">Поздороваться</button>
+  <div id="answer"></div>
+  <script>
+    document.getElementById('hello').onclick = async () => {
+      const name = encodeURIComponent(document.getElementById('name').value);
+      const answer = await (await fetch('/api/hello?name=' + name)).json();
+      document.getElementById('answer').textContent = answer.text + ' (запрос ' + answer.request + ', .NET ' + answer.dotnet + ')';
+    };
+  </script>
+</body>
+</html>

@@ -16,6 +16,7 @@
 mod out;
 
 mod appwizdemo;
+mod avalonia;
 mod arch;
 mod ath12k;
 mod btrfsfix;

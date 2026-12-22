@@ -1,0 +1,21 @@
+# FossAi package description; the packer reads it after every build.
+# Описание пакета FossAi: его читает упаковщик после каждой сборки.
+name = "fossaipkgname"
+version = "0.1.0"
+summary = "FOSSAI_SUMMARY"
+# Caption in the Start menu. / Подпись в «Пуске».
+caption = "FossAiApp"
+# What the program needs: net files windows devices (space separated).
+# Что нужно программе: net files windows devices (через пробел).
+permissions = "FOSSAI_PERMISSIONS"
+# The real .NET 10 (CoreCLR) of the FossAi component `dotnet` (installed with the package),
+# started by the common command /bin/dotnet.
+# Настоящий .NET 10 (компонент FossAi `dotnet`, ставится вместе с пакетом), запуск /bin/dotnet.
+type = "dotnet"
+runtime = "coreclr"
+# Main assembly - the project name. / Главная сборка - имя проекта.
+bin = "FossAiApp.dll"
+# An icon on the desktop. / Значок на рабочем столе.
+desktop = true
+# Own icon: a .fimg file of the project. / Свой значок: файл .fimg проекта.
+# icon = "icon.fimg"

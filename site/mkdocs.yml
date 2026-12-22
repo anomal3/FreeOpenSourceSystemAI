@@ -74,6 +74,7 @@ plugins:
             Обзор SDK: SDK overview
             Быстрый старт: Getting started
             Шаблоны проектов: Project templates
+            Avalonia, ASP.NET и WPF: Avalonia, ASP.NET and WPF
             Справочник API: API reference
             Обзор: Overview
             Пакет .fpk и fossai.toml: The .fpk package and fossai.toml
@@ -88,6 +89,7 @@ nav:
       - Обзор SDK: sdk/README.md
       - Быстрый старт: sdk/getting-started.md
       - Шаблоны проектов: sdk/templates.md
+      - Avalonia, ASP.NET и WPF: sdk/avalonia.md
       - Справочник API:
           - Обзор: sdk/api/README.md
           - FossAi: sdk/api/FossAi.md

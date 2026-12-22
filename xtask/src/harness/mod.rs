@@ -4967,6 +4967,21 @@ fn prepare_drives(
             if scenario.name.starts_with("dotnet-native-") {
                 crate::dotnet_native::place(&disk)?;
             }
+            // avalonia-* (21.12): the `dotnet` component and the Avalonia samples
+            // (`crate::avalonia`, built now by the host's dotnet publish) in /var/tmp.
+            if matches!(scenario.name, "avalonia-hello" | "avalonia-grid") {
+                crate::avalonia::place(&disk)?;
+            }
+            // wpf-proton (21.12): Proton, the .NET Desktop Runtime installer and
+            // the WPF sample WpfCheck in /var/tmp (`crate::avalonia::place_wpf`).
+            if scenario.name == "wpf-proton" {
+                crate::avalonia::place_wpf(&disk)?;
+            }
+            // dotnet-templates (21.12): `dotnet new fossai-avalonia` / `fossai-web`
+            // projects built by the host with a fresh cargo-fossai (`crate::avalonia`).
+            if scenario.name == "dotnet-templates" {
+                crate::avalonia::place_templates(&disk)?;
+            }
             if scenario.name == "btrfs-churn" {
                 churn_state(&disk)?;
             }

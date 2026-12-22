@@ -6,6 +6,8 @@ Installed with the SDK (package `FossAi.Templates`). Names in Visual Studio / Ri
 |---|---|---|---|
 | FossAi WinForms | `fossai-winforms` | `net10.0-windows`, WinForms | a window with a label, buttons, a notification and system information |
 | FossAi Console | `fossai-console` | `net10.0` | a console program (not in the Start menu; run in the Terminal) |
+| FossAi Avalonia | `fossai-avalonia` | `net10.0`, Avalonia 11 | an Avalonia window on the real .NET 10 (component `dotnet`), see [Avalonia, ASP.NET and WPF](avalonia.md) |
+| FossAi ASP.NET Core | `fossai-web` | `net10.0`, ASP.NET Core | a Kestrel web application, started on demand from Start |
 
 ```text
 dotnet new fossai-winforms -n MyApp --Summary "My program" --Permissions "files"

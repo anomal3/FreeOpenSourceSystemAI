@@ -1,0 +1,49 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+
+  <!-- An ASP.NET Core 10 web application (Kestrel) for FossAi: the real .NET of the FossAi
+       component `dotnet` (ASP.NET Core Runtime included). Nothing runs until it is started:
+       "Пуск" -> the program opens a terminal with the server (Ctrl+C stops it); to start it with
+       the system, add `on /bin/dotnet /opt/<name>/FossAiWeb.dll` in «Автозагрузка».
+       The build makes the FossAi package: bin\<Configuration>\<name>.fpk.
+
+       Веб-приложение ASP.NET Core 10 (Kestrel) для FossAi: настоящий .NET компонента `dotnet`.
+       Ничего не запущено, пока его не запустили: «Пуск» открывает терминал с сервером (Ctrl+C -
+       остановить); запуск вместе с системой - строка в «Автозагрузке». Сборка даёт пакет .fpk. -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <!-- Small and quick to start: server GC off (one heap), invariant time zones not needed. -->
+    <ServerGarbageCollection>false</ServerGarbageCollection>
+    <ConcurrentGarbageCollection>false</ConcurrentGarbageCollection>
+  </PropertyGroup>
+
+  <!-- The FossAi package after every build (runtime = "coreclr" in fossai.toml): the packer of the
+       FossAi SDK (%USERPROFILE%\.fossai\bin), FossAiPacker - another path, FossAiSign=true - sign. -->
+  <PropertyGroup>
+    <FossAiPacker Condition="'$(FossAiPacker)' == ''">$(USERPROFILE)\.fossai\bin\cargo-fossai.exe</FossAiPacker>
+    <FossAiPacker Condition="!Exists('$(FossAiPacker)') And Exists('$(HOME)/.fossai/bin/cargo-fossai')">$(HOME)/.fossai/bin/cargo-fossai</FossAiPacker>
+    <FossAiSign Condition="'$(FossAiSign)' == ''">false</FossAiSign>
+  </PropertyGroup>
+
+  <!-- wwwroot goes next to the dll, as `dotnet publish` puts it. -->
+  <ItemGroup>
+    <Content Update="wwwroot\**" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+
+  <Target Name="FossAiPack" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <FossAiPackage>$(TargetDir)$(AssemblyName).fpk</FossAiPackage>
+      <FossAiSignArg Condition="'$(FossAiSign)' != 'true'">--unsigned</FossAiSignArg>
+    </PropertyGroup>
+    <Warning Condition="!Exists('$(FossAiPacker)')"
+             Text="FossAi: packer not found ($(FossAiPacker)) - no .fpk. Install the FossAi SDK (in the FossAi tree: tools\fossai-templates\install.cmd). / Упаковщик не найден - пакета .fpk нет: установите SDK FossAi." />
+    <Exec Condition="Exists('$(FossAiPacker)')"
+          Command="&quot;$(FossAiPacker)&quot; fossai pack --from &quot;$(TargetDir.TrimEnd('\'))&quot; -o &quot;$(FossAiPackage)&quot; $(FossAiSignArg)"
+          WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <Message Condition="Exists('$(FossAiPacker)')" Importance="high" Text="FossAi: package ready / пакет готов - $(FossAiPackage)" />
+  </Target>
+
+</Project>

@@ -1,0 +1,40 @@
+{
+  "$schema": "http://json.schemastore.org/template",
+  "author": "FossAi",
+  "classifications": [ "FossAi", "Desktop", "Avalonia" ],
+  "identity": "FossAi.Templates.Avalonia.CSharp",
+  "groupIdentity": "FossAi.Templates.Avalonia",
+  "name": "FossAi Avalonia",
+  "description": "An Avalonia 11 program for FossAi (the real .NET 10 of the component dotnet, platform Avalonia.FossAi); on Windows/Linux/macOS it runs with the usual Avalonia platform. The build produces a .fpk package to install in FossAi.",
+  "shortName": "fossai-avalonia",
+  "sourceName": "FossAiApp",
+  "preferNameDirectory": true,
+  "tags": {
+    "language": "C#",
+    "type": "project"
+  },
+  "symbols": {
+    "Summary": {
+      "type": "parameter",
+      "datatype": "text",
+      "description": "Program description shown in the Start menu and in the package",
+      "defaultValue": "My FossAi program",
+      "replaces": "FOSSAI_SUMMARY"
+    },
+    "Permissions": {
+      "type": "parameter",
+      "datatype": "text",
+      "description": "Permissions, space separated: net files windows devices",
+      "defaultValue": "windows files",
+      "replaces": "FOSSAI_PERMISSIONS"
+    },
+    "PackageName": {
+      "type": "generated",
+      "generator": "casing",
+      "parameters": { "source": "name", "toLower": true },
+      "replaces": "fossaipkgname"
+    }
+  },
+  "primaryOutputs": [ { "path": "FossAiApp.csproj" }, { "path": "MainWindow.axaml" } ],
+  "postActions": []
+}

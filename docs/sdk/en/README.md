@@ -9,6 +9,7 @@ Language: **English** | [Русский](../ru/README.md)
 
 - [Getting started](getting-started.md) - install the SDK, first project, build, install in FossAi.
 - [Project templates](templates.md) - "FossAi Console" and "FossAi WinForms", their parameters.
+- [Avalonia, ASP.NET and WPF](avalonia.md) - Avalonia windows and web applications on the real .NET 10, WPF through Proton.
 - API reference (generated from the XML comments):
   [overview](api/README.md), [FossAi](api/FossAi.md), [FossAi.Notifications](api/FossAi.Notifications.md),
   [FossAi.Shell](api/FossAi.Shell.md), [FossAi.SystemInfo](api/FossAi.SystemInfo.md),

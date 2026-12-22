@@ -1,0 +1,7 @@
+{
+  "author": "FossAi",
+  "name": "FossAi Avalonia",
+  "description": "Программа Avalonia 11 для FossAi (настоящий .NET 10 компонента dotnet, платформа Avalonia.FossAi); на Windows/Linux/macOS идёт с обычной платформой Avalonia. Сборка сразу даёт пакет .fpk для установки в FossAi.",
+  "symbols/Summary/description": "Описание программы в «Пуске» и в пакете",
+  "symbols/Permissions/description": "Разрешения через пробел: net files windows devices"
+}

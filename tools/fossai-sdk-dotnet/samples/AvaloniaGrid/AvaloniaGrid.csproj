@@ -1,0 +1,24 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- avalonia-grid (21.12.2026): a fragment of Avalonia ControlCatalog - DataGrid with sorting,
+       tabs, slider, check box, combo box, progress bar, calendar - on
+       Avalonia.FossAi. Started by the `dotnet` component: /opt/dotnet/bin/dotnet AvaloniaGrid.dll.
+       Built by xtask (`crate::avalonia`): dotnet publish -r linux-x64 (framework-dependent). -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <InvariantGlobalization>false</InvariantGlobalization>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\..\Avalonia.FossAi\Avalonia.FossAi.csproj" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="[11.3.12]" />
+    <PackageReference Include="Avalonia.Controls.DataGrid" Version="[11.3.12]" />
+  </ItemGroup>
+
+  <Import Project="..\..\Avalonia.FossAi\buildTransitive\Avalonia.FossAi.targets" />
+
+</Project>

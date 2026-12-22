@@ -1,0 +1,9 @@
+<Application xmlns="https://github.com/avaloniaui"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             x:Class="FossAiApp.App"
+             RequestedThemeVariant="Default">
+  <!-- Default: light or dark as the FossAi desktop ("Параметры" -> Персонализация). -->
+  <Application.Styles>
+    <FluentTheme />
+  </Application.Styles>
+</Application>

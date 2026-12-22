@@ -1,0 +1,60 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- An Avalonia 11 program for FossAi: the real .NET 10 of the FossAi component `dotnet`
+       (CoreCLR), the platform Avalonia.FossAi (FossAi windows, input, clipboard, file dialogs,
+       desktop scale and theme). On Windows, Linux and macOS the same project runs with the
+       usual Avalonia platform (UsePlatformDetect) - debug it in Visual Studio or Rider as usual.
+       The build makes the FossAi package: bin\<Configuration>\<name>.fpk. Install it in FossAi
+       with `pkg install <file>.fpk` or by double-clicking it in Files; the `dotnet` component is
+       installed with it. Package description is in fossai.toml.
+
+       Программа Avalonia 11 для FossAi: настоящий .NET 10 (компонент FossAi `dotnet`), платформа
+       Avalonia.FossAi. На Windows/Linux/macOS тот же проект идёт с обычной платформой Avalonia.
+       Сборка сама делает пакет .fpk: bin\<Конфигурация>\<имя>.fpk. -->
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <BuiltInComInteropSupport>true</BuiltInComInteropSupport>
+    <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+  </PropertyGroup>
+
+  <!-- Avalonia.FossAi pins the exact Avalonia version it was built for: keep these equal.
+       Avalonia.FossAi comes from the local NuGet source "FossAi" (%USERPROFILE%\.fossai\nuget),
+       registered by the FossAi SDK installer. -->
+  <ItemGroup>
+    <PackageReference Include="Avalonia" Version="11.3.12" />
+    <PackageReference Include="Avalonia.Desktop" Version="11.3.12" />
+    <PackageReference Include="Avalonia.Themes.Fluent" Version="11.3.12" />
+    <PackageReference Include="Avalonia.Fonts.Inter" Version="11.3.12" />
+    <PackageReference Include="Avalonia.FossAi" Version="1.*" />
+    <PackageReference Include="Avalonia.Diagnostics" Version="11.3.12" Condition="'$(Configuration)' == 'Debug'" />
+  </ItemGroup>
+
+  <!-- FossAi package (.fpk) after every build: the whole output for the real .NET
+       (runtime = "coreclr" in fossai.toml). The packer is installed by the FossAi SDK installer
+       (into %USERPROFILE%\.fossai\bin); set the FossAiPacker property for another path.
+       FossAiSign=true signs with the developer key (%USERPROFILE%\.fossai\dev-key). -->
+  <PropertyGroup>
+    <FossAiPacker Condition="'$(FossAiPacker)' == ''">$(USERPROFILE)\.fossai\bin\cargo-fossai.exe</FossAiPacker>
+    <FossAiPacker Condition="!Exists('$(FossAiPacker)') And Exists('$(HOME)/.fossai/bin/cargo-fossai')">$(HOME)/.fossai/bin/cargo-fossai</FossAiPacker>
+    <FossAiSign Condition="'$(FossAiSign)' == ''">false</FossAiSign>
+  </PropertyGroup>
+
+  <Target Name="FossAiPack" AfterTargets="Build" Condition="'$(DesignTimeBuild)' != 'true'">
+    <PropertyGroup>
+      <FossAiPackage>$(TargetDir)$(AssemblyName).fpk</FossAiPackage>
+      <FossAiSignArg Condition="'$(FossAiSign)' != 'true'">--unsigned</FossAiSignArg>
+    </PropertyGroup>
+    <Warning Condition="!Exists('$(FossAiPacker)')"
+             Text="FossAi: packer not found ($(FossAiPacker)) - no .fpk. Install the FossAi SDK (in the FossAi tree: tools\fossai-templates\install.cmd). / Упаковщик не найден - пакета .fpk нет: установите SDK FossAi." />
+    <Exec Condition="Exists('$(FossAiPacker)')"
+          Command="&quot;$(FossAiPacker)&quot; fossai pack --from &quot;$(TargetDir.TrimEnd('\'))&quot; -o &quot;$(FossAiPackage)&quot; $(FossAiSignArg)"
+          WorkingDirectory="$(MSBuildProjectDirectory)" />
+    <Message Condition="Exists('$(FossAiPacker)')" Importance="high" Text="FossAi: package ready / пакет готов - $(FossAiPackage)" />
+  </Target>
+
+</Project>

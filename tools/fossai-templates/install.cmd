@@ -23,6 +23,10 @@ dotnet pack "%ROOT%\tools\fossai-sdk-dotnet\FossAi.Sdk\FossAi.Sdk.csproj" -c Rel
 if errorlevel 1 goto nodotnet
 rem Drop the cached copy so a rebuilt package of the same version is taken.
 if exist "%USERPROFILE%\.nuget\packages\fossai.sdk" rmdir /s /q "%USERPROFILE%\.nuget\packages\fossai.sdk"
+rem Avalonia.FossAi: the FossAi platform of Avalonia (template fossai-avalonia).
+dotnet pack "%ROOT%\tools\fossai-sdk-dotnet\Avalonia.FossAi\Avalonia.FossAi.csproj" -c Release -o "%FEED%" --nologo -v q
+if errorlevel 1 goto nodotnet
+if exist "%USERPROFILE%\.nuget\packages\avalonia.fossai" rmdir /s /q "%USERPROFILE%\.nuget\packages\avalonia.fossai"
 rem The source may already exist: that is not an error.
 dotnet nuget add source "%FEED%" -n FossAi >nul 2>&1
 if errorlevel 1 (echo       source FossAi is already registered) else (echo       source FossAi registered)
@@ -32,6 +36,10 @@ echo [3/3] Project templates ...
 dotnet new install "%HERE%content\winforms" --force
 if errorlevel 1 goto nodotnet
 dotnet new install "%HERE%content\console" --force
+if errorlevel 1 goto nodotnet
+dotnet new install "%HERE%content\avalonia" --force
+if errorlevel 1 goto nodotnet
+dotnet new install "%HERE%content\web" --force
 if errorlevel 1 goto nodotnet
 
 echo.

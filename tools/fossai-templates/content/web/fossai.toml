@@ -1,0 +1,20 @@
+# FossAi package description; the packer reads it after every build.
+# Описание пакета FossAi: его читает упаковщик после каждой сборки.
+name = "fossaipkgname"
+version = "0.1.0"
+summary = "FOSSAI_SUMMARY"
+# Caption in the Start menu: the server is started on demand. / Подпись в «Пуске»: сервер - по требованию.
+caption = "FossAiWeb (запустить сервер)"
+# A server needs the network. / Серверу нужна сеть.
+permissions = "FOSSAI_PERMISSIONS"
+# The real .NET 10 with ASP.NET Core (FossAi component `dotnet`, installed with the package).
+# Настоящий .NET 10 с ASP.NET Core (компонент FossAi `dotnet`, ставится вместе с пакетом).
+type = "dotnet"
+runtime = "coreclr"
+bin = "FossAiWeb.dll"
+# Started from Start in a terminal (Ctrl+C stops it); nothing runs until then.
+# To start it with the system: «Автозагрузка», line `on /bin/dotnet /opt/fossaipkgname/FossAiWeb.dll`.
+# «Пуск» открывает терминал с сервером (Ctrl+C - остановить); до этого ничего не запущено.
+# Запуск вместе с системой: «Автозагрузка», строка `on /bin/dotnet /opt/fossaipkgname/FossAiWeb.dll`.
+console = true
+desktop = false

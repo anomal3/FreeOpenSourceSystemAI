@@ -9,6 +9,7 @@
 
 - [Быстрый старт](getting-started.md) - установка SDK, первый проект, сборка, установка в FossAi.
 - [Шаблоны проектов](templates.md) - «FossAi Console» и «FossAi WinForms», их параметры.
+- [Avalonia, ASP.NET и WPF](avalonia.md) - окна Avalonia и веб-приложения на настоящем .NET 10, WPF через Proton.
 - Справочник API (сгенерирован из XML-комментариев):
   [обзор](api/README.md), [FossAi](api/FossAi.md), [FossAi.Notifications](api/FossAi.Notifications.md),
   [FossAi.Shell](api/FossAi.Shell.md), [FossAi.SystemInfo](api/FossAi.SystemInfo.md),

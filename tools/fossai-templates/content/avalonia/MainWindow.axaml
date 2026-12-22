@@ -1,0 +1,12 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="FossAiApp.MainWindow"
+        Title="FossAiApp" Width="480" Height="320">
+  <StackPanel Margin="20" Spacing="12">
+    <TextBlock Text="FossAiApp" FontSize="20" FontWeight="SemiBold" />
+    <TextBox x:Name="NameBox" Watermark="Как вас зовут?" />
+    <Button x:Name="HelloButton" Content="Поздороваться" Click="OnHello" />
+    <TextBlock x:Name="Answer" />
+    <Button Content="Открыть файл..." Click="OnOpen" />
+  </StackPanel>
+</Window>

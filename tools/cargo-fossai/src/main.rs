@@ -539,6 +539,13 @@ fn build_cs(project: &Path, args: &[String]) -> Res<CsBuild> {
     }
     let bin = field(&manifest, "bin").ok_or("fossai.toml has no `bin` (the main assembly, e.g. demo.dll)")?;
     let name = bin.rsplit_once('.').map_or(bin.as_str(), |(stem, _)| stem).to_string();
+    // `runtime = "coreclr"` (21.12): the real .NET (CoreCLR) of the `dotnet`
+    // component - Avalonia, ASP.NET Core, NuGet packages with native code. The
+    // whole build output goes into the package; the system starts it with the
+    // common command `/bin/dotnet` (it hands the program to CoreCLR).
+    if runtime == "coreclr" {
+        return build_coreclr(project, args, &bin);
+    }
     // `--from <dir>` (10.12): the assembly is already built there - by Visual
     // Studio, Rider or `dotnet build`, whose FossAiPack target calls us after
     // the build. Nothing is built again; the files are only packed.
@@ -601,6 +608,77 @@ fn add_siblings(files: &mut Vec<Entry>, dir: &Path, main: &str, extensions: &[&s
             let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
             files.push(Entry { path: file, mode: 0o644, uid: 0, gid: 0, data });
         }
+    }
+    Ok(())
+}
+
+/// `runtime = "coreclr"`: `dotnet publish -r linux-x64 --self-contained false`
+/// (or the output given by `--from`, the build of Visual Studio / Rider), all
+/// of it - assemblies, `*.deps.json`, `*.runtimeconfig.json`, the native
+/// libraries of NuGet packages (`runtimes/linux-x64/native`, or next to the
+/// dll after a publish), `wwwroot` and other content. Left out: symbols,
+/// documentation of assemblies, Windows/macOS-only native files, the apphost.
+fn build_coreclr(project: &Path, args: &[String], bin: &str) -> Res<CsBuild> {
+    let from = option(args, "--from").map(PathBuf::from);
+    let out = from.clone().unwrap_or_else(|| project.join("bin/fossai"));
+    if from.is_none() {
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+        let major = dotnet_major()?;
+        if major < 10 {
+            return Err(format!("the .NET SDK {major} is too old: the `dotnet` component of FossAi is .NET 10 (SDK 10 or newer)"));
+        }
+        println!("cargo fossai: dotnet publish -c Release -r linux-x64 (coreclr)");
+        let status = Command::new("dotnet")
+            .args(["publish", "-c", "Release", "-r", "linux-x64", "--self-contained", "false", "--nologo", "-v", "quiet", "-o"])
+            .arg(&out)
+            .current_dir(project)
+            .status()
+            .map_err(|e| format!("cannot run dotnet: {e}"))?;
+        if !status.success() {
+            return Err("dotnet publish failed (the errors are above)".into());
+        }
+    }
+    if !out.join(bin).is_file() {
+        return Err(format!("{}: no {bin} (does AssemblyName in the .csproj match `bin` of fossai.toml?)", out.display()));
+    }
+    let mut files = Vec::new();
+    add_tree(&mut files, &out, &out)?;
+    println!("cargo fossai: {} file(s) of {} for the real .NET (/bin/dotnet, component dotnet)", files.len(), out.display());
+    Ok(CsBuild { launcher: "/bin/dotnet", main: bin.to_string(), files })
+}
+
+fn add_tree(files: &mut Vec<Entry>, root: &Path, dir: &Path) -> Res<()> {
+    let mut entries: Vec<_> = fs::read_dir(dir).map_err(|e| e.to_string())?.filter_map(Result::ok).collect();
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let path = entry.path();
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let rel = path.strip_prefix(root).map_err(|e| e.to_string())?.to_string_lossy().replace('\\', "/");
+        if path.is_dir() {
+            // Native files of other systems (`runtimes/win-x64`, `runtimes/osx`...).
+            if let Some(rid) = rel.strip_prefix("runtimes/") {
+                if !rid.contains('/') && !(rid == "linux-x64" || rid == "linux" || rid == "unix") {
+                    continue;
+                }
+            }
+            add_tree(files, root, &path)?;
+            continue;
+        }
+        // Documentation of an assembly (`X.xml` next to `X.dll`) is not needed at run time.
+        let doc = name.strip_suffix(".xml").is_some_and(|stem| path.with_file_name(format!("{stem}.dll")).is_file());
+        let skip = doc
+            || [".pdb", ".exe", ".fpk", ".dylib"].iter().any(|ext| name.ends_with(ext))
+            || (!name.contains('.') && rel == name); // the Linux apphost next to the dll
+        if skip {
+            continue;
+        }
+        if rel.split('/').any(|part| !fpk::is_safe_component(part)) {
+            return Err(format!("{}: the name is not allowed in a package", path.display()));
+        }
+        let data = fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let mode = if name.ends_with(".so") { 0o755 } else { 0o644 };
+        files.push(Entry { path: rel, mode, uid: 0, gid: 0, data });
     }
     Ok(())
 }
@@ -691,6 +769,11 @@ fn pack(args: &[String]) -> Res<()> {
     }
     for requirement in field(&manifest, "requires").unwrap_or_default().split_whitespace() {
         builder.requires(requirement);
+    }
+    // The real .NET is the `dotnet` component (21.12).
+    let coreclr = dotnet && field(&manifest, "runtime").is_some_and(|r| r.trim() == "coreclr");
+    if coreclr && !field(&manifest, "requires").unwrap_or_default().split_whitespace().any(|r| r == "dotnet") {
+        builder.requires("dotnet");
     }
     // `start=` puts the program into the Start menu. A console program
     // (`console = true` in fossai.toml, 10.12) has no window: `terminal=yes`
