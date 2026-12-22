@@ -1,0 +1,25 @@
+[package]
+name = "regedit"
+description = "«Редактор реестра» FossAi на RustXaml: разделы и параметры хранилища настроек"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Библиотека workspace `ports/rustxaml`: бинарник один на все программы -
+# `/bin/rxapps` (`../rxapps`), `/bin/regedit` - его заглушка.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# RustXaml из снимка RustForms на ревизии `../RUSTFORMS_REV` (xtask готовит
+# его в build/rustxaml/rustforms из локального клона, без сети): только
+# процессорная отрисовка, без wgpu и wry.
+rustxaml = { path = "../../../build/rustxaml/rustforms/crates/rustxaml", default-features = false }
+# Дерево, типы, адрес, поиск, экспорт и импорт — `sysconf::regedit` (тесты на хосте).
+sysconf = { path = "../../../crates/sysconf" }
+user-abi = { path = "../../../crates/user-abi" }
+
+# Проверки окна на хосте (`cargo test`) знают цель FossAi.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("freeos"))'] }

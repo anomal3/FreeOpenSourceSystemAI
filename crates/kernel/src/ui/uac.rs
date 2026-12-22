@@ -124,10 +124,15 @@ pub fn is_elevate(command: &str) -> bool {
     command.split_whitespace().next() == Some("elevate")
 }
 
-/// The program line `elevate` runs, if it is the one allowed.
+/// The program line `elevate` runs, if it is one of the allowed: the helper
+/// of «Программы и компоненты» or (22.12) of «Редактор реестра»
+/// (`/bin/regedit --system /tmp/regedit-<N>.job` - writes the system scope).
 fn elevate_line(argument: &str) -> Option<&str> {
     let line = argument.trim();
-    let job = line.strip_prefix("/bin/appwiz --system /tmp/appwiz-")?.strip_suffix(".job")?;
+    let job = line
+        .strip_prefix("/bin/appwiz --system /tmp/appwiz-")
+        .or_else(|| line.strip_prefix("/bin/regedit --system /tmp/regedit-"))?
+        .strip_suffix(".job")?;
     (!job.is_empty() && job.len() <= 12 && job.bytes().all(|b| b.is_ascii_digit())).then_some(line)
 }
 
@@ -135,7 +140,7 @@ fn elevate_line(argument: &str) -> Option<&str> {
 /// already answered, `user::syscall`).
 pub fn elevate(argument: &str) -> String {
     let Some(line) = elevate_line(argument) else {
-        return String::from("elevate: FAILED only '/bin/appwiz --system /tmp/appwiz-<N>.job' is allowed");
+        return String::from("elevate: FAILED only '/bin/appwiz|regedit --system /tmp/<program>-<N>.job' is allowed");
     };
     match crate::user::spawn(line, crate::vfs::perm::Credentials::ROOT) {
         Ok(id) => {
@@ -149,6 +154,9 @@ pub fn elevate(argument: &str) -> String {
 /// What the card says the command does.
 fn describe(command: &str) -> alloc::borrow::Cow<'static, str> {
     if is_elevate(command) {
+        if command.contains("/bin/regedit ") {
+            return alloc::borrow::Cow::Borrowed("«Редактор реестра»: изменить системные параметры (HKEY_LOCAL_MACHINE, /etc/registry)");
+        }
         return alloc::borrow::Cow::Borrowed("«Программы и компоненты»: удалить программу или её следы в системных папках и реестре");
     }
     // 21.12: the DDK's driver developer mode and «send the driver».

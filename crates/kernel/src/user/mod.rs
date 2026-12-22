@@ -4210,6 +4210,7 @@ fn report(space: &Space, entry: usize, mappings: &[Mapping]) {
 /// Возвращает код, с которым программа завершилась.
 fn run(
     path: &str,
+    shown: &str,
     args: &[&str],
     cred: Credentials,
     rights: Rights,
@@ -4296,7 +4297,8 @@ fn run(
             ending: false,
             cred,
             rights,
-            path: alloc::string::String::from(path),
+            // Заглушка `#!/bin/rxapps` (22.12): программа зовётся по заглушке.
+            path: alloc::string::String::from(shown),
             stdin,
             stdout,
             stderr_to_stdout: false,
@@ -5856,6 +5858,20 @@ pub fn launch_words(line: &str) -> impl Iterator<Item = &str> {
 }
 
 /// Точка входа задачи, исполняющей программу.
+/// Интерпретатор заглушки `#!/bin/<программа>`, если `path` - она (22.12,
+/// программы на RustXaml): первая строка `#!/bin/имя`, и `/bin/имя` - ELF.
+fn native_interpreter(path: &str) -> Option<alloc::string::String> {
+    let full = if path.starts_with('/') { alloc::string::String::from(path) } else { alloc::format!("/bin/{path}") };
+    let (head, _) = crate::fs::read(&full, 64)?.ok()?;
+    let line = head.strip_prefix(b"#!")?;
+    let line = core::str::from_utf8(line.split(|&b| b == b'\n').next()?).ok()?.trim();
+    if !line.starts_with("/bin/") || line.contains(char::is_whitespace) {
+        return None;
+    }
+    let (target, _) = crate::fs::read(line, 4)?.ok()?;
+    target.starts_with(b"\x7fELF").then(|| alloc::string::String::from(line))
+}
+
 extern "C" fn program_entry(arg: usize) -> ! {
     // Задача начинает исполняться с запрещёнными прерываниями: их запретил
     // планировщик перед переключением, и вернуть «как было» здесь некому. Тот
@@ -5911,8 +5927,31 @@ extern "C" fn program_entry(arg: usize) -> ! {
     // другом конце не видит конца файла — то есть ждёт вечно.
     // Сужение правами пакета, которому принадлежит сам файл. Второе из двух
     // правил (см. [`rights_of_path`]); оба только сужают.
-    let rights = rights.intersect(rights_of_path(path));
-    let code = match run(path, &args[..argc], cred, rights, stdin, stdout) {
+    // Заглушка `#!/bin/<программа>` (22.12): программы на RustXaml - один файл
+    // `/bin/rxapps`, а `/bin/appwiz`, `/bin/regedit`, `/bin/taskmgr` - строки
+    // `#!/bin/rxapps` (`xtask/src/rustxaml.rs`). Как `#!` в Unix: запускается
+    // интерпретатор, путь заглушки - его первый аргумент. Только родная
+    // программа из `/bin` (ELF), без цепочек и без слов после имени. В журнале
+    // (`exited with code`) - имя заглушки, как его запускали.
+    let interpreter = native_interpreter(path);
+    let mut shifted: [&str; MAX_ARGS] = [""; MAX_ARGS];
+    let (program, args, argc) = match interpreter.as_deref() {
+        Some(interp) => {
+            shifted[0] = interp;
+            let mut count = 1;
+            for word in &args[..argc] {
+                if count == MAX_ARGS {
+                    break;
+                }
+                shifted[count] = word;
+                count += 1;
+            }
+            (interp, shifted, count)
+        }
+        None => (path, args, argc),
+    };
+    let rights = rights.intersect(rights_of_path(program));
+    let code = match run(program, path, &args[..argc], cred, rights, stdin, stdout) {
         Ok(code) => {
             crate::shell::note_exit(code);
             if code == user_abi::EXIT_KILLED {

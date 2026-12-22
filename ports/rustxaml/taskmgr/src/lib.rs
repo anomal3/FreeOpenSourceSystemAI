@@ -1661,8 +1661,9 @@ fn run_system(args: &[String]) -> i32 {
     }
 }
 
-fn main() {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+/// Программа целиком: `args` - аргументы после имени (`/bin/rxapps` выбрал
+/// её по заглушке `/bin/taskmgr`).
+pub fn main(args: Vec<String>) {
     if args.first().map(String::as_str) == Some("--system") {
         std::process::exit(run_system(&args[1..]));
     }

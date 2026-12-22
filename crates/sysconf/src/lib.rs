@@ -44,6 +44,7 @@ extern crate alloc;
 
 pub mod clock;
 pub mod filetypes;
+pub mod regedit;
 pub mod store;
 pub mod uninstall;
 pub mod winpath;

@@ -332,7 +332,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 94] = [
+const PROGRAMS: [(&CStr16, &str); 96] = [
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -427,6 +427,11 @@ const PROGRAMS: [(&CStr16, &str); 94] = [
     (cstr16!("\\FREEOS\\BIN\\BUGREPT"), "bugreport"),
     // «Программы и компоненты»: удаление со следами (21.12).
     (cstr16!("\\FREEOS\\BIN\\APPWIZ"), "appwiz"),
+    // «Редактор реестра» на RustXaml (22.12).
+    (cstr16!("\\FREEOS\\BIN\\REGEDIT"), "regedit"),
+    // Программы на RustXaml одним файлом (22.12): APPWIZ, REGEDIT, TASKMGR -
+    // заглушки `#!/bin/rxapps`.
+    (cstr16!("\\FREEOS\\BIN\\RXAPPS"), "rxapps"),
     // Окно «Открыть» / «Сохранить как» / «Выбор папки» для всех программ (20.11).
     (cstr16!("\\FREEOS\\BIN\\FILEDLG"), "filedlg"),
     // Системные инструменты (фаза П1/П2, 20.11) и «Администрирование» (П3):

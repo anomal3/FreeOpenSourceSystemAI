@@ -1,0 +1,16 @@
+[package]
+name = "rxapps"
+description = "Программы FossAi на RustXaml одним файлом: «Программы и компоненты», «Редактор реестра», «Диспетчер задач»"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "rxapps"
+path = "src/main.rs"
+
+[dependencies]
+appwiz = { path = "../appwiz" }
+regedit = { path = "../regedit" }
+taskmgr = { path = "../taskmgr" }

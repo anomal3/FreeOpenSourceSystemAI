@@ -1,8 +1,17 @@
 //! Programs of FossAi on RustXaml (22.12): «WPF on Rust» of the RustForms
 //! repository (`anomal3/RustForms`, MIT-0) built for `<arch>-unknown-freeos`
 //! with our std. The first one is «Программы и компоненты» (`/bin/appwiz`,
-//! `ports/rustxaml/appwiz`); each program is `ports/rustxaml/<name>` (its own
-//! cargo workspace, binary `<name>`) and one line of [`PROGRAMS`].
+//! `ports/rustxaml/appwiz`).
+//!
+//! # One file for all of them
+//!
+//! The framework is ~3 MB of every program, and the update image (initrd)
+//! lives in memory: each program is a library of the workspace
+//! `ports/rustxaml` (`appwiz`, `regedit`, `taskmgr` - one line of [`APPS`]),
+//! the only binary is `/bin/rxapps` (`ports/rustxaml/rxapps`, as
+//! `/bin/coreutils`), and `/bin/<name>` is a stub `#!/bin/rxapps` - the
+//! kernel runs `rxapps /bin/<name> <args>` (`user::native_interpreter`),
+//! `rxapps` picks the program by the stub's name.
 //!
 //! # Where RustForms comes from
 //!
@@ -29,8 +38,27 @@ use anyhow::{bail, Context, Result};
 use crate::arch::Arch;
 use crate::{cbuild, paths, ruststd, util};
 
-/// The programs in `/bin`: `ports/rustxaml/<name>`, binary `<name>`.
-pub const PROGRAMS: &[&str] = &["appwiz", "taskmgr"];
+/// The one program file in `/bin`.
+pub const PROGRAM: &str = "rxapps";
+/// The programs: libraries `ports/rustxaml/<name>`, stubs `/bin/<name>`.
+pub const APPS: &[&str] = &["appwiz", "regedit", "taskmgr"];
+/// The stubs' content.
+pub const STUB: &[u8] = b"#!/bin/rxapps\n";
+
+/// The stubs `/bin/<name>` as files to put into `/bin` (name, file).
+pub fn stub_files() -> Result<Vec<(&'static str, PathBuf)>> {
+    let dir = root().join("stubs");
+    fs::create_dir_all(&dir)?;
+    let mut out = Vec::new();
+    for &app in APPS {
+        let path = dir.join(app);
+        if fs::read(&path).ok().as_deref() != Some(STUB) {
+            fs::write(&path, STUB)?;
+        }
+        out.push((app, path));
+    }
+    Ok(out)
+}
 
 fn port() -> PathBuf {
     paths::workspace_root().join("ports/rustxaml")
@@ -99,8 +127,9 @@ fn prepare() -> Result<()> {
     Ok(())
 }
 
-/// Build `/bin/<program>` (one of [`PROGRAMS`]) for `arch`.
-pub fn build(arch: Arch, program: &str) -> Result<PathBuf> {
+/// Build `/bin/rxapps` (every program of [`APPS`]) for `arch`.
+pub fn build(arch: Arch) -> Result<PathBuf> {
+    let program = PROGRAM;
     let lib = cbuild::sysroot(arch).join("lib");
     for need in ["libc.a", "libfreeos.a", "libunwind.a", "crt0.o", "freeos-cxx.ld"] {
         if !lib.join(need).is_file() {
@@ -134,8 +163,10 @@ pub fn build(arch: Arch, program: &str) -> Result<PathBuf> {
 
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut cmd = Command::new(cargo);
-    cmd.current_dir(port().join(program))
+    cmd.current_dir(port())
         .arg("build")
+        .arg("-p")
+        .arg(program)
         .arg("--release")
         .arg("-Zbuild-std=std,panic_abort")
         .arg("-Zjson-target-spec")

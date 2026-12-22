@@ -86,7 +86,9 @@ const ALIASES: &[(&str, &str, &str)] = &[
     ("diskmgmt.msc", "/bin/compmgmt --page disks", "Диски и тома"),
     ("lusrmgr.msc", "/bin/compmgmt --page users", "Пользователи и группы"),
     ("dxdiag", "/bin/compmgmt --page gpu", "Видеокарта и драйверы"),
-    ("regedit", "/bin/cfgedit", "Редактор конфигурации"),
+    // 22.12: «Редактор реестра» на RustXaml.
+    ("regedit", "/bin/regedit", "Редактор реестра"),
+    ("regedit.exe", "/bin/regedit", "Редактор реестра"),
     ("cfgedit", "/bin/cfgedit", "Редактор конфигурации"),
     ("msconfig", "/bin/startup", "Автозагрузка"),
     ("startup", "/bin/startup", "Автозагрузка"),

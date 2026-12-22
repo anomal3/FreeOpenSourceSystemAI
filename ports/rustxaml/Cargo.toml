@@ -1,0 +1,17 @@
+# Программы FossAi на RustXaml (22.12) - одним файлом `/bin/rxapps`.
+#
+# Каждая программа - библиотека со своей разметкой и моделью (`appwiz`,
+# `regedit`, `taskmgr`), `rxapps` - единственный бинарник: фреймворк (~3 МБ)
+# в образе один раз. `/bin/appwiz`, `/bin/regedit`, `/bin/taskmgr` -
+# заглушки `#!/bin/rxapps`, программу выбирает имя заглушки
+# (`xtask/src/rustxaml.rs`, ядро - `user::native_interpreter`).
+[workspace]
+resolver = "3"
+members = ["rxapps", "appwiz", "appwiz/sys", "regedit", "taskmgr"]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

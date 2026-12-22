@@ -6,14 +6,10 @@ edition = "2024"
 license = "GPL-3.0-only"
 publish = false
 
-# Свой workspace: программа на std Rust (`<арх>-unknown-freeos`) собирается
-# своей целью и своим -Zbuild-std (`xtask/src/rustxaml.rs`).
-[workspace]
-members = [".", "sys"]
-
-[[bin]]
-name = "appwiz"
-path = "src/main.rs"
+# Библиотека workspace `ports/rustxaml`: бинарник один на все программы -
+# `/bin/rxapps` (`../rxapps`), `/bin/appwiz` - его заглушка.
+[lib]
+path = "src/lib.rs"
 
 [dependencies]
 # RustXaml из снимка RustForms на ревизии `../RUSTFORMS_REV` (xtask готовит
@@ -28,10 +24,3 @@ user-abi = { path = "../../../crates/user-abi" }
 fpk = { path = "../../../crates/fpk" }
 # Вызовы `user_progs`, которыми пользуется логика (act, fsops, inv, scan).
 user_progs = { package = "appwiz-sys", path = "sys" }
-
-[profile.release]
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "debuginfo"

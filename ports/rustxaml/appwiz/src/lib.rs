@@ -446,8 +446,10 @@ impl AppwizWindow {
     }
 }
 
-fn main() {
-    let mut args = std::env::args().skip(1);
+/// Программа целиком: `args` - аргументы после имени (`/bin/rxapps` выбрал
+/// её по заглушке `/bin/appwiz`).
+pub fn main(args: Vec<String>) {
+    let mut args = args.into_iter();
     let first = args.next().unwrap_or_default();
     let second = args.next();
     if first == "--system" {
