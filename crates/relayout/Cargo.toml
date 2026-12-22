@@ -1,0 +1,17 @@
+[package]
+name = "relayout"
+description = "Shrinks the A/B system slots of an existing installation and gives the room to the state partition, surviving a power cut at any write."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+disk = { path = "../disk" }
+ext2 = { path = "../ext2" }
+btrfs = { path = "../btrfs" }
+slots = { path = "../slots" }
+
+[lints]
+workspace = true

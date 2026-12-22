@@ -505,7 +505,7 @@ fn load_faults(slot: Slot) {
 
 /// Записать маленький файл на ESP (как `BOOT.CFG`): место резервируется, пишется
 /// один сектор, запись каталога правится в конце.
-fn write_small(device: &mut Shared, first_lba: u64, name: &str, bytes: &[u8]) -> Result<(), disk::Error> {
+pub fn write_small(device: &Shared, first_lba: u64, name: &str, bytes: &[u8]) -> Result<(), disk::Error> {
     let mut esp = device.clone();
     let mut volume = disk::fat32::open(&mut esp, first_lba)?;
     let reservation = volume.reserve_file(&mut esp, name, bytes.len() as u64)?;
@@ -514,6 +514,23 @@ fn write_small(device: &mut Shared, first_lba: u64, name: &str, bytes: &[u8]) ->
     block[..bytes.len()].copy_from_slice(bytes);
     esp.write(reservation.first_lba, &block[..sector])?;
     volume.commit_file(&mut esp, name, &reservation, bytes.len() as u64)
+}
+
+/// Прочитать маленький текстовый файл с ESP; `None` — его нет.
+#[must_use]
+pub fn read_small(device: &Shared, first_lba: u64, name: &str) -> Option<alloc::string::String> {
+    let mut esp = device.clone();
+    let mut volume = disk::fat32::open(&mut esp, first_lba).ok()?;
+    let mut bytes = [0u8; 512];
+    let read = volume.read_file_path(&mut esp, name, &mut bytes).ok()?;
+    core::str::from_utf8(&bytes[..read.min(bytes.len())]).ok().map(alloc::string::String::from)
+}
+
+/// Слот `booted` подтверждён и он же загрузится следующим — по записи на ESP
+/// (до [`remember`], пока разметка не запомнена).
+#[must_use]
+pub fn settled(device: &Shared, first_lba: u64, booted: Slot) -> bool {
+    read_state(&mut device.clone(), first_lba).is_some_and(|state| state.confirmed && state.active == booted && !state.recovery)
 }
 
 /// Команда `fault` оболочки (только тестовые сборки):
@@ -549,6 +566,14 @@ pub fn fault_command(argument: &str) -> alloc::string::String {
             };
             if let Err(err) = write_small(device, *first_lba, FAULT_CFG, text.as_bytes()) {
                 return alloc::format!("fault: cannot write {FAULT_CFG}: {err}");
+            }
+            0
+        }
+        // 23.12: the power goes at a stage of the disk job (`relayout`).
+        "cut-disk" => {
+            let stage = argument.split_whitespace().nth(1).unwrap_or("");
+            if !crate::relayout::arm_cut(stage) {
+                return String::from("usage: fault cut-disk Clone|Copy|SlotsSwitched|State");
             }
             0
         }

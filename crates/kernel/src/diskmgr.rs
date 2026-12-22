@@ -22,7 +22,9 @@
 //! Системный раздел EFI, слоты A/B, раздел состояния, служебные разделы
 //! Windows и загрузочный носитель (том с каталогом `EFI` — флешка Live,
 //! Ventoy): удалить, отформатировать, сжать, переименовать — нельзя.
-//! Раздел состояния на btrfs можно только расширить, на ходу.
+//! Раздел состояния на btrfs расширяется на ходу, а сжимается при следующей
+//! загрузке — до монтирования (23.12, `crate::relayout`); так же, по кнопке
+//! «Освободить место, занятое системой», ужимаются старые большие слоты.
 //!
 //! Каждое изменение — строкой в журнал ядра и в `/var/log/diskmgmt.log`.
 
@@ -142,7 +144,8 @@ fn u32_at(buf: &[u8], at: usize) -> u32 {
 }
 
 fn ascii(raw: &[u8]) -> String {
-    raw.iter().map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' }).collect::<String>().trim_end().to_string()
+    // Метка ext2 дополнена нулями: за первым из них — ничего.
+    raw.iter().take_while(|&&b| b != 0).map(|&b| if b.is_ascii_graphic() || b == b' ' { b as char } else { '?' }).collect::<String>().trim_end().to_string()
 }
 
 /// Узнать формат тома по первым секторам. Только чтение.
@@ -273,6 +276,36 @@ fn usage(device: &Shared, part: &Part) -> Use {
         return Use::Usb(point);
     }
     Use::Free
+}
+
+/// Точки монтирования служебных томов: их не показывают среди дисков (23.12,
+/// `SYS_MOUNTS`, шестое поле `system`). Корень — слот системы (или образ живой
+/// системы); остальное — тома FAT служебных разделов (EFI, загрузочный раздел
+/// Ventoy и установщика Windows), подключённые с флешки.
+///
+/// Таблицы разделов читаются только когда список точек изменился.
+#[must_use]
+pub fn system_points(points: &[&'static str]) -> Vec<&'static str> {
+    static KNOWN: Mutex<Option<(Vec<&'static str>, Vec<&'static str>)>> = Mutex::new(None);
+    let mut known = KNOWN.lock();
+    if let Some((_, system)) = known.as_ref().filter(|(at, _)| at == points) {
+        return system.clone();
+    }
+    let mut system: Vec<&'static str> = points.iter().copied().filter(|point| point.is_empty()).collect();
+    for number in 0..disk_count() {
+        let Ok((_, _, device, _)) = disk(number) else { continue };
+        if !points.iter().any(|point| crate::usb::storage::any_point_of(&device) == Some(*point)) && !MOUNTS.lock().iter().any(|m| m.device.same(&device)) {
+            continue;
+        }
+        let Ok(map) = read_map(&device) else { continue };
+        for part in map.parts.iter().filter(|part| part.role.is_system() && part.role != Role::State) {
+            if let Some(point) = crate::usb::storage::point_of(&device, part.first_lba) {
+                system.push(point);
+            }
+        }
+    }
+    *known = Some((points.to_vec(), system.clone()));
+    system
 }
 
 // --- точки монтирования ------------------------------------------------------------
@@ -452,7 +485,7 @@ pub fn is_change(line: &str) -> bool {
     parts.next() == Some("diskpart")
         && matches!(
             parts.next(),
-            Some("init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" | "pause")
+            Some("init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" | "pause" | "reclaim" | "cancel")
         )
 }
 
@@ -490,7 +523,17 @@ pub fn describe(line: &str) -> Option<String> {
         }
         "delete" => format!("Удалить {}: раздел → нераспределённое место, данные будут потеряны", part_text(n?, p?)),
         "format" => format!("Форматировать {} в {}: все файлы на томе будут потеряны", part_text(n?, p?), w.get(4).map(String::as_str).unwrap_or("?")),
-        "resize" | "extend" | "shrink" => format!("Изменить размер: {} → {} МиБ", part_text(n?, p?), w.get(4).map(String::as_str).unwrap_or("?")),
+        "resize" | "extend" | "shrink" => {
+            let later = if w.get(5).map(String::as_str) == Some("now") { "; компьютер перезагрузится" } else { "" };
+            format!("Изменить размер: {} → {} МиБ{later}", part_text(n?, p?), w.get(4).map(String::as_str).unwrap_or("?"))
+        }
+        "reclaim" => {
+            let text = disk(n?).ok().and_then(|(_, _, device, _)| reclaim_plan(&device).ok()).map(|plan| {
+                format!("слоты по {} → по {}, вам {} → {}", size_text(plan.slot_was), size_text(plan.slot_now), size_text(plan.state_was), size_text(plan.state_was + plan.freed))
+            });
+            format!("Освободить место, занятое системой: {}{}", text.unwrap_or_default(), if w.get(3).map(String::as_str) == Some("now") { "; перезагрузка" } else { "" })
+        }
+        "cancel" => String::from("Управление дисками: отменить работу, ждущую перезагрузки"),
         "label" => format!("Изменить метку: {} → «{}»", part_text(n?, p?), w.get(4).map(String::as_str).unwrap_or("")),
         "mount" => format!("Подключить {}", part_text(n?, p?)),
         "unmount" => format!("Отключить {}", part_text(n?, p?)),
@@ -533,7 +576,7 @@ pub fn command(argument: &str) -> Vec<String> {
             *PAUSE.lock() = point;
             Ok(alloc::vec![format!("diskpart: pause {}", point.unwrap_or("off"))])
         }
-        "init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" => {
+        "init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" | "reclaim" | "cancel" => {
             let _one = BUSY.lock();
             let done = match sub {
                 "init" => num(1).and_then(|n| init(n, arg(2))),
@@ -544,7 +587,9 @@ pub fn command(argument: &str) -> Vec<String> {
                 }),
                 "delete" => num(1).and_then(|n| num(2).and_then(|p| delete(n, p as u32))),
                 "format" => num(1).and_then(|n| num(2).and_then(|p| format_part(n, p as u32, arg(3), arg(4)))),
-                "resize" | "extend" | "shrink" => num(1).and_then(|n| num(2).and_then(|p| resize(n, p as u32, arg(3)))),
+                "resize" | "extend" | "shrink" => num(1).and_then(|n| num(2).and_then(|p| resize(n, p as u32, arg(3), arg(4) == "now"))),
+                "reclaim" => num(1).and_then(|n| reclaim(n, arg(2) == "now")),
+                "cancel" => crate::relayout::cancel().map(|()| alloc::vec![String::from("diskpart: the job is cancelled")]),
                 "label" => num(1).and_then(|n| num(2).and_then(|p| relabel(n, p as u32, arg(3)))),
                 "mount" => num(1).and_then(|n| num(2).and_then(|p| mount_cmd(n, p as u32))),
                 "unmount" => num(1).and_then(|n| num(2).and_then(|p| unmount_cmd(n, p as u32))),
@@ -575,6 +620,8 @@ fn help() -> Vec<String> {
         "diskpart resize N P SIZE              расширить или сжать до SIZE МиБ",
         "diskpart label N P LABEL              изменить метку",
         "diskpart mount|unmount N P            подключить / отключить том (/mnt/<метка>)",
+        "diskpart reclaim N [now]             освободить место, занятое системой (при перезагрузке; now — сразу)",
+        "diskpart cancel                      отменить работу, ждущую перезагрузки",
         "diskpart eject N                      извлечь съёмный диск",
         "diskpart limits N P                   до скольких МиБ можно сжать и расширить",
         "diskpart log                          последние изменения (файл /var/log/diskmgmt.log)",
@@ -678,6 +725,8 @@ fn detail(number: usize) -> Result<Vec<String>, String> {
 /// part  N P first sectors sector role fs label fs_bytes used_bytes mount free_after own
 /// free  N first sectors
 /// can   N P|- action причина-или-пусто
+/// reclaim N slot_was slot_now state_was state_now freed      (23.12, байты)
+/// job   N reclaim|shrink                      ждёт перезагрузки
 /// ```
 fn map_lines() -> Vec<String> {
     let mut out = Vec::new();
@@ -704,6 +753,21 @@ fn map_lines() -> Vec<String> {
         };
         can(&mut out, "-", "init", &init_why);
         can(&mut out, "-", "eject", if removable { "" } else { "диск не съёмный" });
+        // Системный диск: сколько места держат слоты и ждёт ли что перезагрузки.
+        if map.parts.iter().any(|part| matches!(part.role, Role::SlotA | Role::SlotB)) {
+            let why = match reclaim_ready(&device) {
+                Ok(plan) => {
+                    out.push(format!("reclaim\t{number}\t{}\t{}\t{}\t{}\t{}", plan.slot_was, plan.slot_now, plan.state_was, plan.state_now, plan.freed));
+                    String::new()
+                }
+                Err(why) => why,
+            };
+            can(&mut out, "-", "reclaim", &why);
+            if let Some(job) = crate::relayout::pending().filter(|_| is_boot_disk(&device)) {
+                out.push(format!("job\t{number}\t{}", if job == crate::relayout::Job::Reclaim { "reclaim" } else { "shrink" }));
+                can(&mut out, "-", "cancel", "");
+            }
+        }
         for segment in map.segments() {
             match segment {
                 Segment::Free { first_lba, last_lba } => {
@@ -756,7 +820,12 @@ fn actions(device: &Shared, map: &Map, part: &Part, info: &FsInfo, used: Use, gu
     let deny = |base: &Option<String>| base.clone().unwrap_or_default();
     let room = map.room_after(part.index);
     let extend = if room < diskmap::align(map.sector) {
-        String::from("сразу за разделом нет нераспределённого места")
+        // Раздел человека на старой разметке: место есть, но у системы.
+        if part.role == Role::State && reclaim_plan(device).is_ok_and(|plan| plan.state_grows()) {
+            String::from("сразу за разделом нет свободного места. Его держит система — «Освободить место, занятое системой»")
+        } else {
+            String::from("сразу за разделом нет нераспределённого места")
+        }
     } else {
         match info.kind {
             "btrfs" if part.role == Role::State || part.role == Role::Data || !system => String::new(),
@@ -770,6 +839,9 @@ fn actions(device: &Shared, map: &Map, part: &Part, info: &FsInfo, used: Use, gu
     };
     let extend = if part.role.is_system() && part.role != Role::State { String::from(part.role.why_protected()) } else { extend };
     let shrink = match (&protected, info.kind) {
+        // Раздел с файлами человека сжимается при перезагрузке (23.12).
+        (Some(_), "btrfs") if part.role == Role::State => state_shrink_why(device),
+        (Some(_), "ext2") if part.role == Role::State => String::from("раздел с вашими файлами в формате ext2 не сжимается: так умеет только btrfs новых установок"),
         (Some(why), _) => why.clone(),
         (None, "btrfs" | "ext2") => String::new(),
         (None, "fat32" | "exfat") => String::from("FAT32 и exFAT не сжимаются (как и в Windows): сохраните файлы и создайте том заново"),
@@ -787,7 +859,6 @@ fn actions(device: &Shared, map: &Map, part: &Part, info: &FsInfo, used: Use, gu
         Use::System(point) => format!("том используется системой ({point})"),
         Use::Free => String::from("том не подключён"),
     };
-    let _ = device;
     alloc::vec![
         ("delete", deny(&protected)),
         ("format", deny(&protected)),
@@ -803,6 +874,9 @@ fn limits(number: usize, p: u32) -> Result<Vec<String>, String> {
     let (_, _, device, _) = disk(number)?;
     let map = read_map(&device)?;
     let part = map.part(p.saturating_sub(1)).ok_or_else(|| format!("раздела {p} нет"))?.clone();
+    if part.role == Role::State && is_boot_disk(&device) {
+        return state_limits(number, p, &device, &map, &part);
+    }
     let sector = u64::from(map.sector);
     let info = probe(&device, part.first_lba, part.sectors());
     let max = (part.sectors() + map.room_after(part.index)) * sector;
@@ -818,6 +892,91 @@ fn limits(number: usize, p: u32) -> Result<Vec<String>, String> {
         _ => max,
     };
     Ok(alloc::vec![format!("limits\t{number}\t{p}\t{}\t{}\t{}", min.div_ceil(MIB), part.sectors() * sector / MIB, max / MIB)])
+}
+
+/// Сколько свободного места остаётся разделу с файлами человека при сжатии:
+/// система пишет туда журналы, настройки и обновления.
+const STATE_HEADROOM: u64 = 2 * 1024 * MIB;
+
+/// Пределы смонтированного раздела состояния: том спрашивается у системы, а не
+/// читается мимо неё — под ним в это время пишут.
+fn state_limits(number: usize, p: u32, device: &Shared, map: &Map, part: &Part) -> Result<Vec<String>, String> {
+    let sector = u64::from(map.sector);
+    let now = part.sectors() * sector;
+    let max = now + map.room_after(part.index) * sector;
+    let (total, free) = crate::fs::volume_at("/home").and_then(|fs| fs.space()).ok_or("том не говорит о занятом месте")?;
+    let mut min = (total.saturating_sub(free) + STATE_HEADROOM).min(now);
+    if let Ok((floor, _)) = relayout::state_limits(&mut device.clone()) {
+        min = min.max(floor.min(now));
+    }
+    Ok(alloc::vec![format!("limits\t{number}\t{p}\t{}\t{}\t{}", min.div_ceil(MIB), now / MIB, max / MIB)])
+}
+
+// --- работа до монтирования (23.12) ----------------------------------------------------------
+
+/// Диск, с которого загружена установленная система.
+fn is_boot_disk(device: &Shared) -> bool {
+    crate::slot::booted().is_some() && crate::slot::esp().is_some_and(|(esp, _)| esp.same(device))
+}
+
+/// Последний посчитанный план: пересчёт читает оба слота, а карту окно просит
+/// по таймеру. Ключ — раскладка разделов.
+static PLAN: Mutex<Option<(Vec<(u64, u64)>, Result<relayout::Plan, relayout::Error>)>> = Mutex::new(None);
+
+fn reclaim_plan(device: &Shared) -> Result<relayout::Plan, String> {
+    if !is_boot_disk(device) {
+        return Err(String::from("доступно в системе, установленной на этот диск"));
+    }
+    let booted = crate::slot::booted().ok_or("доступно только в установленной системе")?;
+    let key: Vec<(u64, u64)> = read_map(device)?.parts.iter().map(|part| (part.first_lba, part.last_lba)).collect();
+    let mut cached = PLAN.lock();
+    if cached.as_ref().is_none_or(|(known, _)| *known != key) {
+        *cached = Some((key, relayout::plan(&mut device.clone(), booted)));
+    }
+    match cached.as_ref() {
+        Some((_, Ok(plan))) => Ok(*plan),
+        Some((_, Err(err))) => Err(format!("{err}")),
+        None => Err(String::from("план не посчитан")),
+    }
+}
+
+/// План и готовность системы к работе (не ждёт ли обновление, подтверждён ли
+/// слот, нет ли уже просьбы).
+fn reclaim_ready(device: &Shared) -> Result<relayout::Plan, String> {
+    let plan = reclaim_plan(device)?;
+    no_job()?;
+    crate::relayout::ready()?;
+    Ok(plan)
+}
+
+fn no_job() -> Result<(), String> {
+    if crate::relayout::pending().is_some() {
+        return Err(String::from("работа с диском уже ждёт перезагрузки"));
+    }
+    Ok(())
+}
+
+fn state_shrink_why(device: &Shared) -> String {
+    if !is_boot_disk(device) {
+        return String::from("доступно в системе, установленной на этот диск");
+    }
+    no_job().and_then(|()| crate::relayout::ready().map(|_| ())).err().unwrap_or_default()
+}
+
+fn scheduled(what: &str, now: bool) -> Vec<String> {
+    if now {
+        crate::power::request_graceful(true);
+        alloc::vec![format!("diskpart: {what}: restarting now to do it")]
+    } else {
+        alloc::vec![format!("diskpart: {what}: scheduled, restart to do it")]
+    }
+}
+
+fn reclaim(number: usize, now: bool) -> Result<Vec<String>, String> {
+    let (device, _) = changeable(number)?;
+    let plan = reclaim_ready(&device)?;
+    crate::relayout::request(crate::relayout::Job::Reclaim)?;
+    Ok(scheduled(&format!("disk {number} reclaim {} MiB from the system slots", plan.freed / MIB), now))
 }
 
 // --- изменения ---------------------------------------------------------------------------
@@ -1045,7 +1204,7 @@ fn format_part(number: usize, p: u32, fs: &str, label: &str) -> Result<Vec<Strin
     Ok(alloc::vec![format!("diskpart: disk {number} part {p} formatted {fs} '{label}', mounted at {point}")])
 }
 
-fn resize(number: usize, p: u32, size: &str) -> Result<Vec<String>, String> {
+fn resize(number: usize, p: u32, size: &str, now: bool) -> Result<Vec<String>, String> {
     let (device, mut map) = changeable(number)?;
     let part = target(&map, p)?;
     let sector = u64::from(map.sector);
@@ -1055,12 +1214,26 @@ fn resize(number: usize, p: u32, size: &str) -> Result<Vec<String>, String> {
     let used = usage(&device, &part);
     let old_mib = part.sectors() * sector / MIB;
     let grow = new_sectors > part.sectors() || (new_sectors == part.sectors() && info.bytes + MIB <= new_sectors * sector);
+    // Раздел с файлами человека на ходу не сжать: просьба до перезагрузки.
+    if part.role == Role::State && !grow && info.kind == "btrfs" {
+        let why = state_shrink_why(&device);
+        if !why.is_empty() {
+            return Err(why);
+        }
+        let lines = state_limits(number, p, &device, &map, &part)?;
+        let min: u64 = lines[0].split('\t').nth(3).and_then(|value| value.parse().ok()).unwrap_or(u64::MAX);
+        if mib < min {
+            return Err(format!("меньше {min} МиБ нельзя: занятое место и запас для работы системы"));
+        }
+        crate::relayout::request(crate::relayout::Job::ShrinkState(mib))?;
+        return Ok(scheduled(&format!("disk {number} part {p} shrink {old_mib} MiB -> {mib} MiB"), now));
+    }
     // Что вообще можно.
     if part.role.is_system() && !(part.role == Role::State && grow && info.kind == "btrfs") {
         return Err(format!(
             "disk {number} part {p}: {}{}",
             part.role.why_protected(),
-            if part.role == Role::State { " (раздел состояния на btrfs можно только расширить)" } else { "" }
+            if part.role == Role::State { " (в формате ext2 он не меняет размер на ходу)" } else { "" }
         ));
     }
     if info.boot {
@@ -1256,6 +1429,9 @@ fn eject(number: usize) -> Result<Vec<String>, String> {
 /// Подключить свои тома при загрузке (имя раздела `fossai:…`), кроме
 /// съёмных — те подключает USB.
 pub fn automount() {
+    if let Some(line) = crate::relayout::outcome() {
+        journal(&line);
+    }
     for number in 0..disk_count() {
         let Ok((_, _, device, removable)) = disk(number) else { continue };
         if removable {

@@ -119,7 +119,7 @@ impl Role {
         match self {
             Role::Esp => "системный раздел EFI: с него загружается компьютер",
             Role::SlotA | Role::SlotB => "системный слот FossAi: образ системы для обновления и отката",
-            Role::State => "раздел состояния FossAi: настройки, /home и пакеты",
+            Role::State => "на разделе ваши файлы, программы и настройки FossAi",
             Role::Windows => "служебный раздел Windows",
             Role::Data | Role::Volume => "",
         }

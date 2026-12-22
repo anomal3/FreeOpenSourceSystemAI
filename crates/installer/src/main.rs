@@ -211,7 +211,11 @@ fn main() -> Status {
     }
 
     let payload = match payload::probe() {
-        Ok(payload) => payload,
+        Ok(mut payload) => {
+            let old = payload.has(uefi::cstr16!("\\FREEOS\\SLOTS3.CFG"));
+            install::OLD_SLOTS.store(old, core::sync::atomic::Ordering::Relaxed);
+            payload
+        }
         Err(err) => {
             // Носитель неполон. Показать это надо на экране, а не в консоли:
             // человек смотрит на экран.

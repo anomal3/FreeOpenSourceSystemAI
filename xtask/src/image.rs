@@ -254,6 +254,15 @@ pub fn build_with_key(built: &Built, kind: Kind, live_key: Option<&Path>) -> Res
         });
         say!("образ: раздел состояния будет ext2 (FOSSAI_STATE_FS=ext2)");
     }
+    // Прежняя разметка для проверки «Освободить место, занятое системой».
+    if kind == Kind::Installer && crate::statefs::old_slots_requested() {
+        payload.push(Payload {
+            path: format!("FREEOS/{}", crate::statefs::OLD_SLOTS_MARK),
+            data: b"slots a third of the disk each\n".to_vec(),
+            source: PathBuf::from("(FOSSAI_OLD_SLOTS=1)"),
+        });
+        say!("образ: слоты будут по трети диска (FOSSAI_OLD_SLOTS=1)");
+    }
     if let Some(key) = live_key {
         payload.push(read_payload("FREEOS/SSHKEYS", key)?);
         say!("образ: ключ SSH {} — образ личный, не для выпуска", key.display());
@@ -426,8 +435,15 @@ fn collect_release(built: &Built) -> Result<Vec<Payload>> {
             payload.push(Payload { path: String::from("EFI/FOSSAI/LIVE.EFI"), data: file.data, source: file.source });
             continue;
         }
-        match payload.iter().find(|have| have.path == file.path) {
+        match payload.iter_mut().find(|have| have.path == file.path) {
             Some(have) if have.data == file.data => {}
+            // OBSOS (23.12): the installer's set carries the engine probes of
+            // the harness (jsprobe, servoprobe: 160 MB nobody runs) - people
+            // get the browser alone.
+            Some(have) if file.path.ends_with("/OBSOS.FPK") => {
+                say!("release: {}: the package without the engine probes ({} instead of {} MiB)", file.path, file.data.len() >> 20, have.data.len() >> 20);
+                *have = file;
+            }
             Some(_) => say!("release: {} differs between the live and the installer sets, the installer's copy is used", file.path),
             None => payload.push(file),
         }
@@ -759,6 +775,8 @@ fn collect(built: &Built, kind: Kind) -> Result<Vec<Payload>> {
                     String::from(crate::package::LDHOST_WIFI_ESP)
                 } else if package.file_name == crate::package::LDHOST_STORAGE_FILE {
                     String::from(crate::package::LDHOST_STORAGE_ESP)
+                } else if package.file_name == crate::broadcom_wl::FILE {
+                    String::from(crate::broadcom_wl::ESP_NAME)
                 } else if package.file_name == crate::ldwififw::file_name() {
                     String::from(crate::ldwififw::ESP_NAME)
                 } else if package.file_name == crate::ldnetfw::file_name() {

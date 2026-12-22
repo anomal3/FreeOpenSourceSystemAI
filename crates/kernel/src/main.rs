@@ -70,6 +70,7 @@ mod linux_path;
 mod mm;
 mod net;
 mod pci;
+mod relayout;
 mod battery;
 mod wifi;
 mod cellular;
@@ -1213,6 +1214,11 @@ fn mount_disk_root(info: &BootInfo) {
         mount_data(&found, info);
         return;
     }
+
+    // Работа с основным диском, заказанная в «Управлении дисками» (23.12):
+    // здесь разделы уже найдены, но ни один не смонтирован. Сделав её,
+    // машина перезагружается.
+    relayout::at_boot(&found, slot, info.safe_mode());
 
     let Some(partition) = block::take(&found, root_type) else {
         kprintln!("  root        : no FossAi root partition: keeping the initrd as root");

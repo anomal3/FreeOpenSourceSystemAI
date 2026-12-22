@@ -820,6 +820,7 @@ dependencies = [
  "osupdate",
  "qrcode",
  "rtl-nic",
+ "relayout",
  "slots",
  "smb",
  "swipe",
@@ -1115,6 +1116,16 @@ dependencies = [
 ]
 
 [[package]]
+[[package]]
+name = "relayout"
+version = "0.9.0"
+dependencies = [
+ "btrfs",
+ "disk",
+ "ext2",
+ "slots",
+]
+
 name = "rfc6979"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

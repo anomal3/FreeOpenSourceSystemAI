@@ -1938,3 +1938,86 @@ fn the_label_changes_in_one_commit() {
     assert_eq!(Btrfs::mount(&mut disk, 0).unwrap().label(), "DATA1");
     assert_clean(&mut disk);
 }
+
+// --- расширение влево (23.12, «Освободить место, занятое системой») ------------
+
+/// Том `mib` МиБ, начинающийся с `front` МиБ диска; перед ним — мусор.
+fn volume_behind_a_gap(front: u64, mib: u64) -> (MemDisk, Vec<u8>) {
+    let mut raw = alloc::vec![0xA5u8; ((front + mib) * MIB) as usize];
+    raw[(front * MIB) as usize..].fill(0);
+    let mut disk = MemDisk::from_vec(raw).unwrap();
+    let first = front * MIB / 512;
+    format(&mut disk, first, mib * MIB / 512, &options()).unwrap();
+    let data = pattern(40 * MIB as usize, 7);
+    let mut writer = Writer::open(&mut disk, first).unwrap();
+    writer.create_file(&mut disk, 256, "keep.bin", &data, &attrs()).unwrap();
+    writer.create_file(&mut disk, 256, "small.txt", b"small", &attrs()).unwrap();
+    writer.commit(&mut disk).unwrap();
+    (disk, data)
+}
+
+fn expect_volume(disk: &mut MemDisk, first: u64, total: u64, data: &[u8], when: &str) {
+    let mut fs = Btrfs::mount(disk, first).unwrap_or_else(|err| panic!("{when}: том с {first} не монтируется: {err}"));
+    assert_eq!(fs.usage().0, total, "{when}: размер");
+    let node = fs.resolve(disk, "/keep.bin").unwrap();
+    assert!(fs.read_file(disk, &node).unwrap() == data, "{when}: файл не тот");
+    let report = fs.check(disk).unwrap();
+    assert!(report.is_clean(), "{when}: {:?}", report.problems);
+}
+
+#[test]
+fn the_front_moves_left_without_moving_data() {
+    let (mut disk, data) = volume_behind_a_gap(256, 256);
+    let before = disk.as_bytes().to_vec();
+    {
+        let mut writer = Writer::open(&mut disk, 256 * MIB / 512).unwrap();
+        assert_eq!(writer.extend_front(&mut disk, 64 * MIB).err(), Some(Error::TooSmall));
+        assert_eq!(writer.extend_front(&mut disk, 300 * MIB).err(), Some(Error::TooSmall));
+        writer.extend_front(&mut disk, 200 * MIB).unwrap();
+        assert_eq!(writer.total_bytes(), 456 * MIB);
+    }
+    // До правки таблицы разделов прежний том жив весь, на прежнем месте.
+    expect_volume(&mut disk, 256 * MIB / 512, 256 * MIB, &data, "прежнее начало");
+    // И новый — с нового начала.
+    let front = 56 * MIB / 512;
+    expect_volume(&mut disk, front, 456 * MIB, &data, "новое начало");
+    // Перед новым началом не тронуто ничего.
+    assert!(disk.as_bytes()[..56 * MIB as usize] == before[..56 * MIB as usize]);
+
+    // Том пишется дальше и занимает освободившееся.
+    let big = pattern(250 * MIB as usize, 5);
+    let mut writer = Writer::open(&mut disk, front).unwrap();
+    writer.create_file(&mut disk, 256, "big.bin", &big, &attrs()).unwrap();
+    writer.unlink(&mut disk, 256, "small.txt", 1).unwrap();
+    writer.commit(&mut disk).unwrap();
+    let (total, chunks, mut extents) = writer.device_layout();
+    let mut physical: Vec<(u64, u64)> = chunks.iter().map(|&(_, len, at)| (at, len)).collect();
+    physical.sort_unstable();
+    extents.sort_unstable();
+    assert_eq!(physical, extents);
+    assert!(physical.windows(2).all(|pair| pair[0].0 + pair[0].1 <= pair[1].0));
+    assert!(physical.iter().all(|&(at, len)| at >= MIB && at + len <= total));
+    drop(writer);
+    expect_volume(&mut disk, front, 456 * MIB, &data, "после записи");
+}
+
+#[test]
+fn a_power_cut_while_the_front_moves_keeps_the_old_volume() {
+    let (base, data) = volume_behind_a_gap(256, 200);
+    let pristine = base.into_vec();
+    let first = 256 * MIB / 512;
+    for cut in 0..60 {
+        let mut dev = PowerCut { inner: MemDisk::from_vec(pristine.clone()).unwrap(), writes: 0, cut };
+        let done = Writer::open(&mut dev, first).unwrap().extend_front(&mut dev, 256 * MIB).is_ok();
+        let mut disk = dev.inner;
+        // Таблица разделов ещё прежняя: открывается прежний том, и повтор
+        // начинается с него же.
+        expect_volume(&mut disk, first, 200 * MIB, &data, &format!("обрыв после {cut}"));
+        Writer::open(&mut disk, first).unwrap().extend_front(&mut disk, 256 * MIB).unwrap();
+        expect_volume(&mut disk, 0, 456 * MIB, &data, &format!("повтор после {cut}"));
+        if done {
+            return;
+        }
+    }
+    panic!("за шестьдесят записей расширение не кончилось");
+}

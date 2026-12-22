@@ -3177,9 +3177,18 @@ fn mounts(ptr: usize, len: usize) -> i64 {
     let mut written = 0usize;
     // Место — третьим и четвёртым полем (02.11), `-` — том о нём не знает.
     // Метка тома — пятым (20.11, `Z7S` у exFAT-диска), если есть.
-    for (point, kind, space, label) in crate::fs::mounted_space() {
+    // Шестым — `system` у служебного тома (23.12): слот системы, раздел EFI.
+    let mounted = crate::fs::mounted_space();
+    let points: alloc::vec::Vec<&'static str> = mounted.iter().map(|(point, ..)| *point).collect();
+    let system = crate::diskmgr::system_points(&points);
+    for (point, kind, space, label) in mounted {
+        let service = system.contains(&point);
         let point = if point.is_empty() { "/" } else { point };
-        let label = label.map(|l| alloc::format!("\t{}", l.replace(['\t', '\n'], " "))).unwrap_or_default();
+        let label = match (label.map(|l| l.replace(['\t', '\n'], " ")), service) {
+            (label, true) => alloc::format!("\t{}\tsystem", label.unwrap_or_default()),
+            (Some(label), false) => alloc::format!("\t{label}"),
+            (None, false) => alloc::string::String::new(),
+        };
         let line = match space {
             Some((total, free)) => alloc::format!("{point}\t{kind}\t{total}\t{free}{label}\n"),
             None => alloc::format!("{point}\t{kind}\t-\t-{label}\n"),

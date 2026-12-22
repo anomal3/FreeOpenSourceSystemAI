@@ -3012,6 +3012,19 @@ pub fn tick() {
     });
     if restored && done.is_none() {
         PREFS_RESTORED.store(true, Ordering::Release);
+        // The disk job of the last boot (23.12, `relayout`): what came of it.
+        if !desktop.locked() {
+            if let Some((title, text)) = crate::relayout::take_notice() {
+                let art = appicon::tool_art("compmgmt").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Partition, mini_ui::paint::Tone::Accent, true));
+                let (area, panel_top) = desktop.toast_place();
+                toast::remember(&title, &text);
+                if let Some(mut card) = toast::Toast::notice("Управление дисками", &title, &text, "Показать", &art, String::from("/bin/compmgmt --page disks"), fpk::Rights::ALL, area, panel_top, desktop.scale()) {
+                    card.until_ms = crate::time::uptime_ms() + 120_000;
+                    desktop.show_toast(card);
+                }
+                kprintln!("  desktop     : notification '{title}' ({text})");
+            }
+        }
     }
     // Стол был занят (или ещё не поднят) — заказы не теряются, а ждут
     // следующего `tick` (23.11: второй монитор QEMU, подключённый при

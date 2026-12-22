@@ -28,6 +28,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use disk::gpt::{self, PartitionSpec};
 use disk::guid::Guid;
@@ -58,6 +59,10 @@ const ROOT_SLACK: u64 = 16 * 1024 * 1024;
 /// Запас на разделе состояния сверх пакетов: метаданные btrfs, `/etc`,
 /// первые файлы человека.
 const STATE_SLACK: u64 = 256 * 1024 * 1024;
+
+/// На носителе лежит `\FREEOS\SLOTS3.CFG`: разметить диск, как до 14.12.
+/// Кладёт её только стенд (`FOSSAI_OLD_SLOTS=1`).
+pub static OLD_SLOTS: AtomicBool = AtomicBool::new(false);
 
 /// Метка корневого тома.
 const ROOT_LABEL: &str = "FreeOS";
@@ -183,7 +188,15 @@ impl Plan {
 
         // Слоты - фиксированного размера от системы (`gpt::slot_bytes`, 14.12),
         // состояние - всё остальное.
-        let Some(slot_bytes) = gpt::slot_bytes(usable, esp_bytes, system) else {
+        // Стенд (23.12): прежняя разметка, слоты по трети диска, — чтобы было на
+        // чём проверять «Освободить место, занятое системой».
+        let slot_bytes = if OLD_SLOTS.load(Ordering::Relaxed) {
+            logln!("[install] OLD SLOT LAYOUT by \\FREEOS\\SLOTS3.CFG: a third of the disk each");
+            Some(usable.saturating_sub(esp_bytes + ESP_SLACK) / 3)
+        } else {
+            gpt::slot_bytes(usable, esp_bytes, system)
+        };
+        let Some(slot_bytes) = slot_bytes else {
             logln!(
                 "[install] the disk is too small: two system slots of {} MiB and 40% for the data do not fit {} MiB",
                 (system * gpt::SLOT_TIGHT_TIMES + gpt::SLOT_TIGHT_HEADROOM) >> 20,

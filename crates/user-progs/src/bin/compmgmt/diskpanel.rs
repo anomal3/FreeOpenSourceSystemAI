@@ -66,13 +66,16 @@ impl Seg {
             "esp" => Some("Системный раздел EFI"),
             "slot-a" => Some("Слот A системы"),
             "slot-b" => Some("Слот B системы"),
-            "state" => Some("Состояние системы"),
+            "state" => Some("Ваши файлы и программы"),
             "data" => Some("Данные (/data)"),
             "windows" => Some("Служебный Windows"),
             _ => None,
         };
         match (role, self.label.is_empty()) {
             (Some(role), true) => String::from(role),
+            // Метку служебного тома придумал установщик (FREEOS-STATE): человеку
+            // говорит роль.
+            (Some(role), false) if self.system() => String::from(role),
             (Some(role), false) => format!("{} — {role}", self.label),
             (None, false) => self.label.clone(),
             (None, true) => format!("Раздел {}", self.part),
@@ -92,9 +95,33 @@ struct DiskView {
     segs: Vec<Seg>,
     /// `(раздел или "-" или "@lba", действие, почему нельзя)`.
     can: Vec<(String, String, String)>,
+    /// «Освободить место, занятое системой» (23.12): было и станет.
+    reclaim: Option<Reclaim>,
+    /// Работа, ждущая перезагрузки: `reclaim` или `shrink`.
+    job: Option<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Reclaim {
+    slot_was: u64,
+    slot_now: u64,
+    state_was: u64,
+    state_now: u64,
+    freed: u64,
 }
 
 impl DiskView {
+    /// Главное действие диска кнопкой: `(действие, надпись)`.
+    fn button(&self) -> Option<(&'static str, &'static str)> {
+        if self.job.is_some() {
+            Some(("cancel", "Отменить"))
+        } else if self.reclaim.is_some() {
+            Some(("reclaim", "Освободить место, занятое системой"))
+        } else {
+            None
+        }
+    }
+
     fn why(&self, key: &str, action: &str) -> Option<&str> {
         self.can.iter().find(|(k, a, _)| k == key && a == action).map(|(_, _, why)| why.as_str())
     }
@@ -296,6 +323,16 @@ fn parse(text: &str) -> Vec<DiskView> {
                     });
                 }
             }
+            "reclaim" => {
+                if let Some(disk) = disks.last_mut() {
+                    disk.reclaim = Some(Reclaim { slot_was: number(2), slot_now: number(3), state_was: number(4), state_now: number(5), freed: number(6) });
+                }
+            }
+            "job" => {
+                if let Some(disk) = disks.last_mut() {
+                    disk.job = Some(field(2).to_string());
+                }
+            }
             "can" => {
                 if let Some(disk) = disks.last_mut() {
                     disk.can.push((field(2).to_string(), field(3).to_string(), field(4).to_string()));
@@ -320,6 +357,8 @@ fn parse(text: &str) -> Vec<DiskView> {
 struct Plan {
     rows: Vec<(Rect, Rect, Vec<Rect>)>,
     details: Rect,
+    /// Кнопка в подробностях: «Освободить место…» или «Отменить».
+    button: Option<(Rect, &'static str)>,
 }
 
 impl Panel {
@@ -396,7 +435,9 @@ impl Panel {
         let row_h = ctx.px(86);
         let label_w = ctx.px(150);
         let gap = ctx.px(10);
-        let details_h = ctx.px(120).min(area.h / 3);
+        // С кнопкой подробностям нужна ещё одна строка — под текстом.
+        let wide = self.disks.get(self.disk).is_some_and(|disk| disk.button().is_some());
+        let details_h = ctx.px(if wide { 150 } else { 120 }).min(area.h * 2 / 5);
         let mut rows = Vec::new();
         let mut y = area.y + ctx.px(8) as i32;
         let limit = area.bottom() - details_h as i32 - ctx.px(8) as i32;
@@ -426,7 +467,12 @@ impl Panel {
             y += (row_h + gap) as i32;
         }
         let details = Rect::new(area.x + pad, area.bottom() - details_h as i32, area.w.saturating_sub(pad as u32 * 2), details_h);
-        Plan { rows, details }
+        let button = self.disks.get(self.disk).and_then(DiskView::button).map(|(action, title)| {
+            let w = (ctx.face(Role::Body).width(title) + ctx.px(32)).min(details.w / 2);
+            let h = ctx.px(34);
+            (Rect::new(details.right() - (w + ctx.px(14)) as i32, details.bottom() - (h + ctx.px(12)) as i32, w, h), action)
+        });
+        Plan { rows, details, button }
     }
 
     pub fn draw(&self, ctx: Ctx, s: &mut Surface, area: Rect) {
@@ -475,7 +521,7 @@ impl Panel {
                 self.draw_seg(ctx, s, *rect, seg, selected);
             }
         }
-        self.draw_details(ctx, s, plan.details);
+        self.draw_details(ctx, s, plan.details, plan.button.map(|(rect, _)| rect));
         if let (Some(menu), Some(rect)) = (&self.menu, self.menu_rect(ctx, area)) {
             let entries = Self::entries(menu);
             kit::draw_menu(ctx, s, rect, &entries, menu.selected);
@@ -561,7 +607,7 @@ impl Panel {
         }
     }
 
-    fn draw_details(&self, ctx: Ctx, s: &mut Surface, rect: Rect) {
+    fn draw_details(&self, ctx: Ctx, s: &mut Surface, rect: Rect, button: Option<Rect>) {
         let p = ctx.palette;
         draw::rounded(s, rect, ctx.px(6), ctx.flat(p.panel), 255);
         let x = rect.x + ctx.px(14) as i32;
@@ -593,7 +639,7 @@ impl Panel {
                 put(s, Role::Body, &format!("{used}{mount}{room}{own}"), p.ink3);
                 let key = seg.part.to_string();
                 if let Some(why) = disk.why(&key, "delete").filter(|why| !why.is_empty()) {
-                    put(s, Role::Body, &format!("Защищён: {why}"), p.acc);
+                    put(s, Role::Body, &format!("Удалить и форматировать нельзя: {why}"), p.acc);
                 }
             }
             None => {
@@ -601,8 +647,18 @@ impl Panel {
                 put(s, Role::Body, if disk.scheme == "none" { "Таблицы разделов нет: «Новая таблица разделов (GPT/MBR)» в меню" } else { "Разделов нет" }, p.ink3);
             }
         }
-        if !disk.guard.is_empty() {
-            put(s, Role::Caption, &format!("Диск защищён: {}", disk.guard), p.ink4);
+        if let (Some(at), Some((_, title))) = (button, disk.button()) {
+            // Слева от кнопки — что она даст.
+            let hint = match (&disk.job, disk.reclaim) {
+                (Some(job), _) => String::from(if job == "shrink" { "Раздел сожмётся при перезагрузке компьютера" } else { "Место освободится при перезагрузке компьютера" }),
+                (None, Some(plan)) => format!("Система держит лишнее место: вам вернётся {}", size_text(plan.freed)),
+                (None, None) => String::new(),
+            };
+            let room = (at.x - x - ctx.px(12) as i32).max(0) as u32;
+            paint::text_clipped(ctx, s, Role::Body, x, paint::baseline(ctx, Role::Body, at), room, &hint, p.ink);
+            paint::button(ctx, s, at, Weight::Normal, title, false);
+        } else if !disk.guard.is_empty() {
+            put(s, Role::Caption, &format!("Это {}: служебные разделы менять нельзя, свои тома — можно", disk.guard), p.ink4);
         }
     }
 
@@ -711,6 +767,14 @@ impl Panel {
             }
             None => {}
         }
+        // Только у диска, с которого работает система: у других вопроса нет.
+        if disk.segs.iter().any(|seg| seg.role == "slot-a") {
+            if disk.job.is_some() {
+                items.push(item("cancel", "Отменить работу, ждущую перезагрузки", "-", 3, false));
+            } else {
+                items.push(item("reclaim", "Освободить место, занятое системой…", "-", 3, false));
+            }
+        }
         items.push(item("init", "Новая таблица разделов (GPT/MBR)…", "-", 3, true));
         items.push(item("eject", "Извлечь", "-", 3, false));
         println(&format!(
@@ -806,6 +870,37 @@ impl Panel {
                     focus: 1,
                 });
             }
+            "reclaim" => {
+                let Some(plan) = disk.reclaim else { return };
+                let after = if plan.state_now > plan.state_was {
+                    format!("разделу с вашими файлами — {}", size_text(plan.state_now))
+                } else {
+                    format!("{} свободно для нового тома", size_text(plan.freed))
+                };
+                self.confirm = Some(Confirm {
+                    command: format!("diskpart reclaim {number} now"),
+                    title: String::from("Освободить место, занятое системой?"),
+                    detail: format!("Было: системе — 2 × {}, вашим файлам — {}", size_text(plan.slot_was), size_text(plan.state_was)),
+                    text: format!(
+                        "Станет: системе — 2 × {}, {after}. Компьютер перезагрузится, сделает это и включится снова; обычно это несколько минут. Файлы, программы и настройки остаются на месте. Сохраните открытые документы.",
+                        size_text(plan.slot_now)
+                    ),
+                    action: "Перезагрузить",
+                    danger: false,
+                    focus: 0,
+                });
+            }
+            "cancel" => {
+                self.confirm = Some(Confirm {
+                    command: String::from("diskpart cancel"),
+                    title: String::from("Отменить работу с диском?"),
+                    detail: String::from("Было: диск изменится при перезагрузке"),
+                    text: String::from("Станет: всё останется как сейчас."),
+                    action: "Отменить работу",
+                    danger: false,
+                    focus: 0,
+                });
+            }
             "mount" | "unmount" | "eject" => {
                 let (title, text, label) = match action {
                     "mount" => ("Подключить том?", format!("Станет: том доступен в /mnt/{}", if seg.label.is_empty() { "…" } else { &seg.label }), "Подключить"),
@@ -827,6 +922,9 @@ impl Panel {
         }
         if let Some(dialog) = &self.dialog {
             println(&format!("compmgmt: disks: dialog '{}'", dialog.title()));
+        }
+        if let Some(confirm) = &self.confirm {
+            println(&format!("compmgmt: disks: confirm '{}'", confirm.command));
         }
     }
 
@@ -862,7 +960,15 @@ impl Panel {
             Kind::Resize { extend } => (
                 if extend { "Расширить том?" } else { "Сжать том?" },
                 format!("Было: «{}» — {} МБ", seg.title(), dialog.limits.1),
-                format!("Станет: {} МБ{}", dialog.size.text.trim(), if extend { "" } else { "; освободившееся место станет нераспределённым" }),
+                format!(
+                    "Станет: {} МБ{}",
+                    dialog.size.text.trim(),
+                    match (extend, seg.role.as_str()) {
+                        (true, _) => "",
+                        (false, "state") => "; освободившееся место станет нераспределённым. Компьютер перезагрузится, чтобы это сделать. Сохраните открытые документы.",
+                        (false, _) => "; освободившееся место станет нераспределённым",
+                    }
+                ),
                 if extend { "Расширить" } else { "Сжать" },
                 false,
             ),
@@ -875,6 +981,8 @@ impl Panel {
                 true,
             ),
         };
+        // Раздел системы сжимается только при перезагрузке — сразу за ней.
+        let command = if seg.role == "state" && matches!(dialog.kind, Kind::Resize { extend: false }) { format!("{command} now") } else { command };
         println(&format!("compmgmt: disks: confirm '{command}'"));
         self.confirm = Some(Confirm { command, title: String::from(title), detail, text, action, danger, focus: if danger { 1 } else { 0 } });
         self.dialog = None;
@@ -1051,6 +1159,11 @@ impl Panel {
                 Some(index) => self.pick(index),
                 None => self.menu = None,
             }
+            return true;
+        }
+        if let Some((_, action)) = self.plan(ctx, area).button.filter(|(rect, _)| rect.contains(x, y)) {
+            println(&format!("compmgmt: disks: button {action}"));
+            self.start(action);
             return true;
         }
         self.select_at(ctx, area, x, y)

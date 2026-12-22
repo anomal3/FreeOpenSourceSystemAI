@@ -42,6 +42,7 @@ members = [
     "crates/raster",
     "crates/rdp",
     "crates/rdp-client",
+    "crates/relayout",
     "crates/rtl-nic",
     "crates/screencast",
     "crates/slots",

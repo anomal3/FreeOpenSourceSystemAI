@@ -22,6 +22,14 @@ pub fn ext2_requested() -> bool {
     std::env::var("FOSSAI_STATE_FS").is_ok_and(|value| value.eq_ignore_ascii_case("ext2"))
 }
 
+/// Метка на установочном носителе: слоты по трети диска, как до 14.12
+/// (`FOSSAI_OLD_SLOTS=1`; сценарии `reclaim-*`).
+pub const OLD_SLOTS_MARK: &str = "SLOTS3.CFG";
+
+pub fn old_slots_requested() -> bool {
+    std::env::var("FOSSAI_OLD_SLOTS").is_ok_and(|value| value == "1")
+}
+
 enum Fs {
     Ext2(ext2::Editor),
     Btrfs(btrfs::Writer),

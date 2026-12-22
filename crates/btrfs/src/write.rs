@@ -48,7 +48,7 @@ use alloc::vec::Vec;
 
 use disk::BlockDevice;
 
-use crate::chunk::ChunkMap;
+use crate::chunk::{Chunk, ChunkMap};
 use crate::crc32c;
 use crate::layout::*;
 use crate::node::{self, Stamp};
@@ -97,6 +97,10 @@ const WRITABLE_TREES: [u64; 7] = [
 ];
 
 type Items = Vec<(Key, Vec<u8>)>;
+
+/// Наименьшее расширение влево ([`Writer::extend_front`]): обе первые копии
+/// суперблока (64 КиБ и 64 МиБ) обязаны лечь перед прежним началом.
+pub const MIN_FRONT_GROWTH: u64 = 128 * MIB;
 
 /// Владелец, права и время нового файла или каталога.
 #[derive(Debug, Clone, Copy)]
@@ -720,32 +724,8 @@ impl Writer {
         // 1. Копии кусков — на свободное место. Отрезок вокруг копии
         // суперблока не пишется: он пуст в куске, а на диске там — копия
         // прежнего суперблока, и до фиксации она ещё прежнему тому нужна.
-        let sector = sector_of(dev);
-        let mut buffer = try_zeroed(MIB as usize)?;
         for (chunk, target) in &moves {
-            let mut done = 0u64;
-            while done < chunk.length {
-                let len = (chunk.length - done).min(MIB);
-                dev.read(self.first_lba + (chunk.physical + done) / sector, &mut buffer[..len as usize])?;
-                let (from, to) = (target + done, target + done + len);
-                let mut cursor = from;
-                for copy in SUPERBLOCK_COPIES {
-                    let window = align_down(copy, STRIPE_LEN);
-                    if window + STRIPE_LEN <= cursor || window >= to {
-                        continue;
-                    }
-                    if window > cursor {
-                        let (a, b) = ((cursor - from) as usize, (window - from) as usize);
-                        dev.write(self.first_lba + cursor / sector, &buffer[a..b])?;
-                    }
-                    cursor = (window + STRIPE_LEN).min(to);
-                }
-                if cursor < to {
-                    let (a, b) = ((cursor - from) as usize, len as usize);
-                    dev.write(self.first_lba + cursor / sector, &buffer[a..b])?;
-                }
-                done += len;
-            }
+            self.copy_chunk(dev, chunk.physical, *target, chunk.length)?;
         }
         dev.flush()?;
 
@@ -793,6 +773,160 @@ impl Writer {
         }
         self.trees[dev_index].dirty = true;
         self.set_total(new_total)?;
+        self.commit_resized(dev)
+    }
+
+    /// Скопировать кусок по устройству, обходя окна копий суперблока: их
+    /// содержимое в куске пусто, а на диске там — живые копии.
+    fn copy_chunk(&self, dev: &mut dyn BlockDevice, physical: u64, target: u64, length: u64) -> Result<()> {
+        let sector = sector_of(dev);
+        let mut buffer = try_zeroed(MIB as usize)?;
+        let mut done = 0u64;
+        while done < length {
+            let len = (length - done).min(MIB);
+            dev.read(self.first_lba + (physical + done) / sector, &mut buffer[..len as usize])?;
+            let (from, to) = (target + done, target + done + len);
+            let mut cursor = from;
+            for copy in SUPERBLOCK_COPIES {
+                let window = align_down(copy, STRIPE_LEN);
+                if window + STRIPE_LEN <= cursor || window >= to {
+                    continue;
+                }
+                if window > cursor {
+                    let (a, b) = ((cursor - from) as usize, (window - from) as usize);
+                    dev.write(self.first_lba + cursor / sector, &buffer[a..b])?;
+                }
+                cursor = (window + STRIPE_LEN).min(to);
+            }
+            if cursor < to {
+                let (a, b) = ((cursor - from) as usize, len as usize);
+                dev.write(self.first_lba + cursor / sector, &buffer[a..b])?;
+            }
+            done += len;
+        }
+        Ok(())
+    }
+
+    /// Расширить том **влево** (23.12): начало раздела отодвигается к началу
+    /// диска на `delta` байт, а данные остаются там, где лежат.
+    ///
+    /// # Почему без переноса
+    ///
+    /// Всё, кроме суперблока, адресуется логически, а физическое место знают
+    /// только описания кусков (дерево кусков, дерево устройства и массив
+    /// суперблока) — смещением **от начала раздела**. Начало отъехало на
+    /// `delta` — к каждому смещению прибавляется `delta`, и те же сектора
+    /// диска остаются теми же данными.
+    ///
+    /// # Обрыв питания
+    ///
+    /// Новые узлы деревьев ложатся на место, свободное у прежнего состояния, а
+    /// новый суперблок с копиями — в освобождённое место **перед** прежним
+    /// началом. Прежний суперблок не тронут, поэтому до правки таблицы
+    /// разделов по прежнему началу открывается прежний том, а после — по
+    /// новому началу новый. Переключает их вызывающий одной записью GPT.
+    ///
+    /// Требования к вызывающему: `delta` байт перед началом раздела никому не
+    /// принадлежат, `delta` кратно мегабайту и не меньше
+    /// [`crate::MIN_FRONT_GROWTH`] (туда должны лечь первые две копии
+    /// суперблока). После успеха этот [`Writer`] описывает том с **новым**
+    /// началом; до правки таблицы писать в том нельзя.
+    pub fn extend_front(&mut self, dev: &mut dyn BlockDevice, delta: u64) -> Result<()> {
+        if self.broken {
+            return Err(Error::Aborted);
+        }
+        disk::check_device(dev)?;
+        let sector = sector_of(dev);
+        if delta < crate::MIN_FRONT_GROWTH || delta % MIB != 0 || delta / sector > self.first_lba {
+            return Err(Error::TooSmall);
+        }
+        let total = self.total_bytes.checked_add(delta).ok_or(Error::Unsupported)?;
+        // Накопленное — на диск: прежнее состояние обязано быть целым.
+        self.commit(dev)?;
+
+        self.broken = true;
+        self.first_lba -= delta / sector;
+        let chunk_index = self.tree_index(objectid::CHUNK_TREE)?;
+        let dev_index = self.tree_index(objectid::DEV_TREE)?;
+        let chunks: Vec<Chunk> = self.chunks.iter().copied().collect();
+
+        // Копии суперблока теперь приходятся на другие места (третья — 256-й
+        // гигабайт). Кусок, у которого там данные, переезжает целиком в
+        // освободившееся начало; обычно таких нет.
+        let busy = busy_ranges(&self.tree(objectid::EXTENT_TREE)?.items, self.nodesize)?;
+        let mut taken: Vec<(u64, u64)> = Vec::new();
+        // Первый мегабайт прежнего раздела: там прежний, пока живой, суперблок.
+        push(&mut taken, (delta, MIB))?;
+        for chunk in &chunks {
+            push(&mut taken, (chunk.physical + delta, chunk.length))?;
+        }
+        taken.sort_unstable();
+        let mut places = Vec::new();
+        for chunk in &chunks {
+            let begin = chunk.physical + delta;
+            let clash = SUPERBLOCK_COPIES.iter().any(|&copy| {
+                if copy < begin || copy >= begin + chunk.length || copy + SUPERBLOCK_SIZE as u64 > total {
+                    return false;
+                }
+                let window = align_down(chunk.logical + (copy - begin), STRIPE_LEN);
+                let at = busy.partition_point(|&(start, len)| start + len <= window);
+                busy.get(at).is_some_and(|&(start, _)| start < window + STRIPE_LEN)
+            });
+            if !clash {
+                push(&mut places, begin)?;
+                continue;
+            }
+            // Только в освободившееся начало: там заведомо ничего живого.
+            let target = place_chunk(&taken, delta, chunk.logical, chunk.length, &busy).ok_or(Error::NoSpace)?;
+            let at = taken.partition_point(|&(start, _)| start < target);
+            push(&mut taken, (target, chunk.length))?;
+            taken[at..].rotate_right(1);
+            self.copy_chunk(dev, begin, target, chunk.length)?;
+            push(&mut places, target)?;
+        }
+        dev.flush()?;
+
+        // Описания кусков: дерево кусков, карта в памяти, массив суперблока.
+        for (chunk, &place) in chunks.iter().zip(&places) {
+            let key = Key::new(objectid::FIRST_CHUNK_TREE, item_type::CHUNK_ITEM, chunk.logical);
+            let at = find(&self.trees[chunk_index].items, key).map_err(|_| Error::Corrupt)?;
+            let raw = &mut self.trees[chunk_index].items[at].1;
+            if raw.len() < CHUNK_HEAD_SIZE + STRIPE_SIZE {
+                return Err(Error::Corrupt);
+            }
+            put_u64(raw, CHUNK_HEAD_SIZE + STRIPE_OFFSET, place);
+            self.chunks.set_physical(chunk.logical, place)?;
+        }
+        let size = u32_at(&self.superblock, SB_SYS_ARRAY_SIZE) as usize;
+        let mut at = 0usize;
+        while at < size.min(SB_SYS_CHUNK_ARRAY_SIZE) {
+            let base = SB_SYS_CHUNK_ARRAY + at;
+            let logical = Key::parse(&self.superblock, base).offset;
+            let stripes = usize::from(u16_at(&self.superblock, base + KEY_SIZE + CHUNK_NUM_STRIPES));
+            let index = chunks.iter().position(|chunk| chunk.logical == logical).ok_or(Error::Corrupt)?;
+            put_u64(&mut self.superblock, base + KEY_SIZE + CHUNK_HEAD_SIZE + STRIPE_OFFSET, places[index]);
+            at += KEY_SIZE + CHUNK_HEAD_SIZE + stripes * STRIPE_SIZE;
+        }
+        // Запасные корни описывают деревья с прежними смещениями — с новым
+        // началом они врали бы.
+        self.superblock[SB_SUPER_ROOTS..SB_SUPER_ROOTS + 4 * BACKUP_SIZE].fill(0);
+
+        // Дерево устройства: ключ отрезка — его место.
+        let old = core::mem::take(&mut self.trees[dev_index].items);
+        let mut moved = Vec::new();
+        for (key, raw) in old {
+            if key.kind != item_type::DEV_EXTENT {
+                insert(&mut self.trees[dev_index].items, key, raw)?;
+                continue;
+            }
+            let index = chunks.iter().position(|chunk| chunk.physical == key.offset).ok_or(Error::Corrupt)?;
+            push(&mut moved, (Key::new(key.objectid, key.kind, places[index]), raw))?;
+        }
+        for (key, raw) in moved {
+            insert(&mut self.trees[dev_index].items, key, raw)?;
+        }
+        self.trees[dev_index].dirty = true;
+        self.set_total(total)?;
         self.commit_resized(dev)
     }
 

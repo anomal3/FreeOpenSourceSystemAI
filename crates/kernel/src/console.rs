@@ -1305,6 +1305,31 @@ pub fn splash_caption(first: &str, second: &str) {
     console.fb.display_text(y + u32::from(face.line) + 6, small, second, console.fb.inks[INK_DIM as usize]);
 }
 
+/// [`splash_caption`], который меняется на ходу (23.12, проценты работы с
+/// диском до монтирования): прежние строки сначала затираются.
+pub fn splash_note(first: &str, second: &str) {
+    if !READY.load(Ordering::Acquire) {
+        return;
+    }
+    {
+        let guard = CONSOLE.lock();
+        let Some(console) = guard.as_ref() else { return };
+        if !console.splash || !console.quiet {
+            return;
+        }
+        let big = console.fb.height >= 1200;
+        let face: &'static Face = if big { &typeface::data::TITLELARGE } else { &typeface::data::TITLENORMAL };
+        let small: &'static Face = if big { &typeface::data::BODYLARGE } else { &typeface::data::BODYNORMAL };
+        let (bar_y, _, bar_h) = console.bar_geometry();
+        let top = bar_y + bar_h + u32::from(face.line);
+        let bottom = top + u32::from(face.line) + 6 + u32::from(small.line);
+        for y in top..bottom.min(console.fb.height) {
+            console.fb.fill_row(0, y, console.fb.width, console.fb.bg);
+        }
+    }
+    splash_caption(first, second);
+}
+
 /// Перевести консоль с identity-адреса буфера прошивки на прямое отображение —
 /// перед снятием identity (ядро в верхней половине, x86-64).
 #[cfg(target_arch = "x86_64")]
