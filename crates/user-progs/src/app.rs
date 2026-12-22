@@ -238,6 +238,45 @@ pub trait App {
     fn fullscreen(&self) -> bool {
         false
     }
+
+    /// The program draws the title band itself (23.12, tabs in the band of
+    /// «Файлы», `user_abi::WIN_STYLE_OWN_TITLE`): the first
+    /// [`own_title_height`] rows of `area` are the band. Said once, before
+    /// the window opens - `app::open_style` at the program's start.
+    fn own_title(&self) -> bool {
+        false
+    }
+
+    /// Where in the own band the clicks are the program's (tabs, «+»), from
+    /// the left to the right edge, in surface pixels; the rest of the band
+    /// drags the window. Asked after every frame, the desk is told on change.
+    fn title_span(&self, _area: Rect, _ctx: Ctx) -> (u32, u32) {
+        (0, 0)
+    }
+}
+
+/// Height of the own title band in pixels (23.12): the same as the desk's
+/// title band.
+#[must_use]
+pub fn own_title_height(ctx: Ctx) -> u32 {
+    ctx.px(theme::title_h())
+}
+
+/// Width of the three caption buttons of the desk at the right end of the own
+/// band, pixels.
+#[must_use]
+pub fn own_title_buttons(ctx: Ctx) -> u32 {
+    3 * ctx.px(theme::TITLE_BTN)
+}
+
+/// Does the window of this program have the focus (23.12): the own band is
+/// painted in the colours of an active or an idle window.
+static FOCUSED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// See [`FOCUSED`].
+#[must_use]
+pub fn window_focused() -> bool {
+    FOCUSED.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Size limits of an [`App`] window: content size in layout points; zero —
@@ -477,10 +516,14 @@ pub fn run<A: App>(spec: &Spec, info: &SysInfo, size: (u32, u32), make: impl FnO
     let mut app = make(Ctx::scaled(scale), area);
     // Тянуть за край и разворачивать — как всякое окно (Роман, 27.10:
     // «Файлы» нельзя было растянуть, а терминал можно).
-    let style = app.window_style();
+    // 23.12: the program draws the title band (tabs in it) - not in the
+    // classic look and not on the phone, where the desk keeps its own frame.
+    let own = app.own_title() && !theme::is_classic() && !theme::is_mobile();
+    let style = app.window_style() | if own { user_abi::WIN_STYLE_OWN_TITLE } else { 0 };
+    let mut span = if own { app.title_span(area, Ctx::scaled(scale)) } else { (0, 0) };
     if style != 0 {
         let resizable = if app.resizable() { user_abi::WIN_STYLE_RESIZABLE } else { 0 };
-        let _ = window.set_style(style | resizable);
+        let _ = window.set_style_span(style | resizable, span);
     } else if app.resizable() {
         let _ = window.set_resizable(true);
     }
@@ -505,6 +548,12 @@ pub fn run<A: App>(spec: &Spec, info: &SysInfo, size: (u32, u32), make: impl FnO
         while let Some(event) = window.next_event() {
             let ctx = Ctx::scaled(scale);
             let handled = match event.kind {
+                user_abi::WIN_FOCUS => {
+                    mini_ui::caret::set_focused(event.code != 0);
+                    // The own title band changes with the focus (23.12).
+                    FOCUSED.store(event.code != 0, core::sync::atomic::Ordering::Relaxed);
+                    own
+                }
                 WIN_CLOSE if app.close_requested() => {
                     reason = "request";
                     break 'live;
@@ -636,10 +685,19 @@ pub fn run<A: App>(spec: &Spec, info: &SysInfo, size: (u32, u32), make: impl FnO
             if fresh_limits != limits && window.set_size_limits(fresh_limits.min, fresh_limits.max) >= 0 {
                 limits = fresh_limits;
             }
+            // The clickable span of the own band moved (a tab came or went).
+            if own {
+                let fresh = app.title_span(area, Ctx::scaled(scale));
+                if fresh != span {
+                    span = fresh;
+                    let flags = base_style | if full { user_abi::WIN_STYLE_FULLSCREEN } else { 0 };
+                    let _ = window.set_style_span(flags, span);
+                }
+            }
             let want_full = app.fullscreen();
             if want_full != full {
                 let flags = base_style | if want_full { user_abi::WIN_STYLE_FULLSCREEN } else { 0 };
-                if window.set_style(flags) >= 0 {
+                if window.set_style_span(flags, span) >= 0 {
                     println(&format!("{}: fullscreen {}", spec.name, if want_full { "asked" } else { "left" }));
                 }
                 full = want_full;

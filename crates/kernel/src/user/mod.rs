@@ -3033,8 +3033,8 @@ pub fn commit_window(slot: u32, area: Option<mini_ui::Rect>) -> Result<(), Windo
 }
 
 /// Сказать столу, что умеет окно `slot` текущей программы (фаза 62b).
-pub fn style_window(slot: u32, flags: u32) -> Result<(), WindowError> {
-    crate::ui::style_window(sched::current().as_u32(), slot, flags).map_err(WindowError::Desktop)
+pub fn style_window(slot: u32, flags: u32, span: (i32, i32)) -> Result<(), WindowError> {
+    crate::ui::style_window(sched::current().as_u32(), slot, flags, span).map_err(WindowError::Desktop)
 }
 
 /// Size limits of the window `slot` of the current program (24.11), content

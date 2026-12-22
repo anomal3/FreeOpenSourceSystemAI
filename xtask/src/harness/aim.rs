@@ -273,6 +273,14 @@ fn title_h(log: &str) -> i32 {
     if classic(log) { 23 } else { TITLE_H }
 }
 
+/// 23.12: the window draws its own title band (`WIN_STYLE_OWN_TITLE`): the
+/// last `'<title>' content WxH frame F bar B` line says `bar 0` while the
+/// window is not frameless - the program pixels start at the window corner.
+fn own_band(log: &str, title: &str) -> bool {
+    let key = format!("window      : '{title}' content ");
+    log.lines().rev().find(|line| line.contains(&key)).is_some_and(|line| line.trim_end().ends_with("bar 0"))
+}
+
 /// Середина кнопки заголовка, считая справа налево.
 fn title_button(log: &str, title: &str, from_right: i32) -> Result<(i32, i32)> {
     let rect = window(log, title)?;
@@ -476,7 +484,8 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
             let rect = window(log, title)?;
             let scale = ui_scale(log)?;
             let frame = if classic(log) { 4 * scale } else { 0 };
-            (rect.x + frame + dx, rect.y + title_h(log) * scale + dy)
+            let bar = if own_band(log, title) { 0 } else { title_h(log) * scale };
+            (rect.x + frame + dx, rect.y + bar + dy)
         }
         // Пустое место: середина экрана по ширине и треть по высоте — там нет
         // ни значков (они слева), ни панели (она внизу). Окна к этому моменту
@@ -490,7 +499,9 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
             let rect = window(log, "Files")?;
             // Полоса вкладок (38, с 20.11), панель (48), команды (40), шапка
             // столбцов (27), строки по 34.
-            (rect.x + 340, rect.y + title_h(log) + 38 + 48 + 40 + 27 + n * 34 + 16)
+            // 23.12: the tabs stand in the title band - one band of the title height.
+            let top = if own_band(log, "Files") { title_h(log) } else { title_h(log) + 38 };
+            (rect.x + 340, rect.y + top + 48 + 40 + 27 + n * 34 + 16)
         }
         Aim::FilesBody => {
             let rect = window(log, "Files")?;
@@ -506,7 +517,8 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
         }
         Aim::Program(title, x, y) => {
             let rect = window(log, title)?;
-            (rect.x + x, rect.y + title_h(log) + y)
+            let bar = if own_band(log, title) { 0 } else { title_h(log) };
+            (rect.x + x, rect.y + bar + y)
         }
         Aim::ProgramSpot(title, key) => {
             let rect = window(log, title)?;

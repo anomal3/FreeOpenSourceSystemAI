@@ -2691,7 +2691,7 @@ fn winopen(ptr: usize, flags: usize) -> i64 {
     if flags == 0 {
         return open_spec(ptr, None);
     }
-    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS;
+    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS | user_abi::WIN_STYLE_OWN_TITLE;
     if flags & !(known as usize) != 0 {
         return ERR_UNSUPPORTED;
     }
@@ -3426,7 +3426,7 @@ fn cursor_image(arg: usize) -> Result<crate::ui::pointer::CustomCursor, i64> {
 }
 
 /// `winstyle(id, флаги) -> 0` (фаза 62b).
-fn winstyle(id: i64, flags: usize) -> i64 {
+fn winstyle(id: i64, flags: usize, span: usize) -> i64 {
     let slot = match own_window(id) {
         Ok(slot) => slot,
         Err(err) => return err,
@@ -3434,11 +3434,13 @@ fn winstyle(id: i64, flags: usize) -> i64 {
     // Незнакомый флаг — отказ целиком, а не выполненная знакомая часть:
     // программа, попросившая больше, чем ядро умеет, должна узнать об этом
     // сразу, а не по окну, которое ведёт себя не так, как она рассчитывала.
-    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS | user_abi::WIN_STYLE_MINIMIZE;
+    let known = user_abi::WIN_STYLE_RESIZABLE | user_abi::WIN_STYLE_DIALOG | user_abi::WIN_STYLE_AT_START | user_abi::WIN_STYLE_FULLSCREEN | user_abi::WIN_STYLE_TRANSIENT | user_abi::WIN_STYLE_RAW_KEYS | user_abi::WIN_STYLE_GRAB_KEYS | user_abi::WIN_STYLE_MINIMIZE | user_abi::WIN_STYLE_OWN_TITLE;
     if flags & !(known as usize) != 0 {
         return ERR_UNSUPPORTED;
     }
-    match super::style_window(slot, flags as u32) {
+    // 23.12: the third argument - the clickable span of an own title band.
+    let span = ((span >> 32) as u32 as i32, (span & 0xFFFF_FFFF) as u32 as i32);
+    match super::style_window(slot, flags as u32, span) {
         Ok(()) => 0,
         Err(err) => window_errno(err),
     }

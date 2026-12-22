@@ -448,6 +448,13 @@ pub struct Window {
     /// есть кнопка на панели и фокус; двигают и растягивают его по просьбе
     /// программы (`ui::begin_move`, `ui::begin_resize`).
     pub frameless: bool,
+    /// The program draws the title band itself (23.12,
+    /// `user_abi::WIN_STYLE_OWN_TITLE`): the band is the first rows of its
+    /// pixels, the desk adds only the buttons, the edge and the grip.
+    own_title: bool,
+    /// Where in that band the clicks go to the program (tabs, «+»): from..to
+    /// in surface pixels; the rest of the band is the title.
+    own_span: (i32, i32),
     /// Когда программу попросили закрыться (мс со старта); ноль — не просили.
     /// Просьба, пролежавшая в очереди непрочитанной, — признак зависания.
     pub close_asked: u64,
@@ -779,6 +786,13 @@ impl Window {
     /// наполовину закрыт заголовком.
     #[must_use]
     pub fn program(app: App, rect: Rect, scale: mini_ui::Scale, title: &str, pixels: Surface) -> Option<Self> {
+        Self::program_with(app, rect, scale, title, pixels, false)
+    }
+
+    /// [`Self::program`]; `own_title` - the program draws the title band
+    /// itself (23.12, `WIN_STYLE_OWN_TITLE`).
+    #[must_use]
+    pub fn program_with(app: App, rect: Rect, scale: mini_ui::Scale, title: &str, pixels: Surface, own_title: bool) -> Option<Self> {
         let surface = Surface::new(rect.w, rect.h, theme::window_bg())?;
         let content = Content::Program(ProgramView {
             pixels,
@@ -789,6 +803,7 @@ impl Window {
             unread_since: 0,
         });
         let mut window = Self::wrap(app, rect, surface, content, scale, own(title)?);
+        window.own_title = own_title;
         window.redraw_content();
         window.draw_decorations(false);
         Some(window)
@@ -847,6 +862,8 @@ impl Window {
             raw_keys: false,
             grab_keys: false,
             frameless: false,
+            own_title: false,
+            own_span: (0, 0),
             close_asked: 0,
             hung: false,
             translucent: false,
@@ -1003,7 +1020,7 @@ impl Window {
     /// not a caption, at the top); classic without the frame - only the
     /// caption.
     fn bar_at(&self, scale: mini_ui::Scale) -> u32 {
-        if self.popup || self.frameless || self.fullscreen {
+        if self.popup || self.frameless || self.fullscreen || self.own_band() {
             0
         } else if Self::classic() && self.frame_at(scale) == 0 {
             CLASSIC_CAPTION * scale
@@ -1030,6 +1047,38 @@ impl Window {
     #[must_use]
     pub fn chrome_key() -> (u32, u32) {
         (Self::title_height(mini_ui::Scale::ONE), Self::frame_for(mini_ui::Scale::ONE))
+    }
+
+    /// Is the own title band possible in the current look (23.12): not in
+    /// the classic look and not on the phone, where the desk keeps the frame.
+    #[must_use]
+    pub fn own_title_allowed() -> bool {
+        !Self::classic() && !theme::is_mobile()
+    }
+
+    /// The program draws the title band of this window (23.12).
+    fn own_band(&self) -> bool {
+        self.own_title && !self.popup && !self.frameless && !self.fullscreen && self.is_program() && Self::own_title_allowed()
+    }
+
+    /// The program says what it draws (23.12, [`user_abi::SYS_WINSTYLE`]):
+    /// `span` - where in its band the clicks are its own. A change from the
+    /// state the window was opened in re-cuts the window around the pixels.
+    /// `true` - the window now draws its own band.
+    pub fn set_own_title(&mut self, on: bool, span: (i32, i32), focused: bool) -> bool {
+        if !self.is_program() {
+            return false;
+        }
+        let changed = self.own_title != on;
+        self.own_span = span;
+        if !changed {
+            return false;
+        }
+        self.own_title = on;
+        self.retitle();
+        self.draw_decorations(focused);
+        self.damage = Rect::new(0, 0, self.rect.w, self.rect.h);
+        on
     }
 
     /// Вкладки терминала — своей полосой под заголовком, а не в нём: на
@@ -1460,6 +1509,11 @@ impl Window {
         if self.has_keyboard_button() && self.keyboard_button().contains(local.0, local.1) {
             return Some(Hit::Keyboard);
         }
+        // 23.12: the band the program draws - its tabs get the clicks, the
+        // rest of the band is the title (drag, double click, Snap).
+        if self.own_band() && local.1 < Self::title_height(self.scale) as i32 {
+            return Some(if local.0 >= self.own_span.0 && local.0 < self.own_span.1 { Hit::Body } else { Hit::Title });
+        }
         let title_bottom = self.bar() as i32;
         if local.1 < title_bottom {
             return Some(Hit::Title);
@@ -1571,6 +1625,20 @@ impl Window {
         // Заголовка и обводки у всплывающего окна и окна без рамки нет: меню,
         // список, Chromium рисуют свою рамку сами.
         if self.popup || self.frameless {
+            return;
+        }
+        // 23.12: the program painted the band itself - the desk adds the
+        // buttons, the edge and the grip.
+        if self.own_band() {
+            self.paint_title_buttons(focused);
+            self.paint_edge(focused);
+            self.draw_grip();
+            let band = Self::title_height(self.scale);
+            let bounds = self.surface.bounds();
+            self.damage = self.damage.union(&Rect::new(0, 0, bounds.w, band));
+            self.damage = self.damage.union(&Rect::new(0, bounds.h as i32 - 1, bounds.w, 1));
+            self.damage = self.damage.union(&Rect::new(0, 0, 1, bounds.h));
+            self.damage = self.damage.union(&Rect::new(bounds.w as i32 - 1, 0, 1, bounds.h));
             return;
         }
         let ctx = self.ctx();
@@ -3530,6 +3598,14 @@ impl Window {
         // стирает. Рисуется заново только тогда, когда копия его задела.
         if resizable && !copied.intersect(&self.resize_grip()).is_empty() {
             self.draw_grip();
+        }
+        // 23.12: the buttons of an own title band lie over the pixels too.
+        if self.own_band() {
+            let buttons = self.minimize_button().union(&self.close_button());
+            if !copied.intersect(&buttons).is_empty() {
+                let focused = self.edge.focused;
+                self.paint_title_buttons(focused);
+            }
         }
         self.damage = self.damage.union(&copied);
         // Копия легла и на обводку (20.11: раньше её края так и пропадали —

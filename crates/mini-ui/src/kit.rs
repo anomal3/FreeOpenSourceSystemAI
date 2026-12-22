@@ -1391,18 +1391,35 @@ pub struct TabStrip {
     pub tabs: Vec<Rect>,
     pub closes: Vec<Rect>,
     pub plus: Rect,
+    /// Colour of the strip behind the tabs; `None` - the window colour. The
+    /// strip in the title band of a window (23.12) has the colour of the band.
+    pub bg: Option<crate::Color>,
 }
 
 impl TabStrip {
+    /// [`Self::new`] in a title band painted `bg` (23.12).
+    #[must_use]
+    pub fn in_band(ctx: Ctx, rect: Rect, count: usize, bg: crate::Color) -> Self {
+        // In the band many tabs go narrower (down to the icon and the cross)
+        // instead of crossing the buttons of the window.
+        let mut strip = Self::build(ctx, rect, count, ctx.px(44));
+        strip.bg = Some(bg);
+        strip
+    }
+
     /// Разложить `count` вкладок в полосе `rect`: по 240 точек, теснее, если
     /// не помещаются, но не уже 72.
     #[must_use]
     pub fn new(ctx: Ctx, rect: Rect, count: usize) -> Self {
+        Self::build(ctx, rect, count, ctx.px(72))
+    }
+
+    fn build(ctx: Ctx, rect: Rect, count: usize, min_w: u32) -> Self {
         let pad = ctx.px(8) as i32;
         let plus_w = ctx.px(36);
         let room = (rect.w as i32 - pad * 2 - plus_w as i32 - ctx.px(8) as i32).max(0) as u32;
         let count_u = count.max(1) as u32;
-        let tab_w = (room / count_u).clamp(ctx.px(72), ctx.px(240));
+        let tab_w = (room / count_u).clamp(min_w, ctx.px(240));
         let tab_h = rect.h.saturating_sub(ctx.px(6));
         let y = rect.bottom() - tab_h as i32;
         let mut tabs = Vec::with_capacity(count);
@@ -1417,7 +1434,7 @@ impl TabStrip {
         }
         let plus_h = ctx.px(28).min(tab_h);
         let plus = Rect::new(x + ctx.px(4) as i32, y + (tab_h as i32 - plus_h as i32) / 2, plus_w, plus_h);
-        Self { rect, tabs, closes, plus }
+        Self { rect, tabs, closes, plus, bg: None }
     }
 
     /// Что под точкой. `None` — мимо полосы.
@@ -1454,7 +1471,8 @@ impl TabStrip {
             self.draw_classic(ctx, s, titles, active, icon);
             return;
         }
-        s.fill(self.rect, theme::window_bg());
+        let back = self.bg.unwrap_or_else(theme::window_bg);
+        s.fill(self.rect, back);
         let panel = ctx.flat(p.panel);
         let r = ctx.px(theme::R_CARD);
         let hot_tab = match hover {
@@ -1478,7 +1496,7 @@ impl TabStrip {
                 let h = tab.h.saturating_sub(ctx.px(16));
                 draw::vline(s, tab.right() - 1, tab.y + (tab.h as i32 - h as i32) / 2, h, p.line3.color, p.line3.alpha);
             }
-            let inner = if on { ctx.on(panel) } else { ctx.on(theme::window_bg()) };
+            let inner = if on { ctx.on(panel) } else { ctx.on(back) };
             let mut x = tab.x + ctx.px(12) as i32;
             if let Some(icon) = icon {
                 let g = ctx.px(14);

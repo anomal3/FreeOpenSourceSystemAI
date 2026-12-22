@@ -4062,7 +4062,7 @@ impl Client {
                 if crate::ui::open_window_framed(pid, win.slot, &win.title, pixels, win.framed).is_err() {
                     return;
                 }
-                let _ = crate::ui::style_window(pid, win.slot, user_abi::WIN_STYLE_RESIZABLE);
+                let _ = crate::ui::style_window(pid, win.slot, user_abi::WIN_STYLE_RESIZABLE, (0, 0));
                 let _ = crate::ui::raw_keys_window(pid, win.slot);
                 kprintln!("  wayland     : #{pid} window '{}' {gw}x{gh}", win.title);
                 win.open = Some((gw, gh));

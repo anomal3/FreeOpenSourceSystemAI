@@ -6122,7 +6122,18 @@ struct ListPlan {
     content: u32,
 }
 
+/// Вкладки лежат в полосе заголовка окна (23.12, `WIN_STYLE_OWN_TITLE`):
+/// окно не просило у стола рамку заголовка. Решает `_start` по виду стола.
+static OWN_BAND: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn own_band() -> bool {
+    OWN_BAND.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 struct Plan {
+    /// Вся полоса заголовка окна (23.12): значок, вкладки, «+» и место под
+    /// кнопки стола. Пусто — полосу рисует стол над окном.
+    band: Rect,
     /// Полоса вкладок над панелью (20.11).
     tabs: Rect,
     toolbar: Rect,
@@ -6224,9 +6235,20 @@ static STATUS_BAR: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBo
 /// Одна функция на отрисовку и на щелчок — см. заголовок модуля.
 fn layout(ctx: Ctx, area: Rect) -> Plan {
     // Полоса вкладок над панелью (20.11), как у Проводника Windows 11.
-    let strip_h = ctx.px(kit::TAB_STRIP_H).min(area.h);
-    let tabs = Rect::new(area.x, area.y, area.w, strip_h);
-    let area = Rect::new(area.x, tabs.bottom(), area.w, area.h.saturating_sub(strip_h));
+    // 23.12: в окне со своей полосой заголовка вкладки стоят в ней - после
+    // значка и до кнопок окна.
+    let (band, strip_h, tabs) = if own_band() {
+        let h = app::own_title_height(ctx).min(area.h);
+        let band = Rect::new(area.x, area.y, area.w, h);
+        let left = ctx.px(34);
+        let right = app::own_title_buttons(ctx);
+        let tabs = Rect::new(area.x + left as i32, area.y, area.w.saturating_sub(left + right), h);
+        (band, h, tabs)
+    } else {
+        let h = ctx.px(kit::TAB_STRIP_H).min(area.h);
+        (Rect::EMPTY, h, Rect::new(area.x, area.y, area.w, h))
+    };
+    let area = Rect::new(area.x, area.y + strip_h as i32, area.w, area.h.saturating_sub(strip_h));
     let pad = ctx.px(kit::PAD);
     let toolbar_h = ctx.px(theme::TOOLBAR_H).min(area.h);
     let toolbar = Rect::new(area.x, area.y, area.w, toolbar_h);
@@ -6314,6 +6336,7 @@ fn layout(ctx: Ctx, area: Rect) -> Plan {
     );
 
     Plan {
+        band,
         tabs,
         toolbar,
         nav,
@@ -7329,7 +7352,16 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // открывается с этим файлом выделенным.
     let reveal = (!path.is_empty() && start != path && parent_of(&path) == start).then(|| path.rsplit('/').next().unwrap_or("").to_string());
     let home = home_dir();
-    let size = window_size(&info);
+    let mut size = window_size(&info);
+    // Вкладки в полосе заголовка (23.12): окно просит стол не рисовать свою
+    // полосу над ним, а полоса - первые строки его пикселей. Так не в
+    // классике и не на телефоне - там рамку держит стол.
+    theme::set_form(theme::form_for(info.screen_w.max(1), info.screen_h.max(1)));
+    if !theme::is_classic() && !theme::is_mobile() {
+        OWN_BAND.store(true, core::sync::atomic::Ordering::Relaxed);
+        app::open_style(user_abi::WIN_STYLE_OWN_TITLE);
+        size.1 += app::own_title_height(Ctx::scaled(app::ui_scale(&info)));
+    }
 
     app::run(&SPEC, &info, size, move |_, _| {
         let mut view = Files::new(start, home);
@@ -7384,7 +7416,20 @@ impl App for Files {
     /// Smallest window (24.11, WM SDK): tabs, the command bar, the address
     /// row, the side list and a table (wider ones scroll sideways).
     fn size_limits(&self) -> app::SizeLimits {
-        app::SizeLimits::min(560, 380)
+        // Полоса заголовка - часть окна программы (23.12).
+        app::SizeLimits::min(560, 380 + if own_band() { theme::title_h() } else { 0 })
+    }
+
+    fn own_title(&self) -> bool {
+        own_band()
+    }
+
+    /// Щелчки в полосе заголовка достаются вкладкам и «+»; остальное -
+    /// заголовок: тащит окно, двойной щелчок разворачивает.
+    fn title_span(&self, area: Rect, ctx: Ctx) -> (u32, u32) {
+        let plan = layout(ctx, area);
+        let strip = self.tab_strip(ctx, &plan);
+        (strip.tabs.first().map_or(strip.plus.x, |tab| tab.x).max(0) as u32, strip.plus.right().max(0) as u32)
     }
 
     fn key(&mut self, code: u32) -> bool {
@@ -7891,7 +7936,16 @@ impl Files {
     }
 
     fn tab_strip(&self, ctx: Ctx, plan: &Plan) -> kit::TabStrip {
-        kit::TabStrip::new(ctx, plan.tabs, self.tabs.len())
+        if plan.band.is_empty() {
+            return kit::TabStrip::new(ctx, plan.tabs, self.tabs.len());
+        }
+        kit::TabStrip::in_band(ctx, plan.tabs, self.tabs.len(), Self::band_fill(ctx))
+    }
+
+    /// Цвет полосы заголовка: у окна в фокусе светлее (как у стола).
+    fn band_fill(ctx: Ctx) -> mini_ui::Color {
+        let p = ctx.palette;
+        ctx.flat(if app::window_focused() { p.tb1 } else { p.tb2 })
     }
 
     /// Подписи вкладок: у открытой — её папка сейчас.
@@ -8432,6 +8486,17 @@ impl Files {
     }
 
     fn draw_tabs(&self, s: &mut Surface, ctx: Ctx, plan: &Plan) {
+        // Полоса заголовка (23.12): фон, значок программы; вкладки - поверх.
+        if !plan.band.is_empty() {
+            s.fill(plan.band, Self::band_fill(ctx));
+            let side = ctx.px(16);
+            let icon = Rect::new(plan.band.x + ctx.px(12) as i32, plan.band.y + (plan.band.h as i32 - side as i32) / 2, side, side);
+            if !draw_design_icon(&self.icons, s, icon, "folder") {
+                glyphicon::draw(s, Icon::Folder, icon.x, icon.y, side, ctx.palette.acc, 255);
+            }
+            let p = ctx.palette;
+            draw::hline(s, plan.band.x, plan.band.bottom() - 1, plan.band.w, p.line2.color, p.line2.alpha);
+        }
         let titles = self.tab_titles();
         let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
         let hover = match self.hot_now(ctx, plan) {

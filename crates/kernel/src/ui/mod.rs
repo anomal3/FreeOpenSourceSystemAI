@@ -8358,7 +8358,19 @@ pub fn open_window_framed(task: u32, slot: u32, title: &str, pixels: Surface, fr
         // **под содержимое**, а полосу рисует ядро. Считать иначе значило бы
         // отдавать ей окно, в котором её же рисунок наполовину под заголовком.
         // Classic (23.11): plus the Windows 98 frame on the sides and below.
-        let (chrome_w, chrome_h) = if framed { Window::chrome_for(scale) } else { (0, 0) };
+        // 23.12: a program that draws the title band itself (`WIN_STYLE_OWN_TITLE`
+        // at the opening) gets a window as big as its pixels - the band is
+        // the first rows of them.
+        let own_title = framed
+            && Window::own_title_allowed()
+            && OPEN_STYLE.lock().as_ref().is_some_and(|(owner, flags)| *owner == task && flags & user_abi::WIN_STYLE_OWN_TITLE != 0);
+        let (chrome_w, chrome_h) = if own_title {
+            (0, 0)
+        } else if framed {
+            Window::chrome_for(scale)
+        } else {
+            (0, 0)
+        };
         let full_w = w.saturating_add(chrome_w);
         let full_h = h.saturating_add(chrome_h);
         // Окно программы открывается по центру рабочей области монитора, с
@@ -8395,8 +8407,7 @@ pub fn open_window_framed(task: u32, slot: u32, title: &str, pixels: Surface, fr
                 full_h,
             ))
         };
-        let mut window =
-            Window::program(app, rect, scale, title, pixels).ok_or(WindowError::NoMemory)?;
+        let mut window = Window::program_with(app, rect, scale, title, pixels, own_title).ok_or(WindowError::NoMemory)?;
         window.art = Some(art);
         window.group = group;
         desktop.pointer_idle();
@@ -8421,7 +8432,7 @@ pub fn open_window_framed(task: u32, slot: u32, title: &str, pixels: Surface, fr
         let style = OPEN_STYLE.lock().take().filter(|(owner, _)| *owner == task);
         if let Some((_, flags)) = style {
             kprintln!("  desktop     : '{title}' styled at its opening ({flags:#x})");
-            let _ = apply_style(desktop, task, slot, flags);
+            let _ = apply_style(desktop, task, slot, flags, (0, 0));
         }
         log_output(desktop, app);
         log_window(desktop, app, true);
@@ -9065,9 +9076,9 @@ pub fn resize_window(task: u32, slot: u32, pixels: Surface) -> Result<(), Window
 static FULL_ASKED: crate::sync::SpinLock<alloc::vec::Vec<(u32, u32)>> = crate::sync::SpinLock::new(alloc::vec::Vec::new());
 
 /// Запомнить, что умеет окно программы (фаза 62b, `user_abi::SYS_WINSTYLE`).
-pub fn style_window(task: u32, slot: u32, flags: u32) -> Result<(), WindowError> {
+pub fn style_window(task: u32, slot: u32, flags: u32, span: (i32, i32)) -> Result<(), WindowError> {
     with_desktop(|desktop| {
-        apply_style(desktop, task, slot, flags)?;
+        apply_style(desktop, task, slot, flags, span)?;
         desktop.present();
         Ok(())
     })
@@ -9085,10 +9096,17 @@ pub fn set_open_style(task: u32, flags: Option<u32>) {
 }
 
 /// [`style_window`] inside the desktop lock (no present).
-fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32) -> Result<(), WindowError> {
+fn apply_style(desktop: &mut Compositor, task: u32, slot: u32, flags: u32, span: (i32, i32)) -> Result<(), WindowError> {
     let app = App::Program(task, slot);
     {
         let focused = desktop.focused_app() == Some(app);
+        let Some(window) = desktop.find(app) else {
+            return Err(WindowError::NoWindow);
+        };
+        // 23.12: the program draws the title band (tabs in the band).
+        if window.set_own_title(flags & user_abi::WIN_STYLE_OWN_TITLE != 0, span, focused) {
+            kprintln!("  desktop     : '{}' draws its own title band", name_of(desktop, app));
+        }
         let Some(window) = desktop.find(app) else {
             return Err(WindowError::NoWindow);
         };

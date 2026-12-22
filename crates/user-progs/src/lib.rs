@@ -266,6 +266,16 @@ impl Window {
         insist(|| unsafe { syscall(user_abi::SYS_WINSTYLE, self.id as usize, flags as usize, 0) })
     }
 
+    /// [`Window::set_style`] of a window that draws its title band itself
+    /// (23.12, `WIN_STYLE_OWN_TITLE`): `span` - where in the band the clicks
+    /// are the program's (tabs, «+»), `from..to` in surface pixels; the rest
+    /// of the band drags the window.
+    pub fn set_style_span(&self, flags: u32, span: (u32, u32)) -> i64 {
+        let span = ((span.0 as usize) << 32) | span.1 as usize;
+        // SAFETY: аргументы — числа.
+        insist(|| unsafe { syscall(user_abi::SYS_WINSTYLE, self.id as usize, flags as usize, span) })
+    }
+
     /// Size limits of the window content (24.11, WM SDK,
     /// [`user_abi::SYS_WINLIMITS`]): `min` and `max` in layout points (what
     /// `ctx.px` takes), zero side — no limit, `min == max` — one fixed size.
