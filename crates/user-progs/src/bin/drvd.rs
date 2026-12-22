@@ -173,6 +173,9 @@ const CATALOGUE_RETRY_MS: u64 = 10 * 60_000;
 const TICK_MS: u32 = 1_000;
 /// Обход шины — каждые столько шагов (горячее подключение PCI).
 const SCAN_TICKS: u32 = 5;
+/// Сколько шагов после изменения переписи смотреть, не пришёл ли носитель с
+/// пакетами (тома флешки монтируются вслед за её событием).
+const MEDIUM_TICKS: u32 = 15;
 /// Каталог — не чаще раза в столько шагов.
 const CATALOGUE_TICKS: u32 = 10;
 
@@ -325,11 +328,16 @@ fn watch() -> i64 {
     }
     let mut generation = 1u32;
     let mut tick = 0u32;
+    // Шагов, в которые ещё смотреть носители после изменения переписи.
+    let mut medium_ticks = 0u32;
     loop {
         let next = devices_changed(generation, TICK_MS);
         let changed = next != generation;
         generation = next;
         tick = tick.wrapping_add(1);
+        if changed {
+            medium_ticks = MEDIUM_TICKS;
+        }
 
         book.requests();
         book.reap();
@@ -338,7 +346,18 @@ fn watch() -> i64 {
         if changed || tick % SCAN_TICKS == 0 {
             book.rescan();
             book.retry_offline();
-            book.medium_changed();
+        }
+        // Носители - только после изменения переписи (22.12): флешку, карту
+        // и их тома ядро объявляет событием USB (`usb::events`, оно двигает
+        // перепись), а ISO внутри флешки (Ventoy) монтируется следом - потому
+        // ещё [`MEDIUM_TICKS`] шагов после события. Прежде обход раз в 5 с
+        // искал `/usb*/FREEOS/PKG` всегда - чтение каталога смонтированной
+        // флешки или карты раз в 5 с в простое.
+        if medium_ticks > 0 {
+            medium_ticks -= 1;
+            if changed || medium_ticks % SCAN_TICKS == 0 {
+                book.medium_changed();
+            }
         }
         if tick % CATALOGUE_TICKS == 3 {
             book.refresh_catalogue(false);

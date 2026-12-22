@@ -690,17 +690,32 @@ impl Volume {
         if offset + dst.len() > run as usize * cluster_bytes {
             return Err(VfsError::OutOfBounds);
         }
-        // Внутри одного кластера — обычный путь с краями через кеш; дальше —
-        // кластер за кластером того же куска, но без шагов по FAT.
+        // Секторы куска идут подряд, и целые читаются одним запросом к
+        // носителю (22.12, как `write_in_run`); через кеш - только неполные
+        // края. Прежде кусок читался кластер за кластером: на флешке с
+        // кластером 512 байт - 16384 команды USB на 8 МиБ, а EHCI QEMU на
+        // хосте Windows отвечает на каждую по своему таймеру кадров (до
+        // ~45 мс): `sum` 8 МиБ в `ehci-stick` шёл дольше 240 с.
+        let sector_bytes = self.geometry.bytes_per_sector as usize;
+        let mut sector = self.cluster_sector(cluster)? + (offset / sector_bytes) as u64;
+        let mut within = offset % sector_bytes;
         let mut done = 0usize;
-        let mut at = offset;
         while done < dst.len() {
-            let index = (at / cluster_bytes) as u32;
-            let within = at % cluster_bytes;
-            let take = core::cmp::min(cluster_bytes - within, dst.len() - done);
-            self.read_in_cluster(cluster + index, within, &mut dst[done..done + take])?;
-            done += take;
-            at += take;
+            let remaining = dst.len() - done;
+            if within == 0 && remaining >= sector_bytes {
+                let bytes = remaining / sector_bytes * sector_bytes;
+                self.read_sectors(sector, &mut dst[done..done + bytes])?;
+                sector += (bytes / sector_bytes) as u64;
+                done += bytes;
+            } else {
+                let chunk = core::cmp::min(sector_bytes - within, remaining);
+                self.with_sector(sector, |data| {
+                    dst[done..done + chunk].copy_from_slice(&data[within..within + chunk]);
+                })?;
+                sector += 1;
+                done += chunk;
+                within = 0;
+            }
         }
         Ok(())
     }
