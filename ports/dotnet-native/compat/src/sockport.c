@@ -326,7 +326,15 @@ int __real_accept4(int fd, struct sockaddr *address, socklen_t *length, int flag
 int __real_accept(int fd, struct sockaddr *address, socklen_t *length);
 int __real_connect(int fd, const struct sockaddr *address, socklen_t length);
 
+/* inotify поверх SYS_FSWATCH (fossai.c): ждущее чтение очереди. */
+int fossai_inotify_read(int fd, void *buf, size_t len, ssize_t *result);
+void fossai_inotify_close(int fd);
+
 ssize_t __wrap_read(int fd, void *buf, size_t len) {
+    ssize_t handled;
+    if (fossai_inotify_read(fd, buf, len, &handled)) {
+        return handled;
+    }
     ssize_t r = __real_read(fd, buf, len);
     after(fd, r, SA_READ);
     return r;
@@ -395,6 +403,7 @@ int __wrap_connect(int fd, const struct sockaddr *address, socklen_t length) {
 /* Закрытый дескриптор уходит из портов (как из epoll): номер достанется
  * другому файлу, и события старой записи ему не принадлежат. */
 int __wrap_close(int fd) {
+    fossai_inotify_close(fd);
     if (any_port()) {
         for (int i = 0; i < MAX_PORTS; i++) {
             struct port *p = &ports[i];

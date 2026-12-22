@@ -1,10 +1,11 @@
 # Родной .NET (CoreCLR) для FossAi — путь 2
 
 Цель: настоящий CoreCLR из исходников `dotnet/runtime` (MIT) — **родная
-программа FossAi** `/opt/dotnet-native/dotnet`, без слоя Linux. По решению
-владельца (21.12) это основной .NET системы; путь 1 (официальный linux-x64
-CoreCLR через слой Linux, `xtask/src/dotnet.rs`) — временный мост, свой CLR
-(`crates/clr-vm`) заморожен как `dotnet-lite`.
+программа FossAi** `/opt/dotnet/dotnet` (компонент `dotnet`), без слоя Linux.
+По решению владельца (21.12) это основной .NET системы; путь 1 (официальный
+linux-x64 CoreCLR через слой Linux) с 22.12 — узкий мост `dotnet-linux` только
+для SDK и программ с `.so` Linux; свой CLR (`crates/clr-vm`) заморожен как
+`dotnet-lite` (WinForms).
 
 Выпуск закреплён тем же, что у пути 1: **v10.0.16**
 (`e90aefe1c96f1632dd6892fb72fc179ef60d64a6`, `ports/dotnet-native/version.sh`).
@@ -19,6 +20,13 @@ GC сигналом (`SYS_SIGCTL`, поток в цикле без вызово�
 `poll` (HttpClient по HTTP, TcpListener), **TLS/криптография на OpenSSL 3.5**
 (HTTPS, SHA-256), **ASP.NET Core/Kestrel** — сценарии `dotnet-native-net`,
 `dotnet-native-aspnet`.
+Этап 3 — **замена моста** (22.12, [roadmap 22.12](roadmap/2026-12-22.md),
+раздел «этап 3»): компонент `dotnet` (`/opt/dotnet`) — родная программа;
+ICU 72 статически + данные пакетом `dotnet-icu`; inotify поверх `SYS_FSWATCH`;
+`Process.Start` через `SYS_LAUNCH`; libfossai, libc и e_sqlite3 — таблицами
+DllImport в программе (FossAi.Sdk, окна Avalonia.FossAi, CoreCheck пути 1
+целиком); `/bin/dotnet` запускает её без bash. На мосте `dotnet-linux` остались
+SDK и программы с `.so` Linux (Avalonia — `libSkiaSharp.so`).
 
 ## Выбранный путь: «Linux с libc FossAi» (как linux-musl)
 
@@ -87,12 +95,15 @@ QCall — внутри CoreCLR.
 | `dup(0..2)` (Console, PAL std handles) | новый дескриптор | с 22.12 — копия `Slot::Std` со своим номером | работает; запасные ветки патча (держать сам поток) остались на старое ядро |
 | Отображение PE-секций `MAP_FIXED` из файла | mmap файла по адресу | `EINVAL` | CoreCLR сам падает на «плоскую» раскладку (чтение) — работает |
 | EventSource Linux (LTTng, `EventSource_GetClrConfig`) | FEATURE_EVENTSOURCE_XPLAT | выключено | хост: `EventSource.IsSupported=false` |
-| ICU (System.Globalization.Native) | libicu | нет | **инвариантная глобализация**; Globalization.Native не собран |
+| ICU (System.Globalization.Native) | libicu | нет | **ICU 72.1 статически** (`icu.sh`, `--disable-renaming`, `U_PLATFORM` Linux), `STATIC_ICU`; данные `icudt72l.dat` — пакет `dotnet-icu`, хост отображает файл (`mmap` только чтение, правка `pal_icushim_static.c`); нет пакета — инвариантная (22.12) |
 | OpenSSL (Crypto.Native) | libssl/libcrypto | нет | **OpenSSL 3.5.10 статически** (`openssl.sh`), Crypto.Native в программе (22.12); Net.Security.Native (GSSAPI) — нет |
 | Сокеты, epoll | epoll/kqueue | сокеты BSD, `poll` | порт событий на `poll` с фронтом как у EPOLLET (`compat/src/sockport.c`, 22.12) |
 | `MSG_PEEK` (чтение нуля байт) | recv | `SOCKCTL_PEEK` (22.12) | — |
 | `/dev/urandom` (minipal) | файл | нет | `getentropy` (ветка `__freeos__` в `random.c`) |
-| inotify, mntent, statfs, waitid | Linux | нет | честные отказы (`compat/src/*.c`); ASP.NET — `DOTNET_USE_POLLING_FILE_WATCHER` |
+| inotify | Linux | `SYS_FSWATCH` (не ждёт) | `compat/src/fossai.c`: очередь ядра + ждущий `read` на `poll` и своём канале, `IN_IGNORED` после `rm_watch`, 0 без наблюдений (22.12) |
+| fork/execve (Process.Start) | Linux | `SYS_LAUNCH` (каналы stdin/stdout), `SYS_WAIT` | ветка `__freeos__` `pal_process.c` → `fossai_fork_and_exec`: строка запуска ≤ 255 байт, `#!` разбирается сам; конец ребёнка — `SYS_WAIT` в потоке и SIGCHLD себе; `Kill` — `SYS_KILL`; окружение и рабочий каталог ребёнку не передаются, его stderr — в журнал (22.12) |
+| DllImport в libfossai, libc, e_sqlite3 | `.so` | загрузчика нет | таблицы в программе: `FossaiResolveDllImport`, `LibcResolveDllImport` (`compat/src/fossai.c`), `SqliteResolveDllImport` (порождается `sqlite.sh`, SQLite 3.50.4) (22.12) |
+| mntent, statfs, waitid | Linux | нет | честные отказы (`compat/src/*.c`) |
 
 ### Чего не хватило libc FossAi
 
@@ -132,7 +143,7 @@ MAP_FIXED, SIGSEGV с возвратом, часы, sysconf). `dotnet --trace ap
 docker build -t fossai-coreclr-builder ports/dotnet-native/builder
 docker run -d --name fossai-coreclr -v E:\BlueGit\FreeOpenSourseSystemAI:/work -v fossai-coreclr:/src fossai-coreclr-builder sleep infinity
 docker exec fossai-coreclr sh /work/ports/dotnet-native/fetch.sh     # исходники v10.0.16 + пакет linux-x64
-docker exec fossai-coreclr sh /work/ports/dotnet-native/build.sh all # патч, cmake, ninja, раскладка
+docker exec fossai-coreclr sh /work/ports/dotnet-native/build.sh all # OpenSSL, ICU, SQLite, патч, cmake, ninja, раскладка
 cargo xtask test -a x86_64 -s dotnet-native-hello                    # пакет и проверка в QEMU
 ```
 
@@ -143,11 +154,15 @@ cargo xtask test -a x86_64 -s dotnet-native-hello                    # паке�
 * правки dotnet/runtime — `patches/0001-fossai.patch` (`build.sh save-patch` пишет
   его из дерева; на чистом дереве `build.sh configure` его накладывает);
 * набор: `cmake/freeos-linux.cmake`, ответы `try_run` — `cmake/tryrun-freeos.cmake`;
-* пакет `dotnet-native-10.fpk` (99 МиБ раскладки с 22.12: `dotnet` 13,5 МиБ с
-  OpenSSL, NETCore.App, AspNetCore.App, корни Mozilla `ssl/cert.pem`; права
-  `files net jit`) и проверки `tools/dotnet-native-tests/NativeCheck` и
-  `AspCheck` пути 1 — `xtask/src/dotnet_native.rs`;
-* OpenSSL — `openssl.sh` (вызывает `build.sh all`), том `/src/openssl`.
+* пакет `dotnet` (`dotnet-10.fpk`, `cargo xtask thirdparty -a x86_64 --only dotnet`;
+  с 22.12 — компонент `dotnet`, 102 МиБ раскладки: `dotnet` 17,7 МиБ с
+  OpenSSL, ICU и SQLite, NETCore.App, AspNetCore.App, корни Mozilla
+  `ssl/cert.pem`; права `windows files net jit`), данные ICU `dotnet-icu`
+  (`dotnet-icu-72.fpk`, 30 МиБ) — `xtask/src/dotnet.rs`, `xtask/src/dotnet_native.rs`;
+  проверки `tools/dotnet-native-tests/NativeCheck` и `AspCheck` пути 1;
+* OpenSSL — `openssl.sh`, ICU — `icu.sh`, SQLite — `sqlite.sh` (их вызывает
+  `build.sh all`), тома `/src/openssl`, `/src/icu`, `/src/sqlite`; данные ICU —
+  `build/dotnet-native/icu/icudt72l.dat`.
 
 ## Замеры (QEMU, отладочное ядро, 4 vCPU, 2 ГиБ)
 
@@ -156,29 +171,27 @@ cargo xtask test -a x86_64 -s dotnet-native-hello                    # паке�
   страниц (58 МиБ) по счёту ядра при выходе;
 * в простое — ничего: ни службы, ни процесса, ни байта (принцип малых машин).
 
-## Как родной `dotnet` заменит путь 1
+## Как родной `dotnet` заменил путь 1 (22.12)
 
-Тот же компонент и та же команда: когда этапы ниже пройдут сценарии пути 1
-(`dotnet-core-console`, `dotnet-aspnet`), пакет `dotnet` (`/opt/dotnet`)
-собирается из родной программы вместо архива linux-x64:
-
-* `/opt/dotnet/dotnet` — родная программа (сейчас `/opt/dotnet-native/dotnet`),
+* `/opt/dotnet/dotnet` — родная программа (компонент `dotnet`),
   `shared/Microsoft.NETCore.App/10.0.16` и `shared/Microsoft.AspNetCore.App/10.0.16`
-  — те же управляемые сборки, что сейчас в пакете пути 1;
-* `/bin/dotnet` оболочки (`dotnet X.dll` из вкладки) уходит в неё же — без
-  `/opt/debian/bin/bash` и корня Debian;
-* `libfossai.so` пути 1 (FossAi.Sdk через P/Invoke): у родной программы `.so`
-  не грузятся, поэтому `libfossai` собирается **в** программу, а хост
-  разрешает `DllImport("fossai")`/`"libfossai"` своей таблицей (как
-  `System.Native`, `pinvoke_override` в `host/main.cpp`): FossAi.Sdk и
-  WinForms на CoreCLR пути 1 работают без изменений управляемого кода — имена
-  библиотеки и функций те же;
-* нативные пакеты NuGet (`libe_sqlite3.so` и т. п.) — статические библиотеки,
-  собранные под FossAi и вкомпонованные (или таблица `freeos_exports`);
-* `runtimeconfig.json` приложения (configProperties, каркас ASP.NET) — читать в
-  хосте (этап «ASP.NET»).
+  — те же управляемые сборки, что у пути 1;
+* `/bin/dotnet` оболочки (`dotnet X.dll` из вкладки и со стола) запускает её
+  прямо — без `/opt/debian/bin/bash` и корня Debian; WinForms — `dotnet-lite`;
+* libfossai (FossAi.Sdk, Avalonia.FossAi) — **в** программе: хост разрешает
+  `DllImport("fossai")`/`"libfossai"` таблицей (`compat/src/fossai.c`), вызов
+  ядра — прямо, номера — те же, что пропускает шлюз `/dev/fossai-sdk`
+  (`fossai_gate_version` = 2: окна); FossAi.Sdk и Avalonia.FossAi — без правок
+  управляемого кода;
+* `DllImport("libc")`/`"libc.so.6"` — таблица функций libc программы
+  (`getpid`, `open`, `ioctl`, `pipe2`, `posix_spawn` с `dup2` на 0/1...);
+* e_sqlite3 (Microsoft.Data.Sqlite) — SQLite в программе; прочие нативные
+  пакеты NuGet — мост `dotnet-linux` (`/bin/dotnet` видит `.so` рядом с
+  программой и отдаёт её мосту, если он стоит);
+* `runtimeconfig.json` приложения: каркас ASP.NET и `configProperties`
+  (настройки хоста не перекрываются); `dotnet exec app.dll` — как у hostfxr.
 
-## Этапы
+## Этапы (сделано: 1, 2, 4, 5, 6, 7)
 
 1. **hello** — готово (22.12), сценарий `dotnet-native-hello`.
 2. Исключения и потоки под нагрузкой: **приостановка потоков для GC** —
@@ -188,21 +201,35 @@ cargo xtask test -a x86_64 -s dotnet-native-hello                    # паке�
 3. JIT: tiered compilation и OSR с PGO (сейчас `TieredPGO=false`), цена
    RWX-страниц; сравнение времени с путём 1.
 4. Сокеты (`SocketAsyncEngine` на `poll`), `HttpClient` по HTTP, TLS
-   (OpenSSL 3.5) — **готово (22.12)**, `dotnet-native-net`. Осталось:
-   FileSystemWatcher (inotify поверх `SYS_FSWATCH`), процессы (`Process.Start`
-   через `posix_spawn` libc), прогон `CoreCheck` пути 1 на родном.
-5. ICU: перенос ICU4C статически, данные `icudt*.dat` необязательным пакетом,
-   `STATIC_ICU` + `GlobalizationNative_LoadICUData` из хоста → полная
-   глобализация, как у пути 1 (решение 22.12, не сделано).
+   (OpenSSL 3.5) — **готово (22.12)**, `dotnet-native-net`; FileSystemWatcher
+   (inotify поверх `SYS_FSWATCH`), `Process.Start` (`SYS_LAUNCH`), `CoreCheck`
+   пути 1 на родном — **готово (22.12, этап 3)**, `dotnet-core-console`.
+5. ICU: ICU4C 72.1 статически, данные `icudt72l.dat` необязательным пакетом
+   `dotnet-icu`, `STATIC_ICU` + `GlobalizationNative_LoadICUData` из хоста —
+   **готово (22.12)**.
 6. ASP.NET Core (Kestrel): `Microsoft.AspNetCore.App` в пакете, хост читает
    `runtimeconfig.json` — **готово (22.12)**, `dotnet-native-aspnet`; запуск
    сервера по требованию — отдельная задача.
-7. Замена пути 1: пакет `dotnet` из родной программы; `libfossai` внутри.
+7. Замена пути 1: пакет `dotnet` из родной программы; `libfossai` внутри —
+   **готово (22.12)**. Осталось на мосте `dotnet-linux`: SDK (MSBuild, Roslyn)
+   и программы с `.so` Linux — см. «Известные пределы».
 
 ## Известные пределы
 
 * GS-печенье постоянное.
-* Инвариантная глобализация (без ICU); EventSource выключен.
-* Нет inotify, `/proc` (`Environment.WorkingSet` = 0, Process,
-  FileSystemWatcher, DriveInfo — урезаны); IPv6 нет (ядро).
+* EventSource выключен; без пакета `dotnet-icu` — инвариантная глобализация.
+* Нет `/proc` (`Environment.WorkingSet` = 0, `Process.GetProcesses`,
+  `DriveInfo` — урезаны); IPv6 нет (ядро; Kestrel `localhost` — только
+  127.0.0.1) — не делалось.
+* `Process.Start`: строка запуска ≤ 255 байт и 32 слова, без кавычки внутри
+  слова; окружение (`StartInfo.Environment`) и `WorkingDirectory` ребёнку не
+  передаются (их нет у `SYS_LAUNCH`), поток ошибок ребёнка — в журнал
+  системы (канал `RedirectStandardError` сразу пуст).
+* Нативные пакеты NuGet: в программе только e_sqlite3; прочие `.so` (SkiaSharp
+  у Avalonia, HarfBuzzSharp...) — мост `dotnet-linux` (`/bin/dotnet` отдаёт
+  такие программы ему сам).
+* SDK (`dotnet new/build/run`) — на мосте: MSBuild и Roslyn запускают
+  дочерние процессы с окружением и рабочим каталогом и общаются по сокетам
+  `AF_UNIX` (именованные каналы .NET), а у родных программ нет ни того, ни
+  другого; `dotnet run` запускает apphost — программу Linux.
 * Только x86-64 (aarch64 — тот же путь, после x86-64).

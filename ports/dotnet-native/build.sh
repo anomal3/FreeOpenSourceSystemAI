@@ -3,7 +3,8 @@
 #
 #   sh /work/ports/dotnet-native/build.sh [configure|build|host|all]
 #
-# `all` сначала собирает OpenSSL (openssl.sh, в томе /src/openssl).
+# `all` сначала собирает OpenSSL (openssl.sh, в томе /src/openssl), ICU
+# (icu.sh, /src/icu) и SQLite (sqlite.sh, /src/sqlite).
 #
 # Исходники — /src/runtime (fetch.sh), сборка — /src/build (том fossai-coreclr),
 # итог — /work/build/dotnet-native (на E: только он).
@@ -53,7 +54,7 @@ configure() {
     mkdir -p $R/artifacts/obj
     bash $R/eng/native/version/copy_version_files.sh >/dev/null
     mkdir -p $B /src/compat-lib
-    for l in rt dl atomic gcc_s pthread_np; do
+    for l in rt dl atomic gcc_s pthread_np stdc++; do
         [ -f /src/compat-lib/lib$l.a ] || llvm-ar rc /src/compat-lib/lib$l.a
     done
     compat_lib
@@ -62,7 +63,17 @@ configure() {
     if [ -f /src/openssl/out/lib/libssl.a ]; then
         ssl="-DOPENSSL_INCLUDE_DIR=/src/openssl/out/include -DOPENSSL_SSL_LIBRARY=/src/openssl/out/lib/libssl.a -DOPENSSL_CRYPTO_LIBRARY=/src/openssl/out/lib/libcrypto.a -DOPENSSL_USE_STATIC_LIBS=TRUE"
     fi
-    cmake -S $R/src/coreclr -B $B -G Ninja $ssl \
+    # ICU порта (icu.sh): есть - System.Globalization.Native со статическим ICU.
+    icu=""
+    if [ -f /src/icu/out/lib/libicuuc.a ]; then
+        icu="-DCMAKE_ICU_DIR=/src/icu/out"
+    fi
+    # SQLite порта (sqlite.sh): e_sqlite3 в программе.
+    sqlite=""
+    if [ -f /src/sqlite/libe_sqlite3.a ]; then
+        sqlite="-DFOSSAI_SQLITE_LIB=/src/sqlite/libe_sqlite3.a"
+    fi
+    cmake -S $R/src/coreclr -B $B -G Ninja $ssl $icu $sqlite \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE=$DOTNET_NATIVE_DIR/cmake/freeos-linux.cmake \
         -C $DOTNET_NATIVE_DIR/cmake/tryrun-freeos.cmake \
@@ -110,5 +121,5 @@ case $step in
     build) build ;;
     save-patch) save_patch ;;
     stage) stage ;;
-    all) sh $DOTNET_NATIVE_DIR/openssl.sh; configure; build; stage ;;
+    all) sh $DOTNET_NATIVE_DIR/openssl.sh; sh $DOTNET_NATIVE_DIR/icu.sh; sh $DOTNET_NATIVE_DIR/sqlite.sh; configure; build; stage ;;
 esac

@@ -133,6 +133,43 @@ static partial class Program
             Check("sqlite", false, err.GetType().Name + ": " + err.Message);
         }
 
+        // 22.12: Process.Start with a redirected stdout (on the native CoreCLR:
+        // SYS_LAUNCH with a pipe, the end of the child - SIGCHLD).
+        try
+        {
+            var start = new ProcessStartInfo("/bin/coreutils", "echo process-ok") { RedirectStandardOutput = true, UseShellExecute = false };
+            using var child = Process.Start(start)!;
+            var output = child.StandardOutput.ReadToEnd().Trim();
+            var exited = child.WaitForExit(60_000);
+            Check("process", exited && child.ExitCode == 0 && output == "process-ok", $"'{output}' exit {(exited ? child.ExitCode.ToString(CultureInfo.InvariantCulture) : "timeout")}");
+        }
+        catch (Exception err)
+        {
+            Check("process", false, err.GetType().Name + ": " + err.Message);
+        }
+
+        // 22.12: FileSystemWatcher (inotify; on the native CoreCLR over SYS_FSWATCH).
+        try
+        {
+            var dir = Path.Combine(Path.GetTempPath(), $"corecheck-watch-{pid}");
+            Directory.CreateDirectory(dir);
+            using var created = new ManualResetEventSlim();
+            string? seen = null;
+            using (var watcher = new FileSystemWatcher(dir))
+            {
+                watcher.Created += (_, e) => { seen = e.Name; created.Set(); };
+                watcher.EnableRaisingEvents = true;
+                File.WriteAllText(Path.Combine(dir, "new.txt"), "x");
+                var ok = created.Wait(30_000);
+                Check("fswatch", ok && seen == "new.txt", ok ? $"created {seen}" : "no event in 30 s");
+            }
+            Directory.Delete(dir, true);
+        }
+        catch (Exception err)
+        {
+            Check("fswatch", false, err.GetType().Name + ": " + err.Message);
+        }
+
         // HttpClient over HTTPS (OpenSSL of the Debian root, the bench's root in the system store).
         if (url != null)
         {

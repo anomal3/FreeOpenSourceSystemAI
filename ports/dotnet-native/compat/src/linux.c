@@ -2,12 +2,7 @@
  * честные отказы. Общее POSIX — в libc/freeos, не здесь. */
 #include <errno.h>
 #include <stdint.h>
-#include <sys/inotify.h>
-
-int inotify_init(void) { errno = ENOSYS; return -1; }
-int inotify_init1(int flags) { (void)flags; errno = ENOSYS; return -1; }
-int inotify_add_watch(int fd, const char *path, uint32_t mask) { (void)fd; (void)path; (void)mask; errno = ENOSYS; return -1; }
-int inotify_rm_watch(int fd, int wd) { (void)fd; (void)wd; errno = ENOSYS; return -1; }
+/* inotify (22.12) - настоящий, поверх SYS_FSWATCH: fossai.c. */
 
 #include <pthread.h>
 /* Имени у потоков FossAi нет; CoreCLR даёт имена служебным потокам («.NET GC»,

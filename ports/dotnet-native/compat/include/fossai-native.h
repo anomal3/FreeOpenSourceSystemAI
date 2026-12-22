@@ -13,6 +13,7 @@
 #include <sys/wait.h>
 #include <signal.h>
 #include <limits.h>
+#include <stdint.h>
 
 #ifndef NGROUPS_MAX
 #define NGROUPS_MAX 65536
@@ -99,6 +100,17 @@ extern "C" {
 #endif
 struct __siginfo;
 int waitid(idtype_t idtype, id_t id, siginfo_t *info, int options);
+/* Process.Start и Kill (22.12, compat/src/fossai.c): fork/execve в системе
+ * нет - SYS_LAUNCH с каналами и SYS_KILL. */
+int32_t fossai_fork_and_exec(const char *filename, char *const argv[], char *const envp[], const char *cwd,
+                             int32_t redirect_stdin, int32_t redirect_stdout, int32_t redirect_stderr,
+                             int32_t *child_pid, int32_t *stdin_fd, int32_t *stdout_fd, int32_t *stderr_fd);
+int32_t fossai_kill(int32_t pid, int32_t sig);
+/* waitpid детей, запущенных fossai_fork_and_exec (их код держит своя таблица). */
+pid_t fossai_waitpid(pid_t pid, int *status, int options);
+#define waitpid fossai_waitpid
+int fossai_waitid(int idtype, int id, siginfo_t *info, int options);
+#define waitid(idtype, id, info, options) fossai_waitid((int)(idtype), (int)(id), (info), (options))
 #ifdef __cplusplus
 }
 #endif

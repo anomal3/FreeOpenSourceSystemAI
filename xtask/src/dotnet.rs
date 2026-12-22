@@ -1,32 +1,43 @@
-//! Настоящий .NET 10 для FossAi (21.12.2026): CoreCLR linux-x64 через слой
-//! Linux - так же, как Node.js и Java. Мост, пока не готов родной CoreCLR:
-//! свой CLR (`crates/clr-vm`, `/bin/dotnet-lite`) заморожен, всё новое - здесь.
+//! Настоящий .NET 10 для FossAi.
+//!
+//! С 22.12 главный .NET системы - **родной CoreCLR** (путь 2,
+//! `crate::dotnet_native`, `docs/DOTNET_NATIVE_PLAN.md`): одна статическая
+//! программа FossAi без слоя Linux. Путь 1 (CoreCLR linux-x64 через слой
+//! Linux, 21.12) остался узким мостом `dotnet-linux` - только для SDK и
+//! программ с родными библиотеками Linux (`.so` из NuGet).
 //!
 //! # Пакеты (сетевые компоненты)
 //!
-//! * `dotnet` 10.0.16 (`dotnet-10.fpk` -> `/opt/dotnet`) - официальный архив
-//!   `aspnetcore-runtime-10.0.16-linux-x64.tar.gz`: хост `dotnet`, `hostfxr`,
-//!   `Microsoft.NETCore.App` и `Microsoft.AspNetCore.App`; ICU 72 из Debian 12
-//!   (`lib/`, полная глобализация, не `INVARIANT`), `libfossai.so` (SDK FossAi
-//!   для P/Invoke, `libc/linux/libfossai.c`), сценарии `bin/dotnet` и
-//!   `share/fossai/*.sh`. OpenSSL 3, libstdc++, zlib - из корня `debian-12`.
-//! * `dotnet-sdk` 10.0.405 (`dotnet-sdk-10.fpk` -> `/opt/dotnet-sdk`) - архив
-//!   `dotnet-sdk-10.0.405-linux-x64.tar.gz` целиком: `dotnet new`, `dotnet run`,
-//!   `dotnet build`, NuGet. Свой `shared/` у SDK тот же 10.0.16 (хост ищет
-//!   среды только рядом с собой, ссылок в пакетах нет), поэтому, когда SDK
-//!   стоит, `/opt/dotnet/bin/dotnet` запускает `/opt/dotnet-sdk/dotnet`.
+//! * `dotnet` 10.0.16 (`dotnet-10.fpk` -> `/opt/dotnet`) - родной `dotnet`
+//!   (CoreCLR, RyuJIT, GC, System.Native, OpenSSL 3.5, ICU 72 без данных,
+//!   SQLite, libfossai) и управляемые сборки `Microsoft.NETCore.App`,
+//!   `Microsoft.AspNetCore.App` того же выпуска; корни TLS Mozilla. Без
+//!   Debian, без bash: `/bin/dotnet` запускает `/opt/dotnet/dotnet` прямо.
+//! * `dotnet-icu` 72.1 (`dotnet-icu-72.fpk` -> `/opt/dotnet-icu`, `needs=dotnet`) -
+//!   данные ICU `icudt72l.dat` (31 МиБ): культуры, календари, сравнение строк.
+//!   Отдельно, потому что серверу (ASP.NET, утилиты) их обычно не нужно, а
+//!   это треть компонента (принцип малых машин); без них - инвариантная
+//!   глобализация, как `InvariantGlobalization` у .NET.
+//! * `dotnet-linux` 10.0.16 (`dotnet-linux-10.fpk` -> `/opt/dotnet-linux`) -
+//!   **мост** (бывший пакет `dotnet` пути 1): официальный архив
+//!   `aspnetcore-runtime-10.0.16-linux-x64.tar.gz`, ICU 72 Debian 12,
+//!   `libfossai.so`, сценарии `bin/dotnet` и `share/fossai/*.sh`. Нужен
+//!   `dotnet-sdk` и программам с `.so` Linux (Avalonia - `libSkiaSharp.so`):
+//!   `/bin/dotnet` отдаёт их сюда сам.
+//! * `dotnet-sdk` 10.0.405 (`dotnet-sdk-10.fpk` -> `/opt/dotnet-sdk`,
+//!   `needs=dotnet-linux`) - архив SDK целиком: `dotnet new`, `dotnet run`,
+//!   `dotnet build`, NuGet - через слой Linux (мост; почему - ROADMAP).
 //!
-//! Версии и SHA-512 - из `releases.json` Microsoft
+//! Версии и SHA-512 архивов Microsoft - из `releases.json`
 //! (`builds.dotnet.microsoft.com/dotnet/release-metadata/10.0/releases.json`,
-//! выпуск 10.0.16 от 08.12.2026); SHA-256 посчитан по сверенному архиву и
-//! проверяется при каждой сборке (своего SHA-512 в xtask нет).
+//! выпуск 10.0.16 от 08.12.2026); SHA-256 сверяется при каждой сборке.
 //!
 //! # Право `jit`
 //!
 //! CoreCLR пишет машинный код: пакеты просят `jit` (и `windows` - окна
-//! WinForms/Avalonia через `libfossai.so`, `net`, `files`). Право идёт по пути
-//! исполняемого файла (`/opt/dotnet/dotnet`, `/opt/dotnet-sdk/dotnet`), так
-//! что программам `.fpk`, которые зовут `dotnet X.dll`, своё `jit` не нужно.
+//! Avalonia и WinForms через libfossai, `net`, `files`). Право идёт по пути
+//! исполняемого файла (`/opt/dotnet/dotnet`), так что программам `.fpk`,
+//! которые зовут `dotnet X.dll`, своё `jit` не нужно.
 //!
 //! # В простое
 //!
@@ -75,12 +86,24 @@ pub const SDK_SHA256: &str = "503f51433c556f1e9c7dacfd2f30d0c77fa4a4d0d9fb0d8085
 
 /// Имена файлов пакетов.
 pub const PACKAGE_FILE: &str = "dotnet-10.fpk";
+pub const ICU_PACKAGE_FILE: &str = "dotnet-icu-72.fpk";
+pub const LINUX_PACKAGE_FILE: &str = "dotnet-linux-10.fpk";
 pub const SDK_PACKAGE_FILE: &str = "dotnet-sdk-10.fpk";
 pub const TESTS_PACKAGE_FILE: &str = "dotnet-tests-1.fpk";
+/// Версия ICU (данные `dotnet-icu` и ICU в родном `dotnet` - один выпуск).
+pub const ICU_VERSION: &str = "72.1";
 
 /// Где лежат собранные пакеты.
 pub fn package_path() -> PathBuf {
     cbuild::games_dir().join(PACKAGE_FILE)
+}
+
+pub fn icu_package_path() -> PathBuf {
+    cbuild::games_dir().join(ICU_PACKAGE_FILE)
+}
+
+pub fn linux_package_path() -> PathBuf {
+    cbuild::games_dir().join(LINUX_PACKAGE_FILE)
 }
 
 pub fn sdk_package_path() -> PathBuf {
@@ -91,9 +114,9 @@ pub fn sdk_package_path() -> PathBuf {
 const ICU: (&str, &str) = ("pool/main/i/icu/libicu72_72.1-3+deb12u1_amd64.deb", "f7f6f99c6d7b025914df2447fc93e11d22c44c0c8bdd8b6f36691c9e7ddcef88");
 const ICU_LIBS: [&str; 3] = ["libicuuc.so.72", "libicui18n.so.72", "libicudata.so.72"];
 
-/// Окружение всех сценариев пакета.
-const ENV_SH: &str = "# .NET 10 of FossAi (CoreCLR linux-x64): the environment of every start.\n\
-export LD_LIBRARY_PATH=/opt/dotnet/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\n\
+/// Окружение всех сценариев моста `dotnet-linux`.
+const ENV_SH: &str = "# .NET 10 of FossAi through the Linux layer (dotnet-linux, the bridge): the environment of every start.\n\
+export LD_LIBRARY_PATH=/opt/dotnet-linux/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}\n\
 export HOME=${HOME:-/root}\n\
 export TMPDIR=${TMPDIR:-/tmp}\n\
 export DOTNET_CLI_TELEMETRY_OPTOUT=1\n\
@@ -105,25 +128,26 @@ export DOTNET_ADD_GLOBAL_TOOLS_TO_PATH=0\n\
 export DOTNET_LTTng=0\n\
 export NUGET_PACKAGES=${NUGET_PACKAGES:-$HOME/.nuget/packages}\n\
 if [ -z \"$DOTNET_ROOT\" ]; then\n\
-  if [ -x /opt/dotnet-sdk/dotnet ]; then export DOTNET_ROOT=/opt/dotnet-sdk; else export DOTNET_ROOT=/opt/dotnet; fi\n\
+  if [ -x /opt/dotnet-sdk/dotnet ]; then export DOTNET_ROOT=/opt/dotnet-sdk; else export DOTNET_ROOT=/opt/dotnet-linux; fi\n\
 fi\n";
 
-/// `dotnet`: SDK, если стоит, иначе среда.
+/// `dotnet` моста: SDK, если стоит, иначе среда linux-x64.
 const DOTNET_SH: &str = "#!/bin/bash\n\
-# dotnet of FossAi: .NET 10 (CoreCLR linux-x64). With the dotnet-sdk component\n\
-# it is the SDK (dotnet new/run/build), else the runtime (dotnet app.dll).\n\
-. /opt/dotnet/share/fossai/env.sh\n\
+# dotnet of FossAi through the Linux layer (dotnet-linux): .NET 10 CoreCLR linux-x64.\n\
+# With the dotnet-sdk component it is the SDK (dotnet new/run/build), else the\n\
+# runtime (dotnet app.dll with native libraries of Linux).\n\
+. /opt/dotnet-linux/share/fossai/env.sh\n\
 exec \"$DOTNET_ROOT/dotnet\" \"$@\"\n";
 
 /// Вызов из `/bin/dotnet` (родной программы): первым словом - каталог, из
 /// которого набрали команду.
 const FROM_NATIVE_SH: &str = "#!/bin/bash\n\
-# /bin/dotnet of FossAi hands a program over to the real .NET: $1 is the directory\n\
-# the command was typed in, the rest goes to dotnet as is.\n\
+# /bin/dotnet of FossAi hands the SDK or a program with Linux libraries over to\n\
+# the bridge: $1 is the directory the command was typed in, the rest goes to dotnet.\n\
 dir=$1\n\
 shift\n\
 [ -n \"$dir\" ] && cd \"$dir\" 2>/dev/null\n\
-exec /opt/dotnet/bin/dotnet \"$@\"\n";
+exec /opt/dotnet-linux/bin/dotnet \"$@\"\n";
 
 /// Скачать архив (или взять из кеша) со сверкой SHA-256.
 fn archive(url: &str, sha256: &str) -> Result<PathBuf> {
@@ -211,17 +235,45 @@ fn write_package(name: &str, version: &str, summary: &str, about: &str, requires
     Ok(())
 }
 
-/// Собрать `dotnet-10.fpk` и `dotnet-sdk-10.fpk`.
+/// Собрать `dotnet-10.fpk` (родной), `dotnet-icu-72.fpk`, мост
+/// `dotnet-linux-10.fpk` и `dotnet-sdk-10.fpk`.
 pub fn build(arch: Arch) -> Result<()> {
     if arch != Arch::X86_64 {
         return Ok(());
     }
     build_runtime()?;
+    build_icu()?;
+    build_linux()?;
     build_sdk()
 }
 
-/// `dotnet-10.fpk`.
+/// `dotnet-10.fpk`: родной CoreCLR (`crate::dotnet_native`, раскладка
+/// `build/dotnet-native/root` - `ports/dotnet-native/build.sh`).
 pub fn build_runtime() -> Result<()> {
+    crate::dotnet_native::build_package(&package_path())
+}
+
+/// `dotnet-icu-72.fpk`: данные ICU (`build/dotnet-native/icu/icudt72l.dat`,
+/// `ports/dotnet-native/icu.sh`).
+pub fn build_icu() -> Result<()> {
+    let data_path = crate::dotnet_native::out_dir().join("icu/icudt72l.dat");
+    let data = fs::read(&data_path)
+        .with_context(|| format!("{}: нет данных ICU - docker exec fossai-coreclr sh /work/ports/dotnet-native/icu.sh", data_path.display()))?;
+    let mut builder = Builder::new(Kind::Package, "dotnet-icu", ICU_VERSION);
+    builder.field("summary", "ICU 72 data for .NET of FossAi: cultures, calendars, collation (without it - invariant globalization)");
+    builder.field("about", "данные ICU 72 для .NET: культуры, календари, сравнение строк");
+    builder.field("permissions", "files");
+    builder.requires("dotnet");
+    builder.file(&Entry { path: String::from("icudt72l.dat"), mode: 0o644, uid: 0, gid: 0, data });
+    let out = icu_package_path();
+    fs::create_dir_all(out.parent().unwrap())?;
+    fs::write(&out, builder.finish())?;
+    say!("dotnet: {}", out.display());
+    Ok(())
+}
+
+/// `dotnet-linux-10.fpk` - мост пути 1 (CoreCLR linux-x64 через слой Linux).
+pub fn build_linux() -> Result<()> {
     let archive = fetch(RUNTIME_URL, RUNTIME_SHA256)?;
     let tree = read_archive(&archive)?;
     if !tree.contains_key("dotnet") || !tree.keys().any(|path| path.starts_with("shared/Microsoft.AspNetCore.App/")) {
@@ -246,13 +298,13 @@ pub fn build_runtime() -> Result<()> {
     files.push((String::from("share/fossai/from-native.sh"), FROM_NATIVE_SH.as_bytes().to_vec(), 0o755));
     files.push((String::from("bin/dotnet"), DOTNET_SH.as_bytes().to_vec(), 0o755));
     write_package(
-        "dotnet",
+        "dotnet-linux",
         RUNTIME_VERSION,
-        "The real .NET 10 (CoreCLR linux-x64, ASP.NET Core) for FossAi: threads, sockets, JIT, P/Invoke, Reflection.Emit; ICU 72 and libfossai.so (FossAi.Sdk)",
-        ".NET 10 и ASP.NET Core: dotnet app.dll, Kestrel, P/Invoke, FossAi.Sdk",
+        "The bridge: .NET 10 CoreCLR linux-x64 through the Linux layer - for the .NET SDK and programs with native libraries of Linux (ICU 72, libfossai.so)",
+        "мост: .NET 10 linux-x64 через слой Linux - для SDK и программ с библиотеками .so Linux",
         &["debian"],
         &files,
-        &package_path(),
+        &linux_package_path(),
     )
 }
 
@@ -272,7 +324,7 @@ pub fn build_sdk() -> Result<()> {
         SDK_VERSION,
         "The .NET 10 SDK (linux-x64) for FossAi: dotnet new, dotnet run, dotnet build, NuGet",
         ".NET 10 SDK: dotnet new, dotnet run, dotnet build, NuGet",
-        &["debian", "dotnet"],
+        &["debian", "dotnet-linux"],
         &files,
         &sdk_package_path(),
     )
@@ -301,14 +353,8 @@ pub fn build_tests() -> Result<PathBuf> {
         }
         collect(&out, &out, &format!("{project}/"), &mut files)?;
     }
-    let run = "#!/bin/bash\n\
-        # CoreCheck with the start time (the JIT start is the time to Main) and the\n\
-        # free memory before the start (the peak of the process is its drop).\n\
-        m0=0\n\
-        while read -r key value unit; do [ \"$key\" = MemAvailable: ] && m0=$value; done < /proc/meminfo\n\
-        t0=$(date +%s%3N)\n\
-        exec /opt/dotnet/bin/dotnet /opt/dotnet-tests/CoreCheck/CoreCheck.dll --t0 $t0 --mem0 $m0 \"$@\"\n";
-    files.push((String::from("bin/corecheck"), run.as_bytes().to_vec(), 0o755));
+    // 22.12: CoreCheck runs on the native dotnet directly (no bash, no /proc:
+    // the start time and memory - from the program itself).
     let mut builder = Builder::new(Kind::Package, "dotnet-tests", "1");
     builder.field("summary", "Checks of the real .NET in FossAi (harness only): CoreCheck, AspCheck");
     builder.field("permissions", "files net");

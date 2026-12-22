@@ -120,15 +120,29 @@ fn debian() -> Result<(String, Vec<u8>)> {
     Ok((String::from("debian-12.fpk"), fs::read(&path).with_context(|| format!("{}: no package", path.display()))?))
 }
 
-/// Harness: the `dotnet` component and the sample packages into `/var/tmp` of
-/// the state partition (a file of an earlier run is replaced).
+/// The `dotnet` component (22.12: the native CoreCLR) and the bridge
+/// `dotnet-linux`: the samples bring `libSkiaSharp.so`, a Linux library the
+/// native `dotnet` cannot load, so `/bin/dotnet` hands them to the bridge.
+fn runtimes() -> Result<Vec<(String, Vec<u8>)>> {
+    let mut files = Vec::new();
+    for (name, path) in [
+        (crate::dotnet::PACKAGE_FILE, crate::dotnet::package_path()),
+        (crate::dotnet::LINUX_PACKAGE_FILE, crate::dotnet::linux_package_path()),
+    ] {
+        files.push((
+            String::from(name),
+            fs::read(&path).with_context(|| format!("{}: no package - cargo xtask thirdparty -a x86_64 --only dotnet", path.display()))?,
+        ));
+    }
+    Ok(files)
+}
+
+/// Harness: the `dotnet` and `dotnet-linux` components and the sample
+/// packages into `/var/tmp` of the state partition (a file of an earlier run
+/// is replaced).
 pub fn place(disk_path: &Path) -> Result<()> {
     let mut files: Vec<(String, Vec<u8>)> = vec![debian()?];
-    let runtime = crate::dotnet::package_path();
-    files.push((
-        String::from(crate::dotnet::PACKAGE_FILE),
-        fs::read(&runtime).with_context(|| format!("{}: no package - cargo xtask thirdparty -a x86_64 --only dotnet", runtime.display()))?,
-    ));
+    files.extend(runtimes()?);
     for sample in &SAMPLES {
         files.push((file_name(sample), package(sample)?));
     }
@@ -243,13 +257,10 @@ fn feed(root: &Path) -> Result<PathBuf> {
 /// Harness, `dotnet-templates`: the `dotnet` component and the packages of
 /// the two templates (`helloava.fpk`, `helloweb.fpk`) in `/var/tmp`.
 pub fn place_templates(disk_path: &Path) -> Result<()> {
-    let runtime = crate::dotnet::package_path();
-    let files = [
-        debian()?,
-        (String::from(crate::dotnet::PACKAGE_FILE), fs::read(&runtime).with_context(|| format!("{}: no package", runtime.display()))?),
-        (String::from("helloava.fpk"), template_package("avalonia", "FossAiApp", "HelloAva")?),
-        (String::from("helloweb.fpk"), template_package("web", "FossAiWeb", "HelloWeb")?),
-    ];
+    let mut files = vec![debian()?];
+    files.extend(runtimes()?);
+    files.push((String::from("helloava.fpk"), template_package("avalonia", "FossAiApp", "HelloAva")?));
+    files.push((String::from("helloweb.fpk"), template_package("web", "FossAiWeb", "HelloWeb")?));
     let mut volume = crate::statefs::StateVolume::open(disk_path)?;
     for (name, bytes) in &files {
         let target = format!("var/tmp/{name}");

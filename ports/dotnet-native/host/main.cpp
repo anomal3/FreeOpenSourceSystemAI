@@ -8,6 +8,7 @@
 // доверенных сборок (TPA), поднять CoreCLR и исполнить сборку.
 //
 //   dotnet <программа.dll> [аргументы]
+//   dotnet exec [--runtimeconfig F] [--depsfile F] <программа.dll> [аргументы]
 //   dotnet --info
 //
 // Раскладка компонента:
@@ -15,11 +16,16 @@
 //   <каталог dotnet>/shared/Microsoft.NETCore.App/<версия>/*.dll
 //
 // P/Invoke: загрузчика .so у родных программ FossAi нет, поэтому DllImport
-// в System.Native (и в будущем в libfossai, libSystem.IO.Compression.Native…)
 // разрешается таблицами, собранными в эту же программу (PINVOKE_OVERRIDE,
-// как у singlefilehost dotnet/runtime).
+// как у singlefilehost dotnet/runtime): System.Native, OpenSSL, ICU
+// (System.Globalization.Native), libfossai (FossAi.Sdk, Avalonia.FossAi),
+// libc (P/Invoke из C#), e_sqlite3 (Microsoft.Data.Sqlite) - 22.12.
+//
+// Мост пути 1 (CoreCLR linux-x64 через слой Linux) этой программой заменён:
+// пакет `dotnet` (/opt/dotnet) - она (docs/DOTNET_NATIVE_PLAN.md).
 
 #include <dirent.h>
+#include <stdint.h>
 #include <pthread.h>
 #include <limits.h>
 #include <stdio.h>
@@ -50,6 +56,18 @@ const void *SystemResolveDllImport(const char *name);
 // Таблица DllImport System.Security.Cryptography.Native.OpenSsl (entrypoints.c).
 const void *CryptoResolveDllImport(const char *name);
 #endif
+#ifdef FOSSAI_DOTNET_ICU
+// System.Globalization.Native на ICU порта (icu.sh), данные - файлом.
+const void *GlobalizationResolveDllImport(const char *name);
+int32_t GlobalizationNative_LoadICUData(const char *path);
+#endif
+#ifdef FOSSAI_DOTNET_SQLITE
+// e_sqlite3 (SQLitePCLRaw, Microsoft.Data.Sqlite): SQLite порта, таблица - sqlite.sh.
+const void *SqliteResolveDllImport(const char *name);
+#endif
+// libfossai и libc для P/Invoke из C# (compat/src/fossai.c).
+const void *FossaiResolveDllImport(const char *name);
+const void *LibcResolveDllImport(const char *name);
 void fossai_set_exe_path(const char *path);
 }
 
@@ -91,6 +109,23 @@ static const void *pinvoke_override(const char *library, const char *entry) {
         found = CryptoResolveDllImport(entry);
     }
 #endif
+#ifdef FOSSAI_DOTNET_ICU
+    if (name == "System.Globalization.Native") {
+        found = GlobalizationResolveDllImport(entry);
+    }
+#endif
+#ifdef FOSSAI_DOTNET_SQLITE
+    if (name == "e_sqlite3" || name == "sqlite3") {
+        found = SqliteResolveDllImport(entry);
+    }
+#endif
+    if (name == "fossai") {
+        found = FossaiResolveDllImport(entry);
+    }
+    // "libc", "libc.so.6", "c": libc программы (её же функции).
+    if (name == "c" || name == "c.so.6") {
+        found = LibcResolveDllImport(entry);
+    }
     if (verbose()) {
         fprintf(stderr, "dotnet: pinvoke %s!%s -> %p\n", library, entry, found);
     }
@@ -137,7 +172,20 @@ static std::string own_path(const char *argv0) {
     }
     std::string a(argv0 != nullptr ? argv0 : "");
     if (a.find('/') != std::string::npos) return absolute(a);
-    return "/opt/dotnet-native/dotnet";
+    return "/opt/dotnet/dotnet";
+}
+
+// Файл данных ICU (icudt72l.dat): FOSSAI_ICU_DATA, рядом с программой
+// (<root>/icu) или пакет dotnet-icu (/opt/dotnet-icu). Пусто - нет.
+static std::string icu_data_file(const std::string &root) {
+    if (const char *forced = getenv("FOSSAI_ICU_DATA")) {
+        return forced;
+    }
+    for (const std::string &candidate : {root + "/icu/icudt72l.dat", std::string("/opt/dotnet-icu/icudt72l.dat")}) {
+        struct stat st;
+        if (stat(candidate.c_str(), &st) == 0 && S_ISREG(st.st_mode)) return candidate;
+    }
+    return std::string();
 }
 
 
@@ -202,6 +250,55 @@ static std::string read_text(const std::string &path) {
     while ((n = fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n);
     fclose(in);
     return text;
+}
+
+// "configProperties" из runtimeconfig.json приложения (как у hostfxr):
+// пары имя - значение первого уровня (строки, true/false, числа).
+static std::vector<std::pair<std::string, std::string>> config_properties(const std::string &json) {
+    std::vector<std::pair<std::string, std::string>> out;
+    size_t at = json.find("\"configProperties\"");
+    if (at == std::string::npos) return out;
+    at = json.find('{', at);
+    if (at == std::string::npos) return out;
+    size_t i = at + 1;
+    auto skip = [&]() { while (i < json.size() && (json[i] == ' ' || json[i] == '\n' || json[i] == '\r' || json[i] == '\t' || json[i] == ',')) i++; };
+    auto string_at = [&](std::string &value) -> bool {
+        if (i >= json.size() || json[i] != '"') return false;
+        i++;
+        while (i < json.size() && json[i] != '"') {
+            if (json[i] == '\\' && i + 1 < json.size()) i++;
+            value += json[i++];
+        }
+        i++;
+        return true;
+    };
+    for (;;) {
+        skip();
+        if (i >= json.size() || json[i] == '}') break;
+        std::string key, value;
+        if (!string_at(key)) break;
+        skip();
+        if (i >= json.size() || json[i] != ':') break;
+        i++;
+        skip();
+        if (i < json.size() && json[i] == '"') {
+            string_at(value);
+        } else if (i < json.size() && (json[i] == '{' || json[i] == '[')) {
+            // Вложенное - пропустить целиком.
+            int depth = 0;
+            do {
+                if (json[i] == '{' || json[i] == '[') depth++;
+                if (json[i] == '}' || json[i] == ']') depth--;
+                i++;
+            } while (i < json.size() && depth > 0);
+            continue;
+        } else {
+            while (i < json.size() && json[i] != ',' && json[i] != '}' && json[i] != '\n') value += json[i++];
+            while (!value.empty() && (value.back() == ' ' || value.back() == '\r')) value.pop_back();
+        }
+        out.emplace_back(key, value);
+    }
+    return out;
 }
 
 static long long mtime_of(const std::string &path) {
@@ -284,7 +381,7 @@ static int run(int argc, char **argv) {
     std::string framework = root + "/shared/Microsoft.NETCore.App/" FOSSAI_DOTNET_VERSION;
 
     if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
-        fprintf(stderr, "usage: dotnet <app.dll> [args...] | dotnet --info\n");
+        fprintf(stderr, "usage: dotnet <app.dll> [args...] | dotnet exec <app.dll> [args...] | dotnet --info\n");
         return argc < 2 ? 1 : 0;
     }
     if (strcmp(argv[1], "--probe") == 0) {
@@ -300,6 +397,24 @@ static int run(int argc, char **argv) {
         return 0;
     }
 
+    // `dotnet exec [--runtimeconfig F] [--depsfile F] [--additionalprobingpath P] app.dll`
+    // (так программы запускает SDK): ключи с файлами здесь не нужны -
+    // runtimeconfig лежит рядом с app.dll.
+    if (strcmp(argv[1], "exec") == 0) {
+        int at = 2;
+        while (at + 1 < argc && (strcmp(argv[at], "--runtimeconfig") == 0 || strcmp(argv[at], "--depsfile") == 0 ||
+                                 strcmp(argv[at], "--additionalprobingpath") == 0 || strcmp(argv[at], "--fx-version") == 0 ||
+                                 strcmp(argv[at], "--roll-forward") == 0)) {
+            at += 2;
+        }
+        if (at >= argc) {
+            fprintf(stderr, "dotnet: exec: no assembly\n");
+            return 2;
+        }
+        argv[at - 1] = argv[0];
+        argv += at - 1;
+        argc -= at - 1;
+    }
     std::string app = absolute(argv[1]);
     if (!is_file(app)) {
         fprintf(stderr, "dotnet: no such file: %s\n", app.c_str());
@@ -325,7 +440,12 @@ static int run(int argc, char **argv) {
     std::vector<const char *> keys;
     std::vector<const char *> values;
     std::string app_base = app_dir + "/";
+    // Одно имя - одно значение: настройки хоста идут первыми и не
+    // перекрываются configProperties приложения.
     auto put = [&](const char *k, const char *v) {
+        for (const char *have : keys) {
+            if (strcmp(have, k) == 0) return;
+        }
         keys.push_back(k);
         values.push_back(v);
     };
@@ -352,8 +472,28 @@ static int run(int argc, char **argv) {
     put("NATIVE_DLL_SEARCH_DIRECTORIES", native_dirs.c_str());
     put("APP_CONTEXT_BASE_DIRECTORY", app_base.c_str());
     put("PINVOKE_OVERRIDE", override_text);
-    // Без ICU: инвариантная глобализация (System.Globalization.Native не собран).
-    put("System.Globalization.Invariant", "true");
+    // configProperties приложения (InvariantGlobalization, сервер GC...).
+    std::vector<std::pair<std::string, std::string>> app_properties = config_properties(config);
+    bool invariant_asked = false;
+    for (auto &pair : app_properties) {
+        if (pair.first == "System.Globalization.Invariant" && pair.second == "true") invariant_asked = true;
+    }
+    if (const char *env = getenv("DOTNET_SYSTEM_GLOBALIZATION_INVARIANT")) {
+        if (strcmp(env, "1") == 0 || strcmp(env, "true") == 0) invariant_asked = true;
+    }
+    // Глобализация (22.12): ICU порта в программе, данные - файл пакета
+    // dotnet-icu; нет файла (или приложение просит инвариантную) - инвариантная.
+    bool icu = false;
+#ifdef FOSSAI_DOTNET_ICU
+    if (!invariant_asked) {
+        std::string data = icu_data_file(root);
+        icu = !data.empty() && GlobalizationNative_LoadICUData(data.c_str()) == 1;
+        if (verbose()) fprintf(stderr, "dotnet: icu data %s: %s\n", data.empty() ? "(none)" : data.c_str(), icu ? "loaded" : "not loaded");
+    }
+#endif
+    if (!icu) {
+        put("System.Globalization.Invariant", "true");
+    }
     put("System.Runtime.TieredPGO", "false");
     // EventSource у CoreLib для Linux ходит в XplatEventLogger (QCall
     // EventSource_GetClrConfig из FEATURE_EVENTSOURCE_XPLAT - LTTng), а этой
@@ -372,6 +512,11 @@ static int run(int argc, char **argv) {
     char range_text[32];
     snprintf(range_text, sizeof range_text, "%llu", range);
     put("System.GC.RegionRange", range_text);
+    // configProperties приложения - после своих (свои не перекрываются).
+    for (auto &pair : app_properties) {
+        if (pair.first == "System.Globalization.Invariant") continue;
+        put(pair.first.c_str(), pair.second.c_str());
+    }
 
     void *host = nullptr;
     unsigned int domain = 0;

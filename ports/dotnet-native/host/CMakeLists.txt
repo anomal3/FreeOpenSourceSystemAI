@@ -23,3 +23,17 @@ if (OPENSSL_SSL_LIBRARY)
         ${OPENSSL_SSL_LIBRARY} ${OPENSSL_CRYPTO_LIBRARY})
     target_compile_definitions(fossai-dotnet PRIVATE FOSSAI_DOTNET_OPENSSL=1)
 endif ()
+# Глобализация (22.12): System.Globalization.Native на статическом ICU порта
+# (ports/dotnet-native/icu.sh, -DCMAKE_ICU_DIR=/src/icu/out); данные ICU -
+# файл пакета dotnet-icu, хост отображает его (GlobalizationNative_LoadICUData).
+if (DEFINED CMAKE_ICU_DIR)
+    target_link_libraries(fossai-dotnet PRIVATE System.Globalization.Native-Static
+        ${CMAKE_ICU_DIR}/lib/libicui18n.a ${CMAKE_ICU_DIR}/lib/libicuuc.a ${CMAKE_ICU_DIR}/lib/libicudata.a)
+    target_compile_definitions(fossai-dotnet PRIVATE FOSSAI_DOTNET_ICU=1)
+endif ()
+# SQLite для Microsoft.Data.Sqlite (22.12): e_sqlite3 порта статически с
+# таблицей своих функций (ports/dotnet-native/sqlite.sh, -DFOSSAI_SQLITE_LIB=...).
+if (FOSSAI_SQLITE_LIB)
+    target_link_libraries(fossai-dotnet PRIVATE ${FOSSAI_SQLITE_LIB})
+    target_compile_definitions(fossai-dotnet PRIVATE FOSSAI_DOTNET_SQLITE=1)
+endif ()

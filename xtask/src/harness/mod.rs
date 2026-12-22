@@ -4487,14 +4487,20 @@ fn netprobe_site() -> Result<PathBuf> {
 }
 
 /// 21.12, `dotnet-*`: the packages of the real .NET in /var/tmp of the
-/// state partition - `dotnet-10.fpk`, the checks `dotnet-tests-1.fpk` (built
-/// now from `tools/dotnet-core-tests`) and, for `dotnet-sdk-new`, the SDK. A
-/// file of an earlier run is replaced.
+/// state partition - `dotnet-10.fpk` (22.12: the native CoreCLR, built now
+/// from `build/dotnet-native/root`), its ICU data `dotnet-icu-72.fpk`, the
+/// checks `dotnet-tests-1.fpk` (built now from `tools/dotnet-core-tests`) and,
+/// for `dotnet-sdk-new`, the bridge `dotnet-linux` and the SDK. A file of an
+/// earlier run is replaced.
 fn place_dotnet(disk_path: &std::path::Path, with_sdk: bool) -> Result<()> {
+    crate::dotnet::build_runtime()?;
     let mut files: Vec<(&str, PathBuf)> = vec![(crate::dotnet::PACKAGE_FILE, crate::dotnet::package_path())];
     if with_sdk {
+        files.push((crate::dotnet::LINUX_PACKAGE_FILE, crate::dotnet::linux_package_path()));
         files.push((crate::dotnet::SDK_PACKAGE_FILE, crate::dotnet::sdk_package_path()));
     } else {
+        crate::dotnet::build_icu()?;
+        files.push((crate::dotnet::ICU_PACKAGE_FILE, crate::dotnet::icu_package_path()));
         files.push((crate::dotnet::TESTS_PACKAGE_FILE, crate::dotnet::build_tests()?));
     }
     // The Debian root of this build in /media (`pkg install debian` by name):

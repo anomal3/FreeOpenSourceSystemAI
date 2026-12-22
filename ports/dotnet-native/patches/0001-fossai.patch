@@ -532,7 +532,7 @@ index a4c0d3402..df39fe0f3 100644
  #define UC_MCONTEXT_GREGS_R9    0x30
  #define UC_MCONTEXT_GREGS_R10   0x38
 diff --git a/src/native/libs/CMakeLists.txt b/src/native/libs/CMakeLists.txt
-index cf8b2b47f..653e2425e 100644
+index cf8b2b47f..f6ed83337 100644
 --- a/src/native/libs/CMakeLists.txt
 +++ b/src/native/libs/CMakeLists.txt
 @@ -115,7 +115,7 @@ add_subdirectory(System.IO.Compression.Native)
@@ -544,7 +544,7 @@ index cf8b2b47f..653e2425e 100644
          add_subdirectory(System.IO.Ports.Native)
      endif ()
  
-@@ -145,11 +145,23 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+@@ -145,11 +145,24 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
          endif ()
      endif ()
  
@@ -553,8 +553,9 @@ index cf8b2b47f..653e2425e 100644
 +    endif ()
      add_subdirectory(System.Native)
 -    add_subdirectory(System.Globalization.Native)
-+    # FossAi (родной CoreCLR): без ICU (инвариантная глобализация).
-+    if (NOT CLR_CMAKE_TARGET_FOSSAI)
++    # FossAi (родной CoreCLR): ICU порта статически (ports/dotnet-native/icu.sh,
++    # -DCMAKE_ICU_DIR=...), без него - инвариантная глобализация.
++    if (NOT CLR_CMAKE_TARGET_FOSSAI OR DEFINED CMAKE_ICU_DIR)
 +        add_subdirectory(System.Globalization.Native)
 +    endif ()
  
@@ -569,6 +570,63 @@ index cf8b2b47f..653e2425e 100644
      elseif (CLR_CMAKE_TARGET_APPLE)
          if (NOT CLR_CMAKE_TARGET_TVOS) # no gssapi on tvOS, see https://developer.apple.com/documentation/gss
              add_subdirectory(System.Net.Security.Native)
+diff --git a/src/native/libs/System.Globalization.Native/CMakeLists.txt b/src/native/libs/System.Globalization.Native/CMakeLists.txt
+index 428ed9bf1..e1a26ba94 100644
+--- a/src/native/libs/System.Globalization.Native/CMakeLists.txt
++++ b/src/native/libs/System.Globalization.Native/CMakeLists.txt
+@@ -108,7 +108,7 @@ if (LOCAL_BUILD)
+     # For minipal files
+     include_directories(../../)
+     include_directories(${CMAKE_CURRENT_BINARY_DIR})
+-elseif (CLR_CMAKE_TARGET_MACCATALYST OR CLR_CMAKE_TARGET_IOS OR CLR_CMAKE_TARGET_TVOS OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
++elseif (CLR_CMAKE_TARGET_MACCATALYST OR CLR_CMAKE_TARGET_IOS OR CLR_CMAKE_TARGET_TVOS OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_FOSSAI)
+     add_definitions(-DSTATIC_ICU)
+     set(NATIVEGLOBALIZATION_SOURCES ${NATIVEGLOBALIZATION_SOURCES} pal_icushim_static.c)
+ else()
+diff --git a/src/native/libs/System.Globalization.Native/pal_icushim_static.c b/src/native/libs/System.Globalization.Native/pal_icushim_static.c
+index ba6d76d82..2570aa910 100644
+--- a/src/native/libs/System.Globalization.Native/pal_icushim_static.c
++++ b/src/native/libs/System.Globalization.Native/pal_icushim_static.c
+@@ -106,9 +106,39 @@ static int32_t load_icu_data(const void* pData)
+     }
+ }
+ 
++#if defined(__freeos__)
++#include <fcntl.h>
++#include <sys/mman.h>
++#include <sys/stat.h>
++#include <unistd.h>
++#endif
++
+ static const char *
+ cstdlib_load_icu_data(const char *path)
+ {
++#if defined(__freeos__)
++    // FossAi: файл данных отображается только для чтения - страницы по касанию,
++    // общие для всех программ .NET, а не 31 МиБ кучи на каждую.
++    int fd = open(path, O_RDONLY);
++    if (fd < 0)
++    {
++        log_shim_error("Unable to load ICU dat file '%s'.", path);
++        return NULL;
++    }
++    struct stat st;
++    void *mapped = MAP_FAILED;
++    if (fstat(fd, &st) == 0 && st.st_size > 0)
++    {
++        mapped = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
++    }
++    close(fd);
++    if (mapped == MAP_FAILED)
++    {
++        log_shim_error("Unable to map ICU dat file '%s'.", path);
++        return NULL;
++    }
++    return (const char *)mapped;
++#endif
+     char *file_buf = NULL;
+     FILE *fp = fopen(path, "rb");
+ 
 diff --git a/src/native/libs/System.Native/pal_io.c b/src/native/libs/System.Native/pal_io.c
 index 75539069a..cfbf2923f 100644
 --- a/src/native/libs/System.Native/pal_io.c
@@ -716,7 +774,7 @@ index 8abf91164..dba146f32 100644
      // For TCP sockets, this causes an abortive close.
  
 diff --git a/src/native/libs/System.Native/pal_process.c b/src/native/libs/System.Native/pal_process.c
-index ca982ebbf..bfd48b333 100644
+index ca982ebbf..38b3095e2 100644
 --- a/src/native/libs/System.Native/pal_process.c
 +++ b/src/native/libs/System.Native/pal_process.c
 @@ -142,7 +142,7 @@ static int compare_groups(const void * a, const void * b)
@@ -728,6 +786,30 @@ index ca982ebbf..bfd48b333 100644
      size_t platformGroupsLength = Int32ToSizeT(userGroupsLength);
  #else // BSD
      int platformGroupsLength = userGroupsLength;
+@@ -226,6 +226,12 @@ int32_t SystemNative_ForkAndExecProcess(const char* filename,
+                                       int32_t* stdoutFd,
+                                       int32_t* stderrFd)
+ {
++#if defined(__freeos__)
++    // FossAi: fork/execve нет - запуск SYS_LAUNCH (compat/src/fossai.c).
++    (void)setCredentials; (void)userId; (void)groupId; (void)groups; (void)groupsLength;
++    return fossai_fork_and_exec(filename, argv, envp, cwd, redirectStdin, redirectStdout, redirectStderr,
++                                childPid, stdinFd, stdoutFd, stderrFd);
++#endif
+ #if HAVE_FORK
+ #if !HAVE_PIPE2
+     bool haveProcessCreateLock = false;
+@@ -678,6 +684,10 @@ int32_t SystemNative_Kill(int32_t pid, int32_t signal)
+              return -1;
+     }
+ 
++#if defined(__freeos__)
++    // FossAi: чужой задаче сигналов нет - «снять» (SYS_KILL), 0 - жива ли.
++    return fossai_kill(pid, signal);
++#endif
+     return kill(pid, signal);
+ }
+ 
 diff --git a/src/native/libs/System.Native/pal_uid.c b/src/native/libs/System.Native/pal_uid.c
 index 0f94484ca..e6e4de705 100644
 --- a/src/native/libs/System.Native/pal_uid.c

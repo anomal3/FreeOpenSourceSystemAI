@@ -728,37 +728,98 @@ extern "C" fn run(start: usize) -> ! {
     }
 }
 
-/// The host of the real .NET (`dotnet` component, `xtask/src/dotnet.rs`).
+/// The real .NET (22.12): the native CoreCLR of the `dotnet` component
+/// (`ports/dotnet-native`, `xtask/src/dotnet.rs`) - a FossAi program, started
+/// straight, without bash or the Debian root.
 const CORECLR_HOST: &str = "/opt/dotnet/dotnet";
-/// bash of the Debian root and the package's script that takes the directory
-/// first (`share/fossai/from-native.sh`).
-const CORECLR_BASH: &str = "/opt/debian/bin/bash";
-const CORECLR_FROM_NATIVE: &str = "/opt/dotnet/share/fossai/from-native.sh";
+/// The bridge `dotnet-linux` (CoreCLR linux-x64 through the Linux layer): bash
+/// of the Debian root and the package's script that takes the directory first
+/// (`share/fossai/from-native.sh`). Only for the SDK and programs with native
+/// libraries of Linux.
+const BRIDGE_HOST: &str = "/opt/dotnet-linux/dotnet";
+const BRIDGE_BASH: &str = "/opt/debian/bin/bash";
+const BRIDGE_FROM_NATIVE: &str = "/opt/dotnet-linux/share/fossai/from-native.sh";
+/// The .NET SDK (`dotnet-sdk`, on the bridge).
+const SDK_HOST: &str = "/opt/dotnet-sdk/dotnet";
+/// Native libraries of NuGet packages the native `dotnet` carries itself
+/// (`ports/dotnet-native`: e_sqlite3 of Microsoft.Data.Sqlite).
+const BUILT_IN_LIBRARIES: [&str; 1] = ["libe_sqlite3.so"];
 
-/// 21.12: hand the command over to the real .NET (CoreCLR linux-x64 of the
-/// `dotnet` component) and leave with its code. Returns - this runtime runs
-/// the program: the component is not installed (and the command is a `.dll`
-/// or nothing), or the assembly is WinForms (`System.Windows.Forms`), which
-/// only `dotnet-lite` draws for now.
-fn hand_over(args: &Args) {
+fn exists(path: &str) -> bool {
     let mut info = user_abi::Stat::default();
-    let installed = user_progs::stat(CORECLR_HOST, &mut info) >= 0;
+    user_progs::stat(path, &mut info) >= 0
+}
+
+/// Native libraries of Linux (`*.so`) a program brings next to itself or in
+/// `runtimes/linux-x64/native` that the native `dotnet` does not have built
+/// in - the first found (Avalonia: `libSkiaSharp.so`).
+fn linux_library(dir: &str) -> Option<String> {
+    for place in [String::from(dir), format!("{}/runtimes/linux-x64/native", dir.trim_end_matches('/'))] {
+        let fd = user_progs::open(&place);
+        if fd < 0 {
+            continue;
+        }
+        let mut found = None;
+        loop {
+            let mut entry = Dirent::default();
+            if readdir_raw(fd, &mut entry) <= 0 {
+                break;
+            }
+            let length = (entry.name_len as usize).min(entry.name.len());
+            let name = String::from_utf8_lossy(&entry.name[..length]).into_owned();
+            let library = name.ends_with(".so") || name.contains(".so.");
+            if library && !BUILT_IN_LIBRARIES.contains(&name.as_str()) {
+                found = Some(name);
+                break;
+            }
+        }
+        close(fd);
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+/// 21.12/22.12: hand the command over to the real .NET and leave with its
+/// code. Returns - this runtime runs the program: nothing real is installed
+/// (and the command is a `.dll` or nothing), or the assembly is WinForms
+/// (`System.Windows.Forms`), which only `dotnet-lite` draws for now.
+///
+/// * `dotnet X.dll` - the native CoreCLR `/opt/dotnet/dotnet`, started
+///   straight (no bash); a program with native libraries of Linux (`.so`) -
+///   the bridge `dotnet-linux`, if it is installed;
+/// * SDK commands (`new`, `build`, `run`...) - the SDK on the bridge;
+/// * `--info`, `--list-runtimes` - the native one.
+fn hand_over(args: &Args) {
+    let native = exists(CORECLR_HOST);
+    let bridge = exists(BRIDGE_HOST);
     let command = args.get(1);
     let is_dll = command.is_some_and(|word| word.len() > 4 && word[word.len() - 4..].eq_ignore_ascii_case(".dll"));
-    if !installed {
+    if !native && !bridge {
         if is_dll || command.is_none() {
             return;
         }
         error(&format!(
-            "dotnet: error: `dotnet {}` needs the real .NET: install the network component dotnet-sdk (or dotnet to run apps), `pkg install dotnet-sdk`\n",
+            "dotnet: error: `dotnet {}` needs the real .NET: install the network component dotnet (and dotnet-sdk for the SDK), `pkg install dotnet`\n",
             command.unwrap_or_default()
         ));
         exit(2)
     }
     let cwd = user_progs::system_text(user_abi::SYSTEXT_CWD).unwrap_or_default();
+    let dir = if cwd.starts_with('/') { cwd.clone() } else { home_directory(&system_settings()) };
+    let quote = |word: &str| -> Option<String> {
+        if word.contains('"') {
+            return None;
+        }
+        Some(if word.is_empty() || word.contains(char::is_whitespace) { format!("\"{word}\"") } else { String::from(word) })
+    };
+    // Through the bridge: SDK commands and programs with Linux libraries.
+    let mut use_bridge = false;
+    let mut app = None;
     if let (true, Some(given)) = (is_dll, command) {
-        let dir = if cwd.starts_with('/') { cwd.clone() } else { home_directory(&system_settings()) };
-        if let Ok(data) = load(&absolute(given, &dir)) {
+        let full = absolute(given, &dir);
+        if let Ok(data) = load(&full) {
             let winforms = is_managed(&data)
                 && clr_vm::assembly_references(&data).is_ok_and(|names| names.iter().any(|name| name == "System.Windows.Forms"));
             if winforms {
@@ -766,16 +827,43 @@ fn hand_over(args: &Args) {
                 return;
             }
         }
-    }
-    let quote = |word: &str| -> Option<String> {
-        if word.contains('"') {
-            return None;
+        let app_dir = full.rsplit_once('/').map_or("/", |(head, _)| if head.is_empty() { "/" } else { head });
+        if let Some(library) = linux_library(app_dir) {
+            if !bridge {
+                error(&format!(
+                    "dotnet: error: {given} brings the Linux library {library}: install the network component dotnet-linux (.NET through the Linux layer), `pkg install dotnet-linux`\n"
+                ));
+                exit(2)
+            }
+            error(&format!("dotnet: {library} is a Linux library - the bridge dotnet-linux runs {given}\n"));
+            use_bridge = true;
         }
-        Some(if word.is_empty() || word.contains(char::is_whitespace) { format!("\"{word}\"") } else { String::from(word) })
+        app = Some(full);
+    } else if let Some(word) = command {
+        let host_only = matches!(word, "--info" | "--list-runtimes" | "--version" | "exec" | "-h" | "--help");
+        if !host_only || !native {
+            if !exists(SDK_HOST) && !host_only {
+                error(&format!(
+                    "dotnet: error: `dotnet {word}` is a command of the .NET SDK: install the network component dotnet-sdk, `pkg install dotnet-sdk`\n"
+                ));
+                exit(2)
+            }
+            use_bridge = true;
+        }
+    }
+    if !use_bridge && !native {
+        use_bridge = true;
+    }
+    let mut line = if use_bridge {
+        format!("{BRIDGE_BASH} {BRIDGE_FROM_NATIVE} {}", quote(&cwd).unwrap_or_default())
+    } else {
+        String::from(CORECLR_HOST)
     };
-    let mut line = format!("{CORECLR_BASH} {CORECLR_FROM_NATIVE} {}", quote(&cwd).unwrap_or_default());
     let mut index = 1;
     while let Some(word) = args.get(index) {
+        // The program itself by its full path: the native host starts in the
+        // directory of the tab, but from the desktop there is none.
+        let word = if index == 1 && !use_bridge { app.as_deref().unwrap_or(word) } else { word };
         let Some(word) = quote(word) else {
             error("dotnet: error: an argument with a double quote cannot be handed to the real .NET\n");
             exit(2)

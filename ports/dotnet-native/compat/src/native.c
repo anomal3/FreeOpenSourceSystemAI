@@ -4,6 +4,9 @@
 #include <signal.h>
 #include "../include/fossai-native.h"
 
+/* System.Native зовёт fossai_waitid (fossai-native.h); это - для прочих. */
+#undef waitid
+#undef waitpid
 int waitid(idtype_t idtype, id_t id, siginfo_t *info, int options) {
     (void)idtype; (void)id; (void)info; (void)options;
     errno = ECHILD;

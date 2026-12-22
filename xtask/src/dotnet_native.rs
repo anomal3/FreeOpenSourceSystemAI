@@ -16,14 +16,17 @@
 //!
 //! # Пакет
 //!
-//! `dotnet-native-10.fpk` -> `/opt/dotnet-native`, права `files net jit`.
+//! С 22.12 родной CoreCLR - это и есть компонент `dotnet` (`dotnet-10.fpk` ->
+//! `/opt/dotnet`, права `windows files net jit`; `crate::dotnet`), мост пути 1
+//! ушёл в `dotnet-linux`. Данные ICU - отдельный пакет `dotnet-icu`.
 //! Ничего резидентного: ни службы, ни посредника (принцип малых машин).
 //!
 //! # Проверка
 //!
 //! Сценарии `dotnet-native-hello`, `dotnet-native-net` и `dotnet-native-aspnet`:
-//! пакет, `NativeCheck` (`tools/dotnet-native-tests`) и `AspCheck` пути 1
-//! (собираются `dotnet build` хоста) - в /var/tmp раздела состояния.
+//! пакеты `dotnet` и `dotnet-icu`, `NativeCheck` (`tools/dotnet-native-tests`) и
+//! `AspCheck` пути 1 (собираются `dotnet build` хоста) - в /var/tmp раздела
+//! состояния.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -36,8 +39,6 @@ use crate::paths;
 
 /// Версия управляемой части (та же, что у пути 1).
 pub const VERSION: &str = "10.0.16";
-/// Имя файла пакета.
-pub const PACKAGE_FILE: &str = "dotnet-native-10.fpk";
 
 /// Каталог артефактов порта.
 pub fn out_dir() -> PathBuf {
@@ -58,22 +59,25 @@ fn collect(root: &Path, dir: &Path, files: &mut Vec<(String, PathBuf)>) -> Resul
     Ok(())
 }
 
-/// Собрать `dotnet-native-10.fpk` из `build/dotnet-native/root`.
-pub fn build_package() -> Result<PathBuf> {
+/// Собрать пакет `dotnet` (родной CoreCLR) из `build/dotnet-native/root` в `out`.
+pub fn build_package(out: &Path) -> Result<()> {
     let root = out_dir().join("root");
     if !root.join("dotnet").is_file() {
         bail!(
-            "{}: нет родного dotnet - собрать: docker run ... fossai-coreclr-builder sh /work/ports/dotnet-native/build.sh all (ports/dotnet-native/README.md)",
+            "{}: нет родного dotnet - собрать: docker exec fossai-coreclr sh /work/ports/dotnet-native/build.sh all (docs/DOTNET_NATIVE_PLAN.md)",
             root.join("dotnet").display()
         );
     }
     let mut files = Vec::new();
     collect(&root, &root, &mut files)?;
     files.sort();
-    let mut builder = Builder::new(Kind::Package, "dotnet-native", VERSION);
-    builder.field("summary", "Native .NET 10 for FossAi: CoreCLR built from dotnet/runtime for the FossAi libc, one static program (no Linux layer)");
-    builder.field("about", "родной .NET 10 (CoreCLR из исходников dotnet/runtime под libc FossAi): dotnet app.dll без слоя Linux");
-    builder.field("permissions", "files net jit");
+    let mut builder = Builder::new(Kind::Package, "dotnet", VERSION);
+    builder.field(
+        "summary",
+        "Native .NET 10 for FossAi: CoreCLR built from dotnet/runtime for the FossAi libc, one static program (no Linux layer); ASP.NET Core, OpenSSL, ICU, SQLite, FossAi.Sdk",
+    );
+    builder.field("about", "родной .NET 10 и ASP.NET Core (CoreCLR из исходников dotnet/runtime под libc FossAi): dotnet app.dll без слоя Linux");
+    builder.field("permissions", "windows files net jit");
     let mut bytes = 0usize;
     for (rel, path) in &files {
         let data = fs::read(path).with_context(|| format!("не удалось прочитать {}", path.display()))?;
@@ -81,10 +85,10 @@ pub fn build_package() -> Result<PathBuf> {
         let mode = if rel == "dotnet" { 0o755 } else { 0o644 };
         builder.file(&Entry { path: rel.clone(), mode, uid: 0, gid: 0, data });
     }
-    let out = out_dir().join(PACKAGE_FILE);
-    fs::write(&out, builder.finish()).with_context(|| format!("не удалось записать {}", out.display()))?;
-    say!("dotnet-native: {} - {} файлов, {} МиБ", out.display(), files.len(), bytes >> 20);
-    Ok(out)
+    fs::create_dir_all(out.parent().unwrap())?;
+    fs::write(out, builder.finish()).with_context(|| format!("не удалось записать {}", out.display()))?;
+    say!("dotnet (родной): {} - {} файлов, {} МиБ", out.display(), files.len(), bytes >> 20);
+    Ok(())
 }
 
 /// Проверочные программы, собранные `dotnet build` хоста: `NativeCheck`
@@ -114,16 +118,23 @@ pub fn build_tests() -> Result<Vec<(String, Vec<u8>)>> {
     Ok(files)
 }
 
-/// Стенд (`dotnet-native-*`): пакет в `/var/tmp/dotnet-native-10.fpk` и
+/// Стенд (`dotnet-native-*`): пакеты `dotnet` и `dotnet-icu` в `/var/tmp` и
 /// `NativeCheck` в `/var/tmp/nativecheck/` раздела состояния.
 pub fn place(disk_path: &Path) -> Result<()> {
-    let package = build_package()?;
+    crate::dotnet::build_runtime()?;
+    crate::dotnet::build_icu()?;
     let tests = build_tests()?;
     let mut fs = crate::statefs::StateVolume::open(disk_path)?;
-    let bytes = std::fs::read(&package)?;    let target = format!("var/tmp/{PACKAGE_FILE}");
-    fs.remove_path(&target)?;
-    fs.write_file_path(&target, &bytes, 0o644, 0, 0)?;
-    say!("стенд: гостю положен /{target} ({} байт)", bytes.len());
+    for (name, path) in [
+        (crate::dotnet::PACKAGE_FILE, crate::dotnet::package_path()),
+        (crate::dotnet::ICU_PACKAGE_FILE, crate::dotnet::icu_package_path()),
+    ] {
+        let bytes = std::fs::read(&path)?;
+        let target = format!("var/tmp/{name}");
+        fs.remove_path(&target)?;
+        fs.write_file_path(&target, &bytes, 0o644, 0, 0)?;
+        say!("стенд: гостю положен /{target} ({} байт)", bytes.len());
+    }
     fs.create_dir_path("var/tmp/nativecheck", 0o755, 0, 0)?;
     fs.create_dir_path("var/tmp/nativecheck/AspCheck", 0o755, 0, 0)?;
     for (name, data) in tests {

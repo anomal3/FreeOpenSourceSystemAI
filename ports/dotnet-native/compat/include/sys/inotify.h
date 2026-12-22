@@ -1,6 +1,6 @@
-/* inotify для родного CoreCLR (путь 2): у FossAi наблюдения за файлами нет.
- * Функции отвечают ENOSYS — FileSystemWatcher бросит PlatformNotSupported
- * вместо молчания. Раскладка и числа — как у Linux. */
+/* inotify для родного CoreCLR (путь 2): с 22.12 поверх SYS_FSWATCH ядра
+ * (compat/src/fossai.c) - FileSystemWatcher работает. Раскладка и числа -
+ * как у Linux (у SYS_FSWATCH те же). */
 #ifndef FOSSAI_COMPAT_SYS_INOTIFY_H
 #define FOSSAI_COMPAT_SYS_INOTIFY_H
 #include <stdint.h>
