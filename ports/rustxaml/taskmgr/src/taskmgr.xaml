@@ -3,7 +3,7 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         PreviewKeyDown="key" Loaded="loaded">
   <Grid>
-    <Grid ColumnDefinitions="210,*">
+    <Grid ColumnDefinitions="250,*">
       <!-- Разделы слева, как в Argus и Windows 11. -->
       <Border BorderThickness="0,0,1,0" BorderBrush="{DynamicResource DividerStrokeColorDefaultBrush}"
               Background="{DynamicResource LayerFillColorDefaultBrush}">
@@ -57,6 +57,15 @@
           <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="10">
             <DataGrid x:Name="Procs" ItemsSource="{Binding ProcRows}" SelectedIndex="{Binding ProcSelected}" IsReadOnly="True" SelectionMode="Extended" MouseDoubleClick="row_double">
               <DataGrid.Columns x:DataType="ProcRow">
+                <DataGridTemplateColumn Header="" Width="34" CanUserSort="False">
+                  <DataGridTemplateColumn.CellTemplate>
+                    <DataTemplate x:DataType="ProcRow">
+                      <Border Width="20" Height="20" CornerRadius="5" Background="{Binding BadgeColor}" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <TextBlock Text="{Binding Badge}" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"/>
+                      </Border>
+                    </DataTemplate>
+                  </DataGridTemplateColumn.CellTemplate>
+                </DataGridTemplateColumn>
                 <DataGridTextColumn Header="Имя" Binding="{Binding Name}" Width="210"/>
                 <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="56" SortMemberPath="PidV"/>
                 <DataGridTextColumn Header="Состояние" Binding="{Binding Status}" Width="96"/>
@@ -140,7 +149,28 @@
               <Border Height="220" BorderThickness="1" BorderBrush="{Binding MeterColor}">
                 <Path Data="{Binding MeterGraph}" Fill="{Binding MeterColor}" Stretch="Fill" Opacity="0.45"/>
               </Border>
-              <TextBlock Text="{Binding MeterStats}" TextWrapping="Wrap"/>
+              <ItemsControl ItemsSource="{Binding Stats}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="StatRow">
+                    <Grid ColumnDefinitions="230,*" Margin="0,3">
+                      <TextBlock Text="{Binding Label}" Foreground="{DynamicResource TextFillColorSecondaryBrush}" TextTrimming="CharacterEllipsis"/>
+                      <TextBlock Grid.Column="1" Text="{Binding Value}" TextWrapping="Wrap"/>
+                    </Grid>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
+              <TextBlock Text="Тома" Style="{StaticResource BodyStrongTextBlockStyle}" Visibility="{Binding VolumesShown}"/>
+              <ItemsControl ItemsSource="{Binding Volumes}" Visibility="{Binding VolumesShown}">
+                <ItemsControl.ItemTemplate>
+                  <DataTemplate x:DataType="VolumeRow">
+                    <StackPanel Margin="0,4" Spacing="3">
+                      <TextBlock Text="{Binding Name}"/>
+                      <ProgressBar Minimum="0" Maximum="100" Value="{Binding Used}"/>
+                      <TextBlock Text="{Binding Detail}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
+                    </StackPanel>
+                  </DataTemplate>
+                </ItemsControl.ItemTemplate>
+              </ItemsControl>
               <TextBlock Text="{Binding CoresTitle}" Style="{StaticResource BodyStrongTextBlockStyle}" Visibility="{Binding CoresShown}"/>
               <ItemsControl ItemsSource="{Binding Cores}" Visibility="{Binding CoresShown}">
                 <ItemsControl.ItemTemplate>

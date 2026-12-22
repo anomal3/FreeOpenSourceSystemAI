@@ -13,6 +13,7 @@ pub mod interrupts;
 pub mod ioapic;
 pub mod kvm;
 pub mod paging;
+pub mod sensors;
 pub mod smp;
 pub mod tsc;
 pub mod user;

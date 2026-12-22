@@ -540,7 +540,7 @@ pub fn gpus() -> Vec<String> {
 pub fn size_text(bytes: u64) -> String {
     const K: f64 = 1024.0;
     let b = bytes as f64;
-    if b < K {
+    let text = if b < K {
         format!("{bytes} Б")
     } else if b < K * K {
         format!("{:.0} КБ", b / K)
@@ -548,11 +548,39 @@ pub fn size_text(bytes: u64) -> String {
         format!("{:.1} МБ", b / K / K)
     } else {
         format!("{:.2} ГБ", b / K / K / K)
-    }
+    };
+    text.replace('.', ",")
 }
 
+/// Скорость в МБ/с (как в Windows и Argus): мелочь — в КБ/с, ноль — «0 МБ/с».
 pub fn rate_text(bytes_per_s: u64) -> String {
     if bytes_per_s == 0 { String::from("0 МБ/с") } else { format!("{}/с", size_text(bytes_per_s)) }
+}
+
+/// Том из `SYS_MOUNTS`.
+pub struct Volume {
+    pub point: String,
+    pub fs: String,
+    pub label: String,
+    pub total: Option<u64>,
+    pub free: Option<u64>,
+}
+
+/// Тома с занятым местом (оболочка не показывается: `proc`, `dev` и подобные без размера
+/// остаются в списке с пометкой — как раньше в мониторе ресурсов).
+pub fn volumes() -> Vec<Volume> {
+    sys::mounts_text()
+        .lines()
+        .filter_map(|line| {
+            let mut f = line.split('\t');
+            let point = f.next()?.to_string();
+            let fs = f.next().unwrap_or("?").to_string();
+            let total = f.next().and_then(|t| t.parse().ok());
+            let free = f.next().and_then(|t| t.parse().ok());
+            let label = f.next().unwrap_or("").trim().to_string();
+            Some(Volume { point, fs, label, total, free })
+        })
+        .collect()
 }
 
 #[cfg(test)]

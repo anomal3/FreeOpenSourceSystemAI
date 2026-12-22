@@ -1173,6 +1173,13 @@ pub const SYS_SYSINFO: usize = 57;
 /// (`<точка>\t<ФС>\t<всего>\t<свободно>`), `-` у тома, который о месте не
 /// знает (initrd, FAT). Программа, которая читает два поля, работает как
 /// раньше.
+///
+/// # Метка и служебный том
+///
+/// Пятое поле — метка (20.11), её может не быть. Шестое (23.12) — слово
+/// `system` у служебного тома: корень (слот A/B или образ живой системы),
+/// раздел EFI. Человеку среди «дисков» такие тома не показывают; метка у них
+/// стоит всегда, пусть и пустая.
 pub const SYS_MOUNTS: usize = 58;
 
 /// Задачи. `(ptr, len) -> сколько байт записано`.
@@ -2087,6 +2094,11 @@ pub const PROCINFO_SOCKETS: usize = 2;
 pub const PROCINFO_SOCKET_CLOSE: usize = 3;
 /// [`SYS_PROCINFO`]: открытые файлы всех (своих) процессов.
 pub const PROCINFO_FILES: usize = 4;
+/// [`SYS_PROCINFO`]: датчики процессора (23.12) - строки `<ключ>\t<значение>`:
+/// `freq_mhz` (текущая частота), `temp_core` и `temp_package` (десятые доли
+/// градуса), `volt_mv` (милливольты). Строки нет, если процессор или
+/// гипервизор этого не даёт; пустой ответ - датчиков нет совсем.
+pub const PROCINFO_SENSORS: usize = 5;
 /// Ссылка в `Dirent::mode` ([`SYS_SYMLINK`]): биты `S_IFLNK` POSIX.
 pub const MODE_SYMLINK: u32 = 0o120_000;
 
@@ -3040,6 +3052,21 @@ pub const WIN_STYLE_GRAB_KEYS: u32 = 64;
 /// the other flags of the call apply as usual (a full-screen window stays
 /// full-screen when it comes back).
 pub const WIN_STYLE_MINIMIZE: u32 = 128;
+
+/// [`SYS_WINSTYLE`] (23.12, tabs in the title band of «Файлы»): the program
+/// draws the title band itself. The window has no desk band above the pixels:
+/// the first rows of the program surface (as many as the desk title band is
+/// high: `mini_ui::theme::title_h() * scale`) ARE the band (the
+/// program paints its icon, tabs or title there with the colours `tb1`/`tb2`
+/// of the palette, `tb1` while the window has the focus), and the desk paints
+/// only the three buttons (minimize, maximize, close) on its right end, the
+/// frame edge and the size grip. The third argument of [`SYS_WINSTYLE`] is the
+/// span of the band the program wants the clicks in - tabs, «+»: `x0 << 32 |
+/// x1` in surface pixels. The rest of the band is the title: it drags the
+/// window, a double click maximizes it, Snap works. Ignored (the ordinary
+/// frame) in the classic look and on the phone; a program asks for it with
+/// the same flags at [`SYS_WINOPEN`], so the window opens with the right size.
+pub const WIN_STYLE_OWN_TITLE: u32 = 256;
 
 /// [`WinEvent::kind`] (03.12): a key as its evdev code, for windows with
 /// [`WIN_STYLE_RAW_KEYS`]: `code` — the code, `x` — 1 pressed, 0 released.

@@ -83,6 +83,9 @@ struct NavRow {
 
 #[derive(Default, PartialEq, Clone, ViewModel)]
 struct ProcRow {
+    /// Значок строки: буква и цвет по роду процесса.
+    badge: String,
+    badge_color: String,
     name: String,
     pid: String,
     pid_v: f64,
@@ -115,6 +118,19 @@ struct MeterRow {
     value: String,
     spark: String,
     color: String,
+}
+
+#[derive(Default, PartialEq, Clone, ViewModel)]
+struct StatRow {
+    label: String,
+    value: String,
+}
+
+#[derive(Default, PartialEq, Clone, ViewModel)]
+struct VolumeRow {
+    name: String,
+    detail: String,
+    used: f64,
 }
 
 #[derive(Default, PartialEq, Clone, ViewModel)]
@@ -211,7 +227,9 @@ struct TaskModel {
     meter_axis: String,
     meter_graph: String,
     meter_color: String,
-    meter_stats: String,
+    stats: Vec<StatRow>,
+    volumes: Vec<VolumeRow>,
+    volumes_shown: bool,
     cores_title: String,
     cores_shown: bool,
     cores: Vec<CoreRow>,
@@ -272,6 +290,9 @@ struct TaskmgrWindow {
     entries: Vec<startup::Entry>,
     accounts: Vec<(String, u32)>,
     cpu_model: (String, u32),
+    /// Датчики процессора (`PROCINFO_SENSORS`): только то, что отдал процессор.
+    sensors: Vec<(String, String)>,
+    net: Option<user_abi::NetInfo>,
     gpus: Vec<String>,
     graphs: [Vec<f64>; 4],
     cores: Vec<Vec<f64>>,
@@ -323,7 +344,7 @@ fn pct(v: f64) -> String {
     } else if v >= 9.95 {
         format!("{v:.0} %")
     } else {
-        format!("{v:.1} %")
+        format!("{v:.1} %").replace('.', ",")
     }
 }
 
@@ -366,6 +387,11 @@ impl TaskmgrWindow {
     fn tick(&mut self) {
         self.ticks += 1;
         self.mon.refresh();
+        // Датчики и сеть — только пока открыта «Производительность» (ноль в простое).
+        if self.page_name() == "performance" {
+            self.sensors = sys::sensors();
+            self.net = sys::netinfo();
+        }
         push(&mut self.graphs[0], self.mon.cpu_total);
         let total = self.mon.info.frames_total.max(1) as f64;
         push(&mut self.graphs[1], self.mon.mem_used() as f64 * 100.0 / total);
@@ -477,7 +503,17 @@ impl TaskmgrWindow {
             .to_string()
         };
         let kind = if p.service && p.flavor == Flavor::Native { String::from("Служба") } else { p.flavor.title().to_string() };
+        let badge_color = match (p.flavor, p.service) {
+            (Flavor::Kernel, _) => "#6B7280",
+            (Flavor::Linux, _) => "#E59A3C",
+            (Flavor::Proton, _) => "#9B6BDF",
+            (Flavor::Native, true) => "#3FB37F",
+            (Flavor::Native, false) => "#4C9AE6",
+        };
+        let badge = p.label().chars().next().map_or_else(String::new, |c| c.to_uppercase().collect());
         ProcRow {
+            badge,
+            badge_color: badge_color.to_string(),
             name,
             pid: p.pid.to_string(),
             pid_v: f64::from(p.pid),
@@ -739,10 +775,10 @@ impl TaskmgrWindow {
         let max_disk = self.graphs[2].iter().copied().fold(1.0, f64::max);
         let max_net = self.graphs[3].iter().copied().fold(1.0, f64::max);
         let meters = vec![
-            MeterRow { title: String::from("ЦП"), value: format!("{} · ядер {}", pct(m.cpu_total), m.cpus), spark: area(&self.graphs[0], 100.0, 40), color: String::from("#4C9AE6") },
+            MeterRow { title: String::from("ЦП"), value: format!("{} · {}", pct(m.cpu_total), self.cpu_now_text()), spark: area(&self.graphs[0], 100.0, 40), color: String::from("#4C9AE6") },
             MeterRow {
                 title: String::from("Память"),
-                value: format!("{} / {} ({:.0} %)", size_text(m.mem_used()), size_text(total), m.mem_used() as f64 * 100.0 / total as f64),
+                value: format!("{} из {} ({:.0} %)", size_text(m.mem_used()), size_text(total), m.mem_used() as f64 * 100.0 / total as f64),
                 spark: area(&self.graphs[1], 100.0, 40),
                 color: String::from("#9B6BDF"),
             },
@@ -750,6 +786,9 @@ impl TaskmgrWindow {
             MeterRow { title: String::from("Сеть"), value: rate_text(m.net_rate), spark: area(&self.graphs[3], max_net, 40), color: String::from("#E59A3C") },
         ];
         let meter = self.vm.meter.clamp(0, 3) as usize;
+        let mut stats: Vec<StatRow> = Vec::new();
+        let mut volumes: Vec<VolumeRow> = Vec::new();
+        let stat = |stats: &mut Vec<StatRow>, label: &str, value: String| stats.push(StatRow { label: label.to_string(), value });
         let vm = &mut self.vm;
         if vm.meters != meters {
             vm.meters = meters;
@@ -764,23 +803,31 @@ impl TaskmgrWindow {
                 vm.meter_axis = format!("Загрузка всех ядер, % — последние {POINTS} с");
                 vm.meter_graph = area(&self.graphs[0], 100.0, POINTS);
                 vm.meter_color = String::from("#4C9AE6");
-                let busy = m.processes.iter().filter(|p| p.cpu >= 0.05).count();
-                vm.meter_stats = format!(
-                    "Загрузка: {}    Ядер: {}    Базовая частота: {}    Процессов: {}    Задач: {}    Активных: {}    Работает: {}",
-                    pct(m.cpu_total),
-                    m.cpus,
-                    if *mhz > 0 { format!("{:.2} ГГц", f64::from(*mhz) / 1000.0) } else { String::from("—") },
-                    m.processes.len(),
-                    m.tasks.len(),
-                    busy,
-                    uptime_text(m.info.uptime_ms)
-                );
-                vm.cores_title = format!("Ядра: {}", m.cpus);
+                stat(&mut stats, "Загрузка", pct(m.cpu_total));
+                // Датчики — только те, что процессор сам отдал; нет данных — нет строки.
+                for (key, value) in &self.sensors {
+                    let Ok(n) = value.parse::<f64>() else { continue };
+                    match key.as_str() {
+                        "freq_mhz" => stat(&mut stats, "Частота сейчас", ghz_text(n)),
+                        "temp_core" => stat(&mut stats, "Температура ядра", celsius_text(n / 10.0)),
+                        "temp_package" => stat(&mut stats, "Температура процессора", celsius_text(n / 10.0)),
+                        "volt_mv" => stat(&mut stats, "Напряжение", format!("{:.3} В", n / 1000.0).replace('.', ",")),
+                        _ => {}
+                    }
+                }
+                if *mhz > 0 {
+                    stat(&mut stats, "Базовая частота", ghz_text(f64::from(*mhz)));
+                }
+                stat(&mut stats, "Ядер", m.cpus.to_string());
+                stat(&mut stats, "Процессов", m.processes.len().to_string());
+                stat(&mut stats, "Потоков", m.tasks.len().to_string());
+                stat(&mut stats, "Время работы", uptime_text(m.info.uptime_ms));
+                vm.cores_title = format!("Загрузка по ядрам ({})", m.cpus);
                 let cores: Vec<CoreRow> = self
                     .cores
                     .iter()
                     .enumerate()
-                    .map(|(i, h)| CoreRow { name: format!("ЦП {i}"), value: pct(h.last().copied().unwrap_or(0.0)), graph: area(h, 100.0, 60) })
+                    .map(|(i, h)| CoreRow { name: format!("Ядро {i}"), value: pct(h.last().copied().unwrap_or(0.0)), graph: area(h, 100.0, 60) })
                     .collect();
                 if vm.cores != cores {
                     vm.cores = cores;
@@ -789,21 +836,21 @@ impl TaskmgrWindow {
             1 => {
                 vm.meter_title = String::from("Память");
                 vm.meter_model = size_text(total);
-                vm.meter_axis = String::from("Занято, % — 120 с");
+                vm.meter_axis = format!("Занято, % — последние {POINTS} с");
                 vm.meter_graph = area(&self.graphs[1], 100.0, POINTS);
                 vm.meter_color = String::from("#9B6BDF");
                 let heap = m.info.heap_size.saturating_sub(m.info.heap_free);
-                vm.meter_stats = format!(
-                    "Занято: {}    Свободно: {}    Куча ядра: {} из {}    Обмен с устройствами (DMA): {} из {}    Тома в памяти: {}    Пакеты Live в памяти: {}",
-                    size_text(m.mem_used()),
-                    size_text(m.info.frames_free),
-                    size_text(heap),
-                    size_text(m.info.heap_size),
-                    size_text(m.info.dma_used),
-                    size_text(m.info.dma_total),
-                    size_text(m.mem.ram_volumes),
-                    size_text(m.mem.live_packages)
-                );
+                stat(&mut stats, "Занято", size_text(m.mem_used()));
+                stat(&mut stats, "Свободно", size_text(m.info.frames_free));
+                stat(&mut stats, "Куча ядра", format!("{} из {}", size_text(heap), size_text(m.info.heap_size)));
+                stat(&mut stats, "Память устройств (DMA)", format!("{} из {}", size_text(m.info.dma_used), size_text(m.info.dma_total)));
+                stat(&mut stats, "Тома в памяти", size_text(m.mem.ram_volumes));
+                stat(&mut stats, "Пакеты Live в памяти", size_text(m.mem.live_packages));
+                let mut top: Vec<&Process> = m.processes.iter().filter(|p| p.mem_bytes > 0).collect();
+                top.sort_by(|a, b| b.mem_bytes.cmp(&a.mem_bytes));
+                for p in top.iter().take(5) {
+                    stat(&mut stats, &format!("  {}", p.label()), size_text(p.mem_bytes));
+                }
             }
             2 => {
                 vm.meter_title = String::from("Диск");
@@ -811,14 +858,26 @@ impl TaskmgrWindow {
                 vm.meter_axis = format!("Чтение и запись программ, шкала до {}", rate_text(max_disk as u64));
                 vm.meter_graph = area(&self.graphs[2], max_disk, POINTS);
                 vm.meter_color = String::from("#3FB37F");
+                stat(&mut stats, "Сейчас", rate_text(m.disk_rate));
                 let mut top: Vec<&Process> = m.processes.iter().filter(|p| p.disk_rate > 0).collect();
                 top.sort_by(|a, b| b.disk_rate.cmp(&a.disk_rate));
-                let names: Vec<String> = top.iter().take(5).map(|p| format!("{} {}", p.label(), rate_text(p.disk_rate))).collect();
-                vm.meter_stats = format!(
-                    "Сейчас: {}    Больше всех: {}",
-                    rate_text(m.disk_rate),
-                    if names.is_empty() { String::from("—") } else { names.join(", ") }
-                );
+                for p in top.iter().take(5) {
+                    stat(&mut stats, &format!("  {}", p.label()), rate_text(p.disk_rate));
+                }
+                volumes = model::volumes()
+                    .into_iter()
+                    .map(|v| {
+                        let name = if v.label.is_empty() { v.point.clone() } else { format!("{} ({})", v.label, v.point) };
+                        match (v.total, v.free) {
+                            (Some(total), Some(free)) if total > 0 => VolumeRow {
+                                name,
+                                detail: format!("{} · свободно {} из {}", v.fs, size_text(free), size_text(total)),
+                                used: (total - free.min(total)) as f64 * 100.0 / total as f64,
+                            },
+                            _ => VolumeRow { name, detail: format!("{} · размер не сообщается", v.fs), used: 0.0 },
+                        }
+                    })
+                    .collect();
             }
             _ => {
                 vm.meter_title = String::from("Сеть");
@@ -826,22 +885,50 @@ impl TaskmgrWindow {
                 vm.meter_axis = format!("Отправлено и получено, шкала до {}", rate_text(max_net as u64));
                 vm.meter_graph = area(&self.graphs[3], max_net, POINTS);
                 vm.meter_color = String::from("#E59A3C");
+                stat(&mut stats, "Сейчас", rate_text(m.net_rate));
+                if let Some(net) = &self.net {
+                    let ip = |v: u32| if v == 0 { String::from("—") } else { std::net::Ipv4Addr::from(v).to_string() };
+                    let mac = net.mac.iter().map(|b| format!("{b:02X}")).collect::<Vec<_>>().join(":");
+                    stat(&mut stats, "Адрес", if net.address == 0 { String::from("не получен") } else { ip(net.address) });
+                    stat(&mut stats, "Маска", ip(net.netmask));
+                    stat(&mut stats, "Шлюз", ip(net.gateway));
+                    stat(&mut stats, "DNS", ip(net.dns));
+                    stat(&mut stats, "Физический адрес", mac);
+                } else {
+                    stat(&mut stats, "Сетевая карта", String::from("не найдена"));
+                }
                 let mut top: Vec<&Process> = m.processes.iter().filter(|p| p.net_rate > 0).collect();
                 top.sort_by(|a, b| b.net_rate.cmp(&a.net_rate));
-                let names: Vec<String> = top.iter().take(5).map(|p| format!("{} {}", p.label(), rate_text(p.net_rate))).collect();
-                vm.meter_stats = format!(
-                    "Сейчас: {}    Больше всех: {}",
-                    rate_text(m.net_rate),
-                    if names.is_empty() { String::from("—") } else { names.join(", ") }
-                );
+                for p in top.iter().take(5) {
+                    stat(&mut stats, &format!("  {}", p.label()), rate_text(p.net_rate));
+                }
             }
         }
-        if !self.gpus.is_empty() {
-            self.vm.meter_stats.push_str(&format!("\nВидеокарты: {}", self.gpus.join("; ")));
+        if !self.gpus.is_empty() && meter == 0 {
+            stat(&mut stats, "Видеокарты", self.gpus.join("; "));
+        }
+        vm.volumes_shown = !volumes.is_empty();
+        if vm.stats != stats {
+            vm.stats = stats;
+        }
+        if vm.volumes != volumes {
+            vm.volumes = volumes;
         }
         if self.ticks % 10 == 1 {
             let loads: Vec<String> = self.mon.per_cpu.iter().map(|l| format!("{l:.0}")).collect();
             println(&format!("taskmgr: cpu {} core(s), total {:.1}%, per core [{}]", self.mon.cpus, self.mon.cpu_total, loads.join(" ")));
+            if meter == 0 {
+                let keys: Vec<&str> = self.sensors.iter().map(|(k, _)| k.as_str()).collect();
+                println(&format!("taskmgr: sensors [{}]", keys.join(" ")));
+            }
+        }
+    }
+
+    /// Краткая сводка процессора для списка слева: текущая частота, если есть.
+    fn cpu_now_text(&self) -> String {
+        match self.sensors.iter().find(|(k, _)| k == "freq_mhz").and_then(|(_, v)| v.parse::<f64>().ok()) {
+            Some(mhz) => ghz_text(mhz),
+            None => format!("ядер {}", self.mon.cpus),
         }
     }
 
@@ -1608,6 +1695,14 @@ impl TaskmgrWindow {
             e.set_handled();
         }
     }
+}
+
+fn ghz_text(mhz: f64) -> String {
+    format!("{:.2} ГГц", mhz / 1000.0).replace('.', ",")
+}
+
+fn celsius_text(c: f64) -> String {
+    format!("{c:.1} °C").replace('.', ",")
 }
 
 fn uptime_text(ms: u64) -> String {

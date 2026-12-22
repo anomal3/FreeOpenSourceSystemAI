@@ -20,7 +20,7 @@ use core::fmt::Write;
 
 use user_abi::{
     ERR_BAD_ADDRESS, ERR_NOT_FOUND, ERR_PERMISSION, ERR_UNSUPPORTED, PROCINFO_DETAIL, PROCINFO_FILES, PROCINFO_LIST,
-    PROCINFO_SOCKETS, PROCINFO_SOCKET_CLOSE,
+    PROCINFO_SENSORS, PROCINFO_SOCKETS, PROCINFO_SOCKET_CLOSE,
 };
 
 use crate::mm::PageFlags;
@@ -54,6 +54,7 @@ pub fn call(a0: usize, ptr: usize, len: usize) -> i64 {
         },
         PROCINFO_SOCKETS => sockets(),
         PROCINFO_FILES => files(),
+        PROCINFO_SENSORS => sensors(),
         _ => return ERR_UNSUPPORTED,
     };
     // SAFETY: диапазон проверен по таблицам программы (как у `SYS_TASKS`).
@@ -220,6 +221,19 @@ fn close_socket(arg: usize) -> i64 {
             0
         }
         Err(_) => ERR_NOT_FOUND,
+    }
+}
+
+/// Датчики процессора: считаются при каждом вопросе (пока окно открыто),
+/// ничего в ядре не висит. Нет датчиков или не x86-64 - пустой ответ.
+fn sensors() -> String {
+    #[cfg(target_arch = "x86_64")]
+    {
+        crate::arch::sensors::text()
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        String::new()
     }
 }
 

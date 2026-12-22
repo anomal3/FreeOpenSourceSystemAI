@@ -768,6 +768,15 @@ extern "C" fn dispatch(frame: *mut TrapFrame) {
         return;
     }
 
+    // Чтение MSR датчиков (`sensors::read_msr`): регистра нет - не авария,
+    // чтение возвращает «нет данных».
+    if vector == VECTOR_GENERAL_PROTECTION && frame.cs & 3 == 0 {
+        if let Some(fixup) = super::sensors::msr_fixup(frame.rip) {
+            frame.rip = fixup;
+            return;
+        }
+    }
+
     match vector {
         VECTOR_PAGE_FAULT => page_fault(frame),
         VECTOR_BREAKPOINT => breakpoint(frame),

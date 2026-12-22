@@ -233,6 +233,9 @@ pub use aarch64::user::{enter_user, return_to_kernel};
 pub use x86_64::smp;
 #[cfg(target_arch = "x86_64")]
 pub use x86_64::kvm;
+/// Датчики процессора для Диспетчера задач (`PROCINFO_SENSORS`); на aarch64 нет.
+#[cfg(target_arch = "x86_64")]
+pub use x86_64::sensors;
 #[cfg(target_arch = "aarch64")]
 pub use aarch64::smp;
 

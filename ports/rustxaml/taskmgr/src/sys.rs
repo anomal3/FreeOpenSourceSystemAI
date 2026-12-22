@@ -77,6 +77,30 @@ pub fn close_connection(index: usize) -> i64 {
     unsafe { syscall(SYS_PROCINFO, user_abi::PROCINFO_SOCKET_CLOSE | ((index * 2 + 1) << 8), 0, 0) }
 }
 
+/// Датчики процессора: пары `ключ`, `значение` (см. `PROCINFO_SENSORS`).
+/// Пусто — старое ядро, виртуальная машина или процессор не отдаёт.
+pub fn sensors() -> Vec<(String, String)> {
+    procinfo(user_abi::PROCINFO_SENSORS, 0)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| l.split_once('\t').map(|(k, v)| (k.to_string(), v.trim().to_string())))
+        .collect()
+}
+
+/// Тома: `SYS_MOUNTS`, строки `точка\tФС\tвсего\tсвободно[\tметка]`.
+pub fn mounts_text() -> String {
+    // SAFETY: буфер свой, длина — его.
+    text_call(|b| unsafe { syscall(user_abi::SYS_MOUNTS, b.as_mut_ptr() as usize, b.len(), 0) }, 4 * 1024).unwrap_or_default()
+}
+
+/// Сетевая карта (`SYS_NETINFO`); `None` — карты нет.
+pub fn netinfo() -> Option<user_abi::NetInfo> {
+    let mut out = user_abi::NetInfo::default();
+    // SAFETY: структура своя, длина — её.
+    let code = unsafe { syscall(user_abi::SYS_NETINFO, core::ptr::from_mut(&mut out) as usize, core::mem::size_of::<user_abi::NetInfo>(), 0) };
+    (code >= 0 && out.present != 0).then_some(out)
+}
+
 pub fn sysinfo() -> Option<SysInfo> {
     let mut out = SysInfo::default();
     // SAFETY: структура своя.
