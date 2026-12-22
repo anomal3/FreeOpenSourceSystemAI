@@ -126,8 +126,8 @@ static GROUPS: [Group; 9] = [
             item("Очистка диска", "временные файлы, корзина, кэши", Fi::Trash, Go::Prog("cleanmgr"), "cleanmgr disk cleanup"),
             item("Обновление системы", "слоты обновления и версия", Fi::Download, Go::Page("update"), "update windowsupdate"),
             item("Восстановление", "откат на прошлый слот, безопасный режим", Fi::History, Go::Page("recovery"), "recovery rollback"),
-            item("Резервные копии", "копия /home и /etc на диск или флешку", Fi::Disc, Go::Planned("функция запланирована (фаза П4)"), "backup"),
-            item("Шифрование тома", "шифрование данных на диске", Fi::Lock, Go::Planned("функция запланирована (фаза П4)"), "bitlocker encryption"),
+            item("Резервные копии", "копия /home и /etc на диск или флешку", Fi::Disc, Go::Planned("копий /home и /etc пока нет (фаза П4); систему защищает откат слотов A/B — «Восстановление»"), "backup"),
+            item("Шифрование тома", "шифрование данных на диске", Fi::Lock, Go::Planned("тома не шифруются: ни btrfs, ни ext2, ни exFAT (фаза П4)"), "bitlocker encryption"),
         ],
     },
     Group {
@@ -156,9 +156,9 @@ static GROUPS: [Group; 9] = [
             item("Сетевые подключения", "адаптеры: IP и DNS вручную или автоматически, отключение", Fi::NetworkWired, Go::Prog("ncpa"), "ncpa.cpl network connections adapter ethernet ip dns static dhcp"),
             item("Состояние сети", "адрес, шлюз, DNS, карта", Fi::Globe, Go::Page("network"), "network ethernet internet ip dns"),
             item("Беспроводная сеть", "Wi-Fi на странице «Сеть»", Fi::Wifi, Go::Page("network"), "wifi wireless wlan"),
-            item("Сетевые инструменты", "ping, DNS, порты, соединения", Fi::Activity, Go::Planned("функция запланирована (фаза П4)"), "ping netstat tools"),
-            item("Удалённый доступ", "закладки SSH/SFTP", Fi::Terminal, Go::Planned("функция запланирована (фаза П4); ssh и sftp есть в терминале"), "remote ssh sftp mstsc rdp"),
-            item("Сетевой фильтр", "правила входящих портов", Fi::Shield, Go::Planned("функция запланирована: нужен фильтр пакетов"), "firewall"),
+            item("Сетевые инструменты", "ping, DNS, слушающие порты, соединения", Fi::Activity, Go::Prog("admtools --page tools"), "ping netstat nslookup dns ports tools"),
+            item("Удалённый доступ", "RDP и SSH этого ПК, mstsc, закладки SSH/SFTP/RDP", Fi::Terminal, Go::Prog("admtools --page remote"), "remote ssh sftp mstsc rdp sshd bookmarks"),
+            item("Сетевой фильтр", "правила входящих портов, профиль сети", Fi::Shield, Go::Prog("admtools --page firewall"), "firewall wf.msc netfw ports"),
         ],
     },
     Group {
@@ -171,7 +171,7 @@ static GROUPS: [Group; 9] = [
             item("Приложения", "установленное и его место", Fi::Apps, Go::Page("apps"), "apps applications"),
             item("Программы по умолчанию", "какая программа открывает тип файла", Fi::FolderOpen, Go::Page("defaultapps"), "default apps associations"),
             item("Автозагрузка", "что стартует при входе", Fi::Play, Go::Prog("startup"), "startup autostart"),
-            item("Игры и Proton", "префиксы Wine, DXVK, журнал запуска", Fi::Image, Go::Planned("функция запланирована (фаза П3, п. 14)"), "games proton wine dxvk"),
+            item("Игры и Proton", "префиксы Wine, DXVK, журнал запуска", Fi::Image, Go::Prog("admtools --page proton"), "games proton wine dxvk prefix"),
         ],
     },
     Group {
@@ -182,8 +182,8 @@ static GROUPS: [Group; 9] = [
         items: &[
             item("Учётные записи", "пароль, вход, другие пользователи", Fi::User, Go::Page("accounts"), "accounts users password netplwiz"),
             item("Пользователи и группы", "uid, группы, домашние папки", Fi::ShieldAdmin, Go::Prog("compmgmt --page users"), "lusrmgr.msc users groups passwd"),
-            item("Связка ключей", "пароли SSH, Wi-Fi и сетевых папок", Fi::Lock, Go::Planned("функция запланирована (фаза П4)"), "credential manager keyring passwords"),
-            item("Права и политики", "права пакетов, вход по SSH", Fi::Shield, Go::Planned("функция запланирована (фаза П4)"), "secpol.msc policy permissions"),
+            item("Связка ключей", "пароли SSH, Wi-Fi и сетевых папок", Fi::Lock, Go::Planned("общей связки нет (фаза П4): пароли Wi-Fi помнит «Параметры › Wi-Fi», сетевых папок — «Сетевые учётные данные»"), "credential manager keyring passwords"),
+            item("Права и политики", "права пакетов, вход по SSH", Fi::Shield, Go::Planned("окна политик нет (фаза П4): вход по SSH — только ключом из authorized_keys, root по SSH не входит"), "secpol.msc policy permissions"),
         ],
     },
     Group {
@@ -199,7 +199,7 @@ static GROUPS: [Group; 9] = [
             item("Панель задач и Dock", "положение, автоскрытие, значки", Fi::Dock, Go::Page("dock"), "taskbar dock panel"),
             item("Меню «Пуск»", "ширина, разделы, закреплённые", Fi::Menu, Go::Page("start"), "start menu"),
             item("Параметры проводника", "скрытые файлы, расширения, вид", Fi::Folder, Go::Page("explorer"), "folder options explorer files"),
-            item("Шрифты", "установленные шрифты и предпросмотр", Fi::FileText, Go::Planned("функция запланирована (фаза П3, п. 13)"), "fonts ttf"),
+            item("Шрифты", "шрифты системы и их знаки — «Таблица символов»", Fi::FileText, Go::Prog("charmap"), "fonts ttf charmap preview"),
         ],
     },
     Group {
@@ -210,7 +210,7 @@ static GROUPS: [Group; 9] = [
         items: &[
             item("Дата и время", "часовой пояс, синхронизация", Fi::Calendar, Go::Page("time"), "date time timezone clock ntp"),
             item("Язык и раскладка", "раскладки клавиатуры и переключение", Fi::Keyboard, Go::Page("keyboard"), "language layout input intl.cpl"),
-            item("Региональные стандарты", "форматы даты и чисел", Fi::Globe, Go::Planned("функция запланирована (фаза П3, п. 13)"), "region formats locale"),
+            item("Региональные стандарты", "форматы даты и чисел", Fi::Globe, Go::Planned("формат один — русский (фаза П3, п. 13); часовой пояс — «Дата и время»"), "region formats locale"),
         ],
     },
     Group {
@@ -221,9 +221,9 @@ static GROUPS: [Group; 9] = [
         items: &[
             item("Масштаб и крупный текст", "100–200 % на странице «Экран»", Fi::Maximize, Go::Page("display"), "accessibility scale zoom large text magnifier"),
             item("Эффекты и анимации", "выключить движение и прозрачность", Fi::Sliders, Go::Page("appearance"), "reduce motion animations"),
-            item("Высокий контраст", "контрастная тема", Fi::Brightness, Go::Planned("функция запланирована (фаза П1, п. 4)"), "contrast"),
-            item("Залипание клавиш", "сочетания по одной клавише", Fi::Keyboard, Go::Planned("функция запланирована (фаза П1, п. 4)"), "sticky keys"),
-            item("Указатель мыши", "размер и скорость указателя", Fi::Cursor, Go::Planned("функция запланирована (фаза П1, п. 4)"), "mouse pointer cursor speed"),
+            item("Высокий контраст", "контрастная тема", Fi::Brightness, Go::Planned("контрастной темы нет (фаза П1, п. 4); есть светлая, тёмная и классическая — «Цвета»"), "contrast"),
+            item("Залипание клавиш", "сочетания по одной клавише", Fi::Keyboard, Go::Planned("залипания клавиш нет (фаза П1, п. 4)"), "sticky keys"),
+            item("Указатель мыши", "размер и скорость указателя", Fi::Cursor, Go::Planned("размера и скорости указателя нет (фаза П1, п. 4); тачпад — «Клавиатура › Тачпад»"), "mouse pointer cursor speed"),
         ],
     },
     Group {

@@ -2257,6 +2257,19 @@ fn play(
                 }
                 say!("             вернулось {} байт, совпало", echoed.len());
             }
+            Step::TcpSilent(text, timeout_ms) => {
+                let Some(port) = hostfwd else {
+                    bail!("шаг {index}: сценарий не пробрасывает порт, стучаться некуда");
+                };
+                say!("  [{at:>6} мс] шаг {index}: с хоста на 127.0.0.1:{port} — \"{text}\", эха быть не должно");
+                match tcp_echo(port, text.as_bytes(), *timeout_ms) {
+                    Ok(echoed) if !echoed.is_empty() => {
+                        bail!("шаг {index}: гость ответил, хотя порт закрыт фильтром: {:?}", String::from_utf8_lossy(&echoed));
+                    }
+                    Ok(_) => say!("             эха нет: соединение закрыто без данных"),
+                    Err(err) => say!("             эха нет: {err:#}"),
+                }
+            }
             Step::TcpBulk(kilobytes, timeout_ms) => {
                 let Some(port) = hostfwd else {
                     bail!("шаг {index}: сценарий не пробрасывает порт, стучаться некуда");

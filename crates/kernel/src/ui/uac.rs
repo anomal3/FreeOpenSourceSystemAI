@@ -167,6 +167,10 @@ fn describe(command: &str) -> alloc::borrow::Cow<'static, str> {
     if let Some(text) = crate::diskmgr::describe(command) {
         return alloc::borrow::Cow::Owned(text);
     }
+    // 23.12: «Сетевой фильтр» — что станет с правилами.
+    if let Some(text) = crate::net::filter::describe(command) {
+        return alloc::borrow::Cow::Owned(text);
+    }
     alloc::borrow::Cow::Borrowed(describe_network(command))
 }
 
@@ -297,7 +301,7 @@ impl Prompt {
         put(s, Role::Heading, line(40, 34), "Разрешить это действие?", p.ink);
         // «Что: подробности» — двумя строками (21.12, диски: было → станет).
         match self.summary.split_once(": ") {
-            Some((what, detail)) if self.command.starts_with("diskpart ") => {
+            Some((what, detail)) if self.command.starts_with("diskpart ") || self.command.starts_with("netfw ") => {
                 put(s, Role::Body, line(86, 24), what, p.ink);
                 put(s, Role::Caption, line(110, 22), detail, p.ink2);
             }

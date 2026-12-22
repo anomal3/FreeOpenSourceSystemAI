@@ -86,6 +86,8 @@ pub fn tool_art(program: &str) -> Option<Art> {
         "services" => "services",
         "cleanmgr" => "cleanmgr",
         "admin" => "admin",
+        // 23.12: the tools of «Администрирование» (network, Proton).
+        "admtools" => "admin",
         "compmgmt" => "compmgmt",
         "resmon" => "resmon",
         "startup" => "startup",

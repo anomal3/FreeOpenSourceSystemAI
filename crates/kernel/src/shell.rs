@@ -2103,6 +2103,12 @@ fn run_builtin(line: &str) -> bool {
                 sprintln!("{line}");
             }
         }
+        // 23.12: the filter of incoming connections («Сетевой фильтр»).
+        "netfw" => {
+            for line in crate::net::filter::command(argument) {
+                sprintln!("  {line}");
+            }
+        }
         "ping" => {
             if argument.is_empty() {
                 sprintln!("  usage: ping <address> [count]");
@@ -3085,6 +3091,7 @@ fn help() {
     sprintln!("  ip [a/b [gw]] show the interface, or give it an address");
     sprintln!("  nic [reset [mac]]  Intel card: link, counters, bring-up; restart it");
     sprintln!("  ping <addr>   send an echo request and wait for the answer");
+    sprintln!("  netfw [add|del|on|off|profile]  the filter of incoming connections (/etc/firewall.cfg)");
     sprintln!("  arp           addresses learned from the wire");
     sprintln!("  resolve <n>   ask the name server for an address");
     sprintln!("  fsck          check every mounted volume");

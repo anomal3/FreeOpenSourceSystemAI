@@ -2079,6 +2079,12 @@ fn open_with(action: usize, ptr: usize, len: usize) -> i64 {
 }
 
 /// `SYS_KERNEL_COMMAND`: исполнить команду оболочки ядра и отдать вывод.
+/// Сетевые инструменты, безвредные для всех (23.12): `ping АДРЕС [1]`,
+/// `resolve ИМЯ`, `tcp`, `arp`.
+fn is_net_tool(command: &str) -> bool {
+    matches!(command.split_whitespace().collect::<alloc::vec::Vec<_>>().as_slice(), ["ping", _] | ["ping", _, "1"] | ["resolve", _] | ["tcp"] | ["arp"])
+}
+
 fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     if len > 512 || !space::user_can(line, len, PageFlags::READ) {
         return ERR_BAD_ADDRESS;
@@ -2124,13 +2130,21 @@ fn kernel_command(line: usize, len: usize, out: usize) -> i64 {
     // с согласия человека за экраном (окно UAC, root тоже: программа не
     // переразмечает диск сама).
     let disk_view = crate::diskmgr::is_read_only(text);
-    if crate::devmode::needs_consent(text) || crate::ui::netcomp::needs_consent(text) || crate::diskmgr::is_change(text) {
+    // 23.12, «Сетевые инструменты» и «Сетевой фильтр»: один эхо-запрос, имя
+    // через DNS, таблицы соединений и правила фильтра смотрит каждый (как
+    // ping и netstat в Windows); правка фильтра — только после окна UAC.
+    let net_view = crate::net::filter::is_read_only(text) || is_net_tool(text);
+    if crate::devmode::needs_consent(text)
+        || crate::ui::netcomp::needs_consent(text)
+        || crate::diskmgr::is_change(text)
+        || crate::net::filter::is_change(text)
+    {
         match crate::ui::uac::gate(crate::sched::current().as_u32(), text.trim()) {
             crate::ui::uac::Verdict::Run => {}
             crate::ui::uac::Verdict::Wait => return ERR_AGAIN,
             crate::ui::uac::Verdict::Refused => return ERR_PERMISSION,
         }
-    } else if !super::credentials().is_root() && !open_window && !disk_view && !crate::devmode::opens(text) && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
+    } else if !super::credentials().is_root() && !open_window && !disk_view && !net_view && !crate::devmode::opens(text) && !matches!(text.trim(), "version" | "gpu" | "nvk" | "outputs" | "hwprofile") {
         // 04.12: a change of the network adapter is asked of the person at the
         // desktop (`ui::uac`); everything else stays root's.
         if !crate::net::adapter::is_change(text) {
