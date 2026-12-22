@@ -266,6 +266,92 @@ static void check_times(void) {
     check(stamped, "utime stamps cposix-old.txt with 1234567890");
 }
 
+/* ── Сигналы потоку, маска, запасной стек, dup стандартного потока (22.12) ──
+ *
+ * На этом держится приостановка потоков сборщиком мусора родного CoreCLR:
+ * сигнал доходит до потока, крутящегося в своём коде без единого системного
+ * вызова (ядро доставляет его на возврате из прерывания таймера). */
+
+static volatile sig_atomic_t got_usr1;
+static char *volatile seen_stack;
+static char alt_stack[64 * 1024];
+
+static void on_usr1(int number, siginfo_t *info, void *context) {
+    (void)context;
+    char here;
+    seen_stack = &here;
+    if (number == SIGUSR1 && info->si_pid == getpid()) {
+        got_usr1++;
+    }
+}
+
+/* Крутится без вызовов ядра, пока не придёт сигнал (или ~несколько секунд). */
+static void *spinner(void *arg) {
+    (void)arg;
+    volatile unsigned long spins = 0;
+    while (!got_usr1 && spins < 4000000000UL) {
+        spins++;
+    }
+    return NULL;
+}
+
+static void check_signals(void) {
+    struct sigaction act;
+    memset(&act, 0, sizeof(act));
+    act.sa_sigaction = on_usr1;
+    act.sa_flags = SA_SIGINFO;
+    sigaction(SIGUSR1, &act, NULL);
+
+    got_usr1 = 0;
+    pthread_t thread;
+    int started = pthread_create(&thread, NULL, spinner, NULL) == 0;
+    struct timespec pause = {0, 50 * 1000 * 1000};
+    nanosleep(&pause, NULL);
+    int sent = started && pthread_kill(thread, SIGUSR1) == 0;
+    if (started) {
+        pthread_join(thread, NULL);
+    }
+    check(sent && got_usr1 == 1, "pthread_kill reaches a thread spinning without system calls");
+
+    sigset_t block;
+    sigset_t was;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    got_usr1 = 0;
+    int masked = pthread_sigmask(SIG_BLOCK, &block, &was) == 0;
+    pthread_kill(pthread_self(), SIGUSR1);
+    int held = got_usr1 == 0;
+    sigset_t now;
+    int reads = sigprocmask(SIG_SETMASK, NULL, &now) == 0 && sigismember(&now, SIGUSR1);
+    pthread_sigmask(SIG_SETMASK, &was, NULL);
+    check(masked && held && reads && got_usr1 == 1, "a blocked signal waits for the mask and arrives when unblocked");
+
+    stack_t alt;
+    memset(&alt, 0, sizeof(alt));
+    alt.ss_sp = alt_stack;
+    alt.ss_size = sizeof(alt_stack);
+    act.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigaction(SIGUSR1, &act, NULL);
+    int set = sigaltstack(&alt, NULL) == 0;
+    got_usr1 = 0;
+    seen_stack = NULL;
+    pthread_kill(pthread_self(), SIGUSR1);
+    int on_alt = got_usr1 == 1 && seen_stack >= alt_stack && seen_stack < alt_stack + sizeof(alt_stack);
+    stack_t back;
+    int asked = sigaltstack(NULL, &back) == 0 && back.ss_sp == alt_stack && back.ss_size == sizeof(alt_stack);
+    alt.ss_flags = SS_DISABLE;
+    sigaltstack(&alt, NULL);
+    act.sa_handler = SIG_IGN;
+    act.sa_flags = 0;
+    sigaction(SIGUSR1, &act, NULL);
+    check(set && on_alt && asked, "SA_ONSTACK runs the handler on the sigaltstack");
+
+    static const char line[] = "cposix: dup(1) writes where stdout goes\n";
+    int copy = dup(1);
+    int wrote = copy >= 3 && write(copy, line, sizeof(line) - 1) == (ssize_t)(sizeof(line) - 1);
+    check(wrote && close(copy) == 0, "dup of the standard output is a descriptor of its own");
+}
+
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : "/home/roman";
     printf("cposix: starting in %s\n", dir);
@@ -276,6 +362,7 @@ int main(int argc, char **argv) {
     check_standard();
     check_process();
     check_times();
+    check_signals();
     printf("cposix: done, %d check(s) failed\n", failures);
     return failures == 0 ? 0 : 1;
 }

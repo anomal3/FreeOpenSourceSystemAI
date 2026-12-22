@@ -21,8 +21,9 @@
 //!
 //! # Проверка
 //!
-//! Сценарий `dotnet-native-hello`: пакет и `NativeCheck` (`tools/dotnet-native-tests`,
-//! собирается `dotnet build` хоста) - в /var/tmp раздела состояния.
+//! Сценарии `dotnet-native-hello`, `dotnet-native-net` и `dotnet-native-aspnet`:
+//! пакет, `NativeCheck` (`tools/dotnet-native-tests`) и `AspCheck` пути 1
+//! (собираются `dotnet build` хоста) - в /var/tmp раздела состояния.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,24 +87,29 @@ pub fn build_package() -> Result<PathBuf> {
     Ok(out)
 }
 
-/// Проверочная программа `NativeCheck` (`tools/dotnet-native-tests`), собранная
-/// `dotnet build` хоста: пути файлов и их содержимое.
+/// Проверочные программы, собранные `dotnet build` хоста: `NativeCheck`
+/// (`tools/dotnet-native-tests`) и `AspCheck` пути 1 (`tools/dotnet-core-tests`,
+/// Kestrel, 22.12) - пути файлов (AspCheck - в своём каталоге) и содержимое.
 pub fn build_tests() -> Result<Vec<(String, Vec<u8>)>> {
-    let project = paths::workspace_root().join("tools/dotnet-native-tests/NativeCheck/NativeCheck.csproj");
-    let out = out_dir().join("tests/NativeCheck");
-    let status = std::process::Command::new("dotnet")
-        .args(["build", "-c", "Release", "-nologo", "-v", "q", "-o"])
-        .arg(&out)
-        .arg(&project)
-        .status()
-        .context("не удалось запустить dotnet build (нужен .NET SDK 10 на хосте)")?;
-    if !status.success() {
-        bail!("NativeCheck не собрался ({status})");
-    }
     let mut files = Vec::new();
-    for name in ["NativeCheck.dll", "NativeCheck.runtimeconfig.json", "NativeCheck.deps.json"] {
-        let path = out.join(name);
-        files.push((name.to_string(), fs::read(&path).with_context(|| format!("нет {}", path.display()))?));
+    for (project, name, prefix) in [
+        ("tools/dotnet-native-tests/NativeCheck/NativeCheck.csproj", "NativeCheck", ""),
+        ("tools/dotnet-core-tests/AspCheck/AspCheck.csproj", "AspCheck", "AspCheck/"),
+    ] {
+        let out = out_dir().join("tests").join(name);
+        let status = std::process::Command::new("dotnet")
+            .args(["build", "-c", "Release", "-nologo", "-v", "q", "-o"])
+            .arg(&out)
+            .arg(paths::workspace_root().join(project))
+            .status()
+            .context("не удалось запустить dotnet build (нужен .NET SDK 10 на хосте)")?;
+        if !status.success() {
+            bail!("{name} не собрался ({status})");
+        }
+        for file in [format!("{name}.dll"), format!("{name}.runtimeconfig.json"), format!("{name}.deps.json")] {
+            let path = out.join(&file);
+            files.push((format!("{prefix}{file}"), fs::read(&path).with_context(|| format!("нет {}", path.display()))?));
+        }
     }
     Ok(files)
 }
@@ -119,11 +125,12 @@ pub fn place(disk_path: &Path) -> Result<()> {
     fs.write_file_path(&target, &bytes, 0o644, 0, 0)?;
     say!("стенд: гостю положен /{target} ({} байт)", bytes.len());
     fs.create_dir_path("var/tmp/nativecheck", 0o755, 0, 0)?;
+    fs.create_dir_path("var/tmp/nativecheck/AspCheck", 0o755, 0, 0)?;
     for (name, data) in tests {
         let target = format!("var/tmp/nativecheck/{name}");
         fs.remove_path(&target)?;
         fs.write_file_path(&target, &data, 0o644, 0, 0)?;
     }
-    say!("стенд: гостю положен /var/tmp/nativecheck/NativeCheck.dll");
+    say!("стенд: гостю положены /var/tmp/nativecheck/NativeCheck.dll и AspCheck/AspCheck.dll");
     fs.finish()
 }

@@ -101,6 +101,8 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
     match number {
         SYS_WRITE => write(a0, a1, a2),
         SYS_EXIT => {
+            // Из потока, который не главный, — конец всего процесса (22.12).
+            super::exit_process_from_thread(a0 as i64);
             // SAFETY: контракт функции.
             unsafe { crate::arch::return_to_kernel(a0 as i64) }
         }
@@ -203,6 +205,8 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         user_abi::SYS_TZINFO => i64::from(crate::time::offset_minutes()),
         // 09.11.2026: отказы процессора — сигналом и родной программе.
         user_abi::SYS_SIGACTION => native_sigaction(a0, a1, a2),
+        // 22.12: сигналы родной программы — маска, запасной стек, сигнал потоку.
+        user_abi::SYS_SIGCTL => sigctl(a0, a1, a2),
         // Фаза 62c: заголовок окна меняется на ходу.
         user_abi::SYS_WINTITLE => wintitle(a0 as i64, a1, a2),
         // Фаза 62d: у окна есть владелец.
@@ -1208,6 +1212,23 @@ fn sockctl(fd: usize, op: usize, arg: usize) -> i64 {
             0
         }
         user_abi::SOCKCTL_TIMEOUT => socket.timeout(arg != 0).min(i64::MAX as u64) as i64,
+        // 22.12: `MSG_PEEK` - байты остаются в сокете.
+        user_abi::SOCKCTL_PEEK => {
+            if arg % align_of::<user_abi::SockPeek>() != 0
+                || !space::user_can(arg, size_of::<user_abi::SockPeek>(), PageFlags::READ)
+            {
+                return ERR_BAD_ADDRESS;
+            }
+            // SAFETY: адрес проверен на выравнивание и на чтение.
+            let request = unsafe { core::ptr::read(arg as *const user_abi::SockPeek) };
+            if request.len == 0 {
+                return 0;
+            }
+            match socket.peek(request.buf as usize, request.len as usize) {
+                Ok(read) => read as i64,
+                Err(err) => err,
+            }
+        }
         user_abi::SOCKCTL_INFO => {
             if arg % align_of::<user_abi::SockInfo>() != 0
                 || !space::user_can(arg, size_of::<user_abi::SockInfo>(), PageFlags::WRITE)
@@ -3197,6 +3218,30 @@ fn native_sigaction(sig: usize, handler: usize, restorer: usize) -> i64 {
     match super::with_current(|program| program.linux_actions[sig] = action) {
         Some(()) => 0,
         None => user_abi::ERR_NO_TASK,
+    }
+}
+
+/// `sigctl(действие, a1, a2)` (22.12): сигналы родной программы — таблица,
+/// маска и запасной стек программ Linux (`linux::signal::native_ctl`), ответ
+/// Linux переводится в ошибки договора.
+fn sigctl(op: usize, a1: usize, a2: usize) -> i64 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        const EPERM: i64 = 1;
+        const ESRCH: i64 = 3;
+        const EFAULT: i64 = 14;
+        match crate::linux::signal::native_ctl(op, a1, a2) {
+            done if done >= 0 => done,
+            err if err == -EFAULT => ERR_BAD_ADDRESS,
+            err if err == -ESRCH => user_abi::ERR_NO_TASK,
+            err if err == -EPERM => ERR_PERMISSION,
+            _ => ERR_UNSUPPORTED,
+        }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = (op, a1, a2);
+        ERR_UNSUPPORTED
     }
 }
 

@@ -3,6 +3,8 @@
 #
 #   sh /work/ports/dotnet-native/build.sh [configure|build|host|all]
 #
+# `all` сначала собирает OpenSSL (openssl.sh, в томе /src/openssl).
+#
 # Исходники — /src/runtime (fetch.sh), сборка — /src/build (том fossai-coreclr),
 # итог — /work/build/dotnet-native (на E: только он).
 set -e
@@ -55,7 +57,12 @@ configure() {
         [ -f /src/compat-lib/lib$l.a ] || llvm-ar rc /src/compat-lib/lib$l.a
     done
     compat_lib
-    cmake -S $R/src/coreclr -B $B -G Ninja \
+    # OpenSSL порта (openssl.sh): есть - собирается и System.Security.Cryptography.Native.
+    ssl=""
+    if [ -f /src/openssl/out/lib/libssl.a ]; then
+        ssl="-DOPENSSL_INCLUDE_DIR=/src/openssl/out/include -DOPENSSL_SSL_LIBRARY=/src/openssl/out/lib/libssl.a -DOPENSSL_CRYPTO_LIBRARY=/src/openssl/out/lib/libcrypto.a -DOPENSSL_USE_STATIC_LIBS=TRUE"
+    fi
+    cmake -S $R/src/coreclr -B $B -G Ninja $ssl \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_TOOLCHAIN_FILE=$DOTNET_NATIVE_DIR/cmake/freeos-linux.cmake \
         -C $DOTNET_NATIVE_DIR/cmake/tryrun-freeos.cmake \
@@ -84,6 +91,17 @@ stage() {
     llvm-strip -o $OUT/root/dotnet $B/fossai-host/dotnet
     cp $pack/lib/net10.0/*.dll $fw/
     cp $pack/lib/net10.0/Microsoft.NETCore.App.deps.json $pack/lib/net10.0/Microsoft.NETCore.App.runtimeconfig.json $fw/ 2>/dev/null || true
+    # Каркас ASP.NET Core (Kestrel) - те же сборки, что у пути 1.
+    asp=/src/pack/microsoft.aspnetcore.app.runtime.linux-x64.$DOTNET_VERSION/runtimes/linux-x64/lib/net10.0
+    if [ -d $asp ]; then
+        aspfw=$OUT/root/shared/Microsoft.AspNetCore.App/$DOTNET_VERSION
+        mkdir -p $aspfw
+        cp $asp/*.dll $aspfw/
+    fi
+    # Корни TLS (Mozilla, assets/ca/cacert.pem - те же, что ядро отдаёт
+    # программам Linux); свои корни машины хост добавляет из /etc/ca.pem.
+    mkdir -p $OUT/root/ssl
+    cp /work/assets/ca/cacert.pem $OUT/root/ssl/cert.pem
     echo "stage: $(du -sh $OUT/root | cut -f1), dotnet $(stat -c %s $OUT/root/dotnet) байт"
 }
 
@@ -92,5 +110,5 @@ case $step in
     build) build ;;
     save-patch) save_patch ;;
     stage) stage ;;
-    all) configure; build; stage ;;
+    all) sh $DOTNET_NATIVE_DIR/openssl.sh; configure; build; stage ;;
 esac

@@ -13,6 +13,12 @@ CoreCLR через слой Linux, `xtask/src/dotnet.rs`) — временный
 hello, RyuJIT, try/catch/finally, `NullReferenceException` из SIGSEGV,
 `DivideByZeroException`, generics/LINQ, GC (16 сборок, 31 МиБ), 4 потока,
 `Task.WhenAll`/`Parallel.For`, файлы (кириллица), трасса стека.
+Этап 2 (22.12, [roadmap 22.12](roadmap/2026-12-22.md)): приостановка потоков
+GC сигналом (`SYS_SIGCTL`, поток в цикле без вызовов), `sigaltstack`
+(«Stack overflow.»), `dup()` стандартных потоков, сокеты на порту событий
+`poll` (HttpClient по HTTP, TcpListener), **TLS/криптография на OpenSSL 3.5**
+(HTTPS, SHA-256), **ASP.NET Core/Kestrel** — сценарии `dotnet-native-net`,
+`dotnet-native-aspnet`.
 
 ## Выбранный путь: «Linux с libc FossAi» (как linux-musl)
 
@@ -64,32 +70,36 @@ QCall — внутри CoreCLR.
 | Потоки | pthread, `thread_local`, `pthread_getattr_np` | `threads.c`, ELF TLS | как есть; стек потока ≤ 8 МиБ (`MAX_STACK`) |
 | Главный поток | ≥ 1,5 МиБ стека сразу (`ENSURE_PRIMARY_STACK_SIZE`) | стек меньше и не растёт | хост исполняет всё в своём потоке на 8 МиБ |
 | Семафоры (приостановка потоков PAL) | POSIX `sem_*` | `posix.c` | `HAS_POSIX_SEMAPHORES` |
+| Сигналы (активация, маски) | `pthread_kill`, `pthread_sigmask`, `sigaction` | `SYS_SIGCTL` (22.12) | таблица/маска/запасной стек программ Linux; номера picolibc ↔ Linux в libc |
 | Память | mmap(PROT_NONE)+mprotect, `MAP_FIXED` поверх своего для «decommit» | ленивые области | `MAP_FIXED` поверх своей памяти — **в libc** (22.12) |
 | Код JIT | RWX (двойного отображения нет) | RWX по праву пакета `jit` | `mmap` RWX безымянной памяти — решает ядро (**libc**, 22.12); пакет просит `jit` |
 | Размер памяти | `sysconf(_SC_PHYS_PAGES)` | отдавал **байты** | исправлено в **libc** (22.12): страницы |
 | Резерв кучи GC | max(2×память, 256 ГиБ) | окно ~250 ГиБ (половина — куча libc) | хост: `System.GC.RegionRange` = 4×память, 8–128 ГиБ |
 | Двойное отображение (W^X) | memfd_create | нет | ENOSYS → CoreCLR берёт RWX |
 | Аппаратные исключения (null → SIGSEGV) | `sigaction` SA_SIGINFO, ucontext Linux, возврат | есть (`posix.c`, ради SpiderMonkey) | работает; `SI_USER` Linux = 0 (правка PAL) |
-| sigaltstack | переполнение стека | нет | переполнение стека — аварийный выход |
-| Приостановка потоков для GC (`pthread_kill`, активация) | асинхронный сигнал потоку | **нет** | только кооперативные точки (см. «Пределы») |
+| sigaltstack | переполнение стека | `SIGCTL_ALTSTACK` (22.12) | `HAVE_SIGALTSTACK`: «Stack overflow.» и трасса |
+| Приостановка потоков для GC (`pthread_kill`, активация) | асинхронный сигнал потоку | `SIGCTL_THREAD` (22.12): доставка на тике таймера | сигнал активации `SIGUSR1`; поток в цикле без вызовов останавливается за миллисекунды |
 | membarrier | FlushProcessWriteBuffers | нет | запасной путь: mprotect страницы-помощника (mlock у libc — отказ, PAL его не требует на FossAi) |
 | Раскрутка native (libunwind dotnet/runtime) | `dl_iterate_phdr`, `<elf.h>`, `<link.h>` | нет | `compat/src/dl.c`: один модуль по символам `freeos-cxx.ld` |
 | `dladdr`, `/proc/self/exe` | путь своего модуля | нет | хост сообщает путь (`fossai_set_exe_path`) |
 | `__tls_get_addr` (JIT-вставки thread static) | у динамических программ | статика | оптимизация выключена (`threadstatics.cpp`) |
 | GS-печенье в `.rodata` (VirtualProtect) | mprotect страницы образа | ядро не перепрашивает файл-страницы (EFAULT) | печенье постоянное (`ceemain.cpp`) |
-| `dup(0..2)` (Console, PAL std handles) | новый дескриптор | **EBADF**: стандартные потоки родной программы не места таблицы ядра | System.Native/PAL держат сам поток (как ветка WASI) |
+| `dup(0..2)` (Console, PAL std handles) | новый дескриптор | с 22.12 — копия `Slot::Std` со своим номером | работает; запасные ветки патча (держать сам поток) остались на старое ядро |
 | Отображение PE-секций `MAP_FIXED` из файла | mmap файла по адресу | `EINVAL` | CoreCLR сам падает на «плоскую» раскладку (чтение) — работает |
 | EventSource Linux (LTTng, `EventSource_GetClrConfig`) | FEATURE_EVENTSOURCE_XPLAT | выключено | хост: `EventSource.IsSupported=false` |
 | ICU (System.Globalization.Native) | libicu | нет | **инвариантная глобализация**; Globalization.Native не собран |
-| OpenSSL (Crypto.Native, Net.Security.Native) | libssl | mbedTLS в sysroot | этап «TLS» |
-| Сокеты, epoll | epoll/kqueue | сокеты BSD, `poll` | этап «сокеты»: `SocketAsyncEngine` на `poll` |
-| inotify, mntent, statfs, waitid | Linux | нет | честные отказы (`compat/src/*.c`) |
+| OpenSSL (Crypto.Native) | libssl/libcrypto | нет | **OpenSSL 3.5.10 статически** (`openssl.sh`), Crypto.Native в программе (22.12); Net.Security.Native (GSSAPI) — нет |
+| Сокеты, epoll | epoll/kqueue | сокеты BSD, `poll` | порт событий на `poll` с фронтом как у EPOLLET (`compat/src/sockport.c`, 22.12) |
+| `MSG_PEEK` (чтение нуля байт) | recv | `SOCKCTL_PEEK` (22.12) | — |
+| `/dev/urandom` (minipal) | файл | нет | `getentropy` (ветка `__freeos__` в `random.c`) |
+| inotify, mntent, statfs, waitid | Linux | нет | честные отказы (`compat/src/*.c`); ASP.NET — `DOTNET_USE_POLLING_FILE_WATCHER` |
 
 ### Чего не хватило libc FossAi
 
 Компоновка полной программы после заголовков-заглушек споткнулась только о
 **шесть** функций POSIX: `mkdtemp`, `mkdirat`, `getgroups`, `seteuid`,
-`mkfifo`, `mknod` — они в `compat/src/posix.c` (кандидаты в `libc/freeos`).
+`mkfifo`, `mknod` — с 22.12 они в `libc/freeos` (`files.c`, `posix.c`),
+`compat/src/posix.c` удалён.
 Linux-специфичное (`syscall`, `inotify_*`, `statfs`, `waitid`, `setmntent`,
 `dl_iterate_phdr`, `dladdr`, `pthread_setname_np`) — там же, в `compat/src/`.
 
@@ -102,11 +112,10 @@ Linux-специфичное (`syscall`, `inotify_*`, `statfs`, `waitid`, `setmn
   `mprotect` отказывает тем же `EACCES`); файлы — по-прежнему `EACCES`;
 * `posix.c`: `sysconf(_SC_PHYS_PAGES/_SC_AVPHYS_PAGES)` — страницы, а не байты.
 
-Ядро не правилось. Найдено для ядра (задачи, не заплатки):
-* `dup()` стандартных потоков родной программы (сейчас EBADF);
-* асинхронный сигнал выбранному потоку (`pthread_kill`) — приостановка для GC;
-* `mprotect` своих файловых страниц образа (копия при записи) — GS-печенье;
-* `sigaltstack`.
+Ядро на этапе 1 не правилось. Этап 2 (22.12): `SYS_SIGCTL` (сигналы родной
+программы: обработчики, маска, `sigaltstack`, сигнал потоку), `dup()`
+стандартных потоков, `SOCKCTL_PEEK`. Осталось: `mprotect` своих файловых
+страниц образа (копия при записи) — GS-печенье.
 
 ## Проба `dotnet --probe`
 
@@ -134,8 +143,11 @@ cargo xtask test -a x86_64 -s dotnet-native-hello                    # паке�
 * правки dotnet/runtime — `patches/0001-fossai.patch` (`build.sh save-patch` пишет
   его из дерева; на чистом дереве `build.sh configure` его накладывает);
 * набор: `cmake/freeos-linux.cmake`, ответы `try_run` — `cmake/tryrun-freeos.cmake`;
-* пакет `dotnet-native-10.fpk` (70 МиБ, права `files net jit`) и проверка
-  `tools/dotnet-native-tests/NativeCheck` — `xtask/src/dotnet_native.rs`.
+* пакет `dotnet-native-10.fpk` (99 МиБ раскладки с 22.12: `dotnet` 13,5 МиБ с
+  OpenSSL, NETCore.App, AspNetCore.App, корни Mozilla `ssl/cert.pem`; права
+  `files net jit`) и проверки `tools/dotnet-native-tests/NativeCheck` и
+  `AspCheck` пути 1 — `xtask/src/dotnet_native.rs`;
+* OpenSSL — `openssl.sh` (вызывает `build.sh all`), том `/src/openssl`.
 
 ## Замеры (QEMU, отладочное ядро, 4 vCPU, 2 ГиБ)
 
@@ -171,25 +183,26 @@ cargo xtask test -a x86_64 -s dotnet-native-hello                    # паке�
 1. **hello** — готово (22.12), сценарий `dotnet-native-hello`.
 2. Исключения и потоки под нагрузкой: **приостановка потоков для GC** —
    асинхронный сигнал потоку в ядре (кадр как у отказов) — иначе поток в долгом
-   цикле без вызовов задержит сборку; `sigaltstack` для переполнения стека.
+   цикле без вызовов задержит сборку; `sigaltstack` для переполнения стека —
+   **готово (22.12)**, `dotnet-native-hello` (`gcloop`, `overflow`).
 3. JIT: tiered compilation и OSR с PGO (сейчас `TieredPGO=false`), цена
    RWX-страниц; сравнение времени с путём 1.
-4. Файлы (FileStream, Directory, FileSystemWatcher → отказ), процессы
-   (`Process.Start` через `posix_spawn` libc), сокеты (`SocketAsyncEngine` на
-   `poll` вместо epoll), DNS, `HttpClient` по HTTP, затем TLS (mbedTLS или
-   managed), прогон `CoreCheck` пути 1 на родном.
-5. ICU: перенос ICU (C++, статически) → полная глобализация, как у пути 1.
+4. Сокеты (`SocketAsyncEngine` на `poll`), `HttpClient` по HTTP, TLS
+   (OpenSSL 3.5) — **готово (22.12)**, `dotnet-native-net`. Осталось:
+   FileSystemWatcher (inotify поверх `SYS_FSWATCH`), процессы (`Process.Start`
+   через `posix_spawn` libc), прогон `CoreCheck` пути 1 на родном.
+5. ICU: перенос ICU4C статически, данные `icudt*.dat` необязательным пакетом,
+   `STATIC_ICU` + `GlobalizationNative_LoadICUData` из хоста → полная
+   глобализация, как у пути 1 (решение 22.12, не сделано).
 6. ASP.NET Core (Kestrel): `Microsoft.AspNetCore.App` в пакете, хост читает
-   `runtimeconfig.json`; запуск сервера по требованию — отдельная задача.
+   `runtimeconfig.json` — **готово (22.12)**, `dotnet-native-aspnet`; запуск
+   сервера по требованию — отдельная задача.
 7. Замена пути 1: пакет `dotnet` из родной программы; `libfossai` внутри.
 
 ## Известные пределы
 
-* Нет асинхронных сигналов потокам: GC останавливает потоки только в
-  кооперативных точках.
-* Нет `sigaltstack`: переполнение стека — аварийный выход без трассы.
 * GS-печенье постоянное.
 * Инвариантная глобализация (без ICU); EventSource выключен.
-* Нет epoll, inotify, `/proc` (`Environment.WorkingSet` = 0, Process,
-  FileSystemWatcher, DriveInfo — урезаны); TLS/HTTPS — нет.
+* Нет inotify, `/proc` (`Environment.WorkingSet` = 0, Process,
+  FileSystemWatcher, DriveInfo — урезаны); IPv6 нет (ядро).
 * Только x86-64 (aarch64 — тот же путь, после x86-64).

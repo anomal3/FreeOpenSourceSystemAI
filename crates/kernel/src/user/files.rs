@@ -689,9 +689,11 @@ impl Table {
     /// таблицы. У родной программы это просто номера 0–2.
     #[must_use]
     pub fn std_target(&self, fd: usize) -> Option<usize> {
-        if !self.linux {
-            return (fd < FD_FIRST).then_some(fd);
+        if !self.linux && fd < FD_FIRST {
+            return Some(fd);
         }
+        // Копия стандартного потока (`dup(0..2)` родной программы, 22.12) —
+        // место таблицы со своим номером, ведёт туда же.
         match self.cell(fd) {
             Ok(Some(Slot::Std(stream))) => Some(usize::from(*stream)),
             _ => None,
@@ -1232,7 +1234,7 @@ impl Table {
     /// бывают. Если копируют дескриптор сам в себя, не делается ничего — иначе
     /// закрытие места уничтожило бы то, что мы собираемся в него положить.
     pub fn dup(&mut self, fd: usize, to: usize) -> Result<usize, FileError> {
-        let copy = self.cell(fd)?.as_ref().ok_or(FileError::BadFd)?.copy();
+        let copy = self.copy_of(fd)?;
 
         let target = if to == user_abi::DUP_ANY {
             self.free_fd(0)?
@@ -1255,10 +1257,22 @@ impl Table {
 
     /// `fcntl(F_DUPFD)`: копия на наименьший свободный номер не меньше `min`.
     pub fn dup_from(&mut self, fd: usize, min: usize) -> Result<usize, FileError> {
-        let copy = self.cell(fd)?.as_ref().ok_or(FileError::BadFd)?.copy();
+        let copy = self.copy_of(fd)?;
         let target = self.free_fd(min)?;
         self.put(target, copy);
         Ok(target)
+    }
+
+    /// Что положить в копию дескриптора. Стандартные потоки родной программы
+    /// местами таблицы не являются, но копию получают (22.12, родной CoreCLR:
+    /// `Console` и PAL делают `dup(0..2)`): место [`Slot::Std`] со своим
+    /// номером, которое читается и пишется прежним путём (`std_target`), а
+    /// закрывается само по себе.
+    fn copy_of(&self, fd: usize) -> Result<Slot, FileError> {
+        if !self.linux && fd < FD_FIRST {
+            return Ok(Slot::Std(fd as u8));
+        }
+        Ok(self.cell(fd)?.as_ref().ok_or(FileError::BadFd)?.copy())
     }
 
     /// Что лежит за дескриптором — для `SYS_FSTAT` и `SYS_ISATTY`.

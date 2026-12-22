@@ -1287,7 +1287,7 @@ fn execute(
     // Проба сети Proton (`proton-net`, 22.11): те же два HTTPS-сервера (корень
     // гостя и чужой) на маленьком каталоге - без репозитория обновлений и без
     // `/etc/update.cfg`, чтобы гость с Proton не начал обновляться.
-    let _netprobe_tls = if matches!(scenario.name, "proton-net" | "dotnet-core-console") {
+    let _netprobe_tls = if matches!(scenario.name, "proton-net" | "dotnet-core-console" | "dotnet-native-net") {
         let root = netprobe_site()?;
         Some((
             start_host_tls12_site(root.clone(), ports.tls, tlskeys::trusted()?)?,
@@ -4955,7 +4955,7 @@ fn prepare_drives(
                     place_components_mirror(&disk, ports)?;
                 }
             }
-            if matches!(scenario.name, "proton-net" | "dotnet-core-console") {
+            if matches!(scenario.name, "proton-net" | "dotnet-core-console" | "dotnet-native-net") {
                 place_ca_root(&disk)?;
             }
             // 21.12: the real .NET (`crate::dotnet`) - its packages in /var/tmp.

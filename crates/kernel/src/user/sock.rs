@@ -179,6 +179,32 @@ impl Sock {
         })
     }
 
+    /// `recv(MSG_PEEK)` (22.12): как [`Sock::read`], но байты остаются в
+    /// сокете. Только TCP.
+    pub fn peek(&self, ptr: usize, len: usize) -> Result<usize, i64> {
+        if !self.tcp {
+            return Err(ERR_UNSUPPORTED);
+        }
+        self.wait(false, || {
+            if !space::user_can(ptr, len, PageFlags::WRITE) {
+                return Some(Err(ERR_BAD_ADDRESS));
+            }
+            // SAFETY: диапазон только что проверен по таблицам программы на запись.
+            let buffer = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len) };
+            match net::stream_peek(self.owner, self.index, buffer) {
+                Ok(0) => match net::stream_info(self.owner, self.index) {
+                    Ok((_, _, _, _, true, false)) => Some(Ok(0)),
+                    Ok((_, _, _, _, _, true)) => Some(Err(ERR_CONN_RESET)),
+                    Ok(_) => None,
+                    Err(err) => Some(Err(super::syscall::net_errno(err))),
+                },
+                Ok(read) => Some(Ok(read)),
+                Err(NetError::Stream(stream::StreamError::Reset)) => Some(Err(ERR_CONN_RESET)),
+                Err(err) => Some(Err(super::syscall::net_errno(err))),
+            }
+        })
+    }
+
     /// `write`: блокирующий отдаёт всё, неблокирующий — сколько влезло.
     pub fn write(&self, ptr: usize, len: usize) -> Result<usize, i64> {
         let mut sent = 0usize;

@@ -213,7 +213,7 @@ static void set_base(uintptr_t base) { freeos_syscall(SYS_SET_TLS, (long)base, 0
 static void learn_self(struct freeos_thread *self) {
     struct freeos_thread_info info;
     if (freeos_syscall(SYS_THREAD_INFO, (long)&info, 0, 0) == 0) {
-        self->id = (long)info.id;
+        __atomic_store_n(&self->id, (long)info.id, __ATOMIC_RELEASE);
         self->stack_low = (uintptr_t)info.stack_low;
         self->stack_high = (uintptr_t)info.stack_high;
     }
@@ -351,6 +351,9 @@ int pthread_create(pthread_t *thread, const pthread_attr_t *attr, void *(*start)
         free(self);
         return EAGAIN;
     }
+    /* Тот же номер поток запишет и сам (`learn_self`); здесь — чтобы
+     * `pthread_kill` сразу после создания знал, кому слать. */
+    __atomic_store_n(&self->id, id, __ATOMIC_RELEASE);
     *thread = self;
     return 0;
 }
@@ -399,20 +402,25 @@ int pthread_cancel(pthread_t thread) {
     return ENOSYS;
 }
 
+int freeos_signal_thread(long task, int signal);
+int freeos_sigmask(int how, const sigset_t *set, sigset_t *old);
+
+/* Сигнал потоку своей программы (22.12, `SYS_SIGCTL`): номер задачи поток
+ * узнаёт сам при старте, а `pthread_create` пишет его сразу — сигнал только
+ * что созданному потоку не теряется. Завершившемуся — `ESRCH`. */
 int pthread_kill(pthread_t thread, int signal) {
-    (void)thread;
-    (void)signal;
-    return ENOSYS;
+    if (thread == NULL || load(&thread->done) != 0) {
+        return ESRCH;
+    }
+    long id = __atomic_load_n(&thread->id, __ATOMIC_ACQUIRE);
+    if (id <= 0) {
+        return ESRCH;
+    }
+    return freeos_signal_thread(id, signal);
 }
 
-/* Сигналов в системе нет (см. `sigprocmask` в `syscalls.c`). Зовёт её
- * `sigsetjmp` picolibc, как только система объявила потоки. */
-int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) {
-    (void)how;
-    (void)set;
-    (void)old;
-    return ENOSYS;
-}
+/* Маска сигналов потока — у ядра (`posix.c`). Зовёт её и `sigsetjmp` picolibc. */
+int pthread_sigmask(int how, const sigset_t *set, sigset_t *old) { return freeos_sigmask(how, set, old); }
 
 /* ── Атрибуты потока ─────────────────────────────────────────────────────── */
 

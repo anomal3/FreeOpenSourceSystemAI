@@ -1244,6 +1244,7 @@ mod tests {
             "SOCKCTL_RCVTIMEO" => abi::SOCKCTL_RCVTIMEO as i64,
             "SOCKCTL_SNDTIMEO" => abi::SOCKCTL_SNDTIMEO as i64,
             "SOCKCTL_TIMEOUT" => abi::SOCKCTL_TIMEOUT as i64,
+            "SOCKCTL_PEEK" => abi::SOCKCTL_PEEK as i64,
 
             "MAP_LAZY" => abi::MAP_LAZY as i64,
             "MAP_JIT" => abi::MAP_JIT as i64,

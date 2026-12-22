@@ -645,11 +645,39 @@ pub fn deliver_async(frame: &mut crate::arch::TrapFrame) {
     if LINUX_PENDING[slot].load(Ordering::Relaxed) & !LINUX_SIGMASK[slot].load(Ordering::Relaxed) == 0 {
         return;
     }
-    // Только у программы Linux: у родной своих сигналов нет.
-    if !crate::user::with_current(|program| program.linux_pid != 0).unwrap_or(false) {
-        return;
-    }
+    // У родной программы сигналы ставит только `SYS_SIGCTL` (22.12): пришёл —
+    // доставляется так же.
     deliver(frame);
+}
+
+/// Сигналы родной программы (22.12, [`user_abi::SYS_SIGCTL`]; родной CoreCLR
+/// останавливает потоки для сборки мусора сигналом активации): те же таблица
+/// обработчиков, маска потока и запасной стек, что у программ Linux. Ответ —
+/// как у Linux (`-errno`); в ошибки договора его переводит `user::syscall`.
+pub fn native_ctl(op: usize, a1: usize, a2: usize) -> i64 {
+    match op {
+        user_abi::SIGCTL_ACTION if a2 != 0 => sigaction(a1, a2, 0, 8),
+        user_abi::SIGCTL_MASK => {
+            // `[новый набор, прежняя маска]`.
+            if !space::user_can(a2, 16, PageFlags::WRITE) {
+                return -e::EFAULT;
+            }
+            let (how, set) = if a1 == 3 { (0, 0) } else { (a1, a2) };
+            sigprocmask(how, set, a2 + 8, 8)
+        }
+        user_abi::SIGCTL_ALTSTACK => sigaltstack(a1, a2),
+        user_abi::SIGCTL_THREAD => {
+            if a2 > 64 {
+                return -e::EINVAL;
+            }
+            // Только свой процесс: чужим программам родная сигналов не шлёт.
+            if !crate::user::thread_alive(a1 as u32) {
+                return -e::ESRCH;
+            }
+            tgkill(0, a1, a2)
+        }
+        _ => -e::EINVAL,
+    }
 }
 
 /// Отказ процессора — для кадра сигнала: `si_code`, `si_addr` и то, что Linux

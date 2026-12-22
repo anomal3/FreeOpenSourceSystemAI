@@ -25,4 +25,15 @@ if [ ! -f "$pack/.done" ]; then
     rm -f /src/pack/runtime.nupkg
     touch "$pack/.done"
 fi
-echo "fetch: $DOTNET_TAG $got, пакет $pack"
+# ASP.NET Core (22.12): Microsoft.AspNetCore.App.Runtime.linux-x64 того же
+# выпуска - управляемые сборки каркаса Microsoft.AspNetCore.App (Kestrel).
+asp=/src/pack/microsoft.aspnetcore.app.runtime.linux-x64.$DOTNET_VERSION
+if [ ! -f "$asp/.done" ]; then
+    mkdir -p "$asp"
+    curl -fL --retry 5 -o /src/pack/aspnet.nupkg \
+        "https://api.nuget.org/v3-flatcontainer/microsoft.aspnetcore.app.runtime.linux-x64/$DOTNET_VERSION/microsoft.aspnetcore.app.runtime.linux-x64.$DOTNET_VERSION.nupkg"
+    (cd "$asp" && unzip -q -o /src/pack/aspnet.nupkg)
+    rm -f /src/pack/aspnet.nupkg
+    touch "$asp/.done"
+fi
+echo "fetch: $DOTNET_TAG $got, пакеты $pack, $asp"

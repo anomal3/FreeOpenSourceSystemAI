@@ -1385,6 +1385,22 @@ pub fn stream_send(owner: TaskId, index: usize, data: &[u8]) -> Result<usize, Ne
     Ok(taken)
 }
 
+/// Подсмотреть принятые байты, не забирая их (22.12, `MSG_PEEK`): окно и
+/// очередь не меняются. Ноль — «пока ничего», как у [`stream_recv`].
+pub fn stream_peek(owner: TaskId, index: usize, out: &mut [u8]) -> Result<usize, NetError> {
+    let mut guard = INTERFACE.lock();
+    let iface = guard.as_mut().ok_or(NetError::NoDevice)?;
+    let conn = iface.streams.get_mut(owner, index).map_err(NetError::Stream)?;
+    if conn.reset && conn.recv.is_empty() {
+        return Err(NetError::Stream(stream::StreamError::Reset));
+    }
+    let taken = out.len().min(conn.recv.len());
+    for (slot, byte) in out.iter_mut().zip(conn.recv.iter()) {
+        *slot = *byte;
+    }
+    Ok(taken)
+}
+
 /// Забрать принятые байты.
 ///
 /// Ноль означает «пока ничего»; конец потока программа узнаёт по

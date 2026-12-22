@@ -5761,6 +5761,9 @@ extern "C" fn thread_entry(arg: usize) -> ! {
         }
     }
     note_linux(slot, linux);
+    // Сигналы потока (22.12, `SYS_SIGCTL` родной программы) — с нуля: маска,
+    // пришедшие и запасной стек прежней задачи слота ему не достаются.
+    fresh_signal_state(slot);
     // Сторожевая страница — нижняя страница области — в границы не входит.
     set_stack(slot, start.region + PAGE_SIZE, start.region + start.region_bytes);
     IN_USER[slot].store(true, Ordering::Release);
@@ -6994,6 +6997,45 @@ fn end_other_threads(slot: usize) {
         program.ending = true;
     }
     kprintln!("  user        : main thread exited, ending {} other thread(s)", siblings.len());
+    for other in siblings {
+        if let Some(id) = sched::id_of_slot(other) {
+            sched::wake(id);
+        }
+    }
+}
+
+/// `SYS_EXIT` из потока родной программы, который не главный (22.12): процесс
+/// кончается целиком с этим кодом, как обещает договор `SYS_EXIT`. Раньше
+/// уходил только поток: `abort()` родного CoreCLR в рабочем потоке
+/// («Stack overflow.») оставлял главный поток ждать в `pthread_join` вечно.
+/// Код — тот же путь, что у `exit_group` программ Linux (`linux_exit`,
+/// [`check_kill`]); соседей будит, как [`end_other_threads`].
+pub fn exit_process_from_thread(code: i64) {
+    let slot = sched::current_slot();
+    let Some(process) = current_process() else {
+        return;
+    };
+    let main = {
+        let mut program = process.lock();
+        if program.linux || program.linux_pid == sched::current().as_u32() {
+            return;
+        }
+        if program.linux_exit.is_none() {
+            program.linux_exit = Some(code);
+        }
+        program.kill_requested = true;
+        program.linux_pid
+    };
+    kprintln!("  user        : thread {} exits with {code}: its process #{main} ends with it", sched::current());
+    let siblings: Vec<usize> = {
+        let table = PROGRAMS.lock();
+        table
+            .iter()
+            .enumerate()
+            .filter(|(other, entry)| *other != slot && entry.as_ref().is_some_and(|p| Arc::ptr_eq(p, &process)))
+            .map(|(other, _)| other)
+            .collect()
+    };
     for other in siblings {
         if let Some(id) = sched::id_of_slot(other) {
             sched::wake(id);

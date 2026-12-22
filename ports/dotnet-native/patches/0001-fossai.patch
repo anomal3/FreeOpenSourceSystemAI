@@ -532,7 +532,7 @@ index a4c0d3402..df39fe0f3 100644
  #define UC_MCONTEXT_GREGS_R9    0x30
  #define UC_MCONTEXT_GREGS_R10   0x38
 diff --git a/src/native/libs/CMakeLists.txt b/src/native/libs/CMakeLists.txt
-index cf8b2b47f..5a1ecfb24 100644
+index cf8b2b47f..653e2425e 100644
 --- a/src/native/libs/CMakeLists.txt
 +++ b/src/native/libs/CMakeLists.txt
 @@ -115,7 +115,7 @@ add_subdirectory(System.IO.Compression.Native)
@@ -544,7 +544,7 @@ index cf8b2b47f..5a1ecfb24 100644
          add_subdirectory(System.IO.Ports.Native)
      endif ()
  
-@@ -145,10 +145,17 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
+@@ -145,11 +145,23 @@ if (CLR_CMAKE_TARGET_UNIX OR CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
          endif ()
      endif ()
  
@@ -553,17 +553,22 @@ index cf8b2b47f..5a1ecfb24 100644
 +    endif ()
      add_subdirectory(System.Native)
 -    add_subdirectory(System.Globalization.Native)
-+    # FossAi (родной CoreCLR): без ICU (инвариантная глобализация), без GSSAPI и
-+    # OpenSSL на первом этапе.
++    # FossAi (родной CoreCLR): без ICU (инвариантная глобализация).
 +    if (NOT CLR_CMAKE_TARGET_FOSSAI)
 +        add_subdirectory(System.Globalization.Native)
 +    endif ()
  
--    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
-+    if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI OR CLR_CMAKE_TARGET_FOSSAI)
+     if (CLR_CMAKE_TARGET_BROWSER OR CLR_CMAKE_TARGET_WASI)
          # skip for now
++    elseif (CLR_CMAKE_TARGET_FOSSAI)
++        # FossAi: OpenSSL - статические libssl/libcrypto порта
++        # (ports/dotnet-native/openssl.sh, -DOPENSSL_SSL_LIBRARY=...); GSSAPI нет.
++        if (OPENSSL_SSL_LIBRARY)
++            add_subdirectory(System.Security.Cryptography.Native)
++        endif ()
      elseif (CLR_CMAKE_TARGET_APPLE)
          if (NOT CLR_CMAKE_TARGET_TVOS) # no gssapi on tvOS, see https://developer.apple.com/documentation/gss
+             add_subdirectory(System.Net.Security.Native)
 diff --git a/src/native/libs/System.Native/pal_io.c b/src/native/libs/System.Native/pal_io.c
 index 75539069a..cfbf2923f 100644
 --- a/src/native/libs/System.Native/pal_io.c
@@ -625,7 +630,7 @@ index 75539069a..cfbf2923f 100644
      {
          do
 diff --git a/src/native/libs/System.Native/pal_networking.c b/src/native/libs/System.Native/pal_networking.c
-index 8abf91164..0b4245c1a 100644
+index 8abf91164..dba146f32 100644
 --- a/src/native/libs/System.Native/pal_networking.c
 +++ b/src/native/libs/System.Native/pal_networking.c
 @@ -1733,7 +1733,7 @@ int32_t SystemNative_Accept(intptr_t socket, uint8_t* socketAddress, int32_t* so
@@ -646,7 +651,62 @@ index 8abf91164..0b4245c1a 100644
  // fixup if compiled against old Kernel headers.
  // Can be removed once we have at least 4.11
  #define TCP_FASTOPEN_CONNECT 30
-@@ -3560,7 +3560,7 @@ int32_t SystemNative_Disconnect(intptr_t socket)
+@@ -3394,6 +3394,54 @@ static int32_t WaitForSocketEventsInner(int32_t port, SocketEvent* buffer, int32
+     return Error_SUCCESS;
+ }
+ 
++#elif defined(__freeos__)
++
++// FossAi (родной CoreCLR): epoll нет - порт событий на poll с фронтом, как у
++// EPOLLET (ports/dotnet-native/compat/src/sockport.c).
++int fossai_port_create(int32_t* port);
++int fossai_port_close(int32_t port);
++int fossai_port_change(int32_t port, int32_t fd, int32_t events, uintptr_t data);
++int fossai_port_wait(int32_t port, SocketEvent* buffer, int32_t max);
++
++static const size_t SocketEventBufferElementSize = sizeof(SocketEvent);
++
++static int32_t CloseSocketEventPortInner(int32_t port)
++{
++    int err = fossai_port_close(port);
++    return err == 0 ? Error_SUCCESS : SystemNative_ConvertErrorPlatformToPal(err);
++}
++
++static int32_t CreateSocketEventPortInner(int32_t* port)
++{
++    int err = fossai_port_create(port);
++    if (err != 0)
++    {
++        *port = -1;
++        return SystemNative_ConvertErrorPlatformToPal(err);
++    }
++    return Error_SUCCESS;
++}
++
++static int32_t TryChangeSocketEventRegistrationInner(
++    int32_t port, int32_t socket, SocketEvents currentEvents, SocketEvents newEvents, uintptr_t data)
++{
++    (void)currentEvents;
++    int err = fossai_port_change(port, socket, (int32_t)newEvents, data);
++    return err == 0 ? Error_SUCCESS : SystemNative_ConvertErrorPlatformToPal(err);
++}
++
++static int32_t WaitForSocketEventsInner(int32_t port, SocketEvent* buffer, int32_t* count)
++{
++    int got = fossai_port_wait(port, buffer, *count);
++    if (got < 0)
++    {
++        *count = 0;
++        return SystemNative_ConvertErrorPlatformToPal(-got);
++    }
++    *count = got;
++    return Error_SUCCESS;
++}
++
+ #else // !HAVE_KQUEUE !HAVE_EPOLL
+ 
+ static const size_t SocketEventBufferElementSize = 0;
+@@ -3560,7 +3608,7 @@ int32_t SystemNative_Disconnect(intptr_t socket)
      int fd = ToFileDescriptor(socket);
      int err;
  
@@ -770,6 +830,30 @@ index c06428124..e69fde247 100644
      const char* symlinkEntrypointExecutable = "/proc/self/exe";
  #else
      const char* symlinkEntrypointExecutable = "/proc/curproc/exe";
+diff --git a/src/native/minipal/random.c b/src/native/minipal/random.c
+index 3c2b33ac7..cef7ec72c 100644
+--- a/src/native/minipal/random.c
++++ b/src/native/minipal/random.c
+@@ -98,6 +98,19 @@ int32_t minipal_get_cryptographically_secure_random_bytes(uint8_t* buffer, int32
+ #elif HAVE_BCRYPT_H
+     NTSTATUS status = BCryptGenRandom(NULL, buffer, (ULONG)bufferLength, BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+     return BCRYPT_SUCCESS(status) ? 0 : -1;
++#elif defined(__freeos__)
++    // FossAi: /dev/urandom у родных программ нет - случайность ядра через
++    // getentropy libc (SYS_RANDOM), по 256 байт за раз.
++    for (int32_t offset = 0; offset < bufferLength;)
++    {
++        int32_t chunk = bufferLength - offset < 256 ? bufferLength - offset : 256;
++        if (getentropy(buffer + offset, (size_t)chunk) != 0)
++        {
++            return -1;
++        }
++        offset += chunk;
++    }
++    return 0;
+ #else
+ 
+     static volatile int rand_des = -1;
 diff --git a/src/native/minipal/thread.h b/src/native/minipal/thread.h
 index b5532c315..cd283ad6a 100644
 --- a/src/native/minipal/thread.h

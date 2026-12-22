@@ -248,14 +248,25 @@ ssize_t send(int fd, const void *buf, size_t len, int flags) {
     return once(fd, flags, write_op, (void *)buf, len);
 }
 
-/* `MSG_PEEK` (подсмотреть, не забирая) ядро не умеет — `EOPNOTSUPP`, а не
- * обычное чтение: программа, подсмотревшая данные, прочтёт их ещё раз. */
-ssize_t recv(int fd, void *buf, size_t len, int flags) {
-    if ((flags & (MSG_OOB | MSG_PEEK)) != 0) {
+/* `MSG_PEEK` (22.12) — `FREEOS_SOCKCTL_PEEK`: байты остаются в сокете (TCP;
+ * у UDP — `EOPNOTSUPP`). Родной .NET так ждёт данных: чтение нуля байт — это
+ * `recv(MSG_PEEK)` одного байта. */
+static ssize_t peek_op(int fd, void *buf, size_t len) {
+    struct freeos_sockpeek request = {(unsigned long long)(uintptr_t)buf, (unsigned long long)len};
+    long done = freeos_syscall(SYS_SOCKCTL, fd, FREEOS_SOCKCTL_PEEK, (long)&request);
+    if (done == FREEOS_ERR_UNSUPPORTED) {
         errno = EOPNOTSUPP;
         return -1;
     }
-    return once(fd, flags, read, buf, len);
+    return done < 0 ? freeos_set_errno(done) : (ssize_t)done;
+}
+
+ssize_t recv(int fd, void *buf, size_t len, int flags) {
+    if ((flags & MSG_OOB) != 0) {
+        errno = EOPNOTSUPP;
+        return -1;
+    }
+    return once(fd, flags, (flags & MSG_PEEK) ? peek_op : read, buf, len);
 }
 
 /* Датаграмме новому получателю ядро называет его через «соединение»: UDP
@@ -311,11 +322,34 @@ ssize_t sendmsg(int fd, const struct msghdr *message, int flags) {
 }
 
 ssize_t recvmsg(int fd, struct msghdr *message, int flags) {
-    if ((flags & (MSG_OOB | MSG_PEEK)) != 0) {
+    if ((flags & MSG_OOB) != 0) {
         errno = EOPNOTSUPP;
         return -1;
     }
-    ssize_t done = readv(fd, message->msg_iov, (int)message->msg_iovlen);
+    ssize_t done;
+    if ((flags & MSG_PEEK) != 0) {
+        /* Подсмотреть — в первый непустой буфер. */
+        void *base = NULL;
+        size_t len = 0;
+        for (size_t at = 0; at < (size_t)message->msg_iovlen; at++) {
+            if (message->msg_iov[at].iov_len != 0) {
+                base = message->msg_iov[at].iov_base;
+                len = message->msg_iov[at].iov_len;
+                break;
+            }
+        }
+        done = once(fd, flags, peek_op, base, len);
+    } else if ((flags & MSG_DONTWAIT) != 0 && !freeos_socket_is_nonblock(fd)) {
+        if (freeos_socket_set_nonblock(fd, 1) != 0) {
+            return -1;
+        }
+        done = readv(fd, message->msg_iov, (int)message->msg_iovlen);
+        int saved = errno;
+        freeos_socket_set_nonblock(fd, 0);
+        errno = saved;
+    } else {
+        done = readv(fd, message->msg_iov, (int)message->msg_iovlen);
+    }
     if (done >= 0) {
         message->msg_controllen = 0;
         message->msg_flags = 0;

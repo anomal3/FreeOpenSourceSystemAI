@@ -797,16 +797,17 @@ void _exit(int status) {
 
 /* ── То, чего в этой системе нет ─────────────────────────────────────────── */
 
-/* Сигналов у FreeOS нет вовсе. picolibc зовёт `sigprocmask` из `abort`, и
- * ответ «нет такого вызова» её устраивает: она просто идёт дальше, к `_exit`.
- * Ответить нулём было бы хуже — это означало бы «маска установлена», и
- * программа, которая на неё рассчитывает, узнала бы правду не здесь. */
+/* Маска сигналов потока — у ядра (22.12, `SYS_SIGCTL`; перевод номеров —
+ * `freeos_sigmask` в `posix.c`). picolibc зовёт `sigprocmask` из `abort`. */
+int freeos_sigmask(int how, const sigset_t *set, sigset_t *old);
+
 int sigprocmask(int how, const sigset_t *set, sigset_t *old) {
-    (void)how;
-    (void)set;
-    (void)old;
-    errno = ENOSYS;
-    return -1;
+    int error = freeos_sigmask(how, set, old);
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+    return 0;
 }
 
 /* ── Звук (фаза 67f) ───────────────────────────────────────────────────── */

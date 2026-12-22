@@ -127,6 +127,12 @@
 #define FREEOS_SOCKCTL_RCVTIMEO 8
 #define FREEOS_SOCKCTL_SNDTIMEO 9
 #define FREEOS_SOCKCTL_TIMEOUT 10
+/* 22.12: подсмотреть, не забирая (`MSG_PEEK`); аргумент — `struct freeos_sockpeek`. */
+#define FREEOS_SOCKCTL_PEEK 11
+struct freeos_sockpeek {
+    unsigned long long buf;
+    unsigned long long len;
+};
 
 /* Действия `SYS_FDCTL` и бит его ответа (фаза 66b). */
 #define FREEOS_FDCTL_NONBLOCK 1

@@ -2231,6 +2231,36 @@ pub const DEVICE_PORT_WRITE: usize = 1 << 24;
 /// [`SYS_DEVICE_PORT`]: the width sits in bits 16-23 of `a1`.
 pub const DEVICE_PORT_WIDTH_SHIFT: usize = 16;
 
+/// Сигналы родной программы (22.12, родной CoreCLR: приостановка потоков для
+/// сборки мусора, `sigaltstack`): `(действие, a1, a2) -> 0`. Таблица
+/// обработчиков, маска и альтернативный стек — те же, что у программ Linux
+/// (`linux::signal`), номера сигналов — Linux; доставка — на выходе из
+/// системного вызова и на возврате из прерывания (поток в долгом цикле без
+/// вызовов получает сигнал не позже следующего тика), кадр — как у отказов
+/// [`SYS_SIGACTION`], выход — [`SYS_SIGRETURN`].
+///
+/// * [`SIGCTL_ACTION`]: `a1` — сигнал 1–64, `a2` — `struct kernel_sigaction`
+///   x86-64 (обработчик, флаги `SA_*` Linux, возврат, маска; по 8 байт).
+///   Обработчик 0 — действие по умолчанию, 1 — пропускать.
+/// * [`SIGCTL_MASK`]: `a1` — 0 блокировать, 1 снять, 2 заменить, 3 только
+///   узнать; `a2` — `[u64; 2]`: новый набор и место для прежней маски потока.
+/// * [`SIGCTL_ALTSTACK`]: `a1`, `a2` — новый и прежний `stack_t` Linux (адрес,
+///   флаги, размер; ноль — не трогать).
+/// * [`SIGCTL_THREAD`]: `a1` — номер задачи **своего** процесса, `a2` —
+///   сигнал (0 — только проверить): как `tgkill`. Ждущий поток будится.
+///
+/// [`ERR_UNSUPPORTED`] — неверный сигнал или действие, [`ERR_NO_TASK`] —
+/// нет такого потока в своём процессе. Только x86-64.
+pub const SYS_SIGCTL: usize = 108;
+/// [`SYS_SIGCTL`]: обработчик сигнала.
+pub const SIGCTL_ACTION: usize = 1;
+/// [`SYS_SIGCTL`]: маска потока.
+pub const SIGCTL_MASK: usize = 2;
+/// [`SYS_SIGCTL`]: альтернативный стек потока.
+pub const SIGCTL_ALTSTACK: usize = 3;
+/// [`SYS_SIGCTL`]: сигнал потоку своего процесса.
+pub const SIGCTL_THREAD: usize = 4;
+
 // ---------------------------------------------------------------------------
 // Wi-Fi of the Linux driver host (13.12): the ring `LDW1`
 // ---------------------------------------------------------------------------
@@ -3392,6 +3422,20 @@ pub const SOCKCTL_RCVTIMEO: usize = 8;
 pub const SOCKCTL_SNDTIMEO: usize = 9;
 /// [`SYS_SOCKCTL`] (28.11): the limit now, ms. Argument 0 - reading, 1 - writing.
 pub const SOCKCTL_TIMEOUT: usize = 10;
+/// [`SYS_SOCKCTL`] (22.12, `MSG_PEEK`): подсмотреть принятые байты, не забирая
+/// их (TCP). Аргумент — адрес [`SockPeek`]; ответ — сколько скопировано. Ждёт
+/// как чтение: неблокирующий без данных — [`ERR_AGAIN`], ноль — конец потока.
+/// UDP — [`ERR_UNSUPPORTED`]. Родной .NET так узнаёт, что пришли данные
+/// (чтение нуля байт — `recv(MSG_PEEK)` одного байта).
+pub const SOCKCTL_PEEK: usize = 11;
+
+/// Буфер [`SOCKCTL_PEEK`].
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SockPeek {
+    pub buf: u64,
+    pub len: u64,
+}
 
 /// Что известно о сокете-дескрипторе — ответ [`SOCKCTL_INFO`].
 #[repr(C)]
@@ -4042,7 +4086,7 @@ mod tests {
             SYS_SOUND, SYS_LIVE_KEYS, SYS_KERNEL_COMMAND, SYS_CLIPBOARD, SYS_SETCLOCK, SYS_MODEM, SYS_FLOCK,
             SYS_FSWATCH, SYS_OPEN_WITH, SYS_SCREENCAP, SYS_WINLIMITS,
             SYS_REGISTRY, SYS_CHMOD, SYS_STATX, SYS_UTIMES, SYS_PRIORITY, SYS_NOTIFY, SYS_SYSTEXT,
-            SYS_DEVICE_CONFIG, SYS_NETDEV,
+            SYS_DEVICE_CONFIG, SYS_NETDEV, SYS_DEVICE_PORT, SYS_SIGCTL,
         ];
         for (at, number) in numbers.iter().enumerate() {
             assert!(

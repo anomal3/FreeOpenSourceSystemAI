@@ -22,6 +22,17 @@ static class Program
         {
             failures++;
             Console.WriteLine($"native: {name} FAILED {e.GetType().Name}: {e.Message}");
+            // Причина - самое внутреннее исключение и где оно родилось.
+            var inner = e;
+            while (inner.InnerException != null) inner = inner.InnerException;
+            if (inner != e)
+            {
+                Console.WriteLine($"native: {name} cause {inner.GetType().Name}: {inner.Message}");
+            }
+            foreach (var frame in (inner.StackTrace ?? "").Split('\n').Take(6))
+            {
+                Console.WriteLine($"native: {name} at {frame.Trim()}");
+            }
         }
     }
 
@@ -30,6 +41,31 @@ static class Program
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     static int LengthOf(string? s) => s!.Length;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static int Recurse(int depth)
+    {
+        Span<byte> pad = stackalloc byte[256];
+        pad[depth & 255] = (byte)depth;
+        return Recurse(depth + 1) + pad[(depth * 7) & 255];
+    }
+
+    static int stopSpin;
+    static long spins;
+
+    // Цикл без вызовов и без выделений: JIT делает метод полностью
+    // прерываемым, и остановить поток для GC можно только сигналом. Предел
+    // по счёту - чтобы сломанная доставка дала провал, а не вечное ожидание.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static void SpinWithoutCalls()
+    {
+        long n = 0;
+        while (Volatile.Read(ref stopSpin) == 0 && n < 40_000_000_000L)
+        {
+            n++;
+        }
+        spins = n;
+    }
 
     static int Main(string[] args)
     {
@@ -41,6 +77,14 @@ static class Program
         if (only.Contains("hello"))
         {
             return 0;
+        }
+        // Переполнение стека (22.12): SIGSEGV на сторожевой странице приходит
+        // на запасной стек (sigaltstack), CoreCLR печатает «Stack overflow.»
+        // и трассу и снимает программу. Только по имени - не в «all».
+        if (only.Contains("overflow"))
+        {
+            Console.WriteLine("native: overflow starting");
+            return Recurse(1);
         }
 
         if (Want("jit")) Check("jit", () => $"fib(25)={Fib(25)}");
@@ -122,13 +166,92 @@ static class Program
             try { LengthOf(null); return "none"; }
             catch (Exception e) { return e.StackTrace!.Contains(nameof(LengthOf)) ? "has LengthOf" : "no frame"; }
         });
-        if (Want("http")) Check("http", () =>
+        // Сборка мусора, пока соседний поток крутится в цикле без вызовов
+        // (22.12): остановить его можно только сигналом активации (ядро
+        // доставляет его на тике таймера). Без сигнала GC ждал бы конца цикла.
+        if (Want("gcloop")) Check("gcloop", () =>
         {
-            string url = Environment.GetEnvironmentVariable("NATIVECHECK_URL") ?? "";
-            if (url.Length == 0) return "skipped";
+            var spinning = new ManualResetEventSlim();
+            var spinner = new Thread(() =>
+            {
+                spinning.Set();
+                SpinWithoutCalls();
+            }) { IsBackground = true };
+            spinner.Start();
+            spinning.Wait();
+            Thread.Sleep(100);
+            var watch = Stopwatch.StartNew();
+            for (int i = 0; i < 5; i++)
+            {
+                GC.Collect();
+            }
+            long ms = watch.ElapsedMilliseconds;
+            Volatile.Write(ref stopSpin, 1);
+            spinner.Join();
+            if (ms > 5000) throw new Exception($"5 collections took {ms} ms: the spinning thread was not suspended");
+            return $"5 collections in {ms} ms while a thread spins";
+        });
+        // HttpClient к серверам стенда (адреса - аргументы http://... и
+        // https://...): HTTP - сокеты и порт событий, HTTPS - ещё и OpenSSL
+        // (System.Security.Cryptography.Native) с корнем стенда из /etc/ca.pem.
+        foreach (string url in args.Where(a => a.StartsWith("http://") || a.StartsWith("https://")))
+        {
+            string name = url.StartsWith("https://") ? "https" : "http";
+            if (Want(name)) Check(name, () =>
+            {
+                using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
+                var watch = Stopwatch.StartNew();
+                string body = client.GetStringAsync(url).Result;
+                return $"{body.Length} bytes in {watch.ElapsedMilliseconds} ms: {body.Trim()}";
+            });
+        }
+        // Хеш и случайность через OpenSSL (System.Security.Cryptography).
+        if (Want("crypto")) Check("crypto", () =>
+        {
+            byte[] hash = System.Security.Cryptography.SHA256.HashData("abc"u8);
+            byte[] random = System.Security.Cryptography.RandomNumberGenerator.GetBytes(32);
+            string hex = Convert.ToHexString(hash).ToLowerInvariant();
+            if (hex != "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad") throw new Exception("sha256 " + hex);
+            return $"sha256 ok, {random.Length} random bytes, guid {Guid.NewGuid().ToString().Length}";
+        });
+        // Свой сервер: TcpListener (accept, async-сокеты на порту событий) и
+        // HttpClient к нему же по петле - несколько запросов подряд.
+        if (Want("server")) Check("server", () =>
+        {
+            var listener = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+            listener.Start();
+            int port = ((System.Net.IPEndPoint)listener.LocalEndpoint).Port;
+            var serving = Task.Run(async () =>
+            {
+                for (int n = 0; n < 3; n++)
+                {
+                    using var peer = await listener.AcceptTcpClientAsync();
+                    var stream = peer.GetStream();
+                    var buffer = new byte[4096];
+                    int got = 0;
+                    while (true)
+                    {
+                        int r = await stream.ReadAsync(buffer.AsMemory(got));
+                        if (r == 0) break;
+                        got += r;
+                        if (System.Text.Encoding.ASCII.GetString(buffer, 0, got).Contains("\r\n\r\n")) break;
+                    }
+                    string text = $"served {n + 1}";
+                    byte[] answer = System.Text.Encoding.ASCII.GetBytes(
+                        $"HTTP/1.1 200 OK\r\nContent-Length: {text.Length}\r\nConnection: close\r\n\r\n{text}");
+                    await stream.WriteAsync(answer);
+                }
+            });
             using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(60) };
-            string body = client.GetStringAsync(url).Result;
-            return $"{body.Length} bytes";
+            var watch = Stopwatch.StartNew();
+            var bodies = new List<string>();
+            for (int n = 0; n < 3; n++)
+            {
+                bodies.Add(client.GetStringAsync($"http://127.0.0.1:{port}/n{n}").Result);
+            }
+            serving.Wait(TimeSpan.FromSeconds(30));
+            listener.Stop();
+            return $"port {port}, {string.Join(", ", bodies)} in {watch.ElapsedMilliseconds} ms";
         });
 
         var proc = Process.GetCurrentProcess();

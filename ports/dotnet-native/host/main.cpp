@@ -46,6 +46,10 @@ int coreclr_shutdown_2(void *hostHandle, unsigned int domainId, int *latchedExit
 
 // Таблица DllImport System.Native (src/native/libs/System.Native/entrypoints.c).
 const void *SystemResolveDllImport(const char *name);
+#ifdef FOSSAI_DOTNET_OPENSSL
+// Таблица DllImport System.Security.Cryptography.Native.OpenSsl (entrypoints.c).
+const void *CryptoResolveDllImport(const char *name);
+#endif
 void fossai_set_exe_path(const char *path);
 }
 
@@ -82,6 +86,11 @@ static const void *pinvoke_override(const char *library, const char *entry) {
     if (name == "System.Native") {
         found = SystemResolveDllImport(entry);
     }
+#ifdef FOSSAI_DOTNET_OPENSSL
+    if (name == "System.Security.Cryptography.Native.OpenSsl") {
+        found = CryptoResolveDllImport(entry);
+    }
+#endif
     if (verbose()) {
         fprintf(stderr, "dotnet: pinvoke %s!%s -> %p\n", library, entry, found);
     }
@@ -183,6 +192,69 @@ static int probe() {
     return 0;
 }
 
+// Текст файла целиком (runtimeconfig.json - килобайт); нет файла - пусто.
+static std::string read_text(const std::string &path) {
+    std::string text;
+    FILE *in = fopen(path.c_str(), "rb");
+    if (in == nullptr) return text;
+    char buf[4096];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) text.append(buf, n);
+    fclose(in);
+    return text;
+}
+
+static long long mtime_of(const std::string &path) {
+    struct stat st;
+    return stat(path.c_str(), &st) == 0 ? (long long)st.st_mtime : -1;
+}
+
+static bool copy_into(FILE *out, const std::string &path) {
+    FILE *in = fopen(path.c_str(), "rb");
+    if (in == nullptr) return false;
+    char buf[16384];
+    size_t n;
+    bool ok = true;
+    while ((n = fread(buf, 1, sizeof buf, in)) > 0) {
+        if (fwrite(buf, 1, n, out) != n) ok = false;
+    }
+    fclose(in);
+    return ok;
+}
+
+// Корни TLS для OpenSSL (22.12): корни Mozilla из пакета (<root>/ssl/cert.pem)
+// и следом свои корни машины - /etc/ca.pem, как в файле корней, который ядро
+// отдаёт программам Linux. Есть /etc/ca.pem - общий файл собирается во
+// временный каталог и пересобирается, только если источник новее. Заданный
+// человеком SSL_CERT_FILE не трогаем.
+static void set_trust_roots(const std::string &root) {
+    if (getenv("SSL_CERT_FILE") != nullptr) return;
+    std::string mozilla = root + "/ssl/cert.pem";
+    if (!is_file(mozilla)) return;
+    const std::string machine = "/etc/ca.pem";
+    long long own = mtime_of(machine);
+    if (own < 0) {
+        setenv("SSL_CERT_FILE", mozilla.c_str(), 1);
+        return;
+    }
+    const char *tmp = getenv("TMPDIR");
+    std::string bundle = std::string(tmp != nullptr && tmp[0] != 0 ? tmp : "/tmp") + "/dotnet-native-roots-" +
+                         std::to_string((unsigned)getuid()) + ".pem";
+    long long have = mtime_of(bundle);
+    if (have < 0 || have < own || have < mtime_of(mozilla)) {
+        std::string part = bundle + ".part";
+        FILE *out = fopen(part.c_str(), "wb");
+        bool ok = out != nullptr && copy_into(out, mozilla) && fputs("\n# /etc/ca.pem of this machine\n", out) >= 0 &&
+                  copy_into(out, machine);
+        if (out != nullptr) fclose(out);
+        if (!ok || rename(part.c_str(), bundle.c_str()) != 0) {
+            setenv("SSL_CERT_FILE", mozilla.c_str(), 1);
+            return;
+        }
+    }
+    setenv("SSL_CERT_FILE", bundle.c_str(), 1);
+}
+
 static int run(int argc, char **argv) {
     long long started = now_ms();
     // `dotnet --trace app.dll`: то же, что FOSSAI_DOTNET_TRACE=1 (печать P/Invoke,
@@ -221,6 +293,10 @@ static int run(int argc, char **argv) {
     if (strcmp(argv[1], "--info") == 0 || strcmp(argv[1], "--list-runtimes") == 0) {
         printf("Microsoft.NETCore.App " FOSSAI_DOTNET_VERSION " [%s] (FossAi native CoreCLR)\n",
                (root + "/shared/Microsoft.NETCore.App").c_str());
+        if (is_file(root + "/shared/Microsoft.AspNetCore.App/" FOSSAI_DOTNET_VERSION "/Microsoft.AspNetCore.dll")) {
+            printf("Microsoft.AspNetCore.App " FOSSAI_DOTNET_VERSION " [%s] (FossAi native CoreCLR)\n",
+                   (root + "/shared/Microsoft.AspNetCore.App").c_str());
+        }
         return 0;
     }
 
@@ -234,6 +310,11 @@ static int run(int argc, char **argv) {
         return 2;
     }
     std::string app_dir = directory_of(app);
+    set_trust_roots(root);
+    // inotify у родных программ нет (FileSystemWatcher - IOException): файлы
+    // конфигурации (appsettings.json ASP.NET, reloadOnChange) Microsoft.Extensions
+    // следит опросом. Свой выбор человека не трогаем.
+    setenv("DOTNET_USE_POLLING_FILE_WATCHER", "true", 0);
 
     std::string tpa;
     add_dlls(framework, tpa);
@@ -249,6 +330,23 @@ static int run(int argc, char **argv) {
         values.push_back(v);
     };
     std::string native_dirs = app_dir + ":" + framework;
+    // Каркасы из <app>.runtimeconfig.json (22.12): ASP.NET Core - сборки
+    // Microsoft.AspNetCore.App того же выпуска в TPA (как у hostfxr).
+    std::string config_path = app;
+    if (config_path.size() > 4 && config_path.compare(config_path.size() - 4, 4, ".dll") == 0) {
+        config_path.resize(config_path.size() - 4);
+    }
+    std::string config = read_text(config_path + ".runtimeconfig.json");
+    if (config.find("\"Microsoft.AspNetCore.App\"") != std::string::npos) {
+        std::string asp = root + "/shared/Microsoft.AspNetCore.App/" FOSSAI_DOTNET_VERSION;
+        if (!is_file(asp + "/Microsoft.AspNetCore.dll")) {
+            fprintf(stderr, "dotnet: %s needs Microsoft.AspNetCore.App " FOSSAI_DOTNET_VERSION ", not found in %s\n",
+                    app.c_str(), asp.c_str());
+            return 2;
+        }
+        add_dlls(asp, tpa);
+        native_dirs += ":" + asp;
+    }
     put("TRUSTED_PLATFORM_ASSEMBLIES", tpa.c_str());
     put("APP_PATHS", app_dir.c_str());
     put("NATIVE_DLL_SEARCH_DIRECTORIES", native_dirs.c_str());

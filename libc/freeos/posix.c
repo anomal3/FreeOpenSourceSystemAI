@@ -444,6 +444,22 @@ uid_t geteuid(void) { return getuid(); }
 gid_t getgid(void) { return (gid_t)freeos_syscall(SYS_GETGID, 0, 0, 0); }
 gid_t getegid(void) { return getgid(); }
 
+/* Дополнительных групп у процессов FossAi нет (22.12). */
+int getgroups(int size, gid_t list[]) {
+    (void)size;
+    (void)list;
+    return 0;
+}
+
+/* Сменить действующего пользователя на себя же — можно, на другого — нет. */
+int seteuid(uid_t uid) {
+    if (uid == geteuid()) {
+        return 0;
+    }
+    errno = EPERM;
+    return -1;
+}
+
 /* ── Пределы ─────────────────────────────────────────────────────────────── */
 
 /* Три предела у нас настоящие и отвечают правдой: стек — тот, что выдало ядро
@@ -491,22 +507,38 @@ int setrlimit(int resource, const struct rlimit *limit) {
 
 /* ── Сигналы ─────────────────────────────────────────────────────────────── */
 
-/* Сигналы от других программ ядро родным программам не посылает: остановить
- * поток сборщику мусора Mono не нужно — он собран с кооперативной остановкой,
- * и Mono ставит обработчики на старте под `g_assert`, поэтому таблица ведётся
- * честно — записать, прочитать прежний, отказать на `SIGKILL` и `SIGSTOP`.
+/* Обработчики ведёт ядро (22.12, `SYS_SIGCTL`; раньше — только отказы
+ * процессора, `SYS_SIGACTION` 09.11.2026): таблица, маска потока и запасной
+ * стек у родной программы те же, что у программ Linux. Сигнал приходит на
+ * выходе из системного вызова или на возврате из прерывания — поток в долгом
+ * цикле без вызовов получает его не позже следующего тика; так родной CoreCLR
+ * останавливает потоки для сборки мусора (`pthread_kill`, сигнал активации).
+ * Послать сигнал можно только потоку своей программы (`pthread_kill`).
  *
- * Отказы процессора (09.11.2026) — доставляются: `SIGILL`, `SIGTRAP`, `SIGBUS`,
- * `SIGFPE`, `SIGSEGV` с обработчиком уходят в ядро (`SYS_SIGACTION`). На них
- * держится JIT SpiderMonkey: ловушки и проверки прерывания wasm — это `ud2`
- * и `SIGILL`, выход за память wasm — `SIGSEGV`. Ядро зовёт `fault_entry` с
- * кадром как у Linux (номер Linux, siginfo Linux, ucontext как в
- * <ucontext.h>); она переводит номер и siginfo в раскладку picolibc и зовёт
- * обработчик программы, а её `ret` уходит в `__freeos_sigreturn`. */
+ * Номера у picolibc свои (BSD: `SIGBUS` 10, `SIGUSR1` 30), у ядра — Linux:
+ * таблица ниже. Ядро зовёт `signal_entry` с кадром Linux (номер, siginfo,
+ * ucontext как в <ucontext.h>); она переводит номер и siginfo в раскладку
+ * picolibc и зовёт обработчик программы, а её `ret` уходит в
+ * `__freeos_sigreturn`. Таблица `handlers` — то, что видит `sigaction`
+ * (прежний обработчик, флаги в раскладке picolibc). */
 static struct sigaction handlers[NSIG];
 
 #define SYS_SIGACTION 91
 #define SYS_SIGRETURN 92
+#define SYS_SIGCTL 108
+#define SIGCTL_ACTION 1
+#define SIGCTL_MASK 2
+#define SIGCTL_ALTSTACK 3
+#define SIGCTL_THREAD 4
+#define ERR_NO_TASK (-18)
+
+/* Флаги `struct kernel_sigaction` Linux. */
+#define K_SA_SIGINFO 0x00000004UL
+#define K_SA_RESTORER 0x04000000UL
+#define K_SA_ONSTACK 0x08000000UL
+#define K_SA_RESTART 0x10000000UL
+#define K_SA_NODEFER 0x40000000UL
+#define K_SA_RESETHAND 0x80000000UL
 
 void __freeos_sigreturn(void);
 #if defined(__x86_64__)
@@ -517,41 +549,73 @@ __asm__(".text\n.globl __freeos_sigreturn\n.type __freeos_sigreturn,%function\n"
         "__freeos_sigreturn:\n    mov x8, #92\n    svc #0\n    brk #0\n");
 #endif
 
-/* Номер сигнала у ядра (как у Linux) — для отказов процессора; иначе 0. */
-static int kernel_signal(int sig) {
-    switch (sig) {
-    case SIGILL: return 4;
-    case SIGTRAP: return 5;
-    case SIGBUS: return 7;
-    case SIGFPE: return 8;
-    case SIGSEGV: return 11;
-    default: return 0;
-    }
-}
+/* Номер picolibc -> номер Linux у ядра; 0 — у ядра такого нет (`SIGEMT`,
+ * `SIGLOST`: только таблица). */
+static const unsigned char to_kernel[NSIG] = {
+    [SIGHUP] = 1,    [SIGINT] = 2,    [SIGQUIT] = 3,   [SIGILL] = 4,     [SIGTRAP] = 5,   [SIGABRT] = 6,
+    [SIGFPE] = 8,    [SIGKILL] = 9,   [SIGBUS] = 7,    [SIGSEGV] = 11,   [SIGSYS] = 31,   [SIGPIPE] = 13,
+    [SIGALRM] = 14,  [SIGTERM] = 15,  [SIGURG] = 23,   [SIGSTOP] = 19,   [SIGTSTP] = 20,  [SIGCONT] = 18,
+    [SIGCHLD] = 17,  [SIGTTIN] = 21,  [SIGTTOU] = 22,  [SIGIO] = 29,     [SIGXCPU] = 24,  [SIGXFSZ] = 25,
+    [SIGVTALRM] = 26, [SIGPROF] = 27, [SIGWINCH] = 28, [SIGUSR1] = 10,   [SIGUSR2] = 12,
+};
+
+int freeos_signal_to_kernel(int sig) { return sig > 0 && sig < NSIG ? to_kernel[sig] : 0; }
 
 static int libc_signal(int ksig) {
-    switch (ksig) {
-    case 4: return SIGILL;
-    case 5: return SIGTRAP;
-    case 7: return SIGBUS;
-    case 8: return SIGFPE;
-    case 11: return SIGSEGV;
-    default: return ksig;
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (to_kernel[sig] == ksig) {
+            return sig;
+        }
+    }
+    return 0;
+}
+
+/* Набор picolibc (бит `sig`) -> маска ядра (бит `номер Linux - 1`) и обратно. */
+unsigned long long freeos_sigset_to_kernel(const sigset_t *set) {
+    unsigned long long mask = 0;
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (to_kernel[sig] != 0 && sigismember(set, sig)) {
+            mask |= 1ULL << (to_kernel[sig] - 1);
+        }
+    }
+    return mask;
+}
+
+void freeos_sigset_from_kernel(unsigned long long mask, sigset_t *set) {
+    sigemptyset(set);
+    for (int sig = 1; sig < NSIG; sig++) {
+        if (to_kernel[sig] != 0 && (mask & (1ULL << (to_kernel[sig] - 1))) != 0) {
+            sigaddset(set, sig);
+        }
     }
 }
 
-static void fault_entry(int ksig, void *kinfo, void *context) {
+static int is_fault(int ksig) { return ksig == 4 || ksig == 5 || ksig == 7 || ksig == 8 || ksig == 11; }
+
+static void signal_entry(int ksig, void *kinfo, void *context) {
     int sig = libc_signal(ksig);
     if (sig <= 0 || sig >= NSIG) {
         return;
     }
     struct sigaction action = handlers[sig];
+    if (action.sa_flags & SA_RESETHAND) {
+        handlers[sig].sa_handler = SIG_DFL;
+        handlers[sig].sa_flags &= ~SA_SIGINFO;
+    }
     siginfo_t info;
     memset(&info, 0, sizeof info);
     info.si_signo = sig;
-    /* siginfo Linux: si_code — смещение 8, si_addr — 16. */
+    /* siginfo Linux: si_code — смещение 8; отказ — si_addr в 16, сигнал от
+     * потока (SI_TKILL и прочие <= 0) — pid и uid в 16 и 20. Послать родной
+     * программе может только она сама, а `getpid` у родной программы —
+     * номер потока, поэтому pid — свой (CoreCLR сверяет его с `getpid`). */
     info.si_code = *(int *)((char *)kinfo + 8);
-    info.si_addr = *(void **)((char *)kinfo + 16);
+    if (info.si_code <= 0) {
+        info.si_pid = getpid();
+        info.si_uid = *(unsigned int *)((char *)kinfo + 20);
+    } else {
+        info.si_addr = *(void **)((char *)kinfo + 16);
+    }
     if (action.sa_flags & SA_SIGINFO) {
         if (action.sa_sigaction != NULL) {
             action.sa_sigaction(sig, &info, context);
@@ -571,13 +635,97 @@ int sigaction(int signal, const struct sigaction *action, struct sigaction *old)
     }
     if (action != NULL) {
         handlers[signal] = *action;
-        int ksig = kernel_signal(signal);
+        int ksig = to_kernel[signal];
         if (ksig != 0) {
-            int real = (action->sa_flags & SA_SIGINFO) ? action->sa_sigaction != NULL
-                                                       : (action->sa_handler != SIG_DFL && action->sa_handler != SIG_IGN);
-            /* Старое ядро без SYS_SIGACTION — как раньше: только таблица. */
-            (void)freeos_syscall(SYS_SIGACTION, ksig, real ? (long)fault_entry : 0, (long)__freeos_sigreturn);
+            unsigned long handler;
+            if (action->sa_flags & SA_SIGINFO) {
+                handler = action->sa_sigaction != NULL ? (unsigned long)signal_entry : 0;
+            } else if (action->sa_handler == SIG_IGN) {
+                handler = 1;
+            } else {
+                handler = action->sa_handler == SIG_DFL ? 0 : (unsigned long)signal_entry;
+            }
+            unsigned long flags = K_SA_SIGINFO | K_SA_RESTORER;
+            if (action->sa_flags & SA_ONSTACK) {
+                flags |= K_SA_ONSTACK;
+            }
+            if (action->sa_flags & SA_RESTART) {
+                flags |= K_SA_RESTART;
+            }
+            if (action->sa_flags & SA_RESETHAND) {
+                flags |= K_SA_RESETHAND;
+            }
+            /* Отказ внутри обработчика отказа (wasm в wasm у SpiderMonkey) —
+             * тоже сигналом, как было с 09.11. */
+            if ((action->sa_flags & SA_NODEFER) || is_fault(ksig)) {
+                flags |= K_SA_NODEFER;
+            }
+            unsigned long long request[4] = {handler, flags, (unsigned long)__freeos_sigreturn,
+                                             freeos_sigset_to_kernel(&action->sa_mask)};
+            long code = freeos_syscall(SYS_SIGCTL, SIGCTL_ACTION, ksig, (long)request);
+            /* Старое ядро без SYS_SIGCTL — как раньше: отказы процессора, прочее
+             * только в таблице. */
+            if (code == FREEOS_ERR_NO_SYSCALL && is_fault(ksig)) {
+                (void)freeos_syscall(SYS_SIGACTION, ksig, handler > 1 ? (long)signal_entry : 0,
+                                     (long)__freeos_sigreturn);
+            }
         }
+    }
+    return 0;
+}
+
+/* `how` picolibc (SETMASK 0, BLOCK 1, UNBLOCK 2) -> ядра (BLOCK 0, UNBLOCK 1,
+ * SETMASK 2); набора нет — только узнать (3). Ответ — номер ошибки. */
+int freeos_sigmask(int how, const sigset_t *set, sigset_t *old) {
+    long khow;
+    if (set == NULL) {
+        khow = 3;
+    } else if (how == SIG_BLOCK) {
+        khow = 0;
+    } else if (how == SIG_UNBLOCK) {
+        khow = 1;
+    } else if (how == SIG_SETMASK) {
+        khow = 2;
+    } else {
+        return EINVAL;
+    }
+    unsigned long long request[2] = {set != NULL ? freeos_sigset_to_kernel(set) : 0, 0};
+    long code = freeos_syscall(SYS_SIGCTL, SIGCTL_MASK, khow, (long)request);
+    if (code < 0) {
+        return code == FREEOS_ERR_BAD_ADDRESS ? EFAULT : code == FREEOS_ERR_NO_SYSCALL ? ENOSYS : EINVAL;
+    }
+    if (old != NULL) {
+        freeos_sigset_from_kernel(request[1], old);
+    }
+    return 0;
+}
+
+/* Сигнал потоку своей программы по номеру задачи; ответ — номер ошибки. */
+int freeos_signal_thread(long task, int signal) {
+    if (signal < 0 || signal >= NSIG) {
+        return EINVAL;
+    }
+    int ksig = signal == 0 ? 0 : to_kernel[signal];
+    if (signal != 0 && ksig == 0) {
+        return EINVAL;
+    }
+    long code = freeos_syscall(SYS_SIGCTL, SIGCTL_THREAD, task, ksig);
+    if (code == 0) {
+        return 0;
+    }
+    return code == ERR_NO_TASK ? ESRCH : code == FREEOS_ERR_NO_SYSCALL ? ENOSYS : EINVAL;
+}
+
+/* `stack_t` picolibc — та же раскладка, что у Linux (адрес, флаги, размер). */
+int sigaltstack(const stack_t *stack, stack_t *old) {
+    if (stack != NULL && (stack->ss_flags & SS_DISABLE) == 0 && stack->ss_size < MINSIGSTKSZ) {
+        errno = ENOMEM;
+        return -1;
+    }
+    long code = freeos_syscall(SYS_SIGCTL, SIGCTL_ALTSTACK, (long)stack, (long)old);
+    if (code < 0) {
+        errno = code == FREEOS_ERR_BAD_ADDRESS ? EFAULT : code == FREEOS_ERR_NO_SYSCALL ? ENOSYS : EINVAL;
+        return -1;
     }
     return 0;
 }

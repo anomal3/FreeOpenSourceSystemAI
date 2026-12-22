@@ -28,6 +28,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,6 +36,7 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "freeos-internal.h"
@@ -364,6 +366,59 @@ int fchmodat(int dir, const char *path, mode_t mode, int flags) {
     char buf[FREEOS_PATH_LIMIT + 1];
     const char *full = at_path(dir, path, buf);
     return full == NULL ? -1 : chmod(full, mode);
+}
+
+/* `mkdirat` (22.12, из заглушек родного CoreCLR): путь от каталога — как у
+ * остальных `*at`. */
+int mkdirat(int dir, const char *path, mode_t mode) {
+    char buf[FREEOS_PATH_LIMIT + 1];
+    const char *full = at_path(dir, path, buf);
+    return full == NULL ? -1 : mkdir(full, mode);
+}
+
+/* Каталог с уникальным именем (22.12): `XXXXXX` в конце шаблона заменяются;
+ * занято — следующая попытка. */
+char *mkdtemp(char *template_) {
+    size_t n = strlen(template_);
+    if (n < 6 || strcmp(template_ + n - 6, "XXXXXX") != 0) {
+        errno = EINVAL;
+        return NULL;
+    }
+    static const char alphabet[] = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    uint64_t seed = (uint64_t)now.tv_nsec ^ ((uint64_t)now.tv_sec << 20) ^ (uint64_t)(uintptr_t)template_;
+    for (int attempt = 0; attempt < 100; attempt++) {
+        for (int i = 0; i < 6; i++) {
+            seed = seed * 6364136223846793005ULL + 1442695040888963407ULL;
+            template_[n - 6 + i] = alphabet[(seed >> 33) % (sizeof alphabet - 1)];
+        }
+        if (mkdir(template_, 0700) == 0) {
+            return template_;
+        }
+        if (errno != EEXIST) {
+            return NULL;
+        }
+    }
+    errno = EEXIST;
+    return NULL;
+}
+
+/* Именованных каналов и файлов устройств у файловых систем FossAi нет
+ * (22.12): честный отказ, как у Linux на ФС без них. */
+int mkfifo(const char *path, mode_t mode) {
+    (void)path;
+    (void)mode;
+    errno = EPERM;
+    return -1;
+}
+
+int mknod(const char *path, mode_t mode, dev_t dev) {
+    (void)path;
+    (void)mode;
+    (void)dev;
+    errno = EPERM;
+    return -1;
 }
 
 /* `fstatat` (24.11, 7-Zip обходит каталог `fstatat(dirfd(dir), имя)`): путь от
