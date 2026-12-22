@@ -3,10 +3,10 @@ using FossAi.SystemInfo;
 
 namespace FossAiApp;
 
-// The main window. Sizes are plain numbers and auto-scaling is off,
-// so the window looks the same on every FossAi screen.
-// Главное окно. Размеры заданы числами и масштабирование выключено:
-// так окно одинаково на любом экране FossAi.
+// The main window. Sizes are numbers at 96 dpi; AutoScaleMode.Dpi makes them
+// grow with the desktop scale of FossAi (150 % - one and a half times).
+// Главное окно. Размеры - числа при 96 dpi; AutoScaleMode.Dpi увеличивает их
+// вместе с масштабом стола FossAi (150 % - в полтора раза).
 internal sealed class MainForm : Form
 {
     private readonly Label label;
@@ -14,7 +14,8 @@ internal sealed class MainForm : Form
 
     public MainForm()
     {
-        AutoScaleMode = AutoScaleMode.None;
+        AutoScaleDimensions = new SizeF(96F, 96F);
+        AutoScaleMode = AutoScaleMode.Dpi;
         Text = "FossAiApp";
         ClientSize = new Size(400, 200);
 

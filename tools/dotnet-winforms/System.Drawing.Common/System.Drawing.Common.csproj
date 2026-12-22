@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!-- Фасад System.Drawing.Common подменного каркаса Microsoft.WindowsDesktop.App (22.12):
+       только [TypeForwardedTo] в System.Windows.Forms FossAi. Имя, версия 10.0.0.0 и
+       открытый ключ - как у сборки Microsoft. -->
+  <PropertyGroup>
+    <AssemblyName>System.Drawing.Common</AssemblyName>
+    <AssemblyOriginatorKeyFile>..\keys\open.snk</AssemblyOriginatorKeyFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <ProjectReference Include="..\System.Windows.Forms\System.Windows.Forms.csproj" />
+  </ItemGroup>
+
+</Project>

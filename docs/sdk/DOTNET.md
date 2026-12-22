@@ -12,10 +12,9 @@
 | Откуда | сетевые компоненты `dotnet` (10.0.16: .NET + ASP.NET Core, родной, 102 МиБ), `dotnet-icu` (данные ICU 72, 30 МиБ), `dotnet-linux` (мост, 139 МиБ) и `dotnet-sdk` (10.0.405, 615 МиБ) | в образе (`/bin/dotnet-lite`, 0,8 МБ) |
 | Что умеет | всё .NET 10: потоки, сеть, Kestrel/ASP.NET, JIT, P/Invoke, `Reflection.Emit`, ICU (с `dotnet-icu`), `Process.Start`, `FileSystemWatcher`, SQLite; с SDK - `dotnet new/run/build` в системе | базовая библиотека и WinForms из [`tools/dotnet`](../../tools/dotnet) (заморожена: новых возможностей не будет) |
 | Как идёт | **родной CoreCLR FossAi** (`/opt/dotnet/dotnet`, [план](../DOTNET_NATIVE_PLAN.md)) - одна программа без слоя Linux; SDK и программы с `.so` Linux - мост `dotnet-linux` (официальный linux-x64 через слой Linux) | интерпретатор IL `crates/clr-vm` |
-| Окна | Avalonia ([Avalonia.FossAi](avalonia.md)) через libfossai; WinForms на CoreCLR - в работе (ROADMAP) | WinForms |
+| Окна | WinForms FossAi (каркас `Microsoft.WindowsDesktop.App` в пакете `dotnet`, с 22.12 - ниже) и Avalonia ([Avalonia.FossAi](avalonia.md)) через libfossai | WinForms (по `--lite`) |
 
-Команда одна - `dotnet` (`/bin/dotnet`): стоит компонент `dotnet` - всё, кроме сборок WinForms (ссылка на
-`System.Windows.Forms`), запускает родной `/opt/dotnet/dotnet` прямо (без bash и корня Debian),
+Команда одна - `dotnet` (`/bin/dotnet`): стоит компонент `dotnet` - всё (с 22.12 и сборки WinForms), запускает родной `/opt/dotnet/dotnet` прямо (без bash и корня Debian),
 `/bin/dotnet` ждёт его и выходит с его кодом. Программа, у которой рядом лежат родные библиотеки Linux (`*.so`,
 кроме `libe_sqlite3.so` - SQLite есть в самом `dotnet`), уходит на мост `dotnet-linux`, если он стоит
 (`/opt/dotnet-linux/share/fossai/from-native.sh <каталог> <аргументы>`), иначе - подсказка поставить его.
@@ -36,6 +35,43 @@
 `Process.Start` - строка запуска до 255 байт, ребёнку не передаются окружение и `WorkingDirectory`, его поток
 ошибок идёт в журнал системы; `/proc` нет (`Process.GetProcesses`, `WorkingSet`); IPv6 нет; нативные пакеты
 NuGet - только SQLite (остальные - мост `dotnet-linux`); `DllImport("libc")` - список частых функций libc.
+
+## WinForms на CoreCLR (22.12)
+
+Наш WinForms и `System.Drawing` (бывшая часть corelib своей среды) перенесены на настоящий .NET:
+[`tools/dotnet-winforms`](../../tools/dotnet-winforms) - сборка `System.Windows.Forms` поверх BCL net10.0 и
+фасады `System.Drawing.Common`, `System.Windows.Forms.Primitives` (`[TypeForwardedTo]`). Они лежат в пакете `dotnet`
+(и в мосте `dotnet-linux`) подменным каркасом `shared/Microsoft.WindowsDesktop.App/10.0.16` - с именами, версиями
+10.0.0.0 и открытыми ключами сборок Microsoft (публичная подпись), поэтому программа `net10.0-windows`
+(`UseWindowsForms`), собранная обычным SDK на Windows, запускается **без пересборки**: `dotnet X.dll` ->
+родной CoreCLR (хост добавляет каркас в TPA по `X.runtimeconfig.json`) или мост (hostfxr находит каркас сам).
+Пакет `dotnet` без каркаса (старый) - WinForms по-прежнему у `dotnet-lite`. Сборка - `crate::winforms_core`
+(`xtask/src/winforms_core.rs`, `dotnet build` хоста при сборке пакета), около 0,3 МиБ.
+
+* **Окна, ввод, буфер, окно выбора файла** - вызовы FossAi через `Gate` (libfossai внутри родного `dotnet` или
+  `libfossai.so` моста, иначе `ioctl` шлюза) - те же файлы `Interop/*.cs`, что у Avalonia.FossAi (ссылками);
+  «Открыть»/«Сохранить» - `/bin/filedlg` через `posix_spawn`. Журнал - те же строки, что у своей среды
+  (`dotnet: window 'X' opened, WxH`), плюс `dotnet: WinForms on CoreCLR ...` при первом окне.
+* **Рисование и текст - на C#, без SkiaSharp**: растеризатор - перенос `crates/raster` (те же правила точки,
+  смешивания, градиентов и перьев GDI+, снятые пробами на Windows), шрифты - перенос `crates/ttf` (TrueType
+  системы `/usr/share/fonts/fossai`: Inter для Segoe UI/Arial/Tahoma, JetBrains Mono для Consolas/Courier,
+  DejaVu - запасной; жирный синтетический, курсива нет). Почему так: у родных программ нет загрузчика `.so`,
+  SkiaSharp/HarfBuzz пришлось бы вкомпоновывать в `dotnet` (+10 МиБ C++ и своя сборка), а мост нужен был бы
+  каждой WinForms-программе; свой код на C# идёт одинаково на родном и на мосте, и текст выходит тем же
+  шрифтом, что у стола. Кегль - настоящий (`Font("Segoe UI", 14)` - 14 пунктов), не растянутый растр.
+* **Масштаб стола (DPI)**: `Application.SetHighDpiMode(SystemAware/PerMonitor*)` (его зовёт
+  `ApplicationConfiguration.Initialize`) - `DeviceDpi` = 96 x масштаб, шрифты растут, формы с `AutoScaleMode.Dpi`
+  (`AutoScaleDimensions` - DPI дизайнера) или `Font` (средний знак шрифта дизайнера, 7 x 15 у Segoe UI 9 pt)
+  увеличиваются при показе, как у WinForms; `None` - размеры из кода, текст крупнее (как на Windows). Без
+  `SetHighDpiMode` (`DpiUnaware`) программа живёт в 96 dpi, а окно больше в «масштаб» раз - всё рисуется сразу в
+  точках экрана, чётко. Шаблон `fossai-winforms` - `AutoScaleMode.Dpi`.
+* **Проверка без стола** (Windows): `FOSSAI_WINFORMS_HEADLESS=<каталог>` - окна в памяти, кадры PNG,
+  `FOSSAI_WINFORMS_SCRIPT="wait 300; click 50 20; type abc; shot имя; close"`, `FOSSAI_WINFORMS_SCALE=1.5`,
+  `FOSSAI_WINFORMS_DPI=aware|unaware`, `FOSSAI_WINFORMS_FONTS=<каталоги шрифтов>`. Образцы `tools/dotnet/samples`
+  (`form winforms controls lists dialogs layout choices tabs keys drawing`) с `self-test` печатают то же, что под
+  настоящим WinForms Windows. Сценарий стенда - `winforms-coreclr`.
+* Чего нет: всё, чего не было в WinForms своей среды (список - [COMPAT.md](COMPAT.md)); событий изменения размера
+  окна человеком и колеса мыши (как у своей среды), курсива, кернинга, сложной вёрстки текста (RTL, лигатуры).
 
 ## Установка
 

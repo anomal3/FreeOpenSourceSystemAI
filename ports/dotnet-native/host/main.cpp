@@ -394,6 +394,10 @@ static int run(int argc, char **argv) {
             printf("Microsoft.AspNetCore.App " FOSSAI_DOTNET_VERSION " [%s] (FossAi native CoreCLR)\n",
                    (root + "/shared/Microsoft.AspNetCore.App").c_str());
         }
+        if (is_file(root + "/shared/Microsoft.WindowsDesktop.App/" FOSSAI_DOTNET_VERSION "/System.Windows.Forms.dll")) {
+            printf("Microsoft.WindowsDesktop.App " FOSSAI_DOTNET_VERSION " [%s] (FossAi WinForms)\n",
+                   (root + "/shared/Microsoft.WindowsDesktop.App").c_str());
+        }
         return 0;
     }
 
@@ -466,6 +470,17 @@ static int run(int argc, char **argv) {
         }
         add_dlls(asp, tpa);
         native_dirs += ":" + asp;
+    }
+    // WinForms FossAi (22.12): подменный каркас Microsoft.WindowsDesktop.App
+    // (tools/dotnet-winforms, пакет dotnet) - для программ net10.0-windows.
+    if (config.find("\"Microsoft.WindowsDesktop.App\"") != std::string::npos) {
+        std::string desktop = root + "/shared/Microsoft.WindowsDesktop.App/" FOSSAI_DOTNET_VERSION;
+        if (!is_file(desktop + "/System.Windows.Forms.dll")) {
+            fprintf(stderr, "dotnet: %s needs Microsoft.WindowsDesktop.App " FOSSAI_DOTNET_VERSION ", not found in %s\n",
+                    app.c_str(), desktop.c_str());
+            return 2;
+        }
+        add_dlls(desktop, tpa);
     }
     put("TRUSTED_PLATFORM_ASSEMBLIES", tpa.c_str());
     put("APP_PATHS", app_dir.c_str());

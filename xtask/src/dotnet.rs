@@ -294,6 +294,8 @@ pub fn build_linux() -> Result<()> {
         files.push((format!("lib/{name}"), data.clone(), 0o755));
     }
     files.push((String::from("lib/libfossai.so"), build_libfossai()?, 0o755));
+    // WinForms FossAi (22.12): тот же каркас Microsoft.WindowsDesktop.App, что у родного.
+    files.extend(crate::winforms_core::framework_files(RUNTIME_VERSION)?);
     files.push((String::from("share/fossai/env.sh"), ENV_SH.as_bytes().to_vec(), 0o644));
     files.push((String::from("share/fossai/from-native.sh"), FROM_NATIVE_SH.as_bytes().to_vec(), 0o755));
     files.push((String::from("bin/dotnet"), DOTNET_SH.as_bytes().to_vec(), 0o755));

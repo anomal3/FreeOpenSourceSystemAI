@@ -11,7 +11,7 @@
 |---|---|---|
 | Окно на Avalonia 11 | `dotnet new fossai-avalonia` | `/bin/dotnet` -> .NET 10 (компонент `dotnet`), платформа `Avalonia.FossAi` |
 | Веб-приложение ASP.NET Core | `dotnet new fossai-web` | `/bin/dotnet` -> .NET 10 с ASP.NET Core; по требованию |
-| WinForms | `dotnet new fossai-winforms` | своя среда (`runtime = "clr"`) |
+| WinForms | `dotnet new fossai-winforms` | `/bin/dotnet` -> .NET 10 компонента `dotnet` (каркас WinForms FossAi), без него - своя среда |
 | WPF (готовая программа Windows) | - | Proton + .NET Desktop Runtime в префиксе |
 
 ## Avalonia: платформа Avalonia.FossAi

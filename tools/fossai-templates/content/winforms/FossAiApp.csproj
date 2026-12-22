@@ -1,14 +1,14 @@
 <Project Sdk="Microsoft.NET.Sdk">
 
-  <!-- A program for FossAi (its own .NET runtime, /bin/dotnet).
-       Supported: net10.0-windows, WinForms, the base class library. NuGet packages with native code
-       and P/Invoke do not work. The build (Visual Studio, Rider, dotnet build) makes the .fpk package:
+  <!-- A program for FossAi (/bin/dotnet: the real .NET 10 of the dotnet component with the FossAi
+       WinForms framework, or the own runtime without it).
+       Supported: net10.0-windows, WinForms, the base class library. The build (Visual Studio, Rider, dotnet build) makes the .fpk package:
        bin\<Configuration>\<name>.fpk. Install it in FossAi with `pkg install <file>.fpk`
        or by double-clicking it in Files. Package description is in fossai.toml.
 
-       Программа для FossAi (своя среда .NET, /bin/dotnet).
-       Поддерживается: net10.0-windows, WinForms, базовая библиотека. NuGet-пакеты с машинным кодом
-       и P/Invoke не работают. Сборка (Visual Studio, Rider, dotnet build) сама делает пакет .fpk:
+       Программа для FossAi (/bin/dotnet: настоящий .NET 10 компонента dotnet с WinForms FossAi
+       или своя среда без него).
+       Поддерживается: net10.0-windows, WinForms, базовая библиотека. Сборка (Visual Studio, Rider, dotnet build) сама делает пакет .fpk:
        bin\<Конфигурация>\<имя>.fpk. Ставится командой `pkg install <файл>.fpk` или двойным
        щелчком в «Файлах». Описание пакета - в fossai.toml. -->
   <PropertyGroup>

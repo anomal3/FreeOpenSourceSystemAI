@@ -1,0 +1,38 @@
+<Project>
+
+  <!--
+    WinForms FossAi на настоящем .NET (CoreCLR, 22.12): подменный каркас
+    Microsoft.WindowsDesktop.App. Сборки носят имена, версии (10.0.0.0) и открытые
+    ключи сборок Microsoft (публичная подпись, PublicSign: закрытого ключа нет и не
+    нужно), чтобы программа net10.0-windows, собранная обычным SDK на Windows,
+    находила их без пересборки.
+
+    Детерминированно и без отладочной информации - как образцы tools/dotnet.
+  -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <LangVersion>latest</LangVersion>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <Deterministic>true</Deterministic>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
+    <EnableSourceLink>false</EnableSourceLink>
+    <DebugType>none</DebugType>
+    <GenerateDocumentationFile>false</GenerateDocumentationFile>
+    <AssemblyVersion>10.0.0.0</AssemblyVersion>
+    <FileVersion>10.0.16.0</FileVersion>
+    <InformationalVersion>10.0.16-fossai</InformationalVersion>
+    <Company>FossAi</Company>
+    <Product>FossAi WinForms (Microsoft.WindowsDesktop.App substitute)</Product>
+    <SignAssembly>true</SignAssembly>
+    <PublicSign>true</PublicSign>
+    <!-- CS0108/CS0114: члены, скрывающие базовые, как в исходной corelib.
+         CS0436: типы corelib с теми же именами, что в BCL, удалены; остаток -
+         ошибка, а не предупреждение (см. WarningsAsErrors). -->
+    <NoWarn>$(NoWarn);CS0108;CS0114;CS0649;CS0169;CS0414;CS0067;CS1591;CA1416</NoWarn>
+    <WarningsAsErrors>$(WarningsAsErrors);CS0436</WarningsAsErrors>
+    <SatelliteResourceLanguages>none</SatelliteResourceLanguages>
+  </PropertyGroup>
+
+</Project>

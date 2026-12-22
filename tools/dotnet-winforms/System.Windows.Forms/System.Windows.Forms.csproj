@@ -1,0 +1,28 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <!--
+    System.Windows.Forms FossAi на CoreCLR (22.12): WinForms и System.Drawing своей
+    среды (tools/dotnet/corelib, перенесено в Core/) поверх настоящей BCL net10.0.
+    Всё в одной сборке: System.Drawing.Common и System.Windows.Forms.Primitives -
+    фасады с [TypeForwardedTo] сюда (как программа, собранная против справочных
+    сборок Microsoft, ищет типы).
+
+    Окна, ввод и буфер - вызовы FossAi через libfossai (DllImport "fossai") или шлюз
+    /dev/fossai-sdk - тот же нижний слой, что у Avalonia.FossAi (Interop/ оттуда,
+    ссылками). Рисование - свой растеризатор (перенос crates/raster) и TrueType
+    (перенос crates/ttf) на C#: без SkiaSharp и без родных библиотек Linux, поэтому
+    идёт и на родном CoreCLR, и на мосте dotnet-linux.
+  -->
+  <PropertyGroup>
+    <AssemblyName>System.Windows.Forms</AssemblyName>
+    <RootNamespace>System.Windows.Forms</RootNamespace>
+    <AssemblyOriginatorKeyFile>..\keys\ecma.snk</AssemblyOriginatorKeyFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\fossai-sdk-dotnet\Avalonia.FossAi\Interop\Abi.cs" Link="Interop\Abi.cs" />
+    <Compile Include="..\..\fossai-sdk-dotnet\Avalonia.FossAi\Interop\Gate.cs" Link="Interop\Gate.cs" />
+    <Compile Include="..\..\fossai-sdk-dotnet\Avalonia.FossAi\Interop\Spawn.cs" Link="Interop\Spawn.cs" />
+  </ItemGroup>
+
+</Project>

@@ -57,9 +57,12 @@
   P/Invoke к библиотекам Linux (libc, OpenSSL, `libfossai.so` FossAi.Sdk), NuGet-пакеты со своими библиотеками
   (`runtimes/linux-x64/native`, например `Microsoft.Data.Sqlite`), `System.Reflection.Emit`, ICU; с `dotnet-sdk` -
   `dotnet new`, `dotnet run`, `dotnet build` прямо в системе. Цель - `net10.0` (переносимая сборка или
-  `-r linux-x64`). Сценарии `dotnet-core-console`, `dotnet-aspnet`, `dotnet-sdk-new`. Окон у него пока нет:
-  сборки WinForms (`net10.0-windows`, `UseWindowsForms`) `dotnet` сам отдаёт своей среде.
-- **Своя среда `dotnet-lite`** (заморожена) - для WinForms и малых программ:
+  `-r linux-x64`). Сценарии `dotnet-core-console`, `dotnet-aspnet`, `dotnet-sdk-new`. Окна - Avalonia и
+  (с 22.12) WinForms: сборки `net10.0-windows` (`UseWindowsForms`) идут на нём же через каркас
+  `Microsoft.WindowsDesktop.App` FossAi в пакете `dotnet` - тот же WinForms, что у своей среды (состав ниже), но
+  на настоящей BCL, со шрифтами TrueType в настоящем кегле и масштабом стола (`DeviceDpi`, `AutoScaleMode.Dpi`/`Font`),
+  подробно - [DOTNET.md](DOTNET.md), «WinForms на CoreCLR».
+- **Своя среда `dotnet-lite`** (заморожена; `dotnet --lite`, а WinForms - и когда пакета `dotnet` нет) - для WinForms и малых программ:
 
   (`runtime = "clr"`, `crates/clr-vm`, `crates/clr-meta`): сборки, собранные обычным
   .NET SDK, выполняются без переделки. Цель - `net10.0` или `net10.0-windows`; для окон -

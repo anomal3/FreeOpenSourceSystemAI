@@ -77,6 +77,7 @@ mod iconpack;
 mod util;
 mod wallpaper;
 mod version;
+mod winforms_core;
 
 use anyhow::Result;
 use clap::{Args, Parser, Subcommand};

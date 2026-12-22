@@ -616,7 +616,7 @@ extern "C" fn run(start: usize) -> ! {
     // SAFETY: значения пришли от ядра в том виде, в каком их описывает договор.
     let args = unsafe { Args::new(argc, argv) };
     // 21.12: `/bin/dotnet-lite` (the same file) and `dotnet --lite X.dll` are
-    // always this runtime; plain `dotnet` hands everything but WinForms over
+    // always this runtime; plain `dotnet` hands everything (WinForms too, 22.12) over
     // to the real .NET of the `dotnet` component, when it is installed.
     let lite_name = args.get(0).is_some_and(|zero| zero.rsplit('/').next() == Some("dotnet-lite"));
     let first = if args.get(1) == Some("--lite") { 2 } else { 1 };
@@ -781,10 +781,20 @@ fn linux_library(dir: &str) -> Option<String> {
     None
 }
 
+/// `FossAi.Sdk.dll` next to the program is older than 1.1.0: no P/Invoke
+/// entry `fossai_is_host` of the CoreCLR route in it.
+fn old_sdk(program: &str) -> bool {
+    let dir = program.rsplit_once('/').map_or("", |(head, _)| head);
+    let Ok(data) = load(&format!("{dir}/FossAi.Sdk.dll")) else { return false };
+    let needle = b"fossai_is_host";
+    !data.windows(needle.len()).any(|window| window == needle)
+}
+
 /// 21.12/22.12: hand the command over to the real .NET and leave with its
 /// code. Returns - this runtime runs the program: nothing real is installed
 /// (and the command is a `.dll` or nothing), or the assembly is WinForms
-/// (`System.Windows.Forms`), which only `dotnet-lite` draws for now.
+/// (`System.Windows.Forms`) and the component has no FossAi WinForms
+/// framework (`shared/Microsoft.WindowsDesktop.App`, 22.12).
 ///
 /// * `dotnet X.dll` - the native CoreCLR `/opt/dotnet/dotnet`, started
 ///   straight (no bash); a program with native libraries of Linux (`.so`) -
@@ -822,8 +832,19 @@ fn hand_over(args: &Args) {
         if let Ok(data) = load(&full) {
             let winforms = is_managed(&data)
                 && clr_vm::assembly_references(&data).is_ok_and(|names| names.iter().any(|name| name == "System.Windows.Forms"));
-            if winforms {
-                error("dotnet: WinForms assembly - dotnet-lite runs it\n");
+            // 22.12: WinForms goes to CoreCLR too - the FossAi WinForms framework
+            // (`Microsoft.WindowsDesktop.App`, tools/dotnet-winforms) of the
+            // package; only a package without it leaves the program to dotnet-lite.
+            let framework = |root: &str| exists(&format!("{root}/shared/Microsoft.WindowsDesktop.App"));
+            if winforms && !(native && framework("/opt/dotnet")) && !(!native && framework("/opt/dotnet-linux")) {
+                error("dotnet: WinForms assembly, no Microsoft.WindowsDesktop.App in the dotnet component - dotnet-lite runs it\n");
+                return;
+            }
+            // FossAi.Sdk before 1.1.0 knows only the own runtime (InternalCall):
+            // on CoreCLR it would take itself for Windows (Environment.UserName,
+            // a MessageBox instead of the toast). Such a package stays there.
+            if winforms && old_sdk(&full) {
+                error("dotnet: WinForms assembly with FossAi.Sdk 1.0 (no CoreCLR support) - dotnet-lite runs it\n");
                 return;
             }
         }

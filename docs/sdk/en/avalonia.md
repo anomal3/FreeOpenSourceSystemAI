@@ -11,7 +11,7 @@ Windows programs through Proton - see below what is checked.
 |---|---|---|
 | An Avalonia 11 window | `dotnet new fossai-avalonia` | `/bin/dotnet` -> .NET 10 (component `dotnet`), platform `Avalonia.FossAi` |
 | An ASP.NET Core web application | `dotnet new fossai-web` | `/bin/dotnet` -> .NET 10 with ASP.NET Core; on demand |
-| WinForms | `dotnet new fossai-winforms` | the own runtime (`runtime = "clr"`) |
+| WinForms | `dotnet new fossai-winforms` | `/bin/dotnet` -> .NET 10 of the `dotnet` component (FossAi WinForms framework), without it - the own runtime |
 | WPF (a ready Windows program) | - | Proton + .NET Desktop Runtime in the prefix |
 
 ## Avalonia: the Avalonia.FossAi platform

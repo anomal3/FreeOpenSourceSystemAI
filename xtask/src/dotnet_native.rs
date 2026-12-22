@@ -85,6 +85,11 @@ pub fn build_package(out: &Path) -> Result<()> {
         let mode = if rel == "dotnet" { 0o755 } else { 0o644 };
         builder.file(&Entry { path: rel.clone(), mode, uid: 0, gid: 0, data });
     }
+    // WinForms FossAi (22.12): каркас Microsoft.WindowsDesktop.App (crate::winforms_core).
+    for (rel, data, mode) in crate::winforms_core::framework_files(VERSION)? {
+        bytes += data.len();
+        builder.file(&Entry { path: rel, mode: mode as u16, uid: 0, gid: 0, data });
+    }
     fs::create_dir_all(out.parent().unwrap())?;
     fs::write(out, builder.finish()).with_context(|| format!("не удалось записать {}", out.display()))?;
     say!("dotnet (родной): {} - {} файлов, {} МиБ", out.display(), files.len(), bytes >> 20);
