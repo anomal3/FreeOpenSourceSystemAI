@@ -22937,6 +22937,22 @@ pub const ALL: &[Scenario] = &[
             Step::Await("ELF", 30_000),
             Step::Line("printf abc\\n | xargs printf nu-x-%s\\n"),
             Step::Await("nu-x-abc", 60_000),
+            // 23.12: batches of what one launch takes (255 bytes, 32 words):
+            // `find -exec ... {} +` started nothing, `xargs` lost the words
+            // after the 32nd.
+            Step::Line("seq 70 | tee ~/nu70"),
+            Step::Wait(2_000),
+            Step::Line("xargs -a ~/nu70 printf w%s\\n | awk END{print(NR*100+3)}"),
+            Step::Await("7003", 60_000),
+            Step::Line("mkdir ~/nuex"),
+            Step::Line("seq 50 | split -l 1 - ~/nuex/part-with-a-long-name-"),
+            Step::Wait(4_000),
+            Step::Line("find ~/nuex -type f -exec sha256sum {} + | awk /part-/{n++}END{print(n*100+7)}"),
+            Step::Await("5007", 180_000),
+            Step::Line("printf in-the-pipe\\n | coreutils env sed s/in-the/out-of-the/"),
+            Step::Await("out-of-the-pipe", 60_000),
+            Step::Absent("not supported on this platform"),
+            Step::Absent("Cannot fit a single argument"),
             Step::Absent("KERNEL PANIC"),
         ],
     },
@@ -22988,22 +23004,6 @@ pub const ALL: &[Scenario] = &[
             // (`/var/tmp` - это `/tmp` слоя Linux); ls и cp - её встроенные,
             // родные - через `coreutils`.
             // Остатки прерванного прогона (диск цепочки переживает прогоны).
-            // 23.12: batches of what one launch takes (255 bytes, 32 words):
-            // `find -exec ... {} +` started nothing, `xargs` lost the words
-            // after the 32nd.
-            Step::Line("seq 70 | tee ~/nu70"),
-            Step::Wait(2_000),
-            Step::Line("xargs -a ~/nu70 printf w%s\\n | awk END{print(NR*100+3)}"),
-            Step::Await("7003", 60_000),
-            Step::Line("mkdir ~/nuex"),
-            Step::Line("seq 50 | split -l 1 - ~/nuex/part-with-a-long-name-"),
-            Step::Wait(4_000),
-            Step::Line("find ~/nuex -type f -exec sha256sum {} + | awk /part-/{n++}END{print(n*100+7)}"),
-            Step::Await("5007", 180_000),
-            Step::Line("printf in-the-pipe\\n | coreutils env sed s/in-the/out-of-the/"),
-            Step::Await("out-of-the-pipe", 60_000),
-            Step::Absent("not supported on this platform"),
-            Step::Absent("Cannot fit a single argument"),
             Step::Line("coreutils rm -rf /var/tmp/ns /var/tmp/nscopy /var/tmp/nsa"),
             Step::Wait(1_000),
             Step::Line("coreutils mkdir -p /var/tmp/ns/d"),
@@ -37379,6 +37379,9 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // 23.12 (Роман обновился до 0.9.1384 и остался со старым WordCraft):
+    // пакет выпуска 14.12 открывает любой файл пустым - open() его libc
+    // отвергал O_NONBLOCK. Обновление системы обязано его заменить.
     Scenario {
         name: "craft-update",
         about: "23.12: WordCraft 0.18.1 прошлого выпуска открывает .docx со стола пустым (в журнале - could not be read as a file); sysupdate install, перезагрузка, refresh ставит WordCraft этого выпуска - тот же файл (документ Word с таблицей, имя с тире и №) открывается с текстом. Нужен build/craft-old/wordcraft-0.18.1.fpk: gh release download craft-packages -p x86_64-wordcraft-0.18.1.fpk.",

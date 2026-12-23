@@ -612,6 +612,9 @@ fn launch(ptr: usize) -> i64 {
     // закрывает их он сам. См. договор `SYS_PIPE` — там же сказано, чем грозит
     // забывчивость.
     let ends = super::with_current(|program| {
+        // 23.12: the caller's own standard streams (0 and 1) are no places of
+        // its table: a pipe it was started with goes on to the child, a
+        // terminal stays one (`find -exec ... | tee` printed past the pipe).
         let stdin = if request.stdin == LAUNCH_KEEP {
             Ok(None)
         } else {
@@ -620,9 +623,6 @@ fn launch(ptr: usize) -> i64 {
                 end => end.map(Some),
             }
         };
-        // 23.12: the caller's own standard streams (0 and 1) are no places of
-        // its table: a pipe it was started with goes on to the child, a
-        // terminal stays one (`find -exec ... | tee` printed past the pipe).
         let stdout = if request.stdout == LAUNCH_KEEP {
             Ok(None)
         } else {
