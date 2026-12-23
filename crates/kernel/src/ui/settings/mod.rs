@@ -2369,7 +2369,7 @@ impl SettingsView {
             pass.text(Role::Body, tx, paint::baseline(ctx, Role::Body, field), room, &self.search, p.ink);
             let width = ctx.face(Role::Body).width(&self.search).min(room);
             let caret = Rect::new(tx + width as i32 + 1, field.y + ctx.px(9) as i32, ctx.px(2), field.h.saturating_sub(ctx.px(18)));
-            pass.on(|s| s.fill(caret, p.acc));
+            pass.on(|s| mini_ui::caret::draw(s, caret, p.acc));
         } else {
             pass.text(Role::Body, tx, paint::baseline(ctx, Role::Body, field), room, "Найти параметр", p.ink5);
         }

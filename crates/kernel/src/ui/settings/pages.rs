@@ -1636,7 +1636,7 @@ fn text_field(pass: &mut Pass, rect: Rect, text: &str, active: bool, focused: bo
     pass.text(Role::Mono, x, baseline, room, text, p.ink);
     if active {
         let caret = Rect::new(x + width as i32 + ctx.px(1) as i32, rect.y + ctx.px(6) as i32, ctx.px(2), rect.h.saturating_sub(ctx.px(12)));
-        pass.on(|s| s.fill(caret, p.acc));
+        pass.on(|s| mini_ui::caret::draw(s, caret, p.acc));
     }
 }
 

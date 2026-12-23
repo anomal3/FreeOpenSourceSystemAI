@@ -18,7 +18,9 @@
 //!
 //! `filedlg --stdin`: запрос — строки `ключ\tзначение` в стандартный ввод
 //! (`user_progs::filedlg::request_text`), ответ — строка
-//! `filedlg::ANSWER` + `ok\t<путь>` или `cancel` в стандартный вывод.
+//! `filedlg::ANSWER` + `ok\t<путь>` или `cancel` в стандартный вывод. Со
+//! строкой запроса `multi\t1` (23.12) можно выбрать несколько файлов, и пути
+//! в ответе идут подряд: `ok\t<путь>\t<путь>…`.
 //! Для проверки руками: `filedlg open|save|folder [папка] [имя]` — ответ
 //! печатается так же.
 //!
@@ -113,7 +115,8 @@ impl Picker {
 impl App for Picker {
     /// Smallest window (24.11, WM SDK): places, the file table and the name row with its buttons.
     fn size_limits(&self) -> app::SizeLimits {
-        app::SizeLimits::min(560, 380)
+        // 23.12: и на экране 1280×720 при 200 % кнопки остаются видны.
+        app::SizeLimits::min(480, 290)
     }
 
     fn draw(&self, s: &mut Surface, area: Rect, ctx: Ctx) {
@@ -123,6 +126,11 @@ impl App for Picker {
     fn key_with(&mut self, code: u32, mods: i32, latin: u32) -> bool {
         let outcome = self.dialog.key(&self.host, code, mods, latin);
         self.handle(outcome)
+    }
+
+    fn click_with(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32, mods: i32) -> bool {
+        self.dialog.set_mods(mods);
+        self.click(area, ctx, x, y)
     }
 
     fn click(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {

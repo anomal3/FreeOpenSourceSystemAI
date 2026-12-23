@@ -1000,7 +1000,7 @@ fn wifi_list(ctx: Ctx, s: &mut Surface, part: &WifiPart, (ox, oy): (i32, i32), r
                 let text_x = field.x + px(10) as i32;
                 paint::text(fctx, s, Role::Body, text_x, paint::baseline(fctx, Role::Body, field), &shown, p.ink);
                 let caret_x = text_x + body.width(&shown) as i32 + px(1) as i32;
-                s.fill(Rect::new(caret_x, field.y + px(8) as i32, px(1).max(2), field.h - px(16)), p.acc);
+                mini_ui::caret::draw(s, Rect::new(caret_x, field.y + px(8) as i32, px(1).max(2), field.h - px(16)), p.acc);
                 push(field, Action::WifiField);
                 cy += px(34) as i32;
                 if let Some(error) = error {

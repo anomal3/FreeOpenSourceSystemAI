@@ -79,6 +79,14 @@ fn cwd() -> String {
     if now.is_empty() { ui::context::home_dir() } else { now }
 }
 
+/// Папка новой вкладки `session`: домашняя или та, где стоит вкладка `from`
+/// (23.12; номера вкладок используются снова, и папка прежней не должна
+/// доставаться новой).
+fn start_dir(session: usize, from: Option<usize>) {
+    let dir = from.and_then(|from| CWD.get(from)).map(|slot| slot.lock().clone()).unwrap_or_default();
+    *CWD[session].lock() = dir;
+}
+
 /// Another person signed in (23.12): every shell starts in their home.
 pub fn forget_dirs() {
     for slot in &CWD {
@@ -477,6 +485,7 @@ fn run(primary: bool) {
             for request in ui::take_tab_requests() {
                 match request {
                     ui::TabRequest::New => session::open(),
+                    ui::TabRequest::Duplicate(tab) => session::open_from(Some(tab)),
                     ui::TabRequest::Close(tab) => session::close(tab),
                 }
             }
@@ -4308,6 +4317,7 @@ fn foreground(id: sched::TaskId, label: &str) {
             for request in ui::take_tab_requests() {
                 match request {
                     ui::TabRequest::New => session::open(),
+                    ui::TabRequest::Duplicate(tab) => session::open_from(Some(tab)),
                     ui::TabRequest::Close(tab) => session::close(tab),
                 }
             }

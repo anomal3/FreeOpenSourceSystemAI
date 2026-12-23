@@ -317,7 +317,7 @@ impl Start {
             // Курсор — черта акцента за последним знаком.
             let caret_x = if self.query.is_empty() { text_x } else { text_x + typed as i32 + ctx.px(2) as i32 };
             let caret = Rect::new(caret_x, field.y + (field.h as i32 - ctx.px(18) as i32) / 2, ctx.px(1).max(1), ctx.px(18));
-            draw::rounded(&mut self.surface, caret, 0, p.acc, 255);
+            mini_ui::caret::draw(&mut self.surface, caret, p.acc);
         }
         if !self.query.is_empty() {
             paint::text(ctx, &mut self.surface, Role::MonoSmall, field.right() - ctx.px(14) as i32 - count_w as i32, paint::baseline(ctx, Role::MonoSmall, field), &count, p.ink4);

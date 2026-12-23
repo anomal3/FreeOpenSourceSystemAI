@@ -73,11 +73,18 @@ pub fn closing(session: usize) -> bool {
 
 /// Открыть вкладку: завести её номер, сетку в окне и задачу оболочки.
 pub fn open() {
+    open_from(None);
+}
+
+/// То же в папке вкладки `from` (23.12, «Дублировать»).
+pub fn open_from(from: Option<usize>) {
     let Some(session) = (1..MAX_SESSIONS).find(|&session| !ALIVE[session].load(Ordering::Acquire) && !STARTING[session].load(Ordering::Acquire)) else {
         crate::kprintln!("  terminal    : no room for another tab ({MAX_SESSIONS} at most)");
         return;
     };
     KEYS[session].lock().clear();
+    super::start_dir(session, from);
+    crate::ui::forget_tab_color(session);
     CLOSING[session].store(false, Ordering::Release);
     ALIVE[session].store(true, Ordering::Release);
     if !crate::ui::add_tab(session) {

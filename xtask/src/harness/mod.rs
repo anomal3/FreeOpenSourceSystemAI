@@ -4838,7 +4838,7 @@ fn prepare_drives(
             }
             // Craft (21.12): the packages built now, not the ones the disk got
             // when it was installed - `pkg` would keep the older program.
-            if matches!(scenario.name, "craft-open-save" | "files-open-types") {
+            if matches!(scenario.name, "craft-open-save" | "craft-save-as" | "files-open-types") {
                 for (name, bytes) in crate::craft::packages(arch)? {
                     crate::package::place_media_file(&disk, &name, &bytes)?;
                 }

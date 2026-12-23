@@ -375,12 +375,16 @@ impl Prompt {
             draw::rounded(s, field, px(theme::R_ROW), fill, 255);
             draw::rounded_stroke(s, field, px(theme::R_ROW), if self.wrong.is_some() { p.bad } else { p.acc }, 255);
             if self.typed.is_empty() {
-                let hint = Rect::new(field.x + px(12) as i32, field.y, field.w.saturating_sub(px(24)), field.h);
+                let hint = Rect::new(field.x + px(16) as i32, field.y, field.w.saturating_sub(px(28)), field.h);
                 put(s, Role::Body, hint, &self.placeholder, p.ink4);
+                mini_ui::caret::draw(s, Rect::new(field.x + px(12) as i32, field.y + px(9) as i32, px(1).max(2), field.h - px(18)), p.acc);
             } else {
-                for index in 0..self.typed.chars().count().min(32) as i32 {
+                let count = self.typed.chars().count().min(32) as i32;
+                for index in 0..count {
                     draw::circle(s, field.x + px(18) as i32 + index * px(12) as i32, field.y + field.h as i32 / 2, px(3), p.ink, 255);
                 }
+                let after = field.x + px(18) as i32 + (count - 1) * px(12) as i32 + px(7) as i32;
+                mini_ui::caret::draw(s, Rect::new(after, field.y + px(9) as i32, px(1).max(2), field.h - px(18)), p.acc);
             }
             if let Some(wrong) = &self.wrong {
                 put(s, Role::Caption, line(190, 20), wrong, p.bad_ink);

@@ -24,6 +24,14 @@ pub mod dpi {
         pub height: P,
     }
 
+    impl PhysicalSize<u32> {
+        /// Размер в точках макета (мониторов у заглушки нет, не зовётся).
+        pub fn to_logical<X: From<f32>>(&self, scale_factor: f64) -> LogicalSize<X> {
+            let part = |v: u32| X::from((f64::from(v) / scale_factor) as f32);
+            LogicalSize { width: part(self.width), height: part(self.height) }
+        }
+    }
+
     impl<P> PhysicalSize<P> {
         pub const fn new(width: P, height: P) -> Self {
             Self { width, height }
@@ -40,6 +48,15 @@ pub mod dpi {
     pub struct LogicalPosition<P> {
         pub x: P,
         pub y: P,
+    }
+}
+
+pub mod event_loop {
+    /// Построитель цикла событий: на FreeOS его никто не строит (окно —
+    /// у нашего eframe), тип нужен функциям, которые его настраивают.
+    #[derive(Debug, Default)]
+    pub struct EventLoopBuilder<T: 'static> {
+        _event: std::marker::PhantomData<T>,
     }
 }
 
@@ -62,7 +79,7 @@ pub mod monitor {
     use crate::dpi::{PhysicalPosition, PhysicalSize};
 
     /// Монитор (на FreeOS никогда не создаётся).
-    #[derive(Debug, Clone, PartialEq, Eq)]
+    #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct MonitorHandle {
         _private: (),
     }

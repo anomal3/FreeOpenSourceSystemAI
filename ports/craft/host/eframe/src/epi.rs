@@ -120,11 +120,37 @@ pub struct NativeOptions {
     pub persistence_path: Option<std::path::PathBuf>,
     pub dithering: bool,
     pub clipboard_shortcuts: bool,
+    /// Настройка цикла событий winit: у FreeOS его нет, не зовётся.
+    pub event_loop_builder: Option<EventLoopBuilderHook>,
+    /// Окно ли корень (fork egui авторов Craft): у FreeOS — всегда окно.
+    pub root_viewport_mode: RootViewportMode,
+    /// Ввод дочерних окон (fork egui авторов Craft): у FreeOS они внутри
+    /// главного, не зовётся.
+    pub viewport_hooks: Option<std::sync::Arc<dyn ViewportHooks>>,
+}
+
+/// Как у fork-а eframe: перехват ввода окон, кроме корневого.
+pub trait ViewportHooks: Send + Sync {
+    fn raw_input(&self, _ctx: &egui::Context, _raw: &mut egui::RawInput) {}
+}
+
+/// Как у eframe: правка построителя цикла событий winit.
+pub type EventLoopBuilderHook = Box<dyn FnOnce(&mut winit::event_loop::EventLoopBuilder<UserEvent>)>;
+
+/// Событие цикла eframe (у FreeOS не посылается).
+#[derive(Debug)]
+pub enum UserEvent {}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RootViewportMode {
+    #[default]
+    Windowed,
+    Windowless,
 }
 
 impl Clone for NativeOptions {
     fn clone(&self) -> Self {
-        Self { viewport: self.viewport.clone(), persistence_path: self.persistence_path.clone(), ..*self }
+        Self { viewport: self.viewport.clone(), persistence_path: self.persistence_path.clone(), event_loop_builder: None, viewport_hooks: self.viewport_hooks.clone(), ..*self }
     }
 }
 
@@ -143,6 +169,9 @@ impl Default for NativeOptions {
             persistence_path: None,
             dithering: true,
             clipboard_shortcuts: true,
+            event_loop_builder: None,
+            root_viewport_mode: RootViewportMode::default(),
+            viewport_hooks: None,
         }
     }
 }

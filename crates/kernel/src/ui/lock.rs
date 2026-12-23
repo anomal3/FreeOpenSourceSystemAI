@@ -464,7 +464,9 @@ impl Lock {
         let pin = self.method == Method::Pin;
         if self.typed.is_empty() {
             let placeholder = if pin { "ПИН-код" } else { "Пароль" };
-            paint::text_clipped(fctx, s, Role::Body, field.x + px(14) as i32, paint::baseline(fctx, Role::Body, field), field.w - px(28), placeholder, p.ink4);
+            let tx = field.x + px(14) as i32;
+            paint::text_clipped(fctx, s, Role::Body, tx + px(4) as i32, paint::baseline(fctx, Role::Body, field), field.w - px(32), placeholder, p.ink4);
+            mini_ui::caret::draw(s, Rect::new(tx, field.y + px(10) as i32, px(1).max(2), field.h - px(20)), WHITE);
         } else {
             let count = self.typed.chars().count().min(24) as i32;
             let step = if pin { px(18) as i32 } else { px(12) as i32 };
@@ -472,6 +474,8 @@ impl Lock {
             for index in 0..count {
                 draw::circle(s, start + index * step, field.y + field.h as i32 / 2, px(if pin { 4 } else { 3 }), WHITE, 255);
             }
+            let after = start + (count - 1) * step + px(if pin { 10 } else { 7 }) as i32;
+            mini_ui::caret::draw(s, Rect::new(after, field.y + px(10) as i32, px(1).max(2), field.h - px(20)), WHITE);
         }
         let wait = signin::attempt_allowed().err();
         self.shown_wait = wait;

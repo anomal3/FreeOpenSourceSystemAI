@@ -2314,6 +2314,21 @@ impl Window {
         true
     }
 
+    /// Полоса вкладок заново: сменился цвет вкладки (23.12).
+    pub fn redraw_tabs(&mut self) {
+        self.draw_strip(true);
+    }
+
+    /// Каретка сменила фазу (23.12): перерисовать то, где стоит поле ввода, -
+    /// имя вкладки или страницу «Параметров».
+    pub fn caret_redraw(&mut self) {
+        if self.tab_edit.is_some() {
+            self.draw_strip(true);
+        } else if matches!(self.content, Content::Settings(_) | Content::Dialog(_)) {
+            self.redraw_content();
+        }
+    }
+
     /// Правят ли сейчас имя вкладки.
     #[must_use]
     pub const fn renaming(&self) -> bool {
@@ -2504,10 +2519,31 @@ impl Window {
                     self.surface.fill(Rect::new(tab.x, bottom - ctx.px(2) as i32, tab.w, ctx.px(2)), mini_ui::text::TERM_BG);
                 }
             }
+            // Цвет вкладки (23.12, как в Windows Terminal): видимая - целиком,
+            // остальные - приглушённо, под указателем ярче.
+            let color = super::tab_color(session);
+            if let Some((color, _)) = color {
+                if active {
+                    draw::rounded(&mut self.surface, tab, ctx.px(6), color, 255);
+                    let half = tab.h / 2;
+                    self.surface.fill(Rect::new(tab.x, tab.y + half as i32, tab.w, tab.h - half), color);
+                } else {
+                    let inset = ctx.px(3);
+                    let plate = Rect::new(tab.x + inset as i32, tab.y + inset as i32, tab.w.saturating_sub(inset * 2), tab.h.saturating_sub(inset * 2));
+                    draw::rounded(&mut self.surface, plate, ctx.px(5), color, if tab_hot { 200 } else { 130 });
+                }
+            }
             // Имя правят прямо во вкладке: рамка акцентом и курсор в конце.
             let editing = self.tab_edit.as_ref().filter(|(item, _)| *item == session).map(|(_, text)| text.clone());
             let title = editing.clone().unwrap_or_else(|| self.tab_title(session));
-            let ink = if active || editing.is_some() { mini_ui::text::TERM_FG } else { p.ink4 };
+            let ink = match color {
+                // Тёмная подпись на светлых цветах (жёлтый), белая - на прочих.
+                Some((_, true)) if active => mini_ui::Color::rgb(0x10, 0x12, 0x16),
+                Some(_) if active => mini_ui::Color::rgb(0xFF, 0xFF, 0xFF),
+                Some(_) => p.ink,
+                None if active || editing.is_some() => mini_ui::text::TERM_FG,
+                None => p.ink4,
+            };
             let glyph = ctx.px(12);
             glyphicon::draw(
                 &mut self.surface,
@@ -2541,7 +2577,7 @@ impl Window {
                     paint::text_clipped(ctx, &mut self.surface, Role::Body, text_x, paint::baseline(ctx, Role::Body, tab), room, &title, mini_ui::text::TERM_FG);
                 }
                 let caret = text_x + ctx.face(Role::Body).width(&title).min(room) as i32 + 1;
-                self.surface.fill(Rect::new(caret, field.y + ctx.px(4) as i32, ctx.px(1).max(1), field.h.saturating_sub(ctx.px(8))), mini_ui::text::TERM_FG);
+                mini_ui::caret::draw(&mut self.surface, Rect::new(caret, field.y + ctx.px(4) as i32, ctx.px(1).max(1), field.h.saturating_sub(ctx.px(8))), mini_ui::text::TERM_FG);
             }
             let cross = ctx.px(10);
             // The cross under the pointer: a light plate and a brighter

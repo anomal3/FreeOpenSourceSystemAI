@@ -2484,6 +2484,39 @@ impl Compositor {
         self.icon_damage(damage);
     }
 
+    /// Каретка сменила фазу (23.12): перерисовать то, где может стоять поле
+    /// ввода. Лишнего не бывает: если каретки в нём не оказалось,
+    /// `mini_ui::caret::due` больше не позовёт.
+    pub fn caret_tick(&mut self) {
+        if self.lock.is_some() {
+            return self.redraw_lock();
+        }
+        if let Some((prompt, surface)) = self.uac.as_mut() {
+            prompt.draw(surface, self.scale);
+            return self.repaint_all();
+        }
+        if self.icons.editing().is_some() {
+            // Подпись значка рисует сборка кадра, а не поверхность: каретка
+            // отметится сама, когда кадр дойдёт до значка.
+            let damage = self.icons.edit_area();
+            self.icon_damage(damage);
+        }
+        if self.menu_open() {
+            if let Some(menu) = self.menu.as_mut() {
+                menu.caret_redraw();
+            }
+            self.mark_menu_area();
+        }
+        if self.tray_pop_typing() {
+            self.tray_pop_refresh();
+        }
+        if let Some(app) = self.focused_app() {
+            if let Some(window) = self.find(app) {
+                window.caret_redraw();
+            }
+        }
+    }
+
     /// Начать правку подписи значка на месте.
     pub fn start_icon_edit(&mut self, index: usize) {
         let damage = self.icons.start_edit(index);

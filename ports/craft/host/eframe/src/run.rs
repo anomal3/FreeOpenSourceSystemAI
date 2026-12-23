@@ -41,6 +41,7 @@ pub(crate) fn run(app_name: &str, options: NativeOptions, egui_ctx: Option<egui:
     // больше экрана: приложениям Craft нужны 1440×900, а экран QEMU 1024×768.
     let window = Window::open(&title, size.x.max(64.0) as u32, size.y.max(48.0) as u32, resizable)
         .ok_or_else(|| Error::Window(String::from("freeos_window_open failed")))?;
+    crate::freeos::set_main_window(window.id());
     println!("eframe: {title}: window {}x{}", window.width.get(), window.height.get());
 
     let ctx = egui_ctx.unwrap_or_default();
@@ -128,7 +129,7 @@ pub(crate) fn run(app_name: &str, options: NativeOptions, egui_ctx: Option<egui:
             screen_rect: Some(rect),
             time: Some(started.elapsed().as_secs_f64()),
             events: std::mem::take(&mut events),
-            focused: true,
+            focused: input.focused(),
             ..Default::default()
         };
         {
@@ -137,7 +138,7 @@ pub(crate) fn run(app_name: &str, options: NativeOptions, egui_ctx: Option<egui:
             info.inner_rect = Some(rect);
             info.outer_rect = Some(rect);
             info.monitor_size = (sw > 0).then(|| egui::vec2(sw as f32, sh as f32));
-            info.focused = Some(true);
+            info.focused = Some(input.focused());
             info.minimized = Some(false);
             info.maximized = Some(false);
             info.fullscreen = Some(false);

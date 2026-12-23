@@ -148,9 +148,18 @@ impl Filter {
     /// масками: «Текстовые файлы (*.txt; *.log)».
     #[must_use]
     pub fn new(label: &str, exts: &[&str]) -> Self {
+        // Программы называют одно расширение по-разному (docx, DOCX): в подписи
+        // и в списке - по разу.
+        let mut seen: Vec<String> = Vec::new();
+        for ext in exts.iter().map(|ext| ext.to_ascii_lowercase()) {
+            if !seen.contains(&ext) {
+                seen.push(ext);
+            }
+        }
+        let exts = seen;
         let masks: Vec<String> = exts.iter().map(|ext| format!("*.{ext}")).collect();
         let label = if masks.is_empty() { label.to_string() } else { format!("{label} ({})", masks.join("; ")) };
-        Self { label, exts: exts.iter().map(|ext| ext.to_ascii_lowercase()).collect() }
+        Self { label, exts }
     }
 
     /// «Все файлы (*.*)».
@@ -189,25 +198,28 @@ pub struct Options {
     /// поверх окна программы: заголовок, крестик и тень рисует стол, окно
     /// занимает всю поверхность.
     pub windowed: bool,
+    /// Можно выбрать несколько файлов (23.12; «Открыть»): Ctrl и Shift со
+    /// щелчком, Ctrl+A. Ответ тогда — пути через табуляцию.
+    pub multi: bool,
 }
 
 impl Options {
     /// «Открыть»: все файлы, без имени.
     #[must_use]
     pub fn open() -> Self {
-        Self { mode: Mode::Open, title: None, dir: None, name: String::new(), filters: vec![Filter::all()], filter: 0, add_extension: false, windowed: false }
+        Self { mode: Mode::Open, title: None, dir: None, name: String::new(), filters: vec![Filter::all()], filter: 0, add_extension: false, windowed: false, multi: false }
     }
 
     /// «Сохранить как» с именем по умолчанию.
     #[must_use]
     pub fn save(name: &str) -> Self {
-        Self { mode: Mode::Save, title: None, dir: None, name: name.to_string(), filters: vec![Filter::all()], filter: 0, add_extension: true, windowed: false }
+        Self { mode: Mode::Save, title: None, dir: None, name: name.to_string(), filters: vec![Filter::all()], filter: 0, add_extension: true, windowed: false, multi: false }
     }
 
     /// «Выбор папки».
     #[must_use]
     pub fn folder() -> Self {
-        Self { mode: Mode::Folder, title: None, dir: None, name: String::new(), filters: vec![Filter::all()], filter: 0, add_extension: false, windowed: false }
+        Self { mode: Mode::Folder, title: None, dir: None, name: String::new(), filters: vec![Filter::all()], filter: 0, add_extension: false, windowed: false, multi: false }
     }
 
     /// Отдельным окном стола.
@@ -718,9 +730,12 @@ impl Line {
             }
         }
         paint::text_clipped(ctx, s, Role::Body, rect.x, y, rect.w, &visible, ink);
-        if focused && self.range().is_none() {
-            let x = x_of(self.caret);
-            s.fill(Rect::new(x, y - ctx.px(1) as i32, ctx.px(1).max(2), u32::from(face.line) + ctx.px(2)), p.ink);
+        // И при выделении: каретка стоит у того его конца, который двигают.
+        if focused {
+            let wide = ctx.px(1).max(2);
+            // Край поля: последняя точка текста уже занимает всю ширину.
+            let x = x_of(self.caret).min(rect.right() - wide as i32).max(rect.x);
+            crate::caret::draw(s, Rect::new(x, y - ctx.px(1) as i32, wide, u32::from(face.line) + ctx.px(2)), p.ink);
         }
     }
 }
@@ -851,6 +866,14 @@ pub struct FileDialog {
     geometry: Cell<Option<(Ctx, Rect)>>,
     /// Отдельное окно стола (см. [`Options::windowed`]).
     windowed: bool,
+    /// Несколько файлов (см. [`Options::multi`]): пути выбранных, если их
+    /// больше одного, от какой строки тянет Shift и модификаторы щелчка.
+    multi: bool,
+    marked: Vec<String>,
+    pivot: usize,
+    mods: i32,
+    /// Показывать файлы с точкой в начале (Ctrl+H).
+    show_hidden: bool,
 }
 
 impl FileDialog {
@@ -918,6 +941,11 @@ impl FileDialog {
             hover: None,
             geometry: Cell::new(None),
             windowed: options.windowed,
+            multi: options.multi && options.mode == Mode::Open,
+            marked: Vec::new(),
+            pivot: 0,
+            mods: 0,
+            show_hidden: false,
         };
         dialog.places = dialog.make_places(host);
         dialog.reload(host);
@@ -1033,7 +1061,7 @@ impl FileDialog {
                     let filter = &self.filters[self.filter];
                     for item in items {
                         let hidden = !item.dir && (self.mode == Mode::Folder || !filter.matches(&item.name));
-                        if item.name.starts_with('.') || hidden {
+                        if (item.name.starts_with('.') && !self.show_hidden) || hidden {
                             continue;
                         }
                         let (icon, kind) = host.kind(&item.name, item.dir);
@@ -1079,6 +1107,7 @@ impl FileDialog {
             })
         });
         self.shown = shown;
+        self.marked.clear();
         self.selected = None;
         self.top = 0;
     }
@@ -1219,8 +1248,59 @@ impl FileDialog {
         self.selected.and_then(|at| self.shown.get(at)).map(|index| &self.rows[*index])
     }
 
+    /// Модификаторы следующего щелчка (`MOD_CTRL`, `MOD_SHIFT`).
+    pub fn set_mods(&mut self, mods: i32) {
+        self.mods = mods;
+    }
+
+    /// Щелчок по строке с Ctrl или Shift, когда выбирают несколько файлов.
+    fn mark(&mut self, at: usize, ctrl: bool) {
+        let path = |dialog: &Self, at: usize| dialog.shown.get(at).map(|index| &dialog.rows[*index]).filter(|row| !row.dir).map(|row| row.path.clone());
+        if self.marked.is_empty() {
+            self.marked.extend(self.selected.and_then(|at| path(self, at)));
+        }
+        if ctrl {
+            if let Some(path) = path(self, at) {
+                match self.marked.iter().position(|item| *item == path) {
+                    Some(found) => {
+                        self.marked.remove(found);
+                    }
+                    None => self.marked.push(path),
+                }
+            }
+            self.pivot = at;
+        } else {
+            let (from, to) = (self.pivot.min(at), self.pivot.max(at));
+            self.marked = (from..=to).filter_map(|at| path(self, at)).collect();
+        }
+        self.select(at);
+        self.names_from_marks();
+    }
+
+    /// Выбрать все файлы папки (Ctrl+A в списке).
+    fn mark_all(&mut self) {
+        self.marked = self.shown.iter().map(|index| &self.rows[*index]).filter(|row| !row.dir).map(|row| row.path.clone()).collect();
+        self.names_from_marks();
+    }
+
+    /// Имена выбранных файлов — в поле, как в Windows: `"a.txt" "b.txt"`.
+    fn names_from_marks(&mut self) {
+        self.name = Line::new(&self.marked_names());
+    }
+
+    fn marked_names(&self) -> String {
+        let leaf = |path: &String| path.rsplit('/').next().unwrap_or("").to_string();
+        match self.marked.as_slice() {
+            [] => String::new(),
+            [one] => leaf(one),
+            many => many.iter().map(|path| format!("\"{}\"", leaf(path))).collect::<Vec<_>>().join(" "),
+        }
+    }
+
     /// Выбрали строку: файл кладёт своё имя в поле.
     fn take_name_from_selection(&mut self) {
+        self.marked.clear();
+        self.pivot = self.selected.unwrap_or(0);
         if let Some(row) = self.selected_row() {
             if !row.dir {
                 let name = row.label.clone();
@@ -1253,6 +1333,12 @@ impl FileDialog {
     /// «Сохранить» / «Открыть».
     fn accept(&mut self, host: &dyn Host) -> Outcome {
         self.error = None;
+        // Несколько файлов: имена в поле — те, что поставил выбор.
+        if self.marked.len() > 1 && self.name.text == self.marked_names() {
+            host.log(&format!("filedlg: chosen {} files", self.marked.len()));
+            host.remember_dir(&self.dir);
+            return Outcome::Chosen(self.marked.join("\t"));
+        }
         let typed = self.name.text.trim().to_string();
         if self.mode == Mode::Folder {
             return self.accept_folder(host, &typed);
@@ -1418,6 +1504,16 @@ impl FileDialog {
             return Outcome::Pending;
         }
 
+        // Скрытые файлы, как в файловых окнах Linux.
+        if ctrl && latin_is(latin, 'h') {
+            self.show_hidden = !self.show_hidden;
+            self.reload(host);
+            return Outcome::Pending;
+        }
+        if self.multi && self.focus == Focus::List && ctrl && latin_is(latin, 'a') {
+            self.mark_all();
+            return Outcome::Pending;
+        }
         // Сочетания окна — при любом фокусе.
         match code {
             ESCAPE => {
@@ -1910,8 +2006,14 @@ impl FileDialog {
             let hit = (0..self.shown.len()).skip(self.top * per_line).take(per_line * (lines + 1)).find(|at| lay.item_rect(ctx, self, *at).is_some_and(|rect| rect.contains(x, y)));
             let Some(at) = hit else {
                 self.selected = None;
+                self.marked.clear();
                 return Outcome::Pending;
             };
+            let mods = core::mem::take(&mut self.mods);
+            if self.multi && mods & (MOD_CTRL | MOD_SHIFT) != 0 {
+                self.mark(at, mods & MOD_CTRL != 0);
+                return Outcome::Pending;
+            }
             self.last_click.set_slop(crate::click::slop(ctx.scale.pct()));
             let double = self.last_click.double(Target::Row(at), x, y, now);
             self.select(at);
@@ -2167,7 +2269,7 @@ impl FileDialog {
             };
             let index = self.shown[at];
             let row = &self.rows[index];
-            let selected = self.selected == Some(at);
+            let selected = if self.marked.is_empty() { self.selected == Some(at) } else { self.marked.iter().any(|path| *path == row.path) };
             if selected {
                 paint::row(ctx, s, rect, RowState::Selected);
                 if self.focus == Focus::List {
@@ -2247,6 +2349,10 @@ impl FileDialog {
     /// «Элементов: 12 | Выбран: заметка.txt, 2 КБ».
     fn status_text(&self) -> String {
         let mut text = format!("Элементов: {}", self.shown.len());
+        if self.marked.len() > 1 {
+            text.push_str(&format!("   ·   Выбрано файлов: {}", self.marked.len()));
+            return text;
+        }
         if let Some(row) = self.selected_row() {
             if row.volume && row.size > 0 {
                 text.push_str(&format!("   ·   «{}»: свободно {} из {}", row.label, human_size(row.free), human_size(row.size)));
@@ -2761,6 +2867,13 @@ mod tests {
         line.key(KEY_HOME, 0, 0);
         line.key(KEY_RIGHT, MOD_CTRL | MOD_SHIFT, 0);
         assert_eq!(line.selection().as_deref(), Some("hello "));
+    }
+
+    #[test]
+    fn filter_names_each_extension_once() {
+        let filter = Filter::new("Word", &["docx", "DOCX", "docm", "docx"]);
+        assert_eq!(filter.label, "Word (*.docx; *.docm)");
+        assert_eq!(filter.exts, ["docx", "docm"]);
     }
 
     #[test]

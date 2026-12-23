@@ -34,6 +34,8 @@ pub const WIN_MOVE: u32 = 4;
 pub const WIN_LEAVE: u32 = 5;
 pub const WIN_RELEASE: u32 = 6;
 pub const WIN_RESIZE: u32 = 7;
+/// Окно стало активным (`code` 1) или перестало им быть (0).
+pub const WIN_FOCUS: u32 = 8;
 pub const WIN_KEYUP: u32 = 9;
 pub const WIN_WHEEL: u32 = 10;
 const WIN_STYLE_RESIZABLE: u32 = 1;
@@ -142,6 +144,19 @@ impl Window {
         unsafe { freeos_window_commit(self.id, 0, 0, 0, 0) };
     }
 
+    pub fn id(&self) -> i64 {
+        self.id
+    }
+
+    /// Диалог над окном `owner` (ноль — сам по себе): стоит посередине него,
+    /// и владелец ввода не принимает, пока диалог открыт.
+    fn set_owner(&self, owner: i64) {
+        if owner > 0 {
+            // SAFETY: аргументы — числа.
+            unsafe { syscall3(SYS_WINOWNER, self.id as usize, owner as usize, OWNER_MODAL_CENTER) };
+        }
+    }
+
     pub fn close(&self) {
         // SAFETY: окно наше.
         unsafe { freeos_window_close(self.id) };
@@ -191,6 +206,131 @@ pub fn spawn(command: &str) -> Result<i64, i64> {
     let result = unsafe { syscall3(SYS_SPAWN, bytes.as_ptr() as usize, bytes.len(), SPAWN_INHERIT as usize) };
     if result < 0 { Err(result as i64) } else { Ok(result as i64) }
 }
+
+/// Главное окно программы — владелец её диалогов (ноль — окна ещё нет).
+static MAIN_WINDOW: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+pub fn main_window() -> i64 {
+    MAIN_WINDOW.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn set_main_window(id: i64) {
+    MAIN_WINDOW.store(id, std::sync::atomic::Ordering::Relaxed);
+}
+
+const SYS_WRITE: usize = 1;
+const SYS_READ: usize = 6;
+const SYS_CLOSE: usize = 7;
+const SYS_PIPE: usize = 39;
+const SYS_LAUNCH: usize = 40;
+const SYS_WINOWNER: usize = 76;
+/// `WIN_OWNER_MODAL | WIN_OWNER_CENTER`.
+const OWNER_MODAL_CENTER: usize = 1 | 2;
+const ERR_AGAIN: isize = -17;
+
+/// Запрос `SYS_LAUNCH` (`user_abi::Launch`).
+#[repr(C)]
+struct Launch {
+    command: u64,
+    command_len: u64,
+    who: u64,
+    stdin: i64,
+    stdout: i64,
+}
+
+fn pipe() -> Option<(usize, usize)> {
+    // SAFETY: аргументов нет; читающий конец — в старшей половине ответа.
+    let packed = unsafe { syscall3(SYS_PIPE, 0, 0, 0) };
+    (packed >= 0).then_some(((packed as usize) >> 32, packed as usize & 0xFFFF_FFFF))
+}
+
+fn close(fd: usize) {
+    // SAFETY: номер дескриптора — число.
+    unsafe { syscall3(SYS_CLOSE, fd, 0, 0) };
+}
+
+/// Запустить системную программу, отдать ей `request` стандартным вводом и
+/// дождаться всего её вывода: договор `/bin/filedlg --stdin`. `None` — не
+/// запустилась. Строки вывода отдаются `line` сразу, по мере появления (журнал
+/// окна — пока оно открыто). Ждёт поток, который позвал.
+pub fn ask_program(command: &str, request: &str, mut line: impl FnMut(&str)) -> Option<()> {
+    let (in_read, in_write) = pipe()?;
+    let Some((out_read, out_write)) = pipe() else {
+        close(in_read);
+        close(in_write);
+        return None;
+    };
+    let launch = Launch { command: command.as_ptr() as u64, command_len: command.len() as u64, who: u64::MAX, stdin: in_read as i64, stdout: out_write as i64 };
+    // SAFETY: запрос и строка живут до возврата из вызова.
+    let task = unsafe { syscall3(SYS_LAUNCH, std::ptr::addr_of!(launch) as usize, 0, 0) };
+    // Свои копии отданных концов — закрыть сразу: иначе конца файла не будет.
+    close(in_read);
+    close(out_write);
+    if task < 0 {
+        close(in_write);
+        close(out_read);
+        println!("eframe: {command}: launch failed ({task})");
+        return None;
+    }
+    let mut rest = request.as_bytes();
+    while !rest.is_empty() {
+        // SAFETY: срез живёт до возврата.
+        let wrote = unsafe { syscall3(SYS_WRITE, in_write, rest.as_ptr() as usize, rest.len()) };
+        if wrote > 0 {
+            rest = &rest[wrote as usize..];
+        } else if wrote == ERR_AGAIN {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        } else {
+            break;
+        }
+    }
+    close(in_write);
+    let mut out = Vec::new();
+    let mut buffer = [0u8; 1024];
+    loop {
+        // SAFETY: буфер живёт до возврата, длина — его.
+        let got = unsafe { syscall3(SYS_READ, out_read, buffer.as_mut_ptr() as usize, buffer.len()) };
+        if got > 0 {
+            out.extend_from_slice(&buffer[..got as usize]);
+            while let Some(end) = out.iter().position(|byte| *byte == b'\n') {
+                let whole: Vec<u8> = out.drain(..=end).collect();
+                line(String::from_utf8_lossy(&whole[..end]).trim_end_matches('\r'));
+            }
+        } else if got == ERR_AGAIN {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        } else {
+            break;
+        }
+    }
+    close(out_read);
+    if !out.is_empty() {
+        line(&String::from_utf8_lossy(&out));
+    }
+    Some(())
+}
+
+unsafe extern "C" {
+    fn setenv(name: *const c_char, value: *const c_char, overwrite: c_int) -> c_int;
+}
+
+/// Язык программ — язык системы (23.12). У родных программ FossAi нет
+/// окружения с `LANG`, и приложения Craft, у которых язык «как в системе»,
+/// открывались английскими. Ставится до `main`: язык они спрашивают раньше,
+/// чем открывают окно. Заданное снаружи не меняется, выбор в настройках самой
+/// программы главнее.
+extern "C" fn system_language() {
+    // Рамку и кнопки окна рисует стол: своей полосы с ними программам не надо
+    // (craft-window спрашивает эту переменную).
+    // SAFETY: строки C статические; потоков до `main` нет.
+    unsafe {
+        setenv(c"LANG".as_ptr(), c"ru_RU.UTF-8".as_ptr(), 0);
+        setenv(c"CRAFT_TITLEBAR".as_ptr(), c"system".as_ptr(), 0);
+    }
+}
+
+#[used]
+#[unsafe(link_section = ".init_array")]
+static SYSTEM_LANGUAGE: extern "C" fn() = system_language;
 
 /// Буфер обмена системы (общий с терминалом, Блокнотом, «Файлами», OBSOS).
 pub fn clipboard_set(text: &str) {
@@ -248,6 +388,8 @@ pub struct InputState {
     /// Маска модификаторов последнего события клавиатуры: 1 Shift, 2 Ctrl, 4 Alt.
     pub mask: i32,
     pub pointer: egui::Pos2,
+    /// Окно не активно (`WIN_FOCUS` с нулём).
+    unfocused: bool,
 }
 
 /// Что окно сказало помимо событий egui.
@@ -260,6 +402,11 @@ pub struct Translated {
 impl InputState {
     pub fn modifiers(&self) -> egui::Modifiers {
         modifiers(self.mask)
+    }
+
+    /// Окно активно: только в нём мигает каретка полей ввода.
+    pub fn focused(&self) -> bool {
+        !self.unfocused
     }
 
     /// Перевести событие окна; события egui — в `out`.
@@ -296,6 +443,10 @@ impl InputState {
                 modifiers: self.modifiers(),
             }),
             WIN_KEY | WIN_KEYUP => self.key(ev, out),
+            WIN_FOCUS => {
+                self.unfocused = ev.code == 0;
+                out.push(egui::Event::WindowFocused(ev.code != 0));
+            }
             _ => {}
         }
         said
@@ -352,6 +503,7 @@ pub fn run_modal<R>(title: &str, width: u32, height: u32, mut ui: impl FnMut(&mu
     use std::time::{Duration, Instant};
 
     let window = Window::open(title, width, height, true)?;
+    window.set_owner(main_window());
     let ctx = egui::Context::default();
     let order = if window.swap_rb { ColorFieldOrder::Rgba } else { ColorFieldOrder::Bgra };
     let mut renderer = EguiSoftwareRender::new(order);
@@ -379,7 +531,7 @@ pub fn run_modal<R>(title: &str, width: u32, height: u32, mut ui: impl FnMut(&mu
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(ww as f32, wh as f32))),
             time: Some(started.elapsed().as_secs_f64()),
             events: std::mem::take(&mut events),
-            focused: true,
+            focused: input.focused(),
             ..Default::default()
         };
         let mut result = None;

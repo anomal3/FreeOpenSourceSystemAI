@@ -480,7 +480,7 @@ impl IpField {
             if focused && index == self.cell && !self.all && !self.whole {
                 let before = face.width(&text[..self.caret.min(text.len())]);
                 let cx = if text.is_empty() { slot.x + slot.w as i32 / 2 } else { x + before as i32 };
-                s.fill(Rect::new(cx, y, ctx.px(1).max(1) + ctx.px(1) / 2, line), mark);
+                crate::caret::draw(s, Rect::new(cx, y, ctx.px(1).max(1) + ctx.px(1) / 2, line), mark);
             }
         }
     }

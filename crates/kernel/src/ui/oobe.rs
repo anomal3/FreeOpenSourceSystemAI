@@ -811,7 +811,7 @@ impl Oobe {
         };
         if focused {
             let caret = Rect::new(tx + width as i32 + ctx.px(2) as i32, rect.y + ctx.px(9) as i32, ctx.px(2).max(1), rect.h.saturating_sub(ctx.px(18)));
-            s.fill(caret, p.acc);
+            mini_ui::caret::draw(s, caret, p.acc);
         }
         self.spots.push((Spot::Field(field), rect));
         rect.bottom() + ctx.px(14) as i32

@@ -180,6 +180,11 @@ pub enum Action {
     Paste,
     /// Меню вкладки терминала (20.11): переименовать её прямо в полосе.
     TabRename,
+    /// Ещё одна вкладка в той же папке (23.12).
+    TabDuplicate,
+    /// Цвет вкладки (23.12, как в Windows Terminal) — номер в
+    /// [`TAB_COLORS`]; [`TAB_COLOR_NONE`] — сбросить.
+    TabColor(u8),
     /// Закрыть вкладку.
     TabClose,
     /// Закрыть все вкладки окна, кроме этой.
@@ -210,7 +215,26 @@ pub enum Sub {
     ZipOpenAs,
     /// «CRC SHA ▸» inside «7-Zip ▸».
     ZipHash,
+    /// «Цвет вкладки ▸» терминала (23.12).
+    TabColor,
 }
+
+/// Цвета вкладок терминала (23.12): набор Windows Terminal, без повторов.
+pub const TAB_COLORS: [(&str, mini_ui::Color); 10] = [
+    ("Красный", mini_ui::Color::rgb(0xC4, 0x2B, 0x2B)),
+    ("Оранжевый", mini_ui::Color::rgb(0xD9, 0x6A, 0x1B)),
+    ("Жёлтый", mini_ui::Color::rgb(0xE0, 0xB0, 0x1E)),
+    ("Зелёный", mini_ui::Color::rgb(0x2E, 0x8B, 0x3D)),
+    ("Бирюзовый", mini_ui::Color::rgb(0x12, 0x85, 0x85)),
+    ("Голубой", mini_ui::Color::rgb(0x3F, 0x9B, 0xD8)),
+    ("Синий", mini_ui::Color::rgb(0x2F, 0x57, 0xC8)),
+    ("Фиолетовый", mini_ui::Color::rgb(0x7A, 0x45, 0xC0)),
+    ("Розовый", mini_ui::Color::rgb(0xC8, 0x4B, 0x95)),
+    ("Серый", mini_ui::Color::rgb(0x6B, 0x72, 0x80)),
+];
+
+/// «Сбросить цвет».
+pub const TAB_COLOR_NONE: u8 = u8::MAX;
 
 /// What an item of «7-Zip ▸» does (25.11): `/bin/archiver` with the picked
 /// icons ([`Zip::command`]).
@@ -275,7 +299,9 @@ pub fn zip_available() -> bool {
 
 impl Action {
     /// Все пункты, какие бывают, — по ним считается размер поверхности.
-    const ALL: [Action; 48] = [
+    const ALL: [Action; 50] = [
+        Action::Submenu(Sub::TabColor),
+        Action::TabDuplicate,
         Action::Submenu(Sub::SevenZip),
         Action::HideIcon,
         Action::Manage,
@@ -405,7 +431,8 @@ impl Action {
     pub const ON_BUTTON: [Action; 3] = [Action::PinTaskbar, Action::CloseOne, Action::CloseAll];
 
     /// Меню вкладки терминала (20.11, как в Windows Terminal).
-    pub const ON_TAB: [Action; 4] = [Action::TabRename, Action::TabDetach, Action::TabClose, Action::TabCloseOthers];
+    pub const ON_TAB: [Action; 6] =
+        [Action::Submenu(Sub::TabColor), Action::TabRename, Action::TabDuplicate, Action::TabDetach, Action::TabClose, Action::TabCloseOthers];
 
     /// Меню ярлыка программы из пакета: открыть, где лежит, убрать ярлык.
     /// «Обновить» на значке программы не нужен (Роман, 24.10).
@@ -505,7 +532,11 @@ impl Action {
             Action::Paste => "Вставить",
             Action::TabRename => "Переименовать",
             Action::TabClose => "Закрыть",
-            Action::TabCloseOthers => "Закрыть другие",
+            Action::TabCloseOthers => "Закрыть остальные",
+            Action::TabDuplicate => "Дублировать",
+            Action::TabColor(TAB_COLOR_NONE) => "Сбросить цвет",
+            Action::TabColor(index) => TAB_COLORS.get(usize::from(index)).map_or("Цвет", |(name, _)| *name),
+            Action::Submenu(Sub::TabColor) => "Цвет вкладки",
             Action::TabDetach => "Переместить в новое окно",
             Action::HideIcon => "Скрыть с рабочего стола",
             Action::Manage => "Управление",
@@ -561,7 +592,9 @@ impl Action {
             Action::SwitchLayout => 3,
             Action::NetworkSettings | Action::ClockSettings => 2,
             Action::TaskManager => 4,
-            Action::TabRename | Action::TabDetach => 14,
+            Action::TabRename | Action::TabDetach | Action::TabDuplicate | Action::Submenu(Sub::TabColor) => 14,
+            Action::TabColor(TAB_COLOR_NONE) => 23,
+            Action::TabColor(_) => 22,
             Action::TabClose | Action::TabCloseOthers => 15,
             Action::Verb(_) => 16,
             Action::Submenu(Sub::SevenZip) => 18,
@@ -615,7 +648,7 @@ impl Action {
             Action::PinTaskbar | Action::PinStart | Action::PinQuick => None,
             Action::Compress => Some(Icon::Package),
             Action::Cut | Action::Copy | Action::Paste => None,
-            Action::TabRename => None,
+            Action::TabRename | Action::TabDuplicate | Action::TabColor(_) | Action::Submenu(Sub::TabColor) => None,
             Action::TabDetach => Some(Icon::Maximize),
             Action::TabClose | Action::TabCloseOthers => Some(Icon::Close),
             Action::HideIcon => None,
@@ -631,7 +664,8 @@ impl Action {
     const fn line_icon(self) -> Option<Fi> {
         match self {
             Action::Cut => Some(Fi::Cut),
-            Action::Copy => Some(Fi::Copy),
+            Action::Copy | Action::TabDuplicate => Some(Fi::Copy),
+            Action::Submenu(Sub::TabColor) => Some(Fi::Palette),
             Action::Paste => Some(Fi::Paste),
             Action::Rename | Action::TabRename => Some(Fi::Rename),
             Action::Delete | Action::EmptyTrash | Action::DeleteShortcut => Some(Fi::Trash),
@@ -691,6 +725,14 @@ const VIEW_ITEMS: [Action; 6] = [
     Action::ViewAlignGrid,
     Action::ViewShowIcons,
 ];
+
+/// Пункты «Цвет вкладки ▸»: цвета, черта, «Сбросить цвет».
+fn tab_color_items() -> Vec<Action> {
+    (0..TAB_COLORS.len()).map(|index| Action::TabColor(index as u8)).chain([Action::TabColor(TAB_COLOR_NONE)]).collect()
+}
+
+/// Цвет вкладки, для которой открыто меню, — он отмечен в палитре.
+pub static TAB_COLOR_NOW: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(TAB_COLOR_NONE);
 
 /// Отмечен ли пункт «Вида» точкой (размер значков) или галкой (флажок).
 #[must_use]
@@ -834,7 +876,7 @@ impl ContextMenu {
         longest_sub[6] = Action::ChooseProgram;
         // 25.11: «7-Zip ▸» of an archive has ten rows with file names in
         // them — wider and longer than «Открыть с помощью».
-        let sub_h = rows_height(ctx, &longest_sub).max(rows_height(ctx, &[Action::Zip(Zip::Open); 10])).max(rows_height(ctx, &VIEW_ITEMS));
+        let sub_h = rows_height(ctx, &longest_sub).max(rows_height(ctx, &[Action::Zip(Zip::Open); 10])).max(rows_height(ctx, &VIEW_ITEMS)).max(rows_height(ctx, &tab_color_items()));
         let sub_surface = Surface::new(width.max(ctx.px(ZIP_SUB_W)), sub_h, theme::wall_average(theme::palette()))?;
         let sub2_surface = Surface::new(ctx.px(220), rows_height(ctx, &[Action::Zip(Zip::Open); ZIP_TYPES.len()]), theme::wall_average(theme::palette()))?;
         Some(Self {
@@ -892,6 +934,7 @@ impl ContextMenu {
         match sub {
             // Как в Windows 11 (22.12): размеры точкой, флажки галкой.
             Sub::View => VIEW_ITEMS.to_vec(),
+            Sub::TabColor => tab_color_items(),
             Sub::Sort => alloc::vec![Action::SortName, Action::SortSize, Action::SortType, Action::SortDate],
             Sub::New => alloc::vec![Action::NewFolder, Action::NewTextFile, Action::NewShortcut],
             Sub::OpenWith => {
@@ -1131,6 +1174,18 @@ impl ContextMenu {
                 let (cx, cy) = (slot.rect.x + ctx.px(ROW_PAD_L) as i32 + side / 2, slot.rect.y + slot.rect.h as i32 / 2);
                 let ink = if index == self.sub_selected { p.ink } else { p.ink2 };
                 draw::rounded(s, Rect::new(cx - r, cy - r, (r * 2) as u32, (r * 2) as u32), r as u32, ink, 255);
+            }
+            // Образец цвета вкладки (23.12); нынешний — с ободком.
+            if let Action::TabColor(at) = slot.action {
+                if let Some((_, color)) = TAB_COLORS.get(usize::from(at)) {
+                    let side = ctx.px(ICON);
+                    let swatch = Rect::new(slot.rect.x + ctx.px(ROW_PAD_L) as i32, slot.rect.y + (slot.rect.h as i32 - side as i32) / 2, side, side);
+                    if TAB_COLOR_NOW.load(core::sync::atomic::Ordering::Relaxed) == at {
+                        let ring = Rect::new(swatch.x - ctx.px(3) as i32, swatch.y - ctx.px(3) as i32, side + ctx.px(6), side + ctx.px(6));
+                        draw::rounded_stroke(s, ring, ctx.px(6), p.ink, 255);
+                    }
+                    draw::rounded(s, swatch, ctx.px(4), *color, 255);
+                }
             }
         }
         self.sub_damage = self.sub_damage.union(&self.sub_rect);

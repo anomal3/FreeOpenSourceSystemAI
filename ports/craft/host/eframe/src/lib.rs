@@ -59,6 +59,19 @@ pub mod wgpu {
         BrowserWebGpu,
     }
 
+    impl Backend {
+        pub const fn to_str(self) -> &'static str {
+            match self {
+                Self::Noop => "noop",
+                Self::Vulkan => "vulkan",
+                Self::Metal => "metal",
+                Self::Dx12 => "dx12",
+                Self::Gl => "gl",
+                Self::BrowserWebGpu => "webgpu",
+            }
+        }
+    }
+
     #[derive(Debug, Clone)]
     pub struct AdapterInfo {
         pub name: String,
@@ -155,6 +168,8 @@ pub enum Error {
     /// Как у eframe с wgpu; здесь не возникает (приложения сопоставляют его,
     /// чтобы перезапуститься на OpenGL).
     Wgpu(egui_wgpu::WgpuError),
+    /// Fork egui авторов Craft: окна так не открыть; здесь не возникает.
+    UnsupportedConfiguration(String),
 }
 
 impl core::error::Error for Error {}
@@ -165,6 +180,7 @@ impl core::fmt::Display for Error {
             Self::AppCreation(err) => write!(f, "app creation error: {err}"),
             Self::Window(err) => write!(f, "window error: {err}"),
             Self::Wgpu(err) => write!(f, "WGPU error: {err}"),
+            Self::UnsupportedConfiguration(reason) => write!(f, "unsupported configuration: {reason}"),
         }
     }
 }

@@ -836,6 +836,11 @@ pub fn run(file: &mut RdpFile, message: Option<String>, direct: bool) -> Choice 
         while let Some(event) = window.next_event() {
             let ctx = Ctx::scaled(scale);
             let area = Rect::new(0, 0, w, h);
+            match event.kind {
+                user_abi::WIN_KEY | user_abi::WIN_POINTER => mini_ui::caret::touch(),
+                user_abi::WIN_FOCUS => dirty |= mini_ui::caret::set_focused(event.code != 0),
+                _ => {}
+            }
             dirty |= handle(&mut state, event, ctx, area);
             if state.screens_open {
                 let p = plan(ctx, area, state.expanded, state.page);
@@ -864,7 +869,8 @@ pub fn run(file: &mut RdpFile, message: Option<String>, direct: bool) -> Choice 
             }
             dirty = true;
         }
-        if dirty {
+        if dirty || mini_ui::caret::due() {
+            mini_ui::caret::begin_frame();
             state.draw(&mut surface, Rect::new(0, 0, w, h), Ctx::scaled(scale));
             if window.commit() >= 0 {
                 dirty = false;

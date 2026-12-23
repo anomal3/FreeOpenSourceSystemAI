@@ -352,6 +352,7 @@ pub fn start(spec: &Spec) -> SysInfo {
     // Поля ввода набора (адрес, поиск, имя файла) — с буфером обмена системы
     // и двойным щелчком (24.11).
     mini_ui::filedlg::set_line_hooks(crate::clipboard_get, crate::clipboard_set, monotonic_ms);
+    mini_ui::caret::set_clock(monotonic_ms);
     theme::set_dark(info.flags & SYSINFO_DARK != 0);
     theme::set_classic(info.flags & user_abi::SYSINFO_CLASSIC != 0);
     crate::icons::set_theme(user_abi::sysinfo_icon_theme(info.flags));
@@ -547,6 +548,10 @@ pub fn run<A: App>(spec: &Spec, info: &SysInfo, size: (u32, u32), make: impl FnO
     'live: loop {
         while let Some(event) = window.next_event() {
             let ctx = Ctx::scaled(scale);
+            // Каретка поля ввода после нажатия горит и мигает заново (23.12).
+            if matches!(event.kind, WIN_KEY | WIN_POINTER) || (event.kind == user_abi::WIN_MOVE && event.code & 1 != 0) {
+                mini_ui::caret::touch();
+            }
             let handled = match event.kind {
                 user_abi::WIN_FOCUS => {
                     mini_ui::caret::set_focused(event.code != 0);
@@ -675,7 +680,8 @@ pub fn run<A: App>(spec: &Spec, info: &SysInfo, size: (u32, u32), make: impl FnO
             }
         }
 
-        if dirty {
+        if dirty || mini_ui::caret::due() {
+            mini_ui::caret::begin_frame();
             app.draw(&mut surface, area, Ctx::scaled(scale));
             if window.commit() >= 0 {
                 dirty = false;

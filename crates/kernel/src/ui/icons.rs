@@ -2020,9 +2020,11 @@ impl Icons {
                 }
                 None => {
                     paint::text_clipped(ctx, back, Role::Label, text_x, y, room, &shown, p.ink);
-                    draw::vline(back, x_of(edit.caret) + 1, y, step, p.ink, 255);
                 }
             }
+            // Каретка — и при выделенном имени: у подвижного его конца.
+            let wide = ctx.px(1).max(1);
+            mini_ui::caret::draw(back, Rect::new(x_of(edit.caret) + 1, y, wide, step), p.ink);
             return;
         }
         // A Linux shortcut (29.11) is shown by its `Name=`.

@@ -206,7 +206,7 @@ pub fn input(ctx: Ctx, s: &mut Surface, rect: Rect, text: &str, hint: &str, focu
     }
     if focused {
         let cx = x + face.width(text).min(room) as i32;
-        s.fill(Rect::new(cx + 1, rect.y + ctx.px(8) as i32, ctx.px(2).max(1), rect.h.saturating_sub(ctx.px(16))), p.acc);
+        mini_ui::caret::draw(s, Rect::new(cx + 1, rect.y + ctx.px(8) as i32, ctx.px(2).max(1), rect.h.saturating_sub(ctx.px(16))), p.acc);
     }
 }
 

@@ -4139,6 +4139,11 @@ impl Menu {
         }
     }
 
+    /// Каретка поля поиска сменила фазу (23.12).
+    pub fn caret_redraw(&mut self) {
+        self.redraw();
+    }
+
     // ── «Пуск» ПК: рисование ────────────────────────────────────────────────
 
     /// Нарисовать «Пуск» ПК.
@@ -4178,12 +4183,12 @@ impl Menu {
         let room = field.right().saturating_sub(text_x + px(12) as i32).max(0) as u32;
         if self.query.is_empty() {
             let caret = Rect::new(text_x, field.y + px(9) as i32, px(1).max(1), field.h - px(18));
-            self.surface.fill(caret, if classic { p.ink } else { p.acc });
+            mini_ui::caret::draw(&mut self.surface, caret, if classic { p.ink } else { p.acc });
             paint::text_clipped(ctx, &mut self.surface, Role::Body, text_x + px(4) as i32, paint::baseline(ctx, Role::Body, field), room, "Введите имя программы", p.ink4);
         } else {
             let used = paint::text_clipped(ctx, &mut self.surface, Role::Body, text_x, paint::baseline(ctx, Role::Body, field), room, &self.query, p.ink);
             let caret = Rect::new(text_x + used as i32 + 1, field.y + px(9) as i32, px(1).max(1), field.h - px(18));
-            self.surface.fill(caret, p.acc);
+            mini_ui::caret::draw(&mut self.surface, caret, p.acc);
         }
 
         // Заголовки.

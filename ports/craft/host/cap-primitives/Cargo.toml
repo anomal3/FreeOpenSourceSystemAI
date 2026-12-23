@@ -1,0 +1,11 @@
+[package]
+name = "cap-primitives"
+# Вместо cap-primitives 4.0.3 у craft-libs (`[patch.crates-io]` в --config сборки).
+version = "4.0.3"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "FossAi (FreeOS) stand-in for the few cap-primitives calls of craft-font-store: every call answers Unsupported"
+publish = false
+
+[lib]
+name = "cap_primitives"

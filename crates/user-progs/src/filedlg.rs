@@ -306,6 +306,9 @@ pub fn request_text(options: &Options, owner: i64, tag: &str) -> String {
         let label = filter.label.split(" (").next().unwrap_or(&filter.label);
         out.push_str(&format!("filter\t{}\t{}\n", clean(label), filter.exts.join(";")));
     }
+    if options.multi {
+        out.push_str("multi\t1\n");
+    }
     out.push_str(&format!("index\t{}\nextension\t{}\n", options.filter, u8::from(options.add_extension)));
     out
 }
@@ -340,6 +343,7 @@ pub fn parse_request(text: &str) -> (Options, i64, String) {
                 let exts: Vec<&str> = fields.next().unwrap_or("").split([';', ',']).map(|ext| ext.trim().trim_start_matches("*.").trim_start_matches('.')).filter(|ext| !ext.is_empty() && *ext != "*").collect();
                 filters.push(if exts.is_empty() { Filter::all() } else { Filter::new(value, &exts) });
             }
+            "multi" => options.multi = value.trim() == "1",
             "index" => options.filter = value.trim().parse().unwrap_or(0),
             "extension" => extension = Some(value.trim() == "1"),
             _ => {}

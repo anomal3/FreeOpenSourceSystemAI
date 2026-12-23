@@ -1325,7 +1325,7 @@ impl CfgEdit {
                 let before: String = line.chars().skip(left).take(doc.col.saturating_sub(left)).collect();
                 let cx = tb.text.x + face.width(&before) as i32;
                 if cx <= tb.text.right() {
-                    s.fill(Rect::new(cx, y + ctx.px(2) as i32, ctx.px(2), tb.line_h.saturating_sub(ctx.px(4))), p.acc);
+                    mini_ui::caret::draw(s, Rect::new(cx, y + ctx.px(2) as i32, ctx.px(2), tb.line_h.saturating_sub(ctx.px(4))), p.acc);
                 }
             }
         }

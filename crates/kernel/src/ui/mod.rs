@@ -800,6 +800,7 @@ pub fn init(fb: &boot_info::Framebuffer, boot_flags: u64) -> bool {
         return false;
     };
     *FRAMEBUFFER.lock() = *fb;
+    mini_ui::caret::set_clock(crate::time::uptime_ms);
 
     // Форма машины запоминается **до** масштаба и до палитры: от неё зависят и
     // множитель геометрии, и раскладка стола, и то, как открываются окна.
@@ -1254,6 +1255,8 @@ static ACTIVE_SESSION: core::sync::atomic::AtomicUsize = core::sync::atomic::Ato
 #[derive(Clone, Copy, Debug)]
 pub enum TabRequest {
     New,
+    /// Новая вкладка в папке этой (23.12, «Дублировать»).
+    Duplicate(usize),
     Close(usize),
 }
 
@@ -1262,6 +1265,27 @@ static TAB_REQUESTS: SpinLock<alloc::vec::Vec<TabRequest>> = SpinLock::new(alloc
 fn request_tab(request: TabRequest) {
     TAB_REQUESTS.lock().push(request);
     crate::sched::wake_input();
+}
+
+/// Цвет вкладок терминала (23.12): номер в `context::TAB_COLORS` плюс один,
+/// ноль — без цвета. По номеру оболочки, а не окна: вкладка, унесённая в
+/// другое окно, остаётся своего цвета. Живёт, пока живёт вкладка.
+static TAB_COLOR: [core::sync::atomic::AtomicU8; crate::sched::MAX_SESSIONS] =
+    [const { core::sync::atomic::AtomicU8::new(0) }; crate::sched::MAX_SESSIONS];
+
+/// Цвет вкладки `session` и светлый ли он (подпись на нём тёмная); `None` —
+/// обычная.
+#[must_use]
+pub fn tab_color(session: usize) -> Option<(mini_ui::Color, bool)> {
+    let at = TAB_COLOR.get(session)?.load(Ordering::Relaxed).checked_sub(1)?;
+    context::TAB_COLORS.get(usize::from(at)).map(|(name, color)| (*color, *name == "Жёлтый"))
+}
+
+/// Вкладка завелась заново: цвет прежней с этим номером ушёл с ней.
+pub fn forget_tab_color(session: usize) {
+    if let Some(slot) = TAB_COLOR.get(session) {
+        slot.store(0, Ordering::Relaxed);
+    }
 }
 
 /// Вкладка, закрыть которую спрашивает окно «Закрытие вкладки» (21.12).
@@ -2042,6 +2066,8 @@ fn open_tab_menu(desktop: &mut Compositor, app: App, session: usize, x: i32, y: 
     switch_tab(desktop, session);
     let count = desktop.find(app).map_or(0, |window| window.tab_sessions().len());
     *TAB_MENU.lock() = Some((app, session));
+    let color = TAB_COLOR[session.min(crate::sched::MAX_SESSIONS - 1)].load(Ordering::Relaxed);
+    context::TAB_COLOR_NOW.store(color.checked_sub(1).unwrap_or(context::TAB_COLOR_NONE), Ordering::Relaxed);
     desktop.open_context(x, y, &context::Action::ON_TAB);
     let mut off = alloc::vec::Vec::new();
     // Первую вкладку (оболочку сеанса) не закрывают: она живёт всегда.
@@ -2050,6 +2076,9 @@ fn open_tab_menu(desktop: &mut Compositor, app: App, session: usize, x: i32, y: 
     }
     if count < 2 {
         off.extend([context::Action::TabCloseOthers, context::Action::TabDetach]);
+    }
+    if color == 0 {
+        off.push(context::Action::TabColor(context::TAB_COLOR_NONE));
     }
     if !off.is_empty() {
         desktop.context_set_off(off);
@@ -2070,6 +2099,19 @@ fn tab_action(desktop: &mut Compositor, action: context::Action) {
             if desktop.find(app).is_some_and(|window| window.begin_rename(session)) {
                 kprintln!("  terminal    : renaming tab {}", session + 1);
             }
+        }
+        context::Action::TabColor(at) => {
+            let name = context::TAB_COLORS.get(usize::from(at)).map(|(name, _)| *name);
+            TAB_COLOR[session.min(crate::sched::MAX_SESSIONS - 1)].store(if name.is_some() { at + 1 } else { 0 }, Ordering::Relaxed);
+            kprintln!("  terminal    : tab {} colour {}", session + 1, name.unwrap_or("reset"));
+            if let Some(window) = desktop.find(app) {
+                window.redraw_tabs();
+            }
+        }
+        context::Action::TabDuplicate => {
+            *NEW_TAB_IN.lock() = Some(app);
+            kprintln!("  terminal    : duplicating tab {}", session + 1);
+            request_tab(TabRequest::Duplicate(session));
         }
         context::Action::TabClose => ask_close_tab(desktop, session),
         context::Action::TabCloseOthers => {
@@ -3287,6 +3329,10 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
         }
         META_ARMED.store(false, Ordering::Relaxed);
         return None;
+    }
+
+    if event.pressed && !event.mods.contains(Modifiers::SERIAL) {
+        mini_ui::caret::touch();
     }
 
     // 03.12: a fullscreen window that grabbed the keyboard (the RDP client,
@@ -4663,6 +4709,7 @@ fn type_on_screen(desktop: &mut Compositor, action: keyboard::Action) {
 /// стрелкой. Обратный порядок означал бы, что кнопка, накрытая меню,
 /// срабатывает сквозь него.
 fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) {
+    mini_ui::caret::touch();
     // Щелчок мимо поля имени значка принимает набранное, как в Windows;
     // по самому значку — правка продолжается.
     if let Some((index, text)) = desktop.icon_editing() {
@@ -7104,7 +7151,12 @@ fn context_action(desktop: &mut Compositor, action: context::Action, status: &St
     }
     match action {
         // Меню вкладки терминала (20.11).
-        context::Action::TabRename | context::Action::TabClose | context::Action::TabCloseOthers | context::Action::TabDetach => {
+        context::Action::TabRename
+        | context::Action::TabClose
+        | context::Action::TabCloseOthers
+        | context::Action::TabDetach
+        | context::Action::TabDuplicate
+        | context::Action::TabColor(_) => {
             tab_action(desktop, action);
             desktop.refresh_panel(status);
         }
@@ -8726,6 +8778,14 @@ static BLINK_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 /// курсор контуром) и мигание курсора в окне с фокусом.
 pub fn terminal_tick() {
     glyphs::load();
+    // Каретка полей ввода стола (23.12): «Параметры», «Пуск», вход.
+    if mini_ui::caret::due() && !crate::power::screen_is_off() {
+        with_desktop(|desktop| {
+            mini_ui::caret::begin_frame();
+            desktop.caret_tick();
+            desktop.present();
+        });
+    }
     let now = crate::time::uptime_ms();
     if now.saturating_sub(BLINK_AT.load(Ordering::Relaxed)) < BLINK_PERIOD_MS || crate::power::screen_is_off() {
         return;

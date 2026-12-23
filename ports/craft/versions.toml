@@ -9,15 +9,18 @@
 # `package` — имя пакета .fpk и программы, `bin` — бинарник cargo,
 # `caption` — подпись в «Пуске», `icon` — PNG значка в исходниках приложения,
 # `permissions` — права пакета.
-# `rev` — наша пересборка того же выпуска (версия пакета `<тег>.<rev>`, чтобы
-# craftupd её поставил): 1 — 14.12, open() libc с O_NONBLOCK (WordCraft не
-# открывал файлы); 2 — 21.12, WordCraft пишет в журнал, что открыл
-# (`wordcraft: opened <путь>: N paragraphs`), а не открывшийся файл - окном
-# ошибки, не одной строкой состояния под пустым документом.
+# `rev` — наша пересборка того же выпуска: версия пакета `<тег>.<rev>`. Менять
+# при ЛЮБОМ изменении содержимого (правки, host/, libc) — установленные машины
+# сравнивают только версии; новый тег — снова 1.
+# 23.12: выпуски авторов на декабрь 2026; окно файлов — системное /bin/filedlg.
+# `fonts` — ревизия craft-fonts тех же авторов: из неё пакет берёт шрифты той
+# же ширины, что у Office (Carlito = Calibri, Caladea = Cambria, Liberation =
+# Arial, Times New Roman, Courier New; OFL-1.1). Лежат в пакете WordCraft,
+# /opt/wordcraft/fonts, и видны всем программам Craft.
 
 [gridcraft]
 repo = "storytold/gridcraft"
-tag = "v0.19.1"
+tag = "v0.20.0"
 bin = "gridcraft"
 cargo_package = "gridcraft"
 caption = "GridCraft — Таблицы"
@@ -27,17 +30,18 @@ rev = "1"
 
 [wordcraft]
 repo = "storytold/wordcraft"
-tag = "v0.18.1"
+fonts = "0a3de2629c4138c3afc0edba320e4cd3748d5300"
+tag = "v0.21.0"
 bin = "wordcraft"
 cargo_package = "wordcraft"
 caption = "WordCraft — Документы"
 icon = "assets/app-icon/hicolor/256x256/apps/ai.storyteller.wordcraft.png"
 permissions = "windows files"
-rev = "2"
+rev = "1"
 
 [pdfcraft]
 repo = "storytold/pdfcraft"
-tag = "v0.21.1"
+tag = "v0.23.2"
 bin = "pdfcraft"
 cargo_package = "pdfcraft"
 caption = "PdfCraft — PDF"
@@ -47,7 +51,7 @@ rev = "1"
 
 [mailcraft]
 repo = "UCS-Care-Group/mailcraft"
-tag = "v0.13.0"
+tag = "v0.18.0"
 bin = "mailcraft"
 cargo_package = "mailcraft"
 caption = "MailCraft — Почта"

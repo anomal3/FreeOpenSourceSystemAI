@@ -215,6 +215,18 @@ pub fn package(app: &CraftApp, arch: Arch) -> Result<Option<(String, Vec<u8>)>> 
             pkg.file(&Entry { path: format!("share/{name}"), mode: 0o644, uid: 0, gid: 0, data: read(&path)? });
         }
     }
+    // Шрифты документов (23.12, WordCraft): замены Calibri, Cambria, Arial…
+    // той же ширины; `build-craft.sh` кладёт их в share/fonts/<семейство>/.
+    let mut families: Vec<PathBuf> = fs::read_dir(share.join("fonts")).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
+    families.sort();
+    for family in families {
+        let mut files: Vec<PathBuf> = fs::read_dir(&family)?.flatten().map(|entry| entry.path()).collect();
+        files.sort();
+        for file in files {
+            let leaf = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            pkg.file(&Entry { path: format!("fonts/{}/{}", leaf(&family), leaf(&file)), mode: 0o644, uid: 0, gid: 0, data: read(&file)? });
+        }
+    }
     let about = about_text(app, &tag);
     pkg.file(&Entry { path: String::from("share/FOSSAI.md"), mode: 0o644, uid: 0, gid: 0, data: about.into_bytes() });
     let icon = share.join("icon.png");

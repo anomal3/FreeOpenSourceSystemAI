@@ -47,6 +47,10 @@ for v in $(awk '$0 == "name = \"aws-lc-sys\"" { getline; gsub(/version = |"/, ""
         sed -i 's/^#elif defined(OPENSSL_MACOS) || defined(OPENSSL_OPENBSD) || \\$/#elif defined(OPENSSL_MACOS) || defined(OPENSSL_OPENBSD) || defined(__freeos__) || \\/' "$dst/$h"
         grep -q __freeos__ "$dst/$h" || { echo "patch-craft-crates: правка aws-lc-sys $v не легла"; exit 1; }
     fi
+    # console.c просит sigaction: у picolibc он виден только с _DEFAULT_SOURCE
+    # (CFLAGS цели сборщик aws-lc с 0.46 этому файлу не передаёт).
+    c=aws-lc/crypto/console/console.c
+    grep -q _DEFAULT_SOURCE "$dst/$c" || sed -i '1i #define _DEFAULT_SOURCE 1' "$dst/$c"
     echo "aws-lc-sys-$(echo $v | tr . -) = { path = \"$dst\", package = \"aws-lc-sys\" }" >> /tmp/patches.toml
     echo "patch-craft-crates: aws-lc-sys $v (getentropy)"
     export AWS_LC_SYS_NO_JITTER_ENTROPY=1

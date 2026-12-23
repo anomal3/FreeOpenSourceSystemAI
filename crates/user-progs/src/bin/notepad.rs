@@ -1409,7 +1409,7 @@ impl Editor {
             }
             if *focused {
                 let w = ctx.face(Role::Body).width(text).min(room);
-                s.fill(Rect::new(tx + w as i32 + 1, rect.y + ctx.px(6) as i32, ctx.px(2), rect.h - ctx.px(12)), p.acc);
+                mini_ui::caret::draw(s, Rect::new(tx + w as i32 + 1, rect.y + ctx.px(6) as i32, ctx.px(2), rect.h - ctx.px(12)), p.acc);
             }
         }
         for (index, (rect, label)) in buttons.iter().zip(["Найти далее", "Заменить", "Заменить все"]).enumerate() {
@@ -1897,7 +1897,7 @@ impl Editor {
                 if here && !busy {
                     let cx = x_at(self.col) as i32;
                     if cx <= right {
-                        s.fill(Rect::new(cx, y, ctx.px(2), (metrics.line_h - ctx.px(2) as i32).max(1) as u32), p.acc);
+                        mini_ui::caret::draw(s, Rect::new(cx, y, ctx.px(2), (metrics.line_h - ctx.px(2) as i32).max(1) as u32), p.acc);
                     }
                 }
             }
