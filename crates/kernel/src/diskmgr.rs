@@ -946,6 +946,10 @@ fn reclaim_ready(device: &Shared) -> Result<relayout::Plan, String> {
     let plan = reclaim_plan(device)?;
     no_job()?;
     crate::relayout::ready()?;
+    // Точно ответит репетиция при загрузке; здесь — чтобы не перезагружать зря.
+    if plan.state_grows() && crate::fs::volume_at("/home").and_then(|fs| fs.space()).is_some_and(|(_, free)| free < 100 * MIB) {
+        return Err(String::from(relayout::Refusal::StateFull.russian()));
+    }
     Ok(plan)
 }
 

@@ -25,7 +25,8 @@ use crate::{kprintln, slot};
 const FILE: &str = "FREEOS/DISKJOB.CFG";
 const MIB: u64 = 1024 * 1024;
 /// Сколько загрузок подряд пробовать: оборванная работа доделывается, но
-/// машина не перезагружается вечно.
+/// машина не перезагружается вечно. Каждый пройденный шаг (раскладка разделов
+/// стала другой) даёт попытки заново.
 const TRIES: u32 = 4;
 
 /// Что просил человек.
@@ -93,7 +94,7 @@ pub fn ready() -> Result<Slot, String> {
 pub fn request(job: Job) -> Result<(), String> {
     ready()?;
     let (device, lba) = slot::esp().ok_or("системный раздел EFI не найден")?;
-    let cut = CUT.lock().take().map(|stage| format!("cut={stage:?}\n")).unwrap_or_default();
+    let cut = CUT.lock().take().map(|cuts| format!("cut={cuts}\n")).unwrap_or_default();
     write(&device, lba, &format!("job={}\ntries={TRIES}\n{cut}", job.text()))?;
     *PENDING.lock() = Some(job);
     kprintln!("  relayout    : '{}' is scheduled for the next boot", job.text());
@@ -150,12 +151,26 @@ pub fn at_boot(found: &[block::Partition], booted: Option<Slot>, safe_mode: bool
     }
     if let Some(why) = field(&text, "failed") {
         kprintln!("  relayout    : failed: {why}");
-        *OUTCOME.lock() = Some((String::from("Разметка диска не изменена до конца"), format!("{why}. Ваши файлы и система не затронуты.")));
+        let (title, why) = match why.strip_prefix("refused ") {
+            // Отказ до первой записи.
+            Some(why) => ("Диск остался как был", String::from(why)),
+            None => ("Работа с диском прервана", format!("Файлы целы, её можно повторить. {why}")),
+        };
+        *OUTCOME.lock() = Some((String::from(title), why));
         let _ = write(&device, lba, "none\n");
         return;
     }
     let Some(job) = field(&text, "job").and_then(Job::parse) else { return };
-    let tries: u32 = field(&text, "tries").and_then(|value| value.parse().ok()).unwrap_or(0);
+    // Раскладка изменилась с прошлой попытки — шаг пройден, счёт заново.
+    let layout: String = found
+        .iter()
+        .filter(|part| part.device.same(&device) && (part.type_guid == gpt::FREEOS_ROOT_TYPE || part.type_guid == gpt::FREEOS_ROOT_B_TYPE || part.type_guid == gpt::FREEOS_STATE_TYPE))
+        .map(|part| format!("{:x}.", part.first_lba))
+        .collect();
+    let tries: u32 = match field(&text, "at") {
+        Some(at) if at.trim() != layout => TRIES,
+        _ => field(&text, "tries").and_then(|value| value.parse().ok()).unwrap_or(0),
+    };
     if safe_mode {
         kprintln!("  relayout    : '{}' waits: safe mode", job.text());
         *PENDING.lock() = Some(job);
@@ -169,18 +184,26 @@ pub fn at_boot(found: &[block::Partition], booted: Option<Slot>, safe_mode: bool
         return;
     }
     if tries == 0 {
-        let _ = write(&device, lba, "failed=Работа несколько раз прерывалась\n");
-        return;
+        let _ = write(&device, lba, "failed=Работа с диском несколько раз прерывалась на одном месте\n");
+        kprintln!("  relayout    : '{}' gave up after {TRIES} interrupted attempts", job.text());
+        // Сказать сразу: перезагружаться незачем, диск загружается и так.
+        return at_boot(found, Some(booted), safe_mode);
     }
-    let keep = |rest: &str| format!("job={}\ntries={}\n{rest}", job.text(), tries - 1);
+    let cuts = field(&text, "cut").filter(|_| slot::FAULTS_ENABLED).map(|cuts| String::from(cuts.trim()));
+    let cut_line = cuts.as_ref().map(|cuts| format!("cut={cuts}\n")).unwrap_or_default();
+    let keep = |rest: &str| format!("job={}\ntries={}\nat={layout}\n{cut_line}{rest}", job.text(), tries - 1);
     let was = field(&text, "was").map(|value| format!("was={value}\n")).unwrap_or_default();
-    if let Some(cut) = field(&text, "cut").filter(|_| slot::FAULTS_ENABLED) {
-        arm_cut(cut.trim());
-    }
+    *CUT.lock() = cuts;
     kprintln!("  relayout    : '{}' starts, slot {} is running, {tries} attempt(s) left", job.text(), booted.name());
 
     let outcome = match job {
         Job::Reclaim => match relayout::plan(&mut device, booted) {
+            // Питание пропало между последней записью таблицы и итогом: всё уже
+            // сделано, осталось сказать.
+            Err(relayout::Error::Refused(relayout::Refusal::Already)) if !was.is_empty() => {
+                let now = found.iter().find(|part| part.type_guid == gpt::FREEOS_STATE_TYPE && part.device.same(&device)).map_or(0, |part| part.sectors * 512);
+                Ok(format!("Вашим файлам теперь {}", gib(now)))
+            }
             Err(err) => Err(err),
             Ok(plan) => {
                 // «Было» первой попытки: после обрыва диск выглядит уже иначе.
@@ -190,11 +213,11 @@ pub fn at_boot(found: &[block::Partition], booted: Option<Slot>, safe_mode: bool
                     return;
                 }
                 let first = field(&was, "was").and_then(|value| value.trim().parse().ok()).unwrap_or(plan.state_was);
-                reclaim(&mut device, booted, &plan).map(|()| {
+                reclaim(&mut device, booted, &plan, lba).map(|()| {
                     if plan.state_grows() {
-                        format!("Место, занятое системой, освобождено: для ваших файлов теперь {} вместо {}", gib(plan.state_now), gib(first))
+                        format!("Вашим файлам теперь {}, было {}", gib(plan.state_now), gib(first))
                     } else {
-                        format!("Место, занятое системой, освобождено: {} не распределено. Создайте на нём том в «Управлении дисками»", gib(plan.freed))
+                        format!("Свободно {}: создайте там новый том", gib(plan.freed))
                     }
                 })
             }
@@ -211,14 +234,15 @@ pub fn at_boot(found: &[block::Partition], booted: Option<Slot>, safe_mode: bool
                 Err(relayout::Error::Refused(relayout::Refusal::Already)) => Ok(()),
                 other => other,
             }
-            .map(|()| format!("Раздел с вашими файлами сжат до {}; освободившееся место можно занять новым томом в «Управлении дисками»", gib(mib * MIB)))
+            .map(|()| format!("Раздел с файлами — {}, остальное свободно", gib(mib * MIB)))
         }
     };
     let line = match outcome {
         Ok(text) => format!("done={text}\n"),
         Err(err) => {
             kprintln!("  relayout    : stopped: {err}");
-            format!("failed={err}\n")
+            let refused = if matches!(err, relayout::Error::Refused(_)) { "refused " } else { "" };
+            format!("failed={refused}{err}\n")
         }
     };
     if let Err(why) = write(&device, lba, &line) {
@@ -228,7 +252,7 @@ pub fn at_boot(found: &[block::Partition], booted: Option<Slot>, safe_mode: bool
     restart();
 }
 
-fn reclaim(device: &mut Shared, booted: Slot, plan: &Plan) -> Result<(), relayout::Error> {
+fn reclaim(device: &mut Shared, booted: Slot, plan: &Plan, lba: u64) -> Result<(), relayout::Error> {
     kprintln!(
         "  relayout    : slots {} -> {} MiB, state {} -> {} MiB",
         plan.slot_was / MIB,
@@ -239,12 +263,13 @@ fn reclaim(device: &mut Shared, booted: Slot, plan: &Plan) -> Result<(), relayou
     let started = crate::time::uptime_ms();
     let mut screen = Screen::new("Освобождение места на диске");
     let mut last = None;
+    let esp = device.clone();
     let done = relayout::run(device, booted, &mut |stage, permille| {
         if last != Some(stage) {
             last = Some(stage);
             kprintln!("  relayout    : stage {stage:?}");
-            cut_here(stage);
         }
+        cut_here(&esp, lba, stage, permille);
         screen.show(match stage {
             Stage::Clone => permille * 45 / 1000,
             Stage::Copy => 45 + permille * 50 / 1000,
@@ -256,28 +281,36 @@ fn reclaim(device: &mut Shared, booted: Slot, plan: &Plan) -> Result<(), relayou
     done.map(|_| ())
 }
 
-/// Обрыв питания по заказу стенда (`fault cut-disk <шаг>` перед просьбой,
-/// строка `cut=` в файле просьбы; только сборка с внедрением отказов).
-/// Срабатывает один раз: повторный заход строку не переписывает.
-fn cut_here(stage: Stage) {
+/// Обрывы питания по заказу стенда: `fault cut-disk Clone:100,Copy:500,State`
+/// перед просьбой (строка `cut=` в её файле; только сборка с внедрением
+/// отказов). Срабатывают по одному в заказанном порядке: шаг и промилле шага.
+static CUT: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn arm_cut(list: &str) -> bool {
+    let known = [Stage::Clone, Stage::Copy, Stage::SlotsSwitched, Stage::State];
+    let good = !list.is_empty() && list.split(',').all(|one| known.iter().any(|stage| format!("{stage:?}") == one.split(':').next().unwrap_or("")));
+    *CUT.lock() = good.then(|| String::from(list));
+    good
+}
+
+fn cut_here(esp: &Shared, lba: u64, stage: Stage, permille: u32) {
     if !slot::FAULTS_ENABLED {
         return;
     }
-    let mut cut = CUT.lock();
-    if cut.is_some_and(|wanted| wanted == stage) {
-        *cut = None;
-        kprintln!("  relayout    : TEST FAULT: power cut at {stage:?}");
-        restart();
+    let Some(cuts) = CUT.lock().clone() else { return };
+    let (next, rest) = cuts.split_once(',').unwrap_or((&cuts, ""));
+    let (name, from) = next.split_once(':').unwrap_or((next, "0"));
+    if name != format!("{stage:?}") || permille < from.parse().unwrap_or(0) {
+        return;
     }
-}
-
-static CUT: Mutex<Option<Stage>> = Mutex::new(None);
-
-/// Заказать обрыв на шаге `Copy`, `SlotsSwitched` или `State`.
-pub fn arm_cut(name: &str) -> bool {
-    let stage = [Stage::Clone, Stage::Copy, Stage::SlotsSwitched, Stage::State].into_iter().find(|stage| format!("{stage:?}") == name);
-    *CUT.lock() = stage;
-    stage.is_some()
+    // Этот — исполнен; остальные ждут следующих загрузок.
+    if let Some(text) = slot::read_small(esp, lba, FILE) {
+        let kept: String = text.lines().filter(|line| !line.starts_with("cut=")).map(|line| format!("{line}\n")).collect();
+        let more = if rest.is_empty() { String::new() } else { format!("cut={rest}\n") };
+        let _ = write(esp, lba, &format!("{kept}{more}"));
+    }
+    kprintln!("  relayout    : TEST FAULT: power cut at {stage:?}, {permille} of 1000");
+    restart();
 }
 
 /// Строка под полосой загрузки: что делается и сколько осталось.
@@ -299,7 +332,7 @@ impl Screen {
             kprintln!("  relayout    : {percent}%");
         }
         self.percent = percent;
-        crate::console::splash_note(&format!("{} — {percent}%", self.title), "Не выключайте компьютер. Ваши файлы остаются на месте");
+        crate::console::splash_note(&format!("{} — {percent}%", self.title), "Не выключайте компьютер. Ваши файлы остаются на месте", percent * 10);
     }
 }
 

@@ -349,3 +349,26 @@ impl StateVolume {
         Ok(())
     }
 }
+
+/// Забить раздел состояния образа почти до отказа (23.12, `reclaim-full`):
+/// файлами `/home/roman/fill*`, с хоста - гость писал бы их четверть часа.
+/// Возвращает, сколько мегабайт легло.
+pub fn fill(disk_path: &Path) -> Result<u64> {
+    const MIB: usize = 1024 * 1024;
+    let block = vec![0x5Au8; 8 * MIB];
+    let (mut index, mut written) = (0, 0u64);
+    for size in [256usize, 64, 8] {
+        loop {
+            let mut volume = StateVolume::open(disk_path)?;
+            let path = format!("home/roman/fill{index}");
+            index += 1;
+            let Ok(Some(number)) = volume.write_file_path(&path, &[], 0o644, 1000, 1000) else { break };
+            let done = (0..size / 8).try_for_each(|at| volume.write_at(number, (at * block.len()) as u64, &block)).and_then(|()| volume.finish());
+            if done.is_err() {
+                break;
+            }
+            written += size as u64;
+        }
+    }
+    Ok(written)
+}

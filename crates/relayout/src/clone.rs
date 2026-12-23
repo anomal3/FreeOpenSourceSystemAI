@@ -15,6 +15,9 @@ use crate::Error;
 
 const BUFFER: usize = 1024 * 1024;
 
+/// Каталог пакетов в корне слота.
+pub(crate) const PACKAGES: &str = "media";
+
 pub(crate) fn zeroed(len: usize) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
     out.try_reserve_exact(len).map_err(|_| ext2::Error::NoMemory)?;
@@ -30,8 +33,9 @@ struct Work {
 }
 
 /// Переписать том с `from` в новый на `to` (`sectors` секторов) и сверить.
-/// Исходный том только читается.
-pub(crate) fn tree(dev: &mut dyn BlockDevice, from: u64, to: u64, sectors: u64, tell: &mut dyn FnMut(u32)) -> Result<(), Error> {
+/// Исходный том только читается. `bare` — без содержимого [`PACKAGES`] (сам
+/// каталог остаётся: он точка монтирования).
+pub(crate) fn tree(dev: &mut dyn BlockDevice, from: u64, to: u64, sectors: u64, bare: bool, tell: &mut dyn FnMut(u32)) -> Result<(), Error> {
     let source = Ext2::mount(dev, from)?;
     let mut raw = zeroed(4096)?;
     dev.read(from, &mut raw)?;
@@ -40,6 +44,7 @@ pub(crate) fn tree(dev: &mut dyn BlockDevice, from: u64, to: u64, sectors: u64, 
     let time = Ext2::write_time(dev, from)?;
     let label = Ext2::label(dev, from)?;
     let root = source.root(dev)?;
+    let skipped = if bare { source.lookup(dev, &root, PACKAGES)?.map(|entry| entry.inode) } else { None };
 
     // Сначала обход: объём для хода и отказ на том, чего здесь не ждут.
     let mut total = 0u64;
@@ -48,6 +53,7 @@ pub(crate) fn tree(dev: &mut dyn BlockDevice, from: u64, to: u64, sectors: u64, 
     while let Some(number) = stack.pop() {
         let node = source.inode(dev, number)?;
         match node.kind {
+            FileType::Directory if Some(number) == skipped => {}
             FileType::Directory => {
                 for entry in source.list(dev, &node)? {
                     push(&mut stack, entry.inode)?;
@@ -78,8 +84,10 @@ pub(crate) fn tree(dev: &mut dyn BlockDevice, from: u64, to: u64, sectors: u64, 
                 Some((number, _)) => number,
                 None => fresh.mkdir(dev, item.parent, &item.name, node.mode, node.uid, node.gid)?,
             };
-            for entry in source.list(dev, &node)? {
-                push(&mut work, Work { number: entry.inode, parent: number, name: entry.name })?;
+            if Some(item.number) != skipped {
+                for entry in source.list(dev, &node)? {
+                    push(&mut work, Work { number: entry.inode, parent: number, name: entry.name })?;
+                }
             }
             continue;
         }
@@ -106,6 +114,9 @@ pub(crate) fn tree(dev: &mut dyn BlockDevice, from: u64, to: u64, sectors: u64, 
     while let Some((old, new)) = pairs.pop() {
         if old.kind != new.kind || (old.mode, old.uid, old.gid) != (new.mode, new.uid, new.gid) {
             return Err(Error::Verify);
+        }
+        if Some(old.number) == skipped {
+            continue;
         }
         if old.kind == FileType::Directory {
             let theirs = copy.list(dev, &new)?;

@@ -189,6 +189,15 @@ pub fn state() -> Option<State> {
     state
 }
 
+/// Слоты стоят в обратном порядке — так бывает только посреди оборванного
+/// «Освободить место, занятое системой» (23.12).
+fn slots_unfinished() -> bool {
+    LAYOUT.lock().as_ref().is_some_and(|layout| {
+        let first = |wanted: Slot| layout.roots.iter().find(|(slot, ..)| *slot == wanted).map(|(_, _, lba, _)| *lba);
+        matches!((first(Slot::A), first(Slot::B)), (Some(a), Some(b)) if a > b)
+    })
+}
+
 /// The slot record as last read or written (see [`state`]).
 static LAST_STATE: Mutex<Option<State>> = Mutex::new(None);
 
@@ -573,7 +582,7 @@ pub fn fault_command(argument: &str) -> alloc::string::String {
         "cut-disk" => {
             let stage = argument.split_whitespace().nth(1).unwrap_or("");
             if !crate::relayout::arm_cut(stage) {
-                return String::from("usage: fault cut-disk Clone|Copy|SlotsSwitched|State");
+                return String::from("usage: fault cut-disk STAGE[:permille],... (Clone Copy SlotsSwitched State)");
             }
             0
         }
@@ -696,6 +705,11 @@ impl Error {
             Self::Unreadable => String::from("Файл обновления не читается"),
             Self::Container(err) => alloc::format!("Файл обновления повреждён: {}", err.text()),
             Self::NotASystem => String::from("Это пакет программы, а не обновление системы"),
+            // Работа с диском оборвалась на половине (`relayout`): слот B ужат до
+            // своего содержимого, пока её не доделают.
+            Self::TooLarge { .. } if slots_unfinished() => String::from(
+                "Обновлению пока некуда лечь: работа с диском не закончена. Откройте «Управление дисками», нажмите «Освободить место, занятое системой» и повторите обновление. Ничего не записано; система прежняя",
+            ),
             Self::TooLarge { image, partition } => alloc::format!(
                 "Обновление не помещается в системный слот: образ {} МБ, слот {} МБ. Ничего не записано; система прежняя. Поможет переустановка FossAi (новая разметка даёт слоты с запасом)",
                 image / (1024 * 1024),
@@ -953,6 +967,9 @@ impl core::fmt::Display for Error {
             Self::NotASystem => {
                 f.write_str("this container holds a package, not a system; use pkg install")
             }
+            Self::TooLarge { .. } if slots_unfinished() => f.write_str(
+                "the update does not fit the system slot: the disk job (diskpart reclaim) is not finished; finish it and try again; nothing was written",
+            ),
             Self::TooLarge { image, partition } => write!(
                 f,
                 "the update does not fit the system slot: the image is {image} bytes and the slot partition is only {partition}; nothing was written"

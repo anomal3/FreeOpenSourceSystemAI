@@ -398,6 +398,18 @@ impl Panel {
         }
     }
 
+    /// Итог под заголовком: диски и разделы, а не точки подключения — раздел с
+    /// файлами подключён в семи местах и раньше считался семь раз.
+    pub fn summary(&self) -> String {
+        let parts = self.disks.iter().flat_map(|disk| &disk.segs);
+        let count = parts.clone().filter(|seg| !seg.is_free()).count();
+        let total: u64 = self.disks.iter().map(|disk| disk.bytes).sum();
+        let free: u64 = parts.clone().filter(|seg| !seg.system() || seg.role == "state").filter_map(|seg| Some(seg.fs_bytes.saturating_sub(seg.used?))).sum();
+        let empty: u64 = parts.filter(|seg| seg.is_free()).map(Seg::bytes).sum();
+        let tail = if empty >= MIB { format!(" · не распределено {}", size_text(empty)) } else { String::new() };
+        format!("Дисков: {} · разделов: {count} · объём {} · свободно для файлов {}{tail}", self.disks.len(), size_text(total), size_text(free))
+    }
+
     /// Меню у выбранного отрезка (кнопка «Действия»).
     pub fn open_menu_here(&mut self) {
         self.open_menu((i32::MIN, i32::MIN));
@@ -595,7 +607,7 @@ impl Panel {
         let state = if seg.is_free() {
             String::new()
         } else {
-            let mount = if seg.mount == "-" { String::new() } else { format!(" · {}", seg.mount) };
+            let mount = if seg.mount.starts_with('/') { format!(" · {}", seg.mount) } else { String::new() };
             format!("{}{mount}", fs_title(&seg.fs))
         };
         paint::text_clipped(ctx, s, Role::Caption, x, y, inner, &state, p.ink3);
@@ -633,7 +645,11 @@ impl Panel {
                 let fs_size = if seg.fs_bytes > 0 && seg.fs_bytes + MIB < seg.bytes() { format!(" (файловая система — {})", size_text(seg.fs_bytes)) } else { String::new() };
                 put(s, Role::Body, &format!("{} · {}{fs_size} · с сектора {}", fs_title(&seg.fs), size_text(seg.bytes()), seg.first_lba), p.ink2);
                 let used = seg.used.map(|u| format!("занято {} · ", size_text(u))).unwrap_or_default();
-                let mount = if seg.mount == "-" { String::from("не подключён") } else { format!("подключён: {}", seg.mount) };
+                let mount = match seg.mount.as_str() {
+                    "-" => String::from("не подключён"),
+                    point if point.starts_with('/') => format!("подключён: {point}"),
+                    _ => String::from("нужен системе"),
+                };
                 let room = if seg.room >= MIB { format!(" · за ним свободно {}", size_text(seg.room)) } else { String::new() };
                 let own = if seg.own { " · подключается при загрузке" } else { "" };
                 put(s, Role::Body, &format!("{used}{mount}{room}{own}"), p.ink3);

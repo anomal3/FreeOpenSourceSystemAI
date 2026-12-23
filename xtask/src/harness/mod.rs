@@ -259,7 +259,7 @@ const GOP_FAKE: &str = "iso-installer-gop-fake";
 /// The disk with the slot layout from before 14.12 (`FOSSAI_OLD_SLOTS`, 23.12):
 /// `install,reclaim-slots` or `install,reclaim-cut` - by name only, the disk
 /// `install` leaves is not the one the other installed scenarios expect.
-const OLD_SLOTS: [&str; 2] = ["reclaim-slots", "reclaim-cut"];
+const OLD_SLOTS: [&str; 4] = ["reclaim-slots", "reclaim-cut", "reclaim-ext2", "reclaim-full"];
 
 pub fn run(opts: &TestOptions) -> Result<()> {
     let selected: Vec<&'static Scenario> = match &opts.only {
@@ -281,14 +281,17 @@ pub fn run(opts: &TestOptions) -> Result<()> {
             .collect(),
     };
     if selected.iter().any(|s| OLD_SLOTS.contains(&s.name)) {
-        if OLD_SLOTS.iter().all(|name| selected.iter().any(|s| s.name == *name)) {
-            bail!("reclaim-slots и reclaim-cut: каждому нужен свой свежий диск - запустите отдельно, каждый после install");
+        if selected.iter().filter(|s| OLD_SLOTS.contains(&s.name)).count() > 1 {
+            bail!("reclaim-*: каждому нужен свой свежий диск - запустите отдельно, каждый после install");
         }
         say!("стенд: слоты по трети диска и внедрение отказов - FOSSAI_OLD_SLOTS=1 FOSSAI_FAULT_INJECT=1 для этого прогона");
         // SAFETY: no other threads exist yet.
         unsafe {
             std::env::set_var("FOSSAI_OLD_SLOTS", "1");
             std::env::set_var("FOSSAI_FAULT_INJECT", "1");
+            if selected.iter().any(|s| s.name == "reclaim-ext2") {
+                std::env::set_var("FOSSAI_STATE_FS", "ext2");
+            }
         }
     }
     // The fake-stride ISO (P52 reproduction) is built only for a run of that
@@ -5046,6 +5049,10 @@ fn prepare_drives(
             // away; driver-edu and driver-hotplug, which want it there, put
             // it back.
             match scenario.name {
+                "reclaim-full" => {
+                    let written = crate::statefs::fill(&disk)?;
+                    say!("стенд: раздел с файлами гостя забит, {written} МиБ");
+                }
                 "driver-net" => {
                     let removed = crate::package::hide_media_file(&disk, "edu-1.0.fpk")?;
                     if removed > 0 {

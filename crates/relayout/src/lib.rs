@@ -82,6 +82,10 @@ pub enum Refusal {
     NoRoom,
     /// В слоте лежит больше, чем поместится в новый.
     TooFull,
+    /// Раздел состояния заполнен: новым описаниям тома негде лечь.
+    StateFull,
+    /// Том состояния не открывается на запись нашим писателем.
+    StateBad,
 }
 
 impl Refusal {
@@ -94,7 +98,9 @@ impl Refusal {
             Self::Already => "система уже занимает столько, сколько ей нужно",
             Self::BadRoot => "работающий слот системы не читается: проверьте диск",
             Self::NoRoom => "на диске не хватает места для безопасного переноса слотов",
-            Self::TooFull => "в слоте лежит больше, чем поместится после сжатия: установите обновление системы и повторите",
+            Self::TooFull => "вместе с системой лежат пакеты программ прежней установки: установите обновление системы и повторите",
+            Self::StateFull => "раздел с вашими файлами заполнен: освободите хотя бы 100 МБ",
+            Self::StateBad => "раздел с вашими файлами не открывается для изменения: проверьте диск",
         }
     }
 }
@@ -183,6 +189,15 @@ struct Root {
     sectors: u64,
     /// Занято файлами и каталогами, байт.
     used: u64,
+    /// Из них пакеты в `/media`: до 14.12 установщик клал их в слот, хотя
+    /// системе они не нужны и первое же обновление их там не оставляет.
+    packages: u64,
+}
+
+impl Root {
+    const fn system(&self) -> u64 {
+        self.used.saturating_sub(self.packages)
+    }
 }
 
 struct Survey {
@@ -198,6 +213,7 @@ struct Survey {
     root_a: Option<Root>,
     root_b: Option<Root>,
     state_btrfs: bool,
+    active: Slot,
 }
 
 fn root_at(dev: &mut dyn BlockDevice, part: &Partition) -> Option<Root> {
@@ -213,7 +229,13 @@ fn root_at(dev: &mut dyn BlockDevice, part: &Partition) -> Option<Root> {
     dev.read(part.first_lba, &mut raw[..len as usize]).ok()?;
     let free = u32::from_le_bytes([raw[1036], raw[1037], raw[1038], raw[1039]]);
     let used = geometry.data_bytes().saturating_sub(u64::from(free) * u64::from(geometry.block_size.bytes()));
-    Some(Root { sectors, used })
+    let mut packages = 0;
+    if let Ok(media) = fs.resolve(dev, clone::PACKAGES) {
+        for entry in fs.list(dev, &media).ok()? {
+            packages += geometry.file_bytes(fs.inode(dev, entry.inode).ok()?.size);
+        }
+    }
+    Some(Root { sectors, used, packages })
 }
 
 fn survey(dev: &mut dyn BlockDevice, active: Slot) -> Result<Survey, Error> {
@@ -251,10 +273,10 @@ fn survey(dev: &mut dyn BlockDevice, active: Slot) -> Result<Survey, Error> {
         Slot::B => root_b,
     }
     .ok_or(Refusal::BadRoot)?;
-    let slot = gpt::slot_bytes(dev.sector_count() * sector, esp.range().sectors() * sector, running.used).ok_or(Refusal::NoRoom)?;
+    let slot = gpt::slot_bytes(dev.sector_count() * sector, esp.range().sectors() * sector, running.system()).ok_or(Refusal::NoRoom)?;
     let slot = slot.div_ceil(SLOT_STEP) * SLOT_STEP / sector;
     let state_btrfs = btrfs::detect(dev, state.first_lba);
-    Ok(Survey { table, sector, a, b, state, region, slot, root_a, root_b, state_btrfs })
+    Ok(Survey { table, sector, a, b, state, region, slot, root_a, root_b, state_btrfs, active })
 }
 
 impl Survey {
@@ -295,8 +317,21 @@ impl Survey {
         Ok((first, size))
     }
 
+    /// Лягут ли `used` байт файлов в новый слот с запасом на описания.
+    const fn fits(&self, used: u64) -> bool {
+        used + used / 16 + 64 * MIB <= self.slot * self.sector
+    }
+
+    /// Запасной слот прежней установки не помещается вместе с пакетами — копия
+    /// делается без них: программы из них давно стоят в `/opt`, а систему для
+    /// отката держит сам слот.
+    fn drops_packages(&self, root: Root) -> bool {
+        !self.fits(root.used)
+    }
+
     fn clone_sectors(&self, root: Root) -> u64 {
-        let wanted = (root.used * 2 + 256 * MIB) / self.sector;
+        let used = if self.drops_packages(root) { root.system() } else { root.used };
+        let wanted = (used * 2 + 256 * MIB) / self.sector;
         (wanted.div_ceil(MIB / self.sector) * (MIB / self.sector)).min(self.slot)
     }
 
@@ -312,7 +347,7 @@ impl Survey {
         }
         let mut a = Placed::of(self.a.first_lba, self.root_a);
         if let Some(root) = self.root_a.filter(|_| self.big(self.root_a)) {
-            if root.used + root.used / 16 + 64 * MIB > self.slot * self.sector {
+            if !self.fits(root.used) && (!self.fits(root.system()) || self.active == Slot::A) {
                 return Err(Refusal::TooFull);
             }
             let (first, size) = self.scratch(root)?;
@@ -350,7 +385,10 @@ impl Placed {
 pub fn plan(dev: &mut dyn BlockDevice, active: Slot) -> Result<Plan, Error> {
     let s = survey(dev, active)?;
     s.feasible()?;
-    let slot_was = s.a.range().sectors().max(s.b.range().sectors());
+    // Сколько держит система: от начала слотов до раздела состояния, поровну.
+    // Длина самих разделов посреди оборванной работы — промежуточная, человеку
+    // она ничего не скажет.
+    let slot_was = (s.state.first_lba - s.region) / 2;
     let (slot_now, end) = if s.slots_to_move() {
         (s.slot, s.region + 2 * s.slot)
     } else {
@@ -380,10 +418,13 @@ pub fn run(dev: &mut dyn BlockDevice, active: Slot, show: &mut dyn FnMut(Stage, 
     let plan = plan(dev, active)?;
     disk::check_device(dev)?;
     let mut s = survey(dev, active)?;
+    if plan.state_grows() {
+        rehearse(dev, &s, plan.freed)?;
+    }
     if s.slots_to_move() {
         if let Some(root) = s.root_a.filter(|_| s.big(s.root_a)) {
             let (first, size) = s.scratch(root)?;
-            clone::tree(dev, s.a.first_lba, first, size, &mut |permille| show(Stage::Clone, permille))?;
+            clone::tree(dev, s.a.first_lba, first, size, s.drops_packages(root), &mut |permille| show(Stage::Clone, permille))?;
             edit(dev, &s.table, |part| {
                 if part.index == s.a.index {
                     (part.first_lba, part.last_lba) = (first, first + size - 1);
@@ -430,6 +471,37 @@ pub fn run(dev: &mut dyn BlockDevice, active: Slot, show: &mut dyn FnMut(Stage, 
         show(Stage::State, 1000);
     }
     Ok(plan)
+}
+
+/// Репетиция последнего шага: [`btrfs::Writer::extend_front`] целиком, но
+/// записи не доходят до диска. Полный или непонятный том отказывает здесь — до
+/// того, как тронут хоть один слот.
+fn rehearse(dev: &mut dyn BlockDevice, s: &Survey, delta: u64) -> Result<(), Refusal> {
+    let mut dry = DryRun(dev);
+    btrfs::Writer::open(&mut dry, s.state.first_lba)
+        .and_then(|mut writer| writer.extend_front(&mut dry, delta))
+        .map_err(|err| if err == btrfs::Error::NoSpace { Refusal::StateFull } else { Refusal::StateBad })
+}
+
+/// Устройство, на котором всё читается и ничего не пишется.
+struct DryRun<'a>(&'a mut dyn BlockDevice);
+
+impl BlockDevice for DryRun<'_> {
+    fn sector_size(&self) -> u32 {
+        self.0.sector_size()
+    }
+    fn sector_count(&self) -> u64 {
+        self.0.sector_count()
+    }
+    fn read(&mut self, lba: u64, buf: &mut [u8]) -> disk::Result<()> {
+        self.0.read(lba, buf)
+    }
+    fn write(&mut self, _: u64, _: &[u8]) -> disk::Result<()> {
+        Ok(())
+    }
+    fn flush(&mut self) -> disk::Result<()> {
+        Ok(())
+    }
 }
 
 /// Наименьший размер, до которого сожмётся раздел состояния (btrfs), и

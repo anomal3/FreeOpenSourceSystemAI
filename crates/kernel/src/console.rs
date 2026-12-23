@@ -206,6 +206,9 @@ pub struct Console {
     quiet: bool,
     /// Шаг бегущей полосы загрузки.
     stage: u32,
+    /// Известная доля сделанного, промилле ([`splash_note`]); `None` — полоса
+    /// бежит.
+    done: Option<u32>,
     /// Когда полоса делала шаг (мс).
     stage_at: u64,
     /// Верх полосы загрузки.
@@ -461,7 +464,10 @@ impl Painter {
     /// ними — секунды. С 15.11 сглаженная: скруглённая рамка со смешанными
     /// краями, сегменты едут по точкам, а не прыгают на свою ширину, и
     /// входят/выходят плавно (край сегмента смешивается с дорожкой).
-    fn progress(&self, y: u32, width: u32, height: u32, phase: u32, format: PixelFormat) {
+    ///
+    /// `done` — сделанная доля в промилле: тогда полоса не бежит, а заполнена
+    /// слева на столько (23.12).
+    fn progress(&self, y: u32, width: u32, height: u32, phase: u32, done: Option<u32>, format: PixelFormat) {
         let x0 = self.width.saturating_sub(width) / 2;
         let bg = encode(format, BG);
         let frame = encode(format, (0x4A, 0x55, 0x68));
@@ -478,7 +484,10 @@ impl Painter {
         let lap = inner + run_w;
         let head = (phase * step) % lap.max(1);
         // Левый край группы относительно начала дорожки (может быть < 0).
-        let group = head as i32 - run_w as i32;
+        let (group, run_w) = match done {
+            Some(permille) => (0, inner * permille.min(1000) / 1000),
+            None => (head as i32 - run_w as i32, run_w),
+        };
         let radius = (height / 2).min(6) as i32;
         // Строка собирается кусками по 64 точки: полоса рисуется и из
         // прерывания таймера (`splash_tick`), где стек мал — буфер во всю
@@ -671,6 +680,7 @@ impl Console {
             splash: false,
             quiet: false,
             stage: 0,
+            done: None,
             stage_at: 0,
             bar_y: 0,
             format: fb.format,
@@ -793,7 +803,7 @@ impl Console {
 
     fn draw_progress(&self) {
         let (y, width, height) = self.bar_geometry();
-        self.fb.progress(y, width, height, self.stage, self.format);
+        self.fb.progress(y, width, height, self.stage, self.done, self.format);
     }
 
     /// Строка журнала пришла целиком: разобрать и положить в ячейки.
@@ -1306,14 +1316,16 @@ pub fn splash_caption(first: &str, second: &str) {
 }
 
 /// [`splash_caption`], который меняется на ходу (23.12, проценты работы с
-/// диском до монтирования): прежние строки сначала затираются.
-pub fn splash_note(first: &str, second: &str) {
+/// диском до монтирования): прежние строки сначала затираются, полоса
+/// показывает `permille`.
+pub fn splash_note(first: &str, second: &str, permille: u32) {
     if !READY.load(Ordering::Acquire) {
         return;
     }
     {
-        let guard = CONSOLE.lock();
-        let Some(console) = guard.as_ref() else { return };
+        let mut guard = CONSOLE.lock();
+        let Some(console) = guard.as_mut() else { return };
+        console.done = Some(permille);
         if !console.splash || !console.quiet {
             return;
         }
@@ -1326,6 +1338,7 @@ pub fn splash_note(first: &str, second: &str) {
         for y in top..bottom.min(console.fb.height) {
             console.fb.fill_row(0, y, console.fb.width, console.fb.bg);
         }
+        console.draw_progress();
     }
     splash_caption(first, second);
 }

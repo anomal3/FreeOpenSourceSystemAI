@@ -327,6 +327,102 @@ fn what_cannot_be_done_is_refused_without_a_write() {
     assert_eq!(plan(&mut dev, Slot::B), Err(Error::Refused(Refusal::BadRoot)));
 }
 
+/// Раздел состояния, забитый до отказа (и почти до отказа): либо сделано, либо
+/// отказ без единой записи — но не половина.
+#[test]
+fn a_full_state_is_refused_before_anything_or_carried_through() {
+    let attrs = btrfs::Attributes { mode: 0o600, uid: 1000, gid: 1000, time: 1 };
+    let mut refused = 0;
+    for spare in [0usize, 1, 40] {
+        let mut m = machine(14 * GIB, Content::Whole, Content::Image, false);
+        let first = part(&mut m.disk, gpt::FREEOS_STATE_TYPE).first_lba;
+        let mut writer = btrfs::Writer::open(&mut m.disk, first).unwrap();
+        // Крупным — почти всё, дальше мелочью: кончаются и куски, и метаданные.
+        let zeros = vec![0u8; 64 * MIB as usize];
+        let mut index = 0;
+        'fill: for size in [64 * MIB as usize, 4 * MIB as usize, 64 * 1024, 4096, 1500] {
+            let mut full = 0;
+            loop {
+                let done = writer.create_file(&mut m.disk, 256, &format!("fill{index}"), &zeros[..size], &attrs).and_then(|_| if index % 16 == 0 || size > MIB as usize { writer.commit(&mut m.disk) } else { Ok(()) });
+                index += 1;
+                if done.is_err() {
+                    writer = btrfs::Writer::open(&mut m.disk, first).unwrap();
+                    full += 1;
+                    if full > 1 {
+                        continue 'fill;
+                    }
+                }
+            }
+        }
+        for at in 0..spare {
+            if writer.unlink(&mut m.disk, 256, &format!("fill{at}"), 1).is_ok() {
+                writer.commit(&mut m.disk).unwrap();
+            }
+        }
+        drop(writer);
+        let before = m.disk.pages.clone();
+        match run(&mut m.disk, Slot::B, &mut quiet) {
+            Ok(_) => expect_final(&mut m.disk, 2 * GIB, "полный том"),
+            Err(err) => {
+                assert_eq!(err, Error::Refused(Refusal::StateFull), "запас {spare}");
+                assert!(before.len() == m.disk.pages.len() && before.iter().all(|(at, page)| m.disk.pages[at] == *page), "отказ после записи");
+                refused += 1;
+            }
+        }
+        expect_root(&mut m.disk, gpt::FREEOS_ROOT_TYPE, &m.a, "полный том");
+        expect_root(&mut m.disk, gpt::FREEOS_ROOT_B_TYPE, &m.b, "полный том");
+        expect_state(&mut m.disk, &m.state, "полный том");
+        std::println!("запас {spare}: файлов {index}, отказов {refused}");
+    }
+    assert!(refused < 3, "с запасом в сорок файлов по 64 МиБ обязано пройти");
+}
+
+/// Том состояния с испорченным деревом: отказ до того, как тронуты слоты.
+#[test]
+fn a_damaged_state_is_refused_before_anything() {
+    let mut m = machine(32 * GIB, Content::Whole, Content::Image, false);
+    let first = part(&mut m.disk, gpt::FREEOS_STATE_TYPE).first_lba;
+    // Второй мегабайт и дальше: системный кусок и метаданные; суперблок цел.
+    m.disk.write(first + 2048, &vec![0xA5; 24 * MIB as usize]).unwrap();
+    m.disk.log = Some(Vec::new());
+    assert_eq!(run(&mut m.disk, Slot::B, &mut quiet), Err(Error::Refused(Refusal::StateBad)));
+    assert!(m.disk.log.as_ref().unwrap().is_empty());
+}
+
+/// Установка до 14.12: в слоте A вместе с системой лежат гигабайты пакетов.
+#[test]
+fn packages_of_an_old_installation_do_not_count_as_the_system() {
+    let build = |active_a: bool| {
+        let mut m = machine(32 * GIB, Content::Empty, if active_a { Content::Empty } else { Content::Image }, false);
+        let a = part(&mut m.disk, gpt::FREEOS_ROOT_TYPE);
+        fill_root(&mut m.disk, a.first_lba, a.sectors(), &m.a);
+        let mut fs = ext2::Editor::open(&mut m.disk, a.first_lba).unwrap();
+        let block = vec![7u8; 256 * MIB as usize];
+        for index in 0..12 {
+            fs.write_file_path(&mut m.disk, &format!("media/pack{index}.fpk"), &block, 0o644, 0, 0).unwrap();
+        }
+        fs.flush_everywhere(&mut m.disk).unwrap();
+        m
+    };
+    // Работает обновлённый слот B: запасной A переезжает без пакетов.
+    let mut m = build(false);
+    assert_eq!(plan(&mut m.disk, Slot::B).unwrap().slot_now, 2 * GIB);
+    run(&mut m.disk, Slot::B, &mut quiet).unwrap();
+    expect_final(&mut m.disk, 2 * GIB, "пакеты");
+    expect_root(&mut m.disk, gpt::FREEOS_ROOT_TYPE, &m.a, "пакеты");
+    expect_root(&mut m.disk, gpt::FREEOS_ROOT_B_TYPE, &m.b, "пакеты");
+    expect_state(&mut m.disk, &m.state, "пакеты");
+    let a = part(&mut m.disk, gpt::FREEOS_ROOT_TYPE);
+    let fs = ext2::Ext2::mount(&mut m.disk, a.first_lba).unwrap();
+    let media = fs.resolve(&mut m.disk, "media").unwrap();
+    assert!(fs.list(&mut m.disk, &media).unwrap().is_empty());
+    // Работает сам A с пакетами: выбросить их молча нельзя — отказ без записи.
+    let mut m = build(true);
+    m.disk.log = Some(Vec::new());
+    assert_eq!(run(&mut m.disk, Slot::A, &mut quiet), Err(Error::Refused(Refusal::TooFull)));
+    assert!(m.disk.log.as_ref().unwrap().is_empty());
+}
+
 #[test]
 fn the_state_shrinks_and_leaves_free_room() {
     let mut m = machine(32 * GIB, Content::Image, Content::Image, false);

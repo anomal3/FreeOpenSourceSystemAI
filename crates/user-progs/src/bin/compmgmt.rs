@@ -135,7 +135,7 @@ impl Page {
 
 /// Строка дерева: глубина, подпись, значок и узел (у заголовков — нет).
 const TREE: [(u32, &str, Fi, Option<Page>); 10] = [
-    (0, "Управление компьютером (локальным)", Fi::Laptop, None),
+    (0, "Этот компьютер", Fi::Laptop, None),
     (1, "Служебные программы", Fi::Sliders, None),
     (2, "", Fi::FileText, Some(Page::Events)),
     (2, "", Fi::Server, Some(Page::Services)),
@@ -342,7 +342,12 @@ impl Manager {
             Page::Users => users(),
             Page::Disks => {
                 self.panel.load(announce);
-                disks(announce)
+                let mut view = disks(announce);
+                view.summary = self.panel.summary();
+                if announce {
+                    println(&format!("compmgmt: disks: {}", view.summary));
+                }
+                view
             }
             Page::Gpu => gpu(),
         };
