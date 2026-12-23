@@ -77,7 +77,7 @@ static char out[8192];
 static i64 run(int kind, char *const argv[], const char *input, int *code) {
     int ends[2] = {-1, -1};
     if (kind == AS_FILE) {
-        ends[1] = (int)sys3(SYS_open, "/tmp/nativeout.txt", 02 | 0100 | 01000, 0644);
+        ends[1] = (int)sys3(SYS_open, "/root/nativeout.txt", 02 | 0100 | 01000, 0644);
         ends[0] = ends[1];
     } else if (kind == AS_PIPE) {
         sys3(SYS_pipe, ends, 0, 0);
@@ -92,8 +92,8 @@ static i64 run(int kind, char *const argv[], const char *input, int *code) {
         sys3(SYS_dup2, ends[1], 1, 0);
         sys3(SYS_dup2, ends[1], 2, 0);
         for (int fd = 3; fd < 16; fd++) sys3(SYS_close, fd, 0, 0);
-        sys3(SYS_execve, argv[0], argv, env);
-        sys3(SYS_exit_group, 99, 0, 0);
+        i64 err = sys3(SYS_execve, argv[0], argv, env);
+        sys3(SYS_exit_group, 200 - err, 0, 0); /* 202 - ENOENT, 213 - EACCES */
     }
     if (kind != AS_FILE) sys3(SYS_close, ends[1], 0, 0);
     if (input && kind == AS_SOCKET) {
@@ -122,10 +122,15 @@ __attribute__((used)) static void start_c(void) {
     for (int kind = AS_FILE; kind <= AS_SOCKET; kind++) {
         i64 n = run(kind, usage, 0, &code);
         check(n > 0 && has(out, n, "https://"), "stdout of a native program into ", names[kind]);
-        check(code != 0 && code != 99, "its exit code, ", names[kind]);
+        check(code == 2, "its exit code, ", names[kind]);
         n = run(kind, missing, 0, &code);
         check(n > 0 && has(out, n, "no-such-23"), "stderr of a native program into ", names[kind]);
-        check(code != 0 && code != 99, "the exit code of ls, ", names[kind]);
+        check(code == 2, "the exit code of ls, ", names[kind]);
+        if (code >= 200) {
+            char why[] = "nativeout: execve failed with 000\n";
+            why[29] = (char)('0' + (code - 200) / 100), why[30] = (char)('0' + (code - 200) / 10 % 10), why[31] = (char)('0' + (code - 200) % 10);
+            put(why);
+        }
     }
     i64 n = run(AS_SOCKET, cat, "through-the-socket\n", &code);
     check(has(out, n, "through-the-socket") && code == 0, "stdin of a native program from ", names[AS_SOCKET]);

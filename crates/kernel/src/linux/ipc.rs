@@ -158,6 +158,28 @@ pub fn object_write(fd: usize, buf: usize, len: usize) -> Option<i64> {
     Some(write_from(&object, nonblock, &[(buf, len)]))
 }
 
+/// `read`/`write` of a NATIVE program on an object it got from its Linux
+/// parent (23.12): Node gives its children UNIX sockets as 0-2
+/// (`child_process.spawn`), and everything `ddk` printed there was refused -
+/// Roman's agent saw no output at all. The standard streams wait whatever
+/// the flag of the socket says: a native program does not repeat a line.
+/// `None` - not an object; errors are the native codes.
+pub fn native_io(fd: usize, buf: usize, len: usize, writes: bool) -> Option<i64> {
+    let (object, nonblock) = crate::user::with_current(|program| program.files.object(fd)).flatten()?;
+    let nonblock = nonblock && fd > 2;
+    let parts = [(buf, len)];
+    let done = if writes { write_from(&object, nonblock, &parts) } else { read_into(&object, nonblock, &parts) };
+    Some(if done >= 0 {
+        done
+    } else if done == -e::EPIPE || done == -e::ECONNRESET {
+        if writes { user_abi::ERR_BROKEN_PIPE } else { 0 }
+    } else if done == -e::EAGAIN || done == -e::EINTR {
+        user_abi::ERR_AGAIN
+    } else {
+        user_abi::ERR_PERMISSION
+    })
+}
+
 pub fn object_readv(fd: usize, iov: usize, count: usize) -> Option<i64> {
     let (object, nonblock) = crate::user::with_current(|program| program.files.object(fd)).flatten()?;
     Some(match iovecs(iov, count) {

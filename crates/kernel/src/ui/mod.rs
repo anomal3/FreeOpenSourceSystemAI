@@ -4013,6 +4013,13 @@ fn icons_to_window(desktop: &mut Compositor, x: i32, y: i32) -> bool {
         kprintln!("  desktop     : icons released over a window, nothing to hand (no files)");
         return true;
     }
+    // 23.12: a window of a Linux program (Chromium) - a Wayland drag.
+    #[cfg(target_arch = "x86_64")]
+    if let Some((task, slot, lx, ly)) = dragdrop::linux_window_at(desktop, x, y) {
+        crate::linux::wayland::drop_files(task, slot, lx, ly, &paths);
+        log_focus(desktop);
+        return true;
+    }
     let mods = crate::input::modifiers();
     let mode = if mods.contains(Modifiers::CTRL) {
         'c'

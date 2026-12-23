@@ -316,6 +316,11 @@ fn write(fd: usize, ptr: usize, len: usize) -> i64 {
                 super::files::Waiting::Read(_) => ERR_PERMISSION,
             };
         }
+        // A UNIX socket of a Linux parent (23.12), outside the lock too.
+        #[cfg(target_arch = "x86_64")]
+        if let Some(done) = crate::linux::ipc::native_io(fd, ptr, len, true) {
+            return done;
+        }
         // A regular file: written outside the process lock (21.11.2026),
         // like `read`.
         if let Some(Some(file)) = super::with_current(|program| program.files.file_io(fd)) {
@@ -798,6 +803,11 @@ fn read(fd: usize, ptr: usize, len: usize) -> i64 {
             super::files::Waiting::Read(reader) => pipe_read_waiting(&reader, ptr, len),
             super::files::Waiting::Write(_) => ERR_PERMISSION,
         };
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if let Some(done) = crate::linux::ipc::native_io(fd, ptr, len, false) {
+        return done;
     }
 
     // Страницы буфера — до замка процесса (см. `prepare_write`).

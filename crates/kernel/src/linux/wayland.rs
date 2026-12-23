@@ -113,6 +113,67 @@ static TO_OWNER: Mutex<Vec<(u64, ToOwner)>> = Mutex::new(Vec::new());
 // system clipboard (Roman, 23.11: text copied in Notepad++ under Proton did
 // not paste into the terminal).
 
+// ---- files dropped on a client's window (23.12.2026) -----------------------------
+//
+// «Файлы» and the desktop drag files with their own ghost; a Wayland window
+// under the release (Chromium: a page that takes files) got nothing. The
+// server now plays the whole `wl_data_device` drag at the release: offer
+// (`text/uri-list`), enter, two motions, and the drop once the client has
+// answered (`accept`, `set_actions`) and the page had time to hear it.
+
+/// A drop asked by the desktop, before its client takes it.
+struct DropAsk {
+    pid: u32,
+    slot: u32,
+    x: i32,
+    y: i32,
+    uris: Vec<u8>,
+}
+
+/// Spin locks: the desktop calls with its own spin lock held.
+static DROPS: crate::sync::SpinLock<Vec<DropAsk>> = crate::sync::SpinLock::new(Vec::new());
+/// Tasks of the clients with a `wl_data_device`.
+static DROP_TAKERS: crate::sync::SpinLock<Vec<u32>> = crate::sync::SpinLock::new(Vec::new());
+
+/// The drag being played to a client.
+struct Drag {
+    device: u32,
+    offer: u32,
+    surface: u32,
+    at: (i32, i32),
+    uris: Vec<u8>,
+    since: u64,
+    motions: u32,
+    accepted: bool,
+    dropped: bool,
+}
+
+/// The pointer rests over the page so long before the drop.
+const DRAG_REST_MS: u64 = 400;
+/// A client that has not accepted in this time does not want the files.
+const DRAG_WAIT_MS: u64 = 5_000;
+
+/// Would the window of `pid` take dropped files (is it a Wayland client
+/// with a data device)?
+pub fn takes_drops(pid: u32) -> bool {
+    DROP_TAKERS.lock().contains(&pid)
+}
+
+/// Files (system paths) released at `x, y` of the client's window.
+pub fn drop_files(pid: u32, slot: u32, x: i32, y: i32, paths: &[String]) {
+    let seen: Vec<String> = paths
+        .iter()
+        .map(|path| match path.strip_prefix("/var/tmp") {
+            Some(rest) if rest.is_empty() || rest.starts_with('/') => alloc::format!("/tmp{rest}"),
+            _ => String::from(crate::linux_path::shown(path)),
+        })
+        .collect();
+    let uris = crate::ui::clipboard::uri_list(&seen).into_bytes();
+    DROPS.lock().push(DropAsk { pid, slot, x, y, uris });
+    kprintln!("  wayland     : {} file(s) dropped on the window of #{pid} at {x},{y}", paths.len());
+    crate::io_events::notify();
+}
+
 /// Owner number of the system clipboard (clients are numbered from 1).
 const NATIVE: u64 = 0;
 
@@ -1387,6 +1448,8 @@ enum Obj {
     DataDevice,
     /// Предложение выделения, которое сервер прислал клиенту.
     DataOffer,
+    /// An offer of a drag ([`Drag`]).
+    DragOffer,
     /// Data control (24.11): `ext_data_control_manager_v1` /
     /// `zwlr_data_control_manager_v1` (`true` - the wlr one), its source with
     /// the offered types, device and offer.
@@ -1457,7 +1520,7 @@ impl Obj {
             Self::DataDeviceManager => "wl_data_device_manager",
             Self::DataSource(_) => "wl_data_source",
             Self::DataDevice => "wl_data_device",
-            Self::DataOffer => "wl_data_offer",
+            Self::DataOffer | Self::DragOffer => "wl_data_offer",
             Self::DcManager(false) => "ext_data_control_manager_v1",
             Self::DcManager(true) => "zwlr_data_control_manager_v1",
             Self::DcSource(_) => "ext_data_control_source_v1",
@@ -1530,6 +1593,9 @@ struct Client {
     key: u64,
     /// Какое поколение выделения клиент уже видел ([`SELECTION_GEN`]).
     selection_seen: u32,
+    drag: Option<Drag>,
+    /// Bound version of `wl_data_device_manager`: actions since 3.
+    data_version: u32,
     /// The same for data-control devices (24.11): they hear every change,
     /// focus or not.
     control_seen: u32,
@@ -1651,6 +1717,8 @@ impl Client {
             group: 0,
             key: NEXT_KEY.fetch_add(1, Ordering::Relaxed),
             selection_seen: SELECTION_GEN.load(Ordering::Acquire),
+            drag: None,
+            data_version: 0,
             control_seen: SELECTION_GEN.load(Ordering::Acquire),
             next_server_id: 0xff00_0000,
             keys_down: Vec::new(),
@@ -1817,6 +1885,7 @@ impl Client {
             self.serve_owner();
             self.window_events(time);
             self.popup_events(time);
+            self.sync_drag(now);
             if !self.constraints.is_empty() {
                 self.sync_constraints();
             }
@@ -2215,6 +2284,11 @@ impl Client {
                     self.objects.insert(new, Obj::DataSource(Vec::new()));
                 } else {
                     self.objects.insert(new, Obj::DataDevice);
+                    let mut takers = DROP_TAKERS.lock();
+                    if !takers.contains(&self.pid) {
+                        takers.push(self.pid);
+                    }
+                    drop(takers);
                     // Новому устройству — нынешнее выделение на ближайшем шаге.
                     self.selection_seen = SELECTION_GEN.load(Ordering::Acquire).wrapping_sub(1);
                 }
@@ -2255,6 +2329,41 @@ impl Client {
                     self.receive_selection(mime, fd);
                 }
                 2 => self.delete(id),
+                _ => {}
+            },
+            // The same requests of a drag's offer.
+            Obj::DragOffer => match opcode {
+                0 => {
+                    let _serial = args.u32()?;
+                    let mime = args.string().unwrap_or_default();
+                    if let Some(drag) = self.drag.as_mut().filter(|drag| drag.offer == id) {
+                        drag.accepted = !mime.is_empty();
+                    }
+                }
+                1 => {
+                    let mime = args.string()?;
+                    let Some(fd) = self.fds.pop_front() else {
+                        self.fail(id, 2, "receive without a descriptor");
+                        return Ok(());
+                    };
+                    if let Some(drag) = self.drag.as_ref().filter(|drag| drag.offer == id && mime == "text/uri-list") {
+                        FEEDS.lock().push(Feed { fd, data: drag.uris.clone(), at: 0, until: crate::time::uptime_ms() + CLIP_WAIT_MS });
+                        crate::io_events::notify();
+                    }
+                }
+                2 => {
+                    self.drag.take_if(|drag| drag.offer == id);
+                    self.delete(id);
+                }
+                4 => {
+                    let actions = args.u32()?;
+                    // Copy when the client can: the file stays where it is.
+                    let action = if actions & 1 != 0 { 1 } else { 0 };
+                    if let Some(drag) = self.drag.as_mut().filter(|drag| drag.offer == id) {
+                        drag.accepted = action != 0;
+                        self.send(Msg::new(id, 2).u32(action));
+                    }
+                }
                 _ => {}
             },
             // Data control (24.11): `create_data_source(id)`,
@@ -2788,6 +2897,9 @@ impl Client {
             _ => Obj::XdgOutputManager(version),
         };
         self.objects.insert(new, object);
+        if name == 7 {
+            self.data_version = version;
+        }
         if name == 4 {
             self.wm_base = Some(new);
             self.wm_version = version;
@@ -4491,6 +4603,67 @@ impl Client {
         }
         drop(selection);
         TO_OWNER.lock().retain(|(owner, _)| *owner != self.key);
+        DROP_TAKERS.lock().retain(|pid| *pid != self.pid);
+    }
+
+    /// Files dropped on a window of this client: begin the drag, move it on.
+    fn sync_drag(&mut self, now: u64) {
+        let time = now as u32;
+        if self.drag.is_none() {
+            let ask = {
+                let mut drops = DROPS.lock();
+                let found = drops.iter().position(|ask| ask.pid == self.pid);
+                found.map(|index| drops.remove(index))
+            };
+            let Some(ask) = ask else { return };
+            let Some((root, geometry)) = self.wins.iter().find(|win| win.open.is_some() && win.slot == ask.slot).map(|win| (win.surface, win.geometry)) else {
+                return;
+            };
+            let Some(device) = self.objects.iter().find(|(_, obj)| matches!(obj, Obj::DataDevice)).map(|(id, _)| *id) else {
+                return;
+            };
+            let (gx, gy) = geometry.map_or((0, 0), |(x, y, _, _)| (x, y));
+            let (x, y) = (ask.x + gx, ask.y + gy);
+            let (surface, x, y) = self.surface_at(root, x, y, 0).unwrap_or((root, x, y));
+            let offer = self.next_server_id;
+            self.next_server_id = self.next_server_id.wrapping_add(1).max(0xff00_0000);
+            self.objects.insert(offer, Obj::DragOffer);
+            self.send(Msg::new(device, 0).u32(offer));
+            self.send(Msg::new(offer, 0).str("text/uri-list"));
+            if self.data_version >= 3 {
+                self.send(Msg::new(offer, 1).u32(1));
+            }
+            let serial = self.next_serial();
+            self.send(Msg::new(device, 1).u32(serial).u32(surface).fixed(x).fixed(y).u32(offer));
+            self.drag = Some(Drag { device, offer, surface, at: (x, y), uris: ask.uris, since: now, motions: 0, accepted: false, dropped: false });
+            return;
+        }
+        let Some(drag) = self.drag.as_mut() else { return };
+        let (device, (x, y), age) = (drag.device, drag.at, now.saturating_sub(drag.since));
+        if drag.dropped {
+            // The client ends it (`finish`, `destroy`); one that never does
+            // must not keep the next drop waiting.
+            if age > 2 * DRAG_WAIT_MS {
+                self.drag = None;
+            }
+            return;
+        }
+        // Motions wake the page's `dragover`: its answer is what accepts.
+        if age / 100 > u64::from(drag.motions) {
+            drag.motions += 1;
+            let step = (drag.motions % 2) as i32;
+            self.send(Msg::new(device, 3).u32(time).fixed(x + step).fixed(y));
+        }
+        let Some(drag) = self.drag.as_mut() else { return };
+        if drag.accepted && age >= DRAG_REST_MS {
+            drag.dropped = true;
+            kprintln!("  wayland     : #{} takes the dropped files on surface {}", self.pid, drag.surface);
+            self.send(Msg::new(device, 4));
+        } else if age > DRAG_WAIT_MS {
+            kprintln!("  wayland     : #{} does not want the dropped files", self.pid);
+            self.drag = None;
+            self.send(Msg::new(device, 2));
+        }
     }
 
     /// `wl_data_device.set_selection(source)`: выделение — этого клиента

@@ -40,6 +40,9 @@ enum Target {
     /// Over a terminal window (14.12, ROADMAP 14.12 row 26): the paths are
     /// typed into its line.
     Terminal,
+    /// Over a window of a Linux program (23.12): its page or list takes the
+    /// files - the task, its window, the point in it.
+    Linux(u32, u32, i32, i32),
 }
 
 /// What [`take_drop`] answers.
@@ -126,6 +129,12 @@ pub fn released(desktop: &mut Compositor, x: i32, y: i32) {
         *LAST_DROP.lock() = Some((crate::time::uptime_ms(), Target::Terminal));
         return;
     }
+    if had_ghost {
+        if let Some((task, slot, lx, ly)) = linux_window_at(desktop, x, y) {
+            *LAST_DROP.lock() = Some((crate::time::uptime_ms(), Target::Linux(task, slot, lx, ly)));
+            return;
+        }
+    }
     if !desktop.bare_desktop_at(x, y) {
         *LAST_DROP.lock() = None;
         return;
@@ -163,6 +172,13 @@ pub fn take_drop(paths: &[String]) -> Option<Dropped> {
             type_paths(paths);
             return Some(Dropped::Typed);
         }
+        #[cfg(target_arch = "x86_64")]
+        Target::Linux(task, slot, x, y) => {
+            crate::linux::wayland::drop_files(task, slot, x, y, paths);
+            return Some(Dropped::Typed);
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        Target::Linux(..) => return None,
     };
     if let Some(slot) = slot {
         let targets: Vec<String> = paths
@@ -180,6 +196,25 @@ pub fn take_drop(paths: &[String]) -> Option<Dropped> {
         slot.map_or_else(String::new, |slot| alloc::format!(" at cell {slot}"))
     );
     Some(Dropped::Folder(dir))
+}
+
+/// The window of a Linux program at `x, y` that takes dropped files: raised
+/// and focused; its task, window number and the point inside.
+pub fn linux_window_at(desktop: &mut Compositor, x: i32, y: i32) -> Option<(u32, u32, i32, i32)> {
+    let (app, lx, ly) = desktop.program_under(x, y)?;
+    let super::window::App::Program(task, slot) = app else {
+        return None;
+    };
+    #[cfg(target_arch = "x86_64")]
+    let takes = crate::linux::wayland::takes_drops(task);
+    #[cfg(not(target_arch = "x86_64"))]
+    let takes = false;
+    if !takes {
+        return None;
+    }
+    let (index, _) = desktop.window_at(x, y)?;
+    desktop.raise(index);
+    Some((task, slot, lx, ly))
 }
 
 /// The top window at `x, y` is a terminal (its text, title or tab strip,

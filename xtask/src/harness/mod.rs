@@ -1306,7 +1306,7 @@ fn execute(
     // выдаёт ядро ОС, - сценарий на Live, вне цепочки установленного диска, и
     // закреплённые за конфигурацией порты ему не положены (см. `schedule`).
     // Отдают они только `/speed/<байт>` и `/speed-ca.pem` (`speed_body`).
-    let _speed_servers = if scenario.name.starts_with("update-speed") {
+    let _speed_servers = if scenario.name.starts_with("update-speed") || scenario.name == "native-output-node" {
         let root = paths::test_dir().join("speed-site");
         std::fs::create_dir_all(&root).with_context(|| format!("не удалось создать {}", root.display()))?;
         let free_port = || -> Result<u16> {
@@ -3244,9 +3244,14 @@ fn start_host_tls(root: PathBuf, port: u16, material: tlskeys::Material, tls12: 
                         break;
                     }
                 }
-                // Запрос кончается пустой строкой; тела у GET нет.
-                if request.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
+                // Запрос кончается пустой строкой; тела у GET нет, у POST
+                // (`fetch --post`, 23.12) - столько, сколько сказано.
+                if let Some(end) = find(&request, b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length = head.lines().find_map(|line| line.strip_prefix("content-length:")?.trim().parse::<usize>().ok()).unwrap_or(0);
+                    if request.len() >= end + 4 + length {
+                        break;
+                    }
                 }
                 match connection.read_tls(&mut stream) {
                     Ok(0) => break,
@@ -3262,12 +3267,19 @@ fn start_host_tls(root: PathBuf, port: u16, material: tlskeys::Material, tls12: 
                 return;
             }
 
+            let sent = find(&request, b"\r\n\r\n").map_or(&[][..], |end| &request[end + 4..]);
+            let same = !sent.is_empty() && sent.iter().enumerate().all(|(at, byte)| *byte == upload_pattern(at));
+            let posted = format!("{} {} bytes", if same { "match" } else { "DIFFERS" }, sent.len());
             let request = String::from_utf8_lossy(&request).to_string();
             let first = request.lines().next().unwrap_or("");
             let mut fields = first.split_whitespace();
             let method = fields.next().unwrap_or("");
             let target = fields.next().unwrap_or("/");
-            let body = if method == "GET" { file_for(&root, target) } else { None };
+            let body = match method {
+                "GET" => file_for(&root, target),
+                "POST" if target.starts_with("/upload") => Some(posted.into_bytes()),
+                _ => None,
+            };
 
             // `Range` as on the plain server (14.12): a mirror that resumes.
             let (response, part) = repo_answer(body.as_deref(), range_start(&request));
@@ -3744,6 +3756,83 @@ fn fill_secrets(text: &str) -> Result<String> {
     Ok(out)
 }
 
+/// Byte `at` of the files of `/pattern/N` and `/upload`.
+fn upload_pattern(at: usize) -> u8 {
+    ((at * 31) ^ (at >> 8)) as u8
+}
+
+/// The body of a chunked message.
+fn unchunk(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    while let Some(end) = find(rest, b"\r\n") {
+        let size = std::str::from_utf8(&rest[..end]).ok().and_then(|t| usize::from_str_radix(t.split(';').next().unwrap_or("").trim(), 16).ok()).unwrap_or(0);
+        rest = &rest[end + 2..];
+        if size == 0 || rest.len() < size {
+            break;
+        }
+        out.extend_from_slice(&rest[..size]);
+        rest = rest.get(size + 2..).unwrap_or(&[]);
+    }
+    out
+}
+
+/// Native programs of FossAi as children of Node (`node native.js CA URL FILE`).
+const NATIVE_JS: &str = "const {spawn}=require('child_process');const [,,ca,url,file]=process.argv;\n\
+const run=(name,cmd,args,opt)=>new Promise(done=>{const c=spawn(cmd,args,opt||{});let o='',e='';\n\
+c.stdout.on('data',d=>o+=d);c.stderr.on('data',d=>e+=d);\n\
+c.on('close',code=>{console.log('node-native: '+name+' code '+code+' out '+JSON.stringify(o.slice(0,160))+' err '+JSON.stringify(e.slice(0,120)));done();});});\n\
+(async()=>{await run('usage','/bin/fetch',[]);\n\
+await run('ls','/bin/ls',['/no-such-23']);\n\
+await run('shell','/bin/fetch 2>&1',[],{shell:true});\n\
+await run('post','/bin/fetch',['--ca',ca,'--post',file,url]);\n\
+console.log('node-native: done');})();\n";
+
+/// The guest's files for `/up.html` (`up.sh PORT`).
+const UPLOAD_FILES: &str = "if [ \"$1\" = shortcut ]; then set -- portal entry $HOME/Desktop/chrome-fossaitest-Default.desktop Test-PWA \
+/opt/chromium/icon.fimg /opt/chromium/bin/chromium --app=http://10.0.2.2:$2/desk.html; fi\n\
+if [ \"$1\" = portal ]; then shift\n\
+export LD_LIBRARY_PATH=/opt/chromium/lib DBUS_SESSION_BUS_ADDRESS=unix:path=$HOME/.cache/chromium-run/bus\n\
+exec /opt/chromium/libexec/fossai-portal --test \"$@\"; fi\n\
+if [ \"$1\" = exit ]; then p=$(< \"$HOME/.config/chromium/Default/Preferences\"); x=${p#*'\"exit_type\":\"'}; echo \"up: exit type ${x%%'\"'*}\"; exit; fi\n\
+d=\"$HOME/Отчёты мои\"\n\
+mkdir -p \"$d\" \"$HOME/Desktop\"\n\
+/bin/fetch http://10.0.2.2:$1/pattern/300123 \"$d/Отчёт драйвера №1.fbr\"\n\
+/bin/fetch http://10.0.2.2:$1/pattern/70001 \"$d/Второй отчёт.fbr\"\n\
+echo note > \"$d/заметка.txt\"\n\
+/bin/fetch http://10.0.2.2:$1/pattern/50021 \"$HOME/Desktop/report.fbr\"\n\
+/bin/fetch http://10.0.2.2:$1/pattern/0 - 2>&1 | while read -r l; do echo \"piped: $l\"; done\n\
+ls -l \"$d\"\n\
+/bin/fetch https://github.com/ - 2>&1 | while read -r l; do echo \"https from bash: $l\"; done\n\
+echo up: files ready\n";
+
+/// A dark page shorter than the window, like the tracker's: one button - a
+/// hidden `<input type=file accept='.fbr'>` clicked by a script, another one -
+/// several files of any kind; files dropped anywhere are sent too.
+const UPLOAD_PAGE: &str = "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>FossAi upload</title>\
+<style>body{margin:0;background:#0d1526;color:#dfe7f5;font:18px sans-serif}main{padding:16px 24px}\
+button{font-size:22px;width:300px;height:90px;margin:0 16px 12px 0;background:#1d4ed8;color:#fff;border:0;border-radius:10px}\
+.drag{outline:4px solid #38bdf8}</style></head><body><main>\
+<button id=one>Загрузить файл</button><button id=many>Несколько файлов</button>\
+<input type=file id=f1 accept='.fbr' hidden><input type=file id=f2 multiple hidden><p id=out></p></main><script>\
+var out=document.getElementById('out');\
+function t(s){console.warn('fossai-up: '+s);out.textContent+=s+' | ';}\
+function send(f,how){var x=new XMLHttpRequest();x.open('POST','/upload?'+encodeURIComponent(f.name));\
+x.setRequestHeader('Content-Type','application/octet-stream');var last=-1;\
+x.upload.onprogress=function(e){if(e.lengthComputable)last=Math.round(100*e.loaded/e.total);};\
+x.onerror=function(){t(how+' ERROR '+f.name);};\
+x.onload=function(){t(how+' '+f.name+' '+f.size+' '+x.responseText+' progress '+last);};x.send(f);}\
+function bind(b,i,how){b=document.getElementById(b);i=document.getElementById(i);b.onclick=function(){i.value='';i.click();};\
+i.onchange=function(){t(how+' chosen '+i.files.length);for(var n=0;n<i.files.length;n++)send(i.files[n],how);};\
+i.addEventListener('cancel',function(){t(how+' cancelled');});}\
+bind('one','f1','one');bind('many','f2','many');\
+document.addEventListener('dragover',function(e){e.preventDefault();document.body.className='drag';});\
+document.addEventListener('drop',function(e){e.preventDefault();document.body.className='';var f=e.dataTransfer.files;\
+t('drop chosen '+f.length);for(var n=0;n<f.length;n++)send(f[n],'drop');});\
+t('ready lang '+navigator.language+' accept {ACCEPT} platform '+navigator.platform+' header {PLATFORM}');\
+setTimeout(function(){fetch('/ua').then(function(r){return r.text();}).then(function(p){t('site hears platform '+p);});},2500);\
+</script></body></html>";
+
 fn start_host_site() -> Result<(HostServer, u16)> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")
         .context("не удалось занять порт под веб-сервер хоста")?;
@@ -3877,6 +3966,64 @@ fn start_host_site() -> Result<(HostServer, u16)> {
                     body.len()
                 )
                 .into_bytes()
+            }
+            // Uploads from a page (23.12, `chromium-upload`, `obsos-upload`):
+            // the same XMLHttpRequest with a File as the tracker's page; the
+            // server compares what came with the pattern of that length, so
+            // "match" means the browser really read and sent the file.
+            "/up.html" => {
+                let languages = text.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("accept-language")).map(|(_, v)| v.trim().to_string())).unwrap_or_default();
+                let platform = text.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("sec-ch-ua-platform")).map(|(_, v)| v.trim().replace('"', ""))).unwrap_or_default();
+                let body = UPLOAD_PAGE.replace("{ACCEPT}", &languages.replace(['<', '\'', '\\'], "")).replace("{PLATFORM}", &platform);
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\n\r\n{body}", body.len()).into_bytes()
+            }
+            // The guest's files for it: names with Cyrillic and spaces, which
+            // the serial line cannot type.
+            // The platform a site hears once the page is open (the user agent
+            // extension rewrites the header).
+            "/ua" => {
+                let platform = text.lines().find_map(|line| line.split_once(':').filter(|(key, _)| key.eq_ignore_ascii_case("sec-ch-ua-platform")).map(|(_, v)| v.trim().replace('"', ""))).unwrap_or_default();
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{platform}", platform.len()).into_bytes()
+            }
+            // `native-output-node`: what an AI agent does with `ddk`.
+            "/native.js" => {
+                let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n", NATIVE_JS.len()).into_bytes();
+                answer.extend_from_slice(NATIVE_JS.as_bytes());
+                answer
+            }
+            "/up.sh" => {
+                let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n", UPLOAD_FILES.len()).into_bytes();
+                answer.extend_from_slice(UPLOAD_FILES.as_bytes());
+                answer
+            }
+            p if p.starts_with("/pattern/") => {
+                let length = p["/pattern/".len()..].parse::<usize>().unwrap_or(0).min(16 << 20);
+                let mut answer = format!("HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n\r\n").into_bytes();
+                answer.extend((0..length).map(upload_pattern));
+                answer
+            }
+            p if p.starts_with("/upload") => {
+                let start = find(&head, b"\r\n\r\n").map_or(head.len(), |at| at + 4);
+                let length = text
+                    .lines()
+                    .find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|v| v.trim().parse::<usize>().unwrap_or(0)))
+                    .unwrap_or(0);
+                // Servo sends a file in chunks when it does not say its length.
+                let chunked = length == 0 && text.to_ascii_lowercase().contains("transfer-encoding: chunked");
+                let mut body = head[start..].to_vec();
+                while if chunked { find(&body, b"0\r\n\r\n").is_none() } else { body.len() < length } {
+                    match stream.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => body.extend_from_slice(&chunk[..read]),
+                    }
+                }
+                if chunked {
+                    body = unchunk(&body);
+                }
+                let same = !body.is_empty() && body.iter().enumerate().all(|(at, byte)| *byte == upload_pattern(at));
+                let answer = format!("{} {} bytes", if same { "match" } else { "DIFFERS" }, body.len());
+                say!("             сайт хоста: загружен {p}: {answer}");
+                format!("HTTP/1.1 201 Created\r\nContent-Length: {}\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n{answer}", answer.len()).into_bytes()
             }
             // ddk-e1000 (21.12): the bug tracker's `/api/driver-submit`
             // (`tools/bugtracker/server.py`) on the bench - the file is kept
