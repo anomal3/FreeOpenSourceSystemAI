@@ -93,8 +93,20 @@ pub const WINDOW_SHIFT: u8 = 7;
 /// 100 мс до сервера, 200 МБ/с при 20 мс, — но не больше 1/32 потолка кучи
 /// ядра (машина с 1 ГБ: 2 МиБ). Память занимается по мере прихода данных, а
 /// не при открытии, и отдаётся через секунду тишины ([`Connection::trim`]).
+///
+/// По Wi-Fi - 512 КиБ (23.12): всё, что обещано окном и не успело уйти в эфир,
+/// стоит в очереди точки доступа, и за ней стоят все остальные. 4 МиБ на
+/// 20 Мбит/с - это полторы секунды очереди на **каждую** загрузку.
 pub fn scaled_buffer() -> usize {
-    (crate::mm::heap_limit() / 32).clamp(256 * 1024, 4 * 1024 * 1024)
+    let most = if WIRELESS.load(core::sync::atomic::Ordering::Relaxed) { 512 * 1024 } else { 4 * 1024 * 1024 };
+    (crate::mm::heap_limit() / 32).clamp(256 * 1024, most)
+}
+
+/// Сеть машины сейчас - Wi-Fi (`tcp_tick`).
+static WIRELESS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn set_wireless(wireless: bool) {
+    WIRELESS.store(wireless, core::sync::atomic::Ordering::Relaxed);
 }
 
 /// Сколько байт лежит в приёмных буферах и очередях «не по порядку» всех
@@ -240,6 +252,11 @@ pub struct Connection {
     /// number; sent at `rtt_at` (zero — none timed).
     pub rtt_seq: u32,
     pub rtt_at: u64,
+    /// Fast retransmit (23.12): repeated acknowledgements in a row, where the
+    /// recovery ends, and where sending goes on after the one segment.
+    dup_acks: u32,
+    recover: Option<u32>,
+    resend: Option<u32>,
     /// Когда закончится `TIME_WAIT`.
     pub expires_at: u64,
 
@@ -307,6 +324,9 @@ impl Connection {
             rto_base: RTO_MS,
             rtt_seq: 0,
             rtt_at: 0,
+            dup_acks: 0,
+            recover: None,
+            resend: None,
             expires_at: 0,
             need_ack: false,
             ack_now: false,
@@ -376,6 +396,15 @@ impl Connection {
         if !tcp::after(ack, self.snd_una) {
             return;
         }
+        // Повтор откатил `snd_nxt` назад, а собеседник подтвердил посланное
+        // раньше: отправка продолжается за подтверждённым. Иначе «в полёте»
+        // становилось отрицательным, и соединение стояло до таймера (23.12).
+        if tcp::after(ack, self.snd_nxt) {
+            if ack.wrapping_sub(self.snd_una) as usize > self.send.len() + 1 {
+                return; // такого мы не посылали
+            }
+            self.snd_nxt = ack;
+        }
         // A round-trip sample: the timed segment is acknowledged.
         if self.rtt_at != 0 && !tcp::after(self.rtt_seq, ack) {
             self.sample_rtt(now.saturating_sub(self.rtt_at));
@@ -396,6 +425,62 @@ impl Connection {
         // Таймер повторной передачи заводится заново, только если ещё есть что
         // подтверждать. Таймер на пустую очередь — это повтор в никуда.
         self.retransmit_at = 0;
+    }
+
+    /// Подтверждение с быстрым повтором (RFC 5681, 6582; 23.12): три
+    /// одинаковых подтверждения подряд значат, что сегмент потерян, а
+    /// следующие дошли, - он повторяется сразу и один. До этого каждая потеря
+    /// стоила паузы по таймеру (от 200 мс) и повтора всего окна: копирование
+    /// на сетевую папку по Wi-Fi еле шло.
+    pub fn on_ack(&mut self, ack: u32, empty: bool, now: u64) {
+        if ack == self.snd_una {
+            if empty && self.in_flight() > 0 && !self.fin_sent {
+                self.dup_acks += 1;
+                if self.dup_acks == 3 && self.recover.is_none() {
+                    self.recover = Some(self.snd_nxt);
+                    self.resend_first();
+                }
+            }
+            return;
+        }
+        let before = self.snd_una;
+        self.acknowledge(ack, now);
+        if self.snd_una == before {
+            return;
+        }
+        self.dup_acks = 0;
+        if self.resend.is_some_and(|until| !tcp::before(self.snd_una, until)) {
+            self.resend = None;
+        }
+        match self.recover {
+            // Подтверждена часть: следующая дыра начинается здесь же.
+            Some(end) if tcp::before(self.snd_una, end) => self.resend_first(),
+            Some(_) => self.recover = None,
+            None => {}
+        }
+    }
+
+    fn resend_first(&mut self) {
+        if self.in_flight() > 0 && self.resend.is_none() {
+            self.resend = Some(self.snd_nxt);
+            self.snd_nxt = self.snd_una;
+            self.rtt_at = 0;
+        }
+    }
+
+    /// The repeated segment is out: go on from where sending was.
+    pub fn resent(&mut self) {
+        if let Some(until) = self.resend.take() {
+            if tcp::after(until, self.snd_nxt) {
+                self.snd_nxt = until;
+            }
+        }
+    }
+
+    pub fn forget_recovery(&mut self) {
+        self.dup_acks = 0;
+        self.recover = None;
+        self.resend = None;
     }
 
     /// Положить принятые байты, если они те самые, которых мы ждём.

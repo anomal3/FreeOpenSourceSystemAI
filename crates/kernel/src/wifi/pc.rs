@@ -20,7 +20,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use wifi::bss::Bss;
-use wifi::radio::Radio;
+use wifi::radio::{Radio, RadioError};
 use wifi::station::{ConnectRequest, Event, LinkInfo, Phase, Station};
 
 use crate::kprintln;
@@ -51,6 +51,9 @@ static COMMANDS: SpinLock<VecDeque<Command>> = SpinLock::new(VecDeque::new());
 /// Ethernet frames from the stack to the air, and back.
 static TX: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
 static RX: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
+/// What must not wait behind a download (23.12, see [`urgent`]): goes out
+/// before [`TX`].
+static TX_FIRST: SpinLock<VecDeque<Vec<u8>>> = SpinLock::new(VecDeque::new());
 static STATS: SpinLock<Stats> = SpinLock::new(Stats::default_const());
 /// Connected (keys in place) and 802.11n — for `Port::link`.
 static LINK_UP: AtomicBool = AtomicBool::new(false);
@@ -62,6 +65,43 @@ static QUIET_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 /// Frames waiting for the air at most (more — the stack hears «busy»).
 const QUEUE: usize = 256;
+
+/// Short questions everything else waits for: names, addresses, the opening of
+/// a connection. On a slow air the queue is full of data and of
+/// acknowledgements of a download; behind them a question was late or lost,
+/// and the program said «Could not resolve host» (Roman's laptop, 23.12).
+fn urgent(frame: &[u8]) -> bool {
+    const IPV4: [u8; 2] = [0x08, 0x00];
+    const IPV6: [u8; 2] = [0x86, 0xDD];
+    let kind = frame.get(12..14).unwrap_or(&[]);
+    if kind != IPV4 {
+        return kind != IPV6; // ARP, EAPOL
+    }
+    let ports_at = 14 + usize::from(frame.get(14).copied().unwrap_or(0) & 0xF) * 4;
+    match frame.get(23) {
+        Some(1) => true,
+        // SYN.
+        Some(6) => frame.get(ports_at + 13).is_some_and(|flags| flags & 2 != 0),
+        // DNS, DHCP, NTP.
+        Some(17) => frame.get(ports_at..ports_at + 4).is_some_and(|p| {
+            [[p[0], p[1]], [p[2], p[3]]].iter().any(|port| matches!(u16::from_be_bytes(*port), 53 | 67 | 68 | 123))
+        }),
+        _ => false,
+    }
+}
+
+/// The next frame for the radio and whether it came from [`TX_FIRST`].
+fn next_to_send() -> Option<(Vec<u8>, bool)> {
+    if let Some(frame) = TX_FIRST.lock().pop_front() {
+        return Some((frame, true));
+    }
+    TX.lock().pop_front().map(|frame| (frame, false))
+}
+
+fn forget_queued() {
+    TX_FIRST.lock().clear();
+    TX.lock().clear();
+}
 
 /// What the desktop shows — a copy, refreshed by the task.
 #[derive(Clone)]
@@ -447,10 +487,36 @@ fn run_commands(now: u64) -> bool {
     }
 }
 
+/// What was lost by the last line of [`note_losses`], and the lines so far.
+static LOST_TOLD: AtomicU64 = AtomicU64::new(0);
+static LOSS_LINES: AtomicU64 = AtomicU64::new(0);
+
+/// A line in the log when frames get lost (23.12), so that a report from a
+/// machine we do not have shows it: at most one in half a minute, only when
+/// there is something new, and forty for a boot.
+fn note_losses() {
+    let stats = *STATS.lock();
+    let Some(s) = snapshot() else { return };
+    let c = s.counters;
+    let lost = stats.rx_dropped + stats.tx_dropped + c.tx_failed + c.rx_bad_crypto + c.rx_replay;
+    if lost < LOST_TOLD.load(Ordering::Relaxed) + 20 || LOSS_LINES.fetch_add(1, Ordering::Relaxed) >= 40 {
+        return;
+    }
+    LOST_TOLD.store(lost, Ordering::Relaxed);
+    kprintln!(
+        "  wifi        : losses: in {} (dropped {}, crypto {}, replays {}), out {} (dropped {}, failed {}), waiting {}",
+        stats.rx_frames, stats.rx_dropped, c.rx_bad_crypto, c.rx_replay, stats.tx_frames, stats.tx_dropped, c.tx_failed, TX.lock().len()
+    );
+    for line in &s.radio_lines {
+        kprintln!("  wifi        : {line}");
+    }
+}
+
 /// The task: commands, radio, station timers, frame queues, events.
 fn task() {
     let mut buf = alloc::vec![0u8; 4096];
     let mut refreshed_at = 0u64;
+    let mut losses_at = 0u64;
     let mut next_background = crate::time::uptime_ms() + 60_000;
     loop {
         let now = crate::time::uptime_ms();
@@ -491,8 +557,15 @@ fn task() {
                 }
                 // To send: what the stack queued.
                 for _ in 0..64 {
-                    let Some(frame) = TX.lock().pop_front() else { break };
+                    let Some((frame, first)) = next_to_send() else { break };
                     let result = dev.station.send(&mut *dev.radio, &frame);
+                    // The card is full: the frame waits for its next round.
+                    // Until 23.12 it was thrown away here, up to 64 in a row.
+                    if matches!(result, Err(RadioError::Busy)) {
+                        let queue = if first { &TX_FIRST } else { &TX };
+                        queue.lock().push_front(frame);
+                        break;
+                    }
                     let mut stats = STATS.lock();
                     match result {
                         Ok(()) => {
@@ -508,7 +581,7 @@ fn task() {
                 busy = dev.station.phase() != Phase::Idle || dev.station.scanning();
                 connected = dev.station.phase() == Phase::Connected;
             } else {
-                TX.lock().clear();
+                forget_queued();
             }
         }
         if frames > 0 {
@@ -534,6 +607,10 @@ fn task() {
             if had_events {
                 super::bump();
             }
+        }
+        if connected && now >= losses_at {
+            losses_at = now + 30_000;
+            note_losses();
         }
         crate::sched::sleep_ms(if busy { 1 } else { 10 });
     }
@@ -573,6 +650,7 @@ fn on_event(event: Event, now: u64) {
             *LAST_ERROR.lock() = None;
             LINK_UP.store(true, Ordering::Release);
             RX.lock().clear();
+            forget_queued();
             crate::net::attach_wifi(Box::new(Port { name, mac }));
         }
         Event::Failed(failure) => {
@@ -686,7 +764,8 @@ impl Card for Port {
             STATS.lock().tx_dropped += 1;
             return Err(CardError::Stopped);
         }
-        let mut tx = TX.lock();
+        let queue = if urgent(frame) { &TX_FIRST } else { &TX };
+        let mut tx = queue.lock();
         if tx.len() >= QUEUE {
             drop(tx);
             STATS.lock().tx_dropped += 1;

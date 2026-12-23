@@ -485,7 +485,7 @@ pub fn is_change(line: &str) -> bool {
     parts.next() == Some("diskpart")
         && matches!(
             parts.next(),
-            Some("init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" | "pause" | "reclaim" | "cancel")
+            Some("init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" | "pause" | "reclaim" | "auto" | "cancel")
         )
 }
 
@@ -576,7 +576,7 @@ pub fn command(argument: &str) -> Vec<String> {
             *PAUSE.lock() = point;
             Ok(alloc::vec![format!("diskpart: pause {}", point.unwrap_or("off"))])
         }
-        "init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" | "reclaim" | "cancel" => {
+        "init" | "create" | "delete" | "format" | "resize" | "extend" | "shrink" | "label" | "mount" | "unmount" | "eject" | "reclaim" | "auto" | "cancel" => {
             let _one = BUSY.lock();
             let done = match sub {
                 "init" => num(1).and_then(|n| init(n, arg(2))),
@@ -589,6 +589,9 @@ pub fn command(argument: &str) -> Vec<String> {
                 "format" => num(1).and_then(|n| num(2).and_then(|p| format_part(n, p as u32, arg(3), arg(4)))),
                 "resize" | "extend" | "shrink" => num(1).and_then(|n| num(2).and_then(|p| resize(n, p as u32, arg(3), arg(4) == "now"))),
                 "reclaim" => num(1).and_then(|n| reclaim(n, arg(2) == "now")),
+                // То, что система делает сама после обновления; число - от
+                // скольких МиБ (стенд: на его диске больших слотов нет).
+                "auto" => auto_reclaim(arg(1).parse::<u64>().map_or(AUTO_GAIN, |least| least * MIB)).map(|said| alloc::vec![format!("diskpart: auto: {said}")]),
                 "cancel" => crate::relayout::cancel().map(|()| alloc::vec![String::from("diskpart: the job is cancelled")]),
                 "label" => num(1).and_then(|n| num(2).and_then(|p| relabel(n, p as u32, arg(3)))),
                 "mount" => num(1).and_then(|n| num(2).and_then(|p| mount_cmd(n, p as u32))),
@@ -621,6 +624,7 @@ fn help() -> Vec<String> {
         "diskpart label N P LABEL              изменить метку",
         "diskpart mount|unmount N P            подключить / отключить том (/mnt/<метка>)",
         "diskpart reclaim N [now]             освободить место, занятое системой (при перезагрузке; now — сразу)",
+        "diskpart auto [MIN]                  освободить место самой, как после обновления (от MIN МиБ)",
         "diskpart cancel                      отменить работу, ждущую перезагрузки",
         "diskpart eject N                      извлечь съёмный диск",
         "diskpart limits N P                   до скольких МиБ можно сжать и расширить",
@@ -981,6 +985,69 @@ fn reclaim(number: usize, now: bool) -> Result<Vec<String>, String> {
     let plan = reclaim_ready(&device)?;
     crate::relayout::request(crate::relayout::Job::Reclaim)?;
     Ok(scheduled(&format!("disk {number} reclaim {} MiB from the system slots", plan.freed / MIB), now))
+}
+
+// --- само, вслед за обновлением (Роман, 23.12) ---------------------------------------------
+
+/// Меньше этого раздел с файлами сам не растёт: ради нескольких гигабайт
+/// двигать разделы без просьбы человека незачем (кнопка остаётся).
+const AUTO_GAIN: u64 = 10 * 1024 * MIB;
+/// Когда смотреть снова (мс работы); `u64::MAX` - в эту загрузку незачем.
+static AUTO_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+/// Для какой версии системы это уже предлагалось: отменил человек или не
+/// вышло - до следующего обновления не повторяется. Файл в `/etc`.
+const AUTO_DONE: &str = "diskauto.cfg";
+
+/// Начать следить: обычная загрузка установленной системы, стол открыт.
+/// Первые минуты новая версия ещё доказывает, что работает.
+pub fn auto_begin() {
+    AUTO_AT.store(crate::time::uptime_ms() + 3 * 60_000, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Слоты прежней разметки (по трети диска) после обновления ужимаются сами:
+/// работа назначается на следующую перезагрузку, человеку - уведомление, где
+/// её отменить. До срока это одно сравнение.
+pub fn auto_tick() {
+    use core::sync::atomic::Ordering;
+    let now = crate::time::uptime_ms();
+    if now < AUTO_AT.load(Ordering::Relaxed) {
+        return;
+    }
+    // Слот ещё не подтверждён или ждёт обновление - посмотреть позже.
+    AUTO_AT.store(if crate::relayout::ready().is_err() { now + 10 * 60_000 } else { u64::MAX }, Ordering::Relaxed);
+    if crate::relayout::ready().is_ok() {
+        match auto_reclaim(AUTO_GAIN) {
+            Ok(said) | Err(said) => kprintln!("  diskmgr     : old system slots: {said}"),
+        }
+    }
+}
+
+fn auto_reclaim(least: u64) -> Result<String, String> {
+    let system = crate::fs::read("/os-release", 4096)
+        .and_then(Result::ok)
+        .and_then(|(bytes, _)| String::from_utf8_lossy(&bytes).lines().find_map(|line| line.trim().strip_prefix("version=").map(String::from)))
+        .ok_or("версия системы не читается")?;
+    let asked = format!("asked={system}\n");
+    if crate::config::text(AUTO_DONE, 256) == asked {
+        return Ok(format!("already asked by {system}"));
+    }
+    let (device, _) = crate::slot::esp().ok_or("системный раздел EFI не найден")?;
+    if device.is_read_only() {
+        return Err(String::from("диск защищён от записи"));
+    }
+    let plan = reclaim_ready(&device)?;
+    if !plan.state_grows() || plan.freed < least {
+        return Ok(format!("{} MiB to give back, left as they are", plan.freed / MIB));
+    }
+    // Сперва отметка: лучше не сделать, чем повторять каждую загрузку.
+    crate::config::write(AUTO_DONE, &asked).map_err(|err| format!("отметка не записалась: {err}"))?;
+    crate::relayout::request(crate::relayout::Job::Reclaim)?;
+    let gib = plan.freed / (1024 * MIB);
+    crate::relayout::say(
+        format!("Вашим файлам вернётся {gib} ГБ"),
+        String::from("Система занимала лишнее место на диске. Оно освободится при следующей перезагрузке, это займёт несколько минут; ноутбук оставьте на зарядке. Файлы останутся на месте. Отменить можно в «Управлении дисками»."),
+    );
+    Ok(format!("{} MiB will go to the files at the next boot", plan.freed / MIB))
 }
 
 // --- изменения ---------------------------------------------------------------------------

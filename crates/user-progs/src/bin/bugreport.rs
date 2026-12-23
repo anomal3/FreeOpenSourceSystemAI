@@ -1056,7 +1056,10 @@ fn fbr_name(machine: &str, now: u64) -> String {
 /// button sends, as a `.fbr` file in `dir` (the Desktop). One per hour, never
 /// the same content twice, and not what the tracker already has.
 fn save_file(dir: Option<&str>) -> i64 {
-    let dir = dir.map(|d| d.trim_end_matches('/')).filter(|d| d.starts_with('/')).unwrap_or("/root/Desktop");
+    // By default the Desktop of whoever runs it (23.12: `/root/Desktop` was
+    // «error -5» for everyone else).
+    let own = format!("{}/Desktop", user_progs::filedlg::home_dir().trim_end_matches('/'));
+    let dir = dir.map(|d| d.trim_end_matches('/')).filter(|d| d.starts_with('/')).unwrap_or(&own);
     let started = user_progs::time_now();
     ui_write_file(true, started, 0, "", "");
     let rep = settings_report();
@@ -1201,8 +1204,8 @@ fn usb_report() -> i64 {
     };
     let name = fbr_name(&machine_id(), now).replacen("FossAi-report-", "FossAi-usb-report-", 1);
     let mut saved: Vec<String> = Vec::new();
-    let desktop = "/root/Desktop";
-    mkdir_all(desktop);
+    let desktop = format!("{}/Desktop", user_progs::filedlg::home_dir().trim_end_matches('/'));
+    mkdir_all(&desktop);
     let path = format!("{desktop}/{name}");
     match save(&path, &file) {
         Ok(()) => {

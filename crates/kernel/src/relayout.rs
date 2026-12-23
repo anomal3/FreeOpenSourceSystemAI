@@ -77,6 +77,11 @@ pub fn take_notice() -> Option<(String, String)> {
     OUTCOME.lock().take()
 }
 
+/// Сказать человеку на столе (тем же уведомлением, что итог).
+pub fn say(title: String, text: String) {
+    *OUTCOME.lock() = Some((title, text));
+}
+
 /// Можно ли просить: загружен слот, он подтверждён, обновление не ждёт.
 pub fn ready() -> Result<Slot, String> {
     let booted = slot::booted().ok_or("доступно только в установленной системе")?;
@@ -133,6 +138,7 @@ fn gib(bytes: u64) -> String {
 /// Исполнить просьбу, если она есть. Зовётся при загрузке, когда разделы
 /// найдены, но ни один ещё не смонтирован. Сделав работу, перезагружает
 /// машину: найденное в `found` больше не соответствует диску.
+#[inline(never)]
 pub fn at_boot(found: &[block::Partition], booted: Option<Slot>, safe_mode: bool) {
     let Some(booted) = booted else { return };
     let kind = if booted == Slot::A { gpt::FREEOS_ROOT_TYPE } else { gpt::FREEOS_ROOT_B_TYPE };

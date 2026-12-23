@@ -302,6 +302,8 @@ pub fn resume(boot_flags: u64) {
         return;
     }
     NEXT_DAILY.store(crate::time::uptime_ms() + DAILY_LOOK_MS, core::sync::atomic::Ordering::Relaxed);
+    // 23.12: the oversized system slots of an old installation, too.
+    crate::diskmgr::auto_begin();
     let pending = wanted().into_iter().any(|id| {
         let package = state(&id).map_or_else(|| id.clone(), |s| if s.package.is_empty() { id.clone() } else { s.package });
         !installed(&package)

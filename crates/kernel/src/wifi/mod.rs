@@ -413,6 +413,11 @@ pub fn command(argument: &str) -> Vec<String> {
             pc::set_retry(bench_retry);
             ok("wifi: bench card noted")
         }
+        // The bench (23.12): the pace of a real card, `update-speed-wifi`.
+        "air" => {
+            hwsim::set_slow(true);
+            ok("wifi: the virtual air has the pace of a real card")
+        }
         "scan" => {
             rescan();
             ok("wifi: scanning")

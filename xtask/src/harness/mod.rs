@@ -261,7 +261,7 @@ const GOP_SILENT: &str = "iso-installer-gop-silent";
 /// The disk with the slot layout from before 14.12 (`FOSSAI_OLD_SLOTS`, 23.12):
 /// `install,reclaim-slots` or `install,reclaim-cut` - by name only, the disk
 /// `install` leaves is not the one the other installed scenarios expect.
-const OLD_SLOTS: [&str; 4] = ["reclaim-slots", "reclaim-cut", "reclaim-ext2", "reclaim-full"];
+const OLD_SLOTS: [&str; 5] = ["reclaim-slots", "reclaim-auto", "reclaim-cut", "reclaim-ext2", "reclaim-full"];
 
 pub fn run(opts: &TestOptions) -> Result<()> {
     let selected: Vec<&'static Scenario> = match &opts.only {
@@ -279,6 +279,8 @@ pub fn run(opts: &TestOptions) -> Result<()> {
             .iter()
             .filter(|s| crate::rider::enabled() || !crate::rider::SCENARIOS.contains(&s.name))
             .filter(|s| s.name != GOP_SILENT)
+            // The real internet: GitHub and the mirrors (23.12), by name only.
+            .filter(|s| !matches!(s.name, "real-update" | "wifi-smb-copy"))
             .filter(|s| s.name != GOP_FAKE || std::env::var_os("FOSSAI_GOP_TEST").is_some())
             .filter(|s| !OLD_SLOTS.contains(&s.name))
             .collect(),
@@ -1320,7 +1322,7 @@ fn execute(
     // выдаёт ядро ОС, - сценарий на Live, вне цепочки установленного диска, и
     // закреплённые за конфигурацией порты ему не положены (см. `schedule`).
     // Отдают они только `/speed/<байт>` и `/speed-ca.pem` (`speed_body`).
-    let _speed_servers = if scenario.name.starts_with("update-speed") || scenario.name == "native-output-node" {
+    let _speed_servers = if scenario.name.starts_with("update-speed") || scenario.name == "wifi-smb-copy" || scenario.name == "native-output-node" {
         let root = paths::test_dir().join("speed-site");
         std::fs::create_dir_all(&root).with_context(|| format!("не удалось создать {}", root.display()))?;
         let free_port = || -> Result<u16> {
@@ -1425,7 +1427,15 @@ fn execute(
     // `{air}` — the virtual Wi-Fi air (03.12): test access points on the
     // host side of a UDP tunnel, the guest's air card on the other.
     let (_air, air_arg) = if scenario.extra.iter().any(|s| s.contains("{air}")) {
-        let (air, netdev) = wifiap::start(paths::test_dir().join(format!("{prefix}-wifiap.log")))?;
+        // `{wan}` (23.12): one more network, with the internet behind it.
+        let wan = if scenario.extra.contains(&"{wan}") {
+            let (wan, args) = wifiap::wan()?;
+            extra.extend(args);
+            Some(wan)
+        } else {
+            None
+        };
+        let (air, netdev) = wifiap::start(paths::test_dir().join(format!("{prefix}-wifiap.log")), wan)?;
         (Some(air), netdev)
     } else {
         (None, String::new())
@@ -1433,7 +1443,7 @@ fn execute(
     // `{ia32-firmware}` in `extra` (19.12): not a QEMU argument - the machine
     // starts with the 32-bit UEFI (`RunOptions::firmware_ia32`).
     let firmware_ia32 = scenario.extra.contains(&IA32_FIRMWARE);
-    extra.extend(scenario.extra.iter().filter(|s| **s != IA32_FIRMWARE).map(|s| {
+    extra.extend(scenario.extra.iter().filter(|s| **s != IA32_FIRMWARE && **s != "{wan}").map(|s| {
         // `-rtc base=localtime` (clock-rtc) meant "the firmware clock runs
         // ahead of UTC" on Roman's PC (UTC+4). A GitHub runner lives in UTC:
         // the clock was right, NTP had nothing to move back, and the

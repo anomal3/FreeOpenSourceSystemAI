@@ -3031,6 +3031,7 @@ pub fn tick() {
         // 23.12: once a day, newer versions of the installed programs.
         if !volume_busy {
             netcomp::daily();
+            crate::diskmgr::auto_tick();
         }
         // A btrfs commit failed (24.11): the batch of changes is lost - say so.
         if let Some(text) = crate::fs::btrfsfs::take_commit_failure() {

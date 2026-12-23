@@ -6,6 +6,8 @@
 //! a hardware driver uses.
 
 use alloc::boxed::Box;
+use alloc::collections::VecDeque;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use wifi::air::{self, Reassembly};
 use wifi::radio::{Caps, Channel, Radio, RadioError, RxInfo, TxOpts};
@@ -18,6 +20,23 @@ pub fn is_air(card: &dyn Card) -> bool {
     air::is_air_nic(&card.mac())
 }
 
+/// `wifi air slow` (23.12): frames leave at the pace of a real 802.11n card
+/// without aggregation, through a ring of its size. The plain air takes any
+/// number of frames at once, so a full card - the usual state of a real one
+/// under a download - never happened on the bench.
+static SLOW: AtomicBool = AtomicBool::new(false);
+/// Frames the slow card holds, as the data queue of iwlwifi.
+const SLOW_RING: usize = 63;
+/// Contention, preamble and acknowledgement of one frame, half of the air
+/// being the access point's.
+const SLOW_FRAME_NS: u64 = 600_000;
+/// One byte at 65 Mbit/s.
+const SLOW_BYTE_NS: u64 = 123;
+
+pub fn set_slow(on: bool) {
+    SLOW.store(on, Ordering::Release);
+}
+
 /// A radio over the air card.
 pub struct Hwsim {
     card: Box<dyn Card>,
@@ -27,13 +46,16 @@ pub struct Hwsim {
     next_id: u8,
     tx: u64,
     rx: u64,
+    /// When the frames in the slow card's ring are out (ns).
+    leaving: VecDeque<u64>,
+    refused: u64,
 }
 
 impl Hwsim {
     #[must_use]
     pub fn new(card: Box<dyn Card>) -> Self {
         let mac = card.mac();
-        Self { card, mac, channel: Channel::new(1), reassembly: Reassembly::default(), next_id: 0, tx: 0, rx: 0 }
+        Self { card, mac, channel: Channel::new(1), reassembly: Reassembly::default(), next_id: 0, tx: 0, rx: 0, leaving: VecDeque::new(), refused: 0 }
     }
 }
 
@@ -60,6 +82,18 @@ impl Radio for Hwsim {
     }
 
     fn transmit(&mut self, frame: &[u8], _opts: TxOpts) -> Result<(), RadioError> {
+        if SLOW.load(Ordering::Acquire) {
+            let now = crate::time::uptime_ns();
+            while self.leaving.front().is_some_and(|at| *at <= now) {
+                self.leaving.pop_front();
+            }
+            if self.leaving.len() >= SLOW_RING {
+                self.refused += 1;
+                return Err(RadioError::Busy);
+            }
+            let start = self.leaving.back().copied().unwrap_or(now);
+            self.leaving.push_back(start + SLOW_FRAME_NS + frame.len() as u64 * SLOW_BYTE_NS);
+        }
         self.next_id = self.next_id.wrapping_add(1);
         for part in air::encapsulate(&self.mac, self.channel.number, 0, self.next_id, frame) {
             match self.card.send(&part) {
@@ -88,6 +122,6 @@ impl Radio for Hwsim {
     }
 
     fn report(&self) -> alloc::vec::Vec<alloc::string::String> {
-        alloc::vec![alloc::format!("hwsim    air card {}, frames out {} in {}", self.card.name(), self.tx, self.rx)]
+        alloc::vec![alloc::format!("hwsim    air card {}, frames out {} in {}, card full {} time(s)", self.card.name(), self.tx, self.rx, self.refused)]
     }
 }

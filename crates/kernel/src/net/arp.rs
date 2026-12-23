@@ -114,14 +114,22 @@ struct Entry {
     expires_ms: u64,
 }
 
+/// Сколько протухшей записью ещё пользуются, пока её переспрашивают (23.12,
+/// как `STALE` у Linux). До этого раз в минуту адрес роутера забывался посреди
+/// загрузки, и все соединения стояли, пока не придёт ответ, - а под нагрузкой
+/// Wi-Fi ответ опаздывал или терялся.
+const STALE_MS: u64 = 5 * 60_000;
+
 /// Таблица соответствий «адрес IP — адрес на проводе».
 pub struct Table {
     entries: [Option<Entry>; ENTRIES],
+    /// Когда последний раз переспрашивали протухшую запись.
+    asked_ms: u64,
 }
 
 impl Table {
     pub const fn new() -> Self {
-        Self { entries: [None; ENTRIES] }
+        Self { entries: [None; ENTRIES], asked_ms: 0 }
     }
 
     /// Найти адрес, если он известен и запись ещё не протухла.
@@ -129,8 +137,19 @@ impl Table {
         self.entries
             .iter()
             .flatten()
-            .find(|entry| entry.ip == ip && entry.expires_ms > now_ms)
+            .find(|entry| entry.ip == ip && entry.expires_ms + STALE_MS > now_ms)
             .map(|entry| entry.mac)
+    }
+
+    /// Пора переспросить: запись протухла, но ею ещё пользуются. Не чаще раза
+    /// в секунду.
+    pub fn ask_again(&mut self, ip: Ipv4, now_ms: u64) -> bool {
+        let due = self.asked_ms + 1_000 <= now_ms
+            && self.entries.iter().flatten().any(|entry| entry.ip == ip && entry.expires_ms <= now_ms);
+        if due {
+            self.asked_ms = now_ms;
+        }
+        due
     }
 
     /// Запомнить соответствие.

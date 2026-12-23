@@ -1379,6 +1379,8 @@ impl Station {
         let result = if self.mlme { radio.send_eth(eth) } else { self.transmit_data(radio, eth, false) };
         match result {
             Ok(()) => self.stats.tx_data += 1,
+            // The card is full, the caller sends the frame again.
+            Err(RadioError::Busy) => {}
             Err(_) => self.stats.tx_failed += 1,
         }
         result

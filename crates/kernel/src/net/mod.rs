@@ -2178,7 +2178,7 @@ fn handle_tcp(
             | stream::State::Closing
             | stream::State::LastAck => {
                 if segment.has(tcp::ACK) {
-                    conn.acknowledge(segment.acknowledgement, now);
+                    conn.on_ack(segment.acknowledgement, segment.payload.is_empty(), now);
                 }
                 conn.accept_data(segment.sequence, segment.payload);
 
@@ -2397,7 +2397,10 @@ fn tcp_pump(iface: &mut Interface, index: usize) {
 
         match send_ipv4(iface, remote, ipv4::PROTOCOL_TCP, &buffer[..len]) {
             Ok(()) => {}
-            Err(NetError::Pending) => {
+            // Очередь карты полна (23.12) - то же самое: сегмент не ушёл, но
+            // уйдёт. Без таймера `SYN` и запрос, которым не досталось места,
+            // не отправлялись уже никогда, и соединение молчало вечно.
+            Err(NetError::Pending | NetError::Device(CardError::Busy)) => {
                 // Адрес соседа ещё выясняется. Ничего не потеряно: таймер
                 // повторной передачи пришлёт нас сюда снова.
                 if let Some(conn) = iface.streams.at(index) {
@@ -2428,6 +2431,10 @@ fn tcp_pump(iface: &mut Interface, index: usize) {
                 state => state,
             };
         }
+        // Быстрый повтор - один сегмент, дальше с прежнего места.
+        if span > 0 {
+            conn.resent();
+        }
         if span > 0 {
             conn.arm(now);
             // One round-trip sample at a time, never on a repeat (Karn).
@@ -2443,6 +2450,7 @@ fn tcp_pump(iface: &mut Interface, index: usize) {
 
 /// Тик таймеров: повторная передача и `TIME_WAIT`.
 fn tcp_tick(iface: &mut Interface) {
+    stream::set_wireless(iface.device.wireless());
     let now = crate::time::uptime_ms();
     let indices: alloc::vec::Vec<usize> = iface.streams.indices().collect();
 
@@ -2511,6 +2519,7 @@ fn tcp_tick(iface: &mut Interface) {
                     // головы окна. Выборочного повтора у нас нет, потому что
                     // нет и выборочных подтверждений.
                     conn.snd_nxt = conn.snd_una;
+                    conn.forget_recovery();
                     conn.fin_sent = false;
                     retransmit = true;
                 }
@@ -2621,7 +2630,12 @@ fn send_ipv4(
     } else {
         let now = crate::time::uptime_ms();
         match iface.table.lookup(next_hop, now) {
-            Some(mac) => mac,
+            Some(mac) => {
+                if iface.table.ask_again(next_hop, now) {
+                    request_arp(iface, next_hop);
+                }
+                mac
+            }
             None => {
                 request_arp(iface, next_hop);
                 return Err(NetError::Pending);
@@ -2745,7 +2759,8 @@ fn resolve_with(
         loop {
             match socket_send(owner, index, &query[..len]) {
                 Ok(_) => break,
-                Err(NetError::Pending) if crate::time::uptime_ms() < deadline => {
+                // Очередь карты полна - подождать, как адреса шлюза.
+                Err(NetError::Pending | NetError::Device(CardError::Busy)) if crate::time::uptime_ms() < deadline => {
                     crate::sched::sleep_ms(POLL_INTERVAL_MS);
                 }
                 Err(err) => return Err(err),
