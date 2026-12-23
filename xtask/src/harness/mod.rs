@@ -256,6 +256,8 @@ pub fn default_jobs() -> usize {
 const NODE_SCENARIOS: [&str; 4] = ["bluegent", "ai-agents", "iso-installer-cd", "iso-installed-pkgs"];
 /// Installer ISO with the P52 fake stride (`FOSSAI_GOP_TEST`), 17.12.
 const GOP_FAKE: &str = "iso-installer-gop-fake";
+/// Installer ISO whose `Blt` says `ok` and draws nothing (`FOSSAI_GOP_TEST=silent`), 23.12.
+const GOP_SILENT: &str = "iso-installer-gop-silent";
 /// The disk with the slot layout from before 14.12 (`FOSSAI_OLD_SLOTS`, 23.12):
 /// `install,reclaim-slots` or `install,reclaim-cut` - by name only, the disk
 /// `install` leaves is not the one the other installed scenarios expect.
@@ -276,6 +278,7 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         None => scenarios::ALL
             .iter()
             .filter(|s| crate::rider::enabled() || !crate::rider::SCENARIOS.contains(&s.name))
+            .filter(|s| s.name != GOP_SILENT)
             .filter(|s| s.name != GOP_FAKE || std::env::var_os("FOSSAI_GOP_TEST").is_some())
             .filter(|s| !OLD_SLOTS.contains(&s.name))
             .collect(),
@@ -303,6 +306,14 @@ pub fn run(opts: &TestOptions) -> Result<()> {
         say!("стенд: {GOP_FAKE} - FOSSAI_GOP_TEST=linear+stride2 для этого прогона");
         // SAFETY: no other threads exist yet.
         unsafe { std::env::set_var("FOSSAI_GOP_TEST", "linear+stride2") };
+    }
+    if selected.iter().any(|s| s.name == GOP_SILENT) {
+        if selected.len() > 1 {
+            bail!("{GOP_SILENT}: ISO с FOSSAI_GOP_TEST собирается только для него - запустите его отдельно");
+        }
+        say!("стенд: {GOP_SILENT} - FOSSAI_GOP_TEST=silent для этого прогона");
+        // SAFETY: no other threads exist yet.
+        unsafe { std::env::set_var("FOSSAI_GOP_TEST", "silent") };
     }
     // `--skip` (CI): scenarios whose packages this machine does not have.
     // Before the FOSSAI_WITH_* switches below, so that a skipped Node.js

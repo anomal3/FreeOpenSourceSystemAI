@@ -41,6 +41,17 @@
 //!   current mode is treated the same way (a physical GOP's boot mode is the
 //!   panel's native one on every laptop seen so far).
 //!
+//! # Firmware that keeps the console in text mode (23.12, a 1366x768 laptop)
+//!
+//! `Blt` answered `ok`, the panel stayed black with a small text cursor, while
+//! Live (linear framebuffer) worked. Older firmware (the EDK console splitter
+//! with `EFI_CONSOLE_CONTROL_PROTOCOL`) accepts `Blt` on the ConsoleOut handle
+//! in text mode, keeps the pixels in its own buffer and shows none of them.
+//! So the installer asks for the graphics mode first ([`console_mode`]), goes
+//! back to text for the report and the live loader's log, and after the first
+//! frame looks whether the framebuffer changed at all ([`Display::blt_shown`]):
+//! if not, it draws into the framebuffer itself. F11 offers that way too.
+//!
 //! Every step goes to `\FREEOS\GOP.TXT`.
 
 use alloc::format;
@@ -68,6 +79,13 @@ const DIAG_SIZE: usize = 4096;
 /// Logical rows converted per `Blt` call when pixels are doubled.
 const STRIP: usize = 32;
 
+/// Points per side of the grid the panel is looked at with.
+const GRID: usize = 24;
+
+fn grid(w: usize, h: usize) -> impl Iterator<Item = (usize, usize)> {
+    (0..GRID * GRID).map(move |i| (w * (2 * (i % GRID) + 1) / (2 * GRID), h * (2 * (i / GRID) + 1) / (2 * GRID)))
+}
+
 /// How many `Blt` calls get a timing line in the log.
 const TIMED_CALLS: u32 = 40;
 
@@ -84,6 +102,9 @@ struct Hook {
     stride2: bool,
     factor2: bool,
     half: bool,
+    /// `silent` - `Blt` says `ok` and draws nothing (the firmware that keeps
+    /// the console in text mode, 23.12).
+    silent: bool,
     /// `panel=WxH` - pretend the EDID says this (tests the mode switch in
     /// QEMU, whose GOP has no EDID).
     panel: Option<(usize, usize)>,
@@ -143,6 +164,15 @@ pub struct Display {
     /// The firmware's `Blt` path.
     gop: RefCell<ScopedProtocol<GraphicsOutput>>,
     use_blt: Cell<bool>,
+    /// Address, size and pitch (pixels) of the linear framebuffer, to look
+    /// whether `Blt` reached the panel.
+    window: Option<(u64, u64, usize)>,
+    /// The first whole frame was looked for on the panel.
+    checked: Cell<bool>,
+    /// `Blt` answers `ok` but nothing reaches the panel.
+    blt_dead: Cell<bool>,
+    /// Test switch: see [`Hook::silent`].
+    silent: bool,
     /// 1, or 2 on a 4K-class panel (surface is half the panel, doubled).
     factor: usize,
     scratch: RefCell<Vec<u32>>,
@@ -181,6 +211,7 @@ impl Display {
         let _ = write!(diag, "FossAi installer GOP report\r\n");
         let _ = write!(diag, "test hook: linear={} stride2={} factor2={}\r\n", hook.linear, hook.stride2, hook.factor2);
 
+        let _ = write!(diag, "console control: {}\r\n", console_mode(CONSOLE_GRAPHICS));
         let cands = enumerate(&mut diag);
         if cands.is_empty() {
             let _ = write!(diag, "no GraphicsOutput handles\r\n");
@@ -359,7 +390,12 @@ impl Display {
         );
         write_diag(&diag);
 
+        let window = linear.is_some().then_some((cand.base, cand.size, cand.stride));
         Some(Self {
+            window,
+            checked: Cell::new(false),
+            blt_dead: Cell::new(false),
+            silent: hook.silent,
             linear,
             gop: RefCell::new(gop),
             use_blt: Cell::new(use_blt),
@@ -386,9 +422,15 @@ impl Display {
     /// Ventoy, mode facts unknown). 0 = automatic; 1 = half the mode's width
     /// and height, not doubled (fits when the firmware shows the mode at
     /// twice its size); 2 = half the mode, doubled (fits when the firmware's
-    /// mode is real but the text is too small). Returns the new variant.
+    /// mode is real but the text is too small); 3 = automatic size, drawn
+    /// straight into the framebuffer (23.12, where there is one). Returns the
+    /// new variant.
     pub fn cycle_variant(&mut self) -> u8 {
-        let next = (self.variant + 1) % 3;
+        if self.blt_dead.get() {
+            // Only the framebuffer shows anything here, and it has one size.
+            return self.variant;
+        }
+        let next = (self.variant + 1) % if self.linear.is_some() { 4 } else { 3 };
         let (vw, vh) = self.vis;
         let (factor, width, height) = match next {
             1 => (1, vw / 2, vh / 2),
@@ -417,9 +459,12 @@ impl Display {
         self.cursor = None;
         if self.linear.is_some() {
             // The linear fallback assumes the automatic geometry.
-            self.use_blt.set(true);
+            self.use_blt.set(next != 3);
         }
-        let line = format!("variant {next}: surface {width}x{height}, pixel factor {factor}\r\n");
+        let line = format!(
+            "variant {next}: surface {width}x{height}, pixel factor {factor}{}\r\n",
+            if next == 3 { ", linear framebuffer" } else { "" }
+        );
         logln!("[gop] {}", line.trim_end());
         self.diag.borrow_mut().push_str(&line);
         next
@@ -430,6 +475,7 @@ impl Display {
     /// VAIO: 1024x768 afterwards, and the window's `Blt` went out of bounds -
     /// a panic in `uefi`). `blt_pixels` clips anyway; this keeps the picture.
     pub fn restore_mode(&mut self) {
+        console_mode(CONSOLE_GRAPHICS);
         let mut gop = self.gop.borrow_mut();
         let now = gop.current_mode_info().resolution();
         // Set even when the record says nothing changed: the ConsoleOut
@@ -442,6 +488,12 @@ impl Display {
             None => Err(uefi::Status::NOT_FOUND),
         };
         logln!("[gop] mode is {}x{} after a started image; back to {}x{}: {:?}", now.0, now.1, want.0, want.1, result);
+    }
+
+    /// Text of a started image must be seen: see [`console_mode`];
+    /// [`Display::restore_mode`] goes back to graphics.
+    pub fn text_console(&mut self) {
+        console_mode(CONSOLE_TEXT);
     }
 
     #[must_use]
@@ -487,6 +539,7 @@ impl Display {
     /// redraws afterwards.
     pub fn show_report(&mut self) {
         let text = self.diag.borrow().clone();
+        console_mode(CONSOLE_TEXT);
         logln!("[gop] report shown on the console");
         let _ = uefi::system::with_stdout(|out| {
             let _ = out.clear();
@@ -495,6 +548,7 @@ impl Display {
         });
         let _ = crate::keys::wait();
         let _ = uefi::system::with_stdout(|out| out.clear());
+        console_mode(CONSOLE_GRAPHICS);
         self.set_cursor(None);
     }
 
@@ -555,10 +609,11 @@ impl Display {
     /// Put a part of the surface on the screen.
     fn put(&self, area: Rect) {
         if self.use_blt.get() {
+            let before = self.panel_before(area);
             let started = tsc();
             let ok = self.blt_pixels(self.surface.pixels(), self.width as usize, area, (area.x as usize, area.y as usize));
             self.note_call(ok, area, tsc().wrapping_sub(started));
-            if ok {
+            if ok && self.blt_shown(before) {
                 return;
             }
             logln!("[gop] Blt failed; falling back to the linear framebuffer ({})", if self.linear.is_some() { "available" } else { "none" });
@@ -579,6 +634,57 @@ impl Display {
         }
     }
 
+    /// Points of a coarse grid as the framebuffer holds them now, before the
+    /// first whole frame goes out; `None` - nothing to look at, or looked at.
+    fn panel_before(&self, area: Rect) -> Option<Vec<u32>> {
+        self.window?;
+        if self.factor != 1 || self.checked.get() || (area.w, area.h) != (self.width, self.height) {
+            return None;
+        }
+        self.checked.set(true);
+        self.panel_points()
+    }
+
+    fn panel_points(&self) -> Option<Vec<u32>> {
+        let (base, size, stride) = self.window?;
+        let mut out = Vec::with_capacity(GRID * GRID);
+        for (x, y) in grid(self.width as usize, self.height as usize) {
+            let offset = (y * stride + x) as u64 * 4;
+            if offset + 4 > size {
+                return None;
+            }
+            // SAFETY: inside the framebuffer the firmware described
+            // (`Screen::new` checked the geometry); a plain read.
+            out.push(unsafe { core::ptr::read_volatile((base + offset) as *const u32) } & 0x00FF_FFFF);
+        }
+        Some(out)
+    }
+
+    /// Did the first whole frame reach the panel? Some firmware answers `ok`
+    /// and shows nothing (see the module notes): then the framebuffer is just
+    /// what it was, and not the frame. A framebuffer that changed counts as
+    /// shown - a picture merely laid out differently (the P52) is not a reason
+    /// to leave `Blt`.
+    fn blt_shown(&self, before: Option<Vec<u32>>) -> bool {
+        let (Some(before), Some(after)) = (before, self.panel_points()) else { return true };
+        if before != after {
+            return true;
+        }
+        let frame = self.surface.pixels();
+        let w = self.width as usize;
+        let same = grid(w, self.height as usize).zip(&after).filter(|((x, y), there)| frame[y * w + x] & 0x00FF_FFFF == **there).count();
+        if same * 2 > after.len() {
+            // The same picture was there already.
+            return true;
+        }
+        self.blt_dead.set(true);
+        logln!("[gop] Blt says ok, the panel did not change: drawing into the framebuffer");
+        let mut diag = self.diag.borrow_mut();
+        let _ = write!(diag, "Blt says ok but the panel did not change: linear framebuffer from now on\r\n");
+        write_diag(&diag);
+        false
+    }
+
     fn note_call(&self, ok: bool, area: Rect, ticks: u64) {
         let n = self.calls.get();
         if n < TIMED_CALLS {
@@ -597,7 +703,7 @@ impl Display {
     /// panel at `dest` (surface points), doubling pixels when `factor` is 2.
     fn blt_pixels(&self, src: &[u32], src_w: usize, rect: Rect, dest: (usize, usize)) -> bool {
         let (w, h) = (rect.w as usize, rect.h as usize);
-        if w == 0 || h == 0 {
+        if w == 0 || h == 0 || self.silent {
             return true;
         }
         let mut gop = self.gop.borrow_mut();
@@ -734,6 +840,40 @@ fn calibrate_tsc() -> u64 {
     let started = tsc();
     boot::stall(Duration::from_millis(10));
     tsc().wrapping_sub(started) / 10_000
+}
+
+/// `EFI_CONSOLE_CONTROL_PROTOCOL` of the original EDK: not in the UEFI
+/// specification, gone from EDK II, present in the firmware of many machines
+/// made before about 2014.
+#[repr(C)]
+#[unsafe_protocol("f42f7782-012e-4c12-9956-49f94304f721")]
+struct ConsoleControl {
+    get_mode: unsafe extern "efiapi" fn(this: *mut Self, mode: *mut u32, uga: *mut u8, locked: *mut u8) -> uefi::Status,
+    set_mode: unsafe extern "efiapi" fn(this: *mut Self, mode: u32) -> uefi::Status,
+    lock_std_in: usize,
+}
+
+const CONSOLE_TEXT: u32 = 0;
+const CONSOLE_GRAPHICS: u32 = 1;
+
+/// Put the firmware console into text or graphics mode, where the firmware
+/// has such a switch. Returns what happened, for the report.
+fn console_mode(wanted: u32) -> String {
+    let Ok(handle) = boot::get_handle_for_protocol::<ConsoleControl>() else {
+        return String::from("none");
+    };
+    let params = OpenProtocolParams { handle, agent: boot::image_handle(), controller: None };
+    // SAFETY: as in `enumerate`: nobody is disconnected, dropped at once.
+    let Ok(mut control) = (unsafe { boot::open_protocol::<ConsoleControl>(params, OpenProtocolAttributes::GetProtocol) }) else {
+        return String::from("cannot open");
+    };
+    let this = core::ptr::from_mut(&mut *control);
+    let (mut mode, mut uga, mut locked) = (u32::MAX, 0u8, 0u8);
+    // SAFETY: a protocol the firmware installed, called as EDK declares it.
+    let (got, set) = unsafe { (((*this).get_mode)(this, &mut mode, &mut uga, &mut locked), ((*this).set_mode)(this, wanted)) };
+    let line = format!("mode was {mode} ({got:?}), set {wanted}: {set:?}");
+    logln!("[gop] console control: {line}");
+    line
 }
 
 /// The GOP installed on the ConsoleOut handle, if the system table says one.
@@ -993,6 +1133,7 @@ fn read_hook() -> Hook {
     hook.stride2 = text.contains("stride2");
     hook.factor2 = text.contains("factor2");
     hook.half = text.contains("half");
+    hook.silent = text.contains("silent");
     hook.panel = text.split_whitespace().find_map(|word| {
         let (w, h) = word.strip_prefix("panel=")?.split_once('x')?;
         Some((w.parse().ok()?, h.parse().ok()?))

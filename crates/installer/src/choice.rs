@@ -455,6 +455,10 @@ pub fn start_live(display: &mut Display) {
             Err(err) => logln!("[choice] cannot set the loader's options: {err:?}"),
         }
     }
+    if LIVE_VERBOSE {
+        // The loader's log is text (23.12): firmware in graphics mode hides it.
+        display.text_console();
+    }
     logln!("[choice] starting the live loader (\\EFI\\FOSSAI\\LIVE.EFI)");
     match boot::start_image(child) {
         Ok(()) => logln!("[choice] the live loader returned"),
