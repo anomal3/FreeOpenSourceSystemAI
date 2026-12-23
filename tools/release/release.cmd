@@ -188,11 +188,16 @@ set "NFZC=0"
 for %%F in (build\repo\tools\*.fzc) do set /a NFZC+=1
 echo downloadable programs: !NFZC! .fzc in build\repo\tools
 for %%I in (proton chromium obs vlc dotnet dotnet-icu dotnet-linux dotnet-sdk ddk ddk-rust broadcom-wl obsos wordcraft gridcraft pdfcraft mailcraft) do (
-  findstr /x /c:"id=%%I" build\repo\tools\components >nul || (echo STOP: build\repo\tools\components has no %%I & exit /b 1)
+  call :has_line "id=%%I" build\repo\tools\components || (echo STOP: build\repo\tools\components has no %%I & exit /b 1)
 )
 rem Every network driver package: installed machines take newer ones from the catalogue (the ISO is
 rem checked by release-iso itself, "cargo xtask release-check").
 for %%I in (ldhost-net ldhost-net-firmware ldhost-wifi ldhost-wifi-firmware ldhost-storage wifi-iwlwifi wifi-ath12k) do (
-  findstr /x /c:"package=%%I" build\repo\drivers >nul || (echo STOP: build\repo\drivers has no %%I & exit /b 1)
+  call :has_line "package=%%I" build\repo\drivers || (echo STOP: build\repo\drivers has no %%I & exit /b 1)
 )
 exit /b 0
+
+rem Whole line in a file with LF line ends: "findstr /x" finds nothing there (23.12).
+:has_line
+powershell -NoProfile -Command "if ((Get-Content '%~2') -ccontains '%~1') { exit 0 } else { exit 1 }"
+exit /b %errorlevel%
