@@ -262,6 +262,9 @@ impl sysconf::peicon::Source for FdSource {
 /// Сколько значков программ держит один просмотр (дальше вытесняются самые старые).
 const EXE_ICONS_MAX: usize = 96;
 
+/// Сколько значков программ и пакетов читается за кадр.
+const EXE_PER_FRAME: u8 = 3;
+
 impl Files {
     /// Значок `.exe` из его ресурсов (23.12). Программа Windows, которую
     /// запускает Proton, получает в углу плашку «P» (не стрелку ярлыка);
@@ -269,13 +272,25 @@ impl Files {
     /// свой, если он вшит. `false` - не `.exe` (рисует обычный путь);
     /// у `.exe` без значка рисуется общий (`fallback`), `true`.
     fn draw_exe_icon(&self, s: &mut Surface, ctx: Ctx, rect: Rect, row: &Row, fallback: &str) -> bool {
-        if row.directory || row.is_volume() || !row.name.to_ascii_lowercase().ends_with(".exe") || self.on_computer() || self.in_trash() {
+        let lower = row.name.to_ascii_lowercase();
+        let package = lower.ends_with(".fpk");
+        if row.directory || row.is_volume() || !(lower.ends_with(".exe") || package) || self.on_computer() || self.in_trash() {
             return false;
         }
         let path = join(&self.path, &row.name);
         let key = sysconf::peicon::cache_key(&path, row.mtime, row.size);
+        if package {
+            return self.draw_package_icon(s, ctx, rect, &path, key, row, fallback);
+        }
         let mut cache = self.exe_icons.borrow_mut();
         if !cache.iter().any(|(k, _, _)| *k == key) {
+            // Сначала общий значок, свой - со следующего кадра (23.12).
+            if self.exe_budget.get() == 0 {
+                self.exe_more.set(true);
+                drop(cache);
+                return draw_design_icon(&self.icons, s, rect, fallback);
+            }
+            self.exe_budget.set(self.exe_budget.get() - 1);
             // Сетевые папки не читаем ради значка: медленно и по чужому каналу.
             let image = if is_net(&self.path) || row.size < 512 {
                 None
@@ -291,7 +306,13 @@ impl Files {
                 };
                 image
             };
-            let proton = dotnet_command(&path).is_none() && windows_command(&path).is_some();
+            // Любая программа Windows, кроме сборки .NET: запускает её Proton (его при
+            // надобности предложат установить) - плашка стоит и пока его нет.
+            let proton = dotnet_command(&path).is_none();
+            match &image {
+                Some(image) => println(&format!("files: icon of '{}': pe {}x{}{}", row.name, image.width, image.height, if proton { ", Proton badge" } else { "" })),
+                None => println(&format!("files: icon of '{}': generic", row.name)),
+            }
             if cache.len() >= EXE_ICONS_MAX {
                 cache.remove(0);
             }
@@ -311,6 +332,106 @@ impl Files {
         }
         true
     }
+}
+
+impl Files {
+    /// Значок пакета `.fpk` (23.12): картинка из его манифеста (поле `icon`)
+    /// с плашкой «пакет» в углу; нет значка - общий значок пакета.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_package_icon(&self, s: &mut Surface, ctx: Ctx, rect: Rect, path: &str, key: String, row: &Row, fallback: &str) -> bool {
+        let mut cache = self.pkg_icons.borrow_mut();
+        if !cache.iter().any(|(k, _)| *k == key) {
+            if self.exe_budget.get() == 0 {
+                self.exe_more.set(true);
+                drop(cache);
+                return draw_design_icon(&self.icons, s, rect, fallback);
+            }
+            self.exe_budget.set(self.exe_budget.get() - 1);
+            let name = if is_net(&self.path) || row.size < 256 { None } else { package_icon_name(path, row.size) };
+            match &name {
+                Some(PackageArt::Name(icon)) => println(&format!("files: icon of '{}': fpk icon {icon}", row.name)),
+                Some(PackageArt::Picture(image)) => println(&format!("files: icon of '{}': fpk picture {}x{}", row.name, image.width, image.height)),
+                None => println(&format!("files: icon of '{}': generic", row.name)),
+            }
+            if cache.len() >= EXE_ICONS_MAX {
+                cache.remove(0);
+            }
+            cache.push((key.clone(), name));
+        }
+        let art = cache.iter().find(|(k, _)| *k == key).and_then(|(_, art)| art.as_ref());
+        let drawn = match art {
+            Some(PackageArt::Name(name)) => draw_design_icon(&self.icons, s, rect, name),
+            Some(PackageArt::Picture(image)) => {
+                image.draw(s, rect);
+                true
+            }
+            None => false,
+        };
+        drop(cache);
+        match drawn {
+            true => {
+                // Плашка: общий значок пакета в углу - видно, что это пакет, а не программа.
+                let side = (rect.w * 2 / 5).max(ctx.px(10));
+                let badge = Rect::new(rect.right() - side as i32, rect.bottom() - side as i32, side, side);
+                draw::rounded(s, Rect::new(badge.x - 1, badge.y - 1, side + 2, side + 2), side / 4 + 1, ctx.palette.sunk.color, 255);
+                draw_design_icon(&self.icons, s, badge, fallback);
+                true
+            }
+            false => draw_design_icon(&self.icons, s, rect, fallback),
+        }
+    }
+}
+
+/// Значок пакета: имя значка темы или картинка из самого пакета.
+enum PackageArt {
+    Name(String),
+    Picture(mini_ui::image::Image),
+}
+
+/// Поле `icon` манифеста пакета `.fpk`: читается только заголовок и манифест
+/// (файл - сотни мегабайт). `None` - поля или значка нет.
+fn package_icon_name(path: &str, size: u64) -> Option<PackageArt> {
+    let fd = open(path);
+    if fd < 0 {
+        return None;
+    }
+    let source = FdSource { fd, size };
+    let result = (|| {
+        let mut head = [0u8; fpk::HEADER_SIZE];
+        if !sysconf::peicon::Source::read(&source, 0, &mut head) {
+            return None;
+        }
+        let header = fpk::Header::parse(&head).ok()?;
+        let len = header.manifest_len as usize;
+        if len == 0 || len > 256 * 1024 || (fpk::HEADER_SIZE + len) as u64 > size {
+            return None;
+        }
+        let mut bytes = alloc::vec![0u8; len];
+        if !sysconf::peicon::Source::read(&source, fpk::HEADER_SIZE as u64, &mut bytes) {
+            return None;
+        }
+        let manifest = fpk::Manifest::parse(&header, &bytes).ok()?;
+        let icon = manifest.field("icon")?.trim();
+        if icon.starts_with('/') {
+            // Картинка лежит в самом пакете: `/opt/<имя>/<путь>`.
+            let name = manifest.field("name").unwrap_or("").trim();
+            let prefix = format!("/opt/{name}/");
+            let rel = icon.strip_prefix(prefix.as_str())?;
+            let entry = manifest.files().filter_map(Result::ok).find(|entry| entry.path == rel)?;
+            if entry.size == 0 || entry.size > 256 * 1024 {
+                return None;
+            }
+            let at = header.payload_offset().checked_add(entry.offset)?;
+            let mut data = alloc::vec![0u8; entry.size as usize];
+            if !sysconf::peicon::Source::read(&source, at, &mut data) {
+                return None;
+            }
+            return mini_ui::image::Image::parse(&data).map(PackageArt::Picture);
+        }
+        (!icon.is_empty() && icon.len() < 64 && icon.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')).then(|| PackageArt::Name(String::from(icon)))
+    })();
+    close(fd);
+    result
 }
 
 /// Плашка Proton: круг акцента с белой «P» в правом нижнем углу значка.
@@ -899,7 +1020,9 @@ struct OptionsPlan {
 fn options_plan(ctx: Ctx, area: Rect) -> OptionsPlan {
     let pad = ctx.px(20);
     let count = sysconf::store::FolderOptions::ROWS.len() as u32;
-    let row_h = ctx.px(32);
+    // 23.12: одиннадцать флажков (добавлен «Запоминать вид каждой папки»)
+    // всё ещё помещаются в окно 720p.
+    let row_h = ctx.px(28);
     let w = ctx.px(640).min(area.w.saturating_sub(ctx.px(24)));
     let head = ctx.px(78);
     let h = (pad + head + count * row_h + ctx.px(12) + ctx.px(32) + ctx.px(28) + ctx.px(32) + pad).min(area.h.saturating_sub(ctx.px(16)));
@@ -1117,6 +1240,12 @@ struct Files {
     /// Вид списка: таблица, «Список» (имена столбиками) или плитка;
     /// помнится в `~/.config/files.cfg` (21.11).
     view: ViewMode,
+    /// Вид по умолчанию (23.12): с него открывается папка, у которой своего
+    /// вида нет. Без «Запоминать вид каждой папки» вид, выбранный человеком,
+    /// и есть вид по умолчанию.
+    default_view: ViewMode,
+    /// Вид каждой папки (23.12, `~/.config/files-views.cfg`): путь и вид.
+    folder_views: Vec<(String, ViewMode)>,
     /// Отметка, от которой считает Shift+щелчок (21.11, как в Проводнике):
     /// последняя строка, по которой щёлкнули без Shift.
     anchor: usize,
@@ -1171,6 +1300,12 @@ struct Files {
     icons: IconCache,
     /// Значки программ Windows из ресурсов PE (23.12), ключ - путь+время+размер.
     exe_icons: core::cell::RefCell<Vec<(String, Option<mini_ui::image::Image>, bool)>>,
+    /// Значки пакетов `.fpk` из манифеста (23.12): ключ и имя значка.
+    pkg_icons: core::cell::RefCell<Vec<(String, Option<PackageArt>)>>,
+    /// Сколько значков файлов читается за один кадр (23.12): остальные пока
+    /// общие, `exe_more` просит следующий кадр - список не ждёт чтения.
+    exe_budget: Cell<u8>,
+    exe_more: Cell<bool>,
     /// Поиск в текущей папке (72g): набранное и стоит ли в поле курсор.
     query: String,
     searching: bool,
@@ -1497,6 +1632,10 @@ const LIST_ROW_H: u32 = 26;
 
 /// Где помнятся вид и столбцы — от домашнего каталога.
 const SETTINGS: &str = ".config/files.cfg";
+/// Вид каждой папки (23.12).
+const VIEWS: &str = ".config/files-views.cfg";
+/// Сколько папок помнят свой вид.
+const VIEWS_KEPT: usize = 300;
 
 /// По чему сортировать список.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1793,6 +1932,8 @@ impl Files {
             home,
             friendly: true,
             view: ViewMode::Table,
+            default_view: ViewMode::Table,
+            folder_views: Vec::new(),
             anchor: 0,
             no_cursor: false,
             press_mods: 0,
@@ -1815,6 +1956,9 @@ impl Files {
             note: None,
             icons: IconCache::default(),
             exe_icons: core::cell::RefCell::new(Vec::new()),
+            pkg_icons: core::cell::RefCell::new(Vec::new()),
+            exe_budget: Cell::new(EXE_PER_FRAME),
+            exe_more: Cell::new(false),
             query: String::new(),
             searching: false,
             offset: local_offset(),
@@ -1831,6 +1975,7 @@ impl Files {
             net_login: None,
         };
         view.load_settings();
+        view.load_views();
         view.load_options();
         view.reload();
         // A folder window opened: its system sound (29.11, «Звуки системы»).
@@ -1854,7 +1999,7 @@ impl Files {
         let changed = opts != self.opts || pinned != self.pinned;
         if opts != self.opts {
             println(&format!(
-                "files: folder options hidden {} ext {} path {} window {} status {} tips {} sizes {} single {} tab {} service {}",
+                "files: folder options hidden {} ext {} path {} window {} status {} tips {} sizes {} single {} tab {} service {} remember {}",
                 u8::from(opts.show_hidden),
                 u8::from(!opts.hide_known_ext),
                 u8::from(opts.full_path_title),
@@ -1864,13 +2009,18 @@ impl Files {
                 u8::from(opts.folder_size_tips),
                 u8::from(opts.single_click),
                 u8::from(opts.open_in_tab),
-                u8::from(opts.show_service)
+                u8::from(opts.show_service),
+                u8::from(opts.remember_view)
             ));
         }
+        let remember_changed = opts.remember_view != self.opts.remember_view;
         self.opts = opts;
         self.hidden = opts.show_hidden;
         self.pinned = pinned;
         STATUS_BAR.store(opts.status_bar, core::sync::atomic::Ordering::Relaxed);
+        if remember_changed {
+            self.apply_folder_view();
+        }
         changed
     }
 
@@ -1949,6 +2099,7 @@ impl Files {
         };
         if let Some(mode) = sysconf::value(&text, "view").and_then(|tag| ViewMode::ALL.into_iter().find(|mode| mode.tag() == tag.trim())) {
             self.view = mode;
+            self.default_view = mode;
         }
         if let Some(list) = sysconf::value(&text, "columns") {
             let widths: Vec<u32> = list.split(',').filter_map(|part| part.trim().parse().ok()).collect();
@@ -1965,7 +2116,7 @@ impl Files {
     /// записываемого дома) — молча: вид всё равно сменился.
     fn save_settings(&self) {
         let _ = make_dirs(&format!("{}/.config", self.home));
-        let text = format!("view={}\ncolumns={},{},{}\n", self.view.tag(), self.cols[0], self.cols[1], self.cols[2]);
+        let text = format!("view={}\ncolumns={},{},{}\n", self.default_view.tag(), self.cols[0], self.cols[1], self.cols[2]);
         if write_file(&format!("{}/{SETTINGS}", self.home), text.as_bytes()).is_err() {
             println("files: settings not saved");
         }
@@ -1981,8 +2132,81 @@ impl Files {
         self.hscroll.reset();
         self.scroll.follow(self.selected);
         println(&format!("files: view {}", mode.tag()));
-        self.save_settings();
+        if self.opts.remember_view {
+            // Только эта папка: у остальных вид прежний (23.12).
+            self.remember_folder_view();
+        } else {
+            self.default_view = mode;
+            self.save_settings();
+        }
         true
+    }
+
+    /// Вид каждой папки - из `~/.config/files-views.cfg` (23.12).
+    fn load_views(&mut self) {
+        let Some(text) = read_small(&format!("{}/{VIEWS}", self.home)) else {
+            return;
+        };
+        self.folder_views = text
+            .lines()
+            .filter_map(|line| {
+                let (tag, path) = line.split_once('\t')?;
+                let mode = ViewMode::ALL.into_iter().find(|mode| mode.tag() == tag)?;
+                path.starts_with('/').then(|| (path.to_string(), mode))
+            })
+            .collect();
+    }
+
+    /// Запомнить вид открытой папки (последние [`VIEWS_KEPT`]).
+    fn remember_folder_view(&mut self) {
+        let path = self.path.clone();
+        self.folder_views.retain(|(known, _)| *known != path);
+        self.folder_views.push((path, self.view));
+        if self.folder_views.len() > VIEWS_KEPT {
+            let extra = self.folder_views.len() - VIEWS_KEPT;
+            self.folder_views.drain(..extra);
+        }
+        self.save_views();
+        println(&format!("files: view {} remembered for '{}'", self.view.tag(), self.path));
+    }
+
+    fn save_views(&self) {
+        let _ = make_dirs(&format!("{}/.config", self.home));
+        let mut text = String::new();
+        for (path, mode) in &self.folder_views {
+            text.push_str(&format!("{}\t{path}\n", mode.tag()));
+        }
+        if write_file(&format!("{}/{VIEWS}", self.home), text.as_bytes()).is_err() {
+            println("files: folder views not saved");
+        }
+    }
+
+    /// Вид открытой папки: её собственный (если вид помнится) или вид по
+    /// умолчанию. Зовётся при входе в папку и смене вкладки.
+    fn apply_folder_view(&mut self) {
+        let mode = if self.opts.remember_view {
+            self.folder_views.iter().find(|(path, _)| *path == self.path).map_or(self.default_view, |(_, mode)| *mode)
+        } else {
+            self.default_view
+        };
+        if mode != self.view {
+            self.view = mode;
+            self.scroll.reset();
+            self.hscroll.reset();
+            println(&format!("files: view {} for '{}'", mode.tag(), self.path));
+        }
+    }
+
+    /// «Сделать этим видом вид по умолчанию» (23.12): вид открытой папки
+    /// становится видом всех, у кого своего нет, а собственные виды папок
+    /// забываются.
+    fn make_view_default(&mut self) {
+        self.default_view = self.view;
+        self.folder_views.clear();
+        self.save_views();
+        self.save_settings();
+        println(&format!("files: default view {}", self.view.tag()));
+        self.note = Some(String::from("Этот вид теперь у всех папок"));
     }
 
     /// Подсвечена ли строка как выбранная: отмеченные, а без отметок —
@@ -2058,6 +2282,9 @@ impl Files {
 
     /// Перечитать текущий каталог — или список томов.
     fn reload(&mut self) {
+        // Боковая колонка показывает те же диски, что и «Этот компьютер» (23.12).
+        refresh_place_mask(self.opts.show_service);
+        ON_COMPUTER.store(self.on_computer(), core::sync::atomic::Ordering::Relaxed);
         self.rows.clear();
         self.selected = 0;
         self.anchor = 0;
@@ -2384,6 +2611,7 @@ impl Files {
             }
             _ => {
                 let mut out: Vec<(String, u8)> = ViewMode::ALL.iter().map(|mode| (mark(*mode == self.view, mode.title()), 0)).collect();
+                out.push((String::from("   Сделать этот вид видом по умолчанию"), 1));
                 out.push((check(!self.friendly, "Показывать системные файлы"), 1));
                 out.push((check(self.hidden, "Показывать скрытые файлы"), 1));
                 out.push((String::from("   Параметры папок…"), 2));
@@ -2401,12 +2629,13 @@ impl Files {
             (_, 0..=7) => {
                 self.set_view(ViewMode::ALL[index]);
             }
-            (_, 8) => {
+            (_, 8) => self.make_view_default(),
+            (_, 9) => {
                 self.friendly = !self.friendly;
                 println(&format!("files: system files {}", if self.friendly { "hidden" } else { "shown" }));
                 self.reload();
             }
-            (_, 9) => {
+            (_, 10) => {
                 // С 24.11 — настройка «Параметров папок» (хранится и у стола).
                 self.hidden = !self.hidden;
                 println(&format!("files: hidden files {}", if self.hidden { "shown" } else { "hidden" }));
@@ -4032,6 +4261,7 @@ impl Files {
         self.note = None;
         self.scroll.reset();
         self.hscroll.reset();
+        self.apply_folder_view();
         self.reload();
         // Отдельная строка, а не «список перечитан»: «выделение переехало» и
         // «мы вошли внутрь» печатают одно и то же — путь и число строк, — и
@@ -4984,6 +5214,8 @@ impl Files {
     /// заливало окно ядра, а у программы поверхность своя и заливать её больше
     /// некому.
     fn render(&self, surface: &mut Surface, area: Rect, ctx: Ctx) {
+        HAS_SELECTION.store(self.focus().is_some(), core::sync::atomic::Ordering::Relaxed);
+        self.exe_budget.set(EXE_PER_FRAME);
         surface.fill(area, theme::window_bg());
         let plan = layout(ctx, area);
         // Классика (22.11): область списка белая, как у Проводника Windows 98.
@@ -5791,8 +6023,9 @@ impl Files {
         // Колонка не прокручивается — подсвеченное запомнено верно.
         let hot = if self.pointer.is_some_and(|(x, y)| side.contains(x, y)) { self.hot } else { Hot::Nothing };
         for (index, slot) in place_slots(inner, side, &self.home, &self.pinned).into_iter().enumerate() {
-            if slot.head.is_some() {
-                draw::hline(s, slot.rect.x, slot.head_y + ctx.px(6) as i32, slot.rect.w, p.line2.color, p.line2.alpha);
+            if let Some(title) = slot.head {
+                // Подпись группы (23.12): «Места», «Диски», «Сеть».
+                paint::text_clipped(inner, s, Role::Caption, slot.rect.x + pad as i32, slot.head_y, slot.rect.w.saturating_sub(pad * 2), title, p.ink4);
             }
             let state = if slot.path == self.path {
                 RowState::Selected
@@ -6111,6 +6344,31 @@ struct ListPlan {
 
 /// Вкладки лежат в полосе заголовка окна (23.12, `WIN_STYLE_OWN_TITLE`):
 /// окно не просило у стола рамку заголовка. Решает `_start` по виду стола.
+/// Есть ли в окне выделенное (23.12): от него зависит, какие кнопки показывает
+/// панель команд ([`Command::needs_selection`]). Ставят `render` и
+/// `after_input`: раскладку спрашивают из многих мест.
+static HAS_SELECTION: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Открыта страница «Этот компьютер» (23.12): на ней нет ни «Создать», ни
+/// ножниц - команд над файлами без папки не бывает.
+static ON_COMPUTER: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Какие из [`USB_PLACES`] есть среди дисков «Этого компьютера» (бит на диск);
+/// пока не считали - все.
+static PLACE_MASK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(u32::MAX);
+
+/// Пересчитать [`PLACE_MASK`] по списку дисков «Этого компьютера».
+fn refresh_place_mask(show_service: bool) {
+    let rows = computer_rows(show_service);
+    let mut mask = 0u32;
+    for (bit, place) in USB_PLACES.iter().enumerate() {
+        if rows.iter().any(|row| row.name == *place) {
+            mask |= 1 << bit;
+        }
+    }
+    PLACE_MASK.store(mask, core::sync::atomic::Ordering::Relaxed);
+}
+
 static OWN_BAND: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn own_band() -> bool {
@@ -6276,6 +6534,16 @@ fn layout(ctx: Ctx, area: Rect) -> Plan {
         let cy = toolbar.bottom() + ctx.px(4) as i32;
         let mut group = 0;
         for command in Command::ALL {
+            // 23.12: без выделения нет ни ножниц, ни копирования, ни
+            // переименования, ни корзины - не серыми, а совсем (как в
+            // Проводнике Windows 11).
+            let on_computer = ON_COMPUTER.load(core::sync::atomic::Ordering::Relaxed);
+            if on_computer && matches!(command, Command::NewFolder | Command::Paste) {
+                continue;
+            }
+            if command.needs_selection() && (on_computer || !HAS_SELECTION.load(core::sync::atomic::Ordering::Relaxed)) {
+                continue;
+            }
             // Между группами — место под черту.
             if command.group() != group {
                 group = command.group();
@@ -6376,6 +6644,12 @@ impl Command {
     }
 
     /// Группа: между группами — черта.
+    /// Кнопка нужна только при выделенном (вырезать, копировать,
+    /// переименовать, удалить).
+    const fn needs_selection(self) -> bool {
+        matches!(self, Command::Cut | Command::Copy | Command::Rename | Command::Delete)
+    }
+
     const fn group(self) -> u8 {
         match self {
             Command::NewFolder => 0,
@@ -6482,17 +6756,23 @@ fn default_pins(home: &str) -> Vec<String> {
 /// из меню, порядок — перетаскиванием) | «Этот компьютер», под ним диски (с
 /// отступом), «Корзина». Закреплённая папка, которой нет, не показывается.
 fn places(home: &str, pinned: &[String]) -> Vec<(Option<&'static str>, String, Option<usize>)> {
-    let mut out = alloc::vec![(None, home.to_string(), None)];
-    let mut first = true;
+    // 23.12: три группы с подписями - «Места» (главная, закреплённые папки,
+    // корзина), «Диски» и «Сеть».
+    let mut out = alloc::vec![(Some("Места"), home.to_string(), None)];
     for (index, path) in pinned.iter().enumerate() {
         if is_directory(path) {
-            out.push((if first { Some("—") } else { None }, path.clone(), Some(index)));
-            first = false;
+            out.push((None, path.clone(), Some(index)));
         }
     }
-    out.push((Some("—"), String::from(COMPUTER), None));
+    out.push((None, format!("{home}/.local/share/Trash/files"), None));
+    out.push((Some("Диски"), String::from(COMPUTER), None));
     out.push((None, String::from("/"), None));
-    for disk in USB_PLACES {
+    let mask = PLACE_MASK.load(core::sync::atomic::Ordering::Relaxed);
+    for (bit, disk) in USB_PLACES.iter().enumerate() {
+        if mask & (1 << bit) == 0 {
+            continue;
+        }
+        let disk = *disk;
         let mut info = Stat::default();
         if stat(disk, &mut info) >= 0 && info.kind == KIND_DIRECTORY {
             out.push((None, String::from(disk), None));
@@ -6500,9 +6780,8 @@ fn places(home: &str, pinned: &[String]) -> Vec<(Option<&'static str>, String, O
     }
     // «Сеть» (24.11), as in Explorer's navigation pane.
     if is_directory(sysconf::winpath::NET) {
-        out.push((None, String::from(sysconf::winpath::NET), None));
+        out.push((Some("Сеть"), String::from(sysconf::winpath::NET), None));
     }
-    out.push((None, format!("{home}/.local/share/Trash/files"), None));
     out
 }
 
@@ -6667,6 +6946,17 @@ fn is_service_volume(point: &str, label: &str) -> bool {
 /// tile but the network place, last, under «Сетевые расположения».
 fn computer_rows(show_service: bool) -> Vec<Row> {
     let mut rows: Vec<Row> = list_volumes().into_iter().filter(|row| row.name != sysconf::winpath::NET && (show_service || row.name == "/" || !(row.system || is_service_volume(&row.name, &row.label)))).collect();
+    // 23.12: «Системный диск» и /opt, /home, /var - один раздел с точками
+    // монтирования: человеку это один диск, и место у него - раздела состояния.
+    const BRANCHES: [&str; 6] = ["/opt", "/home", "/var", "/etc", "/root", "/srv"];
+    if let Some(root) = rows.iter().position(|row| row.name == "/" && row.size == 0) {
+        if let Some(branch) = rows.iter().position(|row| row.size > 0 && BRANCHES.contains(&row.name.as_str())) {
+            let (size, free) = (rows[branch].size, rows[branch].free);
+            rows[root].size = size;
+            rows[root].free = free;
+        }
+        rows.retain(|row| !BRANCHES.contains(&row.name.as_str()));
+    }
     if is_directory(sysconf::winpath::NET) {
         rows.push(Row::volume(sysconf::winpath::NET, "SMB", 0, 0));
     }
@@ -6697,13 +6987,13 @@ fn place_slots(ctx: Ctx, side: Rect, home: &str, pinned: &[String]) -> Vec<Place
     let padx = ctx.px(16);
     let row_h = ctx.px(32);
     let gap = ctx.px(2);
-    let caps_h = ctx.px(14);
-    let mut y = side.y + ctx.px(10) as i32;
+    let caps_h = ctx.px(24);
+    let mut y = side.y + ctx.px(6) as i32;
     let mut out = Vec::new();
 
     for (head, path, pin) in places(home, pinned) {
         let head_y = if head.is_some() {
-            let at = y + ctx.px(4) as i32;
+            let at = y + ctx.px(2) as i32;
             y += caps_h as i32;
             at
         } else {
@@ -7599,7 +7889,9 @@ impl App for Files {
         };
         // The progress window's speed graph (29.11): a sample every 0.4 s.
         let sampled = self.job.as_mut().is_some_and(|job| job.meter.tick(monotonic_ms(), job.done, job.paused || job.error.is_some()));
-        options | sampled | self.net_step() | self.tip_step() | self.copy_step() | self.offer_step() | self.watch_drop() | self.item_offer_step() | self.watch_items() | self.watch_step()
+        // Значки программ и пакетов дочитываются по несколько за кадр (23.12).
+        let icons = self.exe_more.replace(false);
+        options | sampled | icons | self.net_step() | self.tip_step() | self.copy_step() | self.offer_step() | self.watch_drop() | self.item_offer_step() | self.watch_items() | self.watch_step()
     }
 
     fn click(&mut self, area: Rect, ctx: Ctx, x: i32, y: i32) -> bool {
@@ -7826,6 +8118,7 @@ impl App for Files {
     }
 
     fn after_input(&mut self) {
+        HAS_SELECTION.store(self.focus().is_some(), core::sync::atomic::Ordering::Relaxed);
         self.report_if_moved();
     }
 
@@ -7968,6 +8261,7 @@ impl Files {
         self.note = None;
         self.query.clear();
         self.searching = false;
+        self.apply_folder_view();
         self.reload();
         self.selected = tab.selected.min(self.rows.len().saturating_sub(1));
         self.scroll.reset();

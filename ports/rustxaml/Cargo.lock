@@ -2028,6 +2028,9 @@ dependencies = [
 [[package]]
 name = "sysconf"
 version = "0.9.0"
+dependencies = [
+ "miniz_oxide 0.8.9",
+]
 
 [[package]]
 name = "taskmgr"

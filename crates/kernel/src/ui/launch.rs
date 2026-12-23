@@ -349,6 +349,13 @@ pub fn exe_icon(path: &str) -> Option<Image> {
 /// группа значков номер `index` по порядку (отрицательный — номер ресурса).
 pub fn icon_image(path: &str, index: i32) -> Option<Image> {
     let ico = path.to_ascii_lowercase().ends_with(".ico");
+    // 23.12: первый значок программы - общим разбором `sysconf::peicon` (как в
+    // «Файлах»): с PNG-значками 256x256, которые разбор ниже не берёт.
+    if !ico && index == 0 {
+        if let Some(image) = shared_pe_icon(path) {
+            return Some(image);
+        }
+    }
     crate::fs::with_fs(path, |fs, inner| {
         let node = fs.resolve(inner).ok()?;
         let read = |offset: u64, len: usize| -> Option<Vec<u8>> {
@@ -364,6 +371,39 @@ pub fn icon_image(path: &str, index: i32) -> Option<Image> {
         if ico { ico_icon(&read) } else { pe_icon(&read, index) }
     })
     .flatten()
+}
+
+/// Значок `.exe` общим разбором ([`sysconf::peicon`]): тот же код у «Файлов»,
+/// стола и «Открыть с помощью».
+fn shared_pe_icon(path: &str) -> Option<Image> {
+    struct NodeSource<'a> {
+        node: &'a dyn crate::vfs::Node,
+        len: u64,
+    }
+    impl sysconf::peicon::Source for NodeSource<'_> {
+        fn len(&self) -> u64 {
+            self.len
+        }
+        fn read(&self, at: u64, buf: &mut [u8]) -> bool {
+            self.node.read_at(at, buf).is_ok_and(|got| got == buf.len())
+        }
+    }
+    let icon = crate::fs::with_fs(path, |fs, inner| {
+        let node = fs.resolve(inner).ok()?;
+        let source = NodeSource { len: node.metadata().size, node: &*node };
+        sysconf::peicon::extract(&source, 64)
+    })
+    .flatten()?;
+    let (w, h) = (icon.width as usize, icon.height as usize);
+    let mut out = Vec::new();
+    out.try_reserve_exact(8 + w * h * 4).ok()?;
+    out.extend_from_slice(mini_ui::image::MAGIC);
+    out.extend_from_slice(&(w as u16).to_le_bytes());
+    out.extend_from_slice(&(h as u16).to_le_bytes());
+    for px in &icon.rgba {
+        out.extend_from_slice(px);
+    }
+    Image::parse(&out)
 }
 
 /// Файл `.ico`: заголовок, записи по 16 байт (сторона, бит на точку, размер,

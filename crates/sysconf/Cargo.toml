@@ -12,6 +12,8 @@ publish = false
 sample = []
 
 [dependencies]
+# Inflate for the PNG icons of programs (23.12); the kernel and user-progs have it already.
+miniz_oxide = { version = "0.8.9", default-features = false, features = ["with-alloc"] }
 
 [lints]
 workspace = true

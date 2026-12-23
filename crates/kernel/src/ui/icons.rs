@@ -531,6 +531,9 @@ fn hide_known_ext() -> bool {
 /// очередь событий; `true` — событие пришло, а перечитать ещё не удалось.
 static DESK_WATCH: crate::sync::SpinLock<Option<(String, Arc<crate::fs::notify::Queue>, bool)>> = crate::sync::SpinLock::new(None);
 
+/// The desktop watch was set again after its folder appeared (23.12).
+static WATCH_RESET: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Сменилось ли что-то в каталоге стола с прошлого раза (Роман, 20.11: файл,
 /// сохранённый на Рабочий стол Блокнотом, появлялся только после «Обновить»).
 /// Спрашивает [`crate::ui::tick`] раз в полсекунды — заодно и пауза, за
@@ -549,7 +552,9 @@ pub fn desktop_folder_changed(can: bool) -> bool {
         let _ = queue.add(&dir, mask);
         // Сам стол и его родитель: каталог стола создают и удаляют целиком.
         let _ = queue.add(&super::context::home_dir(), crate::fs::notify::CREATE | crate::fs::notify::DELETE | crate::fs::notify::MOVED_TO);
-        *watch = Some((dir, queue, false));
+        // After a re-set (the folder was just created) the next look reloads
+        // once: what was made while there was no watch is not lost.
+        *watch = Some((dir, queue, WATCH_RESET.swap(false, core::sync::atomic::Ordering::Relaxed)));
         return false;
     }
     let Some((dir, queue, pending)) = watch.as_mut() else {
@@ -578,11 +583,19 @@ pub fn desktop_folder_changed(can: bool) -> bool {
     if events.iter().any(|event| event.wd == 1 || event.name == leaf || event.mask & crate::fs::notify::OVERFLOW != 0) {
         *pending = true;
     }
-    if *pending && can {
+    // 23.12: the desktop folder itself was created just now (the shell, a
+    // test): the watch on it could not be set before - set both again, the
+    // folder first, or the files made in it are never seen.
+    let created = events.iter().any(|event| event.name == leaf && event.mask & crate::fs::notify::CREATE != 0);
+    let reload = *pending && can;
+    if reload {
         *pending = false;
-        return true;
     }
-    false
+    if created {
+        *watch = None;
+        WATCH_RESET.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+    reload
 }
 
 /// Имена и длины записей реестра пакетов одной строкой — дешёвая подпись
@@ -1951,6 +1964,15 @@ impl Icons {
                 // A system icon (24.11) — the picture chosen in «Параметры
                 // значков рабочего стола», or its own.
                 let chosen = super::deskicons::of_item(&item.kind, item.path.as_deref()).and_then(super::deskicons::art);
+                // 23.12: программа Windows - свой значок из `.exe`; пока он не
+                // дочитан, рисуется общий (`exeicon`).
+                if chosen.is_none() && matches!(item.kind, Kind::File) {
+                    if let Some(path) = item.path.as_deref().filter(|path| super::exeicon::has_own_icon(path)) {
+                        if super::exeicon::draw(path, back, tile, ctx) {
+                            return;
+                        }
+                    }
+                }
                 let design = match &item.kind {
                     _ if chosen.is_some() => chosen.as_deref().and_then(super::appicon::design),
                     Kind::Folder => super::appicon::file_icon(&item.label, true),

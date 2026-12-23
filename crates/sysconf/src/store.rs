@@ -551,6 +551,10 @@ pub struct FolderOptions {
     pub open_in_tab: bool,
     /// «Этот компьютер» also lists service volumes (ESP, slots).
     pub show_service: bool,
+    /// Every folder keeps its own view (table, tiles...): 23.12, as in
+    /// Windows «Запоминать параметры отображения каждой папки». Off - one
+    /// default view for all folders.
+    pub remember_view: bool,
 }
 
 impl FolderOptions {
@@ -568,10 +572,11 @@ impl FolderOptions {
         single_click: false,
         open_in_tab: false,
         show_service: false,
+        remember_view: false,
     };
 
     /// Keys of the options in the order of the dialog, with their captions.
-    pub const ROWS: [(&'static str, &'static str); 10] = [
+    pub const ROWS: [(&'static str, &'static str); 11] = [
         ("explorer/show_hidden", "Показывать скрытые файлы и папки"),
         ("explorer/hide_known_ext", "Скрывать расширения для известных типов файлов"),
         ("explorer/full_path_title", "Выводить полный путь в заголовке окна"),
@@ -582,6 +587,7 @@ impl FolderOptions {
         ("explorer/single_click", "Открывать одним щелчком (вместо двойного)"),
         ("explorer/open_in_tab", "Открывать каждую папку в новой вкладке"),
         ("explorer/show_service", "Показывать служебные диски (загрузочный раздел, слоты системы)"),
+        ("explorer/remember_view", "Запоминать вид каждой папки"),
     ];
 
     /// Option number `index` of [`Self::ROWS`].
@@ -597,7 +603,8 @@ impl FolderOptions {
             6 => self.folder_size_tips,
             7 => self.single_click,
             8 => self.open_in_tab,
-            _ => self.show_service,
+            9 => self.show_service,
+            _ => self.remember_view,
         }
     }
 
@@ -612,7 +619,8 @@ impl FolderOptions {
             6 => self.folder_size_tips = on,
             7 => self.single_click = on,
             8 => self.open_in_tab = on,
-            _ => self.show_service = on,
+            9 => self.show_service = on,
+            _ => self.remember_view = on,
         }
     }
 

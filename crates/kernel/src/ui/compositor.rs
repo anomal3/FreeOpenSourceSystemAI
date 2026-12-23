@@ -2615,6 +2615,10 @@ impl Compositor {
     /// экране до первой чужой перерисовки.
     /// Поставили или сняли пакет со значком — перечитать значки.
     pub fn reload_icons_if_packages_changed(&mut self) {
+        // 23.12: дочитался собственный значок `.exe` на столе (`exeicon`).
+        if super::exeicon::take_ready() {
+            self.reload_icons();
+        }
         // Что стоит сейчас — запоминается при первом взгляде, чтобы о уже
         // стоявших программах не уведомлять.
         if self.known_packages.is_none() {

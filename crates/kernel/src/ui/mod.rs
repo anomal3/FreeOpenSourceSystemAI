@@ -92,6 +92,7 @@ pub mod snapassist;
 pub mod toast;
 pub mod usbnote;
 pub mod launch;
+mod exeicon;
 pub mod origin;
 pub mod traypop;
 pub mod trash;

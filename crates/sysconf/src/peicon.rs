@@ -8,9 +8,9 @@
 //! 200-мегабайтный установщик не грузим, а `.rsrc` обычно лежит в хвосте.
 //!
 //! Что понимаем: группа значков `RT_GROUP_ICON` (первая по порядку), значки
-//! `RT_ICON` как DIB 1/4/8/24/32 бит с маской AND. Значок-PNG (256x256 у
-//! современных программ) здесь не разбирается: выбирается другой размер
-//! группы, нет другого - `None`, и «Файлы» рисуют общий значок.
+//! `RT_ICON` как DIB 1/4/8/24/32 бит с маской AND и как PNG (256x256 у
+//! современных программ, [`decode_png`]); нет разбираемого значка - `None`,
+//! и «Файлы» рисуют общий значок.
 //!
 //! Цель фаззера - `peicon` в `crates/fuzz`.
 
@@ -212,11 +212,118 @@ pub fn extract<S: Source + ?Sized>(src: &S, want: u32) -> Option<PeIcon> {
     for (_, _, id) in cands.into_iter().take(4) {
         let Some((_, to, _)) = icons.iter().find(|(i, _, is_dir)| *i == id && *is_dir) else { continue };
         let Some(data) = leaf(*to) else { continue };
-        if let Some(icon) = decode_dib(&data) {
+        // Современные программы кладут в группу значок 256x256 как PNG.
+        let icon = if data.starts_with(b"\x89PNG\r\n\x1a\n") { decode_png(&data) } else { decode_dib(&data) };
+        if let Some(icon) = icon {
             return Some(icon);
         }
     }
     None
+}
+
+/// PNG значка (23.12): 8 бит на канал, без чересстрочности; цвет — серый,
+/// серый с альфой, палитра (с `tRNS`), RGB, RGBA. Чужой файл: размеры
+/// ограничены ([`MAX_SIDE`]), распаковка — по границе ожидаемого объёма.
+#[must_use]
+pub fn decode_png(d: &[u8]) -> Option<PeIcon> {
+    let mut at = 8usize;
+    let (mut width, mut height, mut color) = (0u32, 0u32, 0u8);
+    let mut seen_head = false;
+    let mut palette: Vec<[u8; 3]> = Vec::new();
+    let mut trns: Vec<u8> = Vec::new();
+    let mut idat: Vec<u8> = Vec::new();
+    while at.checked_add(12)? <= d.len() {
+        let len = u32::from_be_bytes(d.get(at..at + 4)?.try_into().ok()?) as usize;
+        let kind = d.get(at + 4..at + 8)?;
+        let body = d.get(at + 8..at.checked_add(8)?.checked_add(len)?)?;
+        match kind {
+            b"IHDR" => {
+                if body.len() < 13 {
+                    return None;
+                }
+                width = u32::from_be_bytes(body[0..4].try_into().ok()?);
+                height = u32::from_be_bytes(body[4..8].try_into().ok()?);
+                // Только 8 бит, без чересстрочности.
+                if body[8] != 8 || body[12] != 0 || body[10] != 0 || body[11] != 0 {
+                    return None;
+                }
+                color = body[9];
+                seen_head = true;
+            }
+            b"PLTE" => palette = body.chunks_exact(3).take(256).map(|c| [c[0], c[1], c[2]]).collect(),
+            b"tRNS" => trns = body.iter().copied().take(256).collect(),
+            b"IDAT" => {
+                if idat.len() + body.len() > MAX_ICON {
+                    return None;
+                }
+                idat.extend_from_slice(body);
+            }
+            b"IEND" => break,
+            _ => {}
+        }
+        at = at.checked_add(12)?.checked_add(len)?;
+    }
+    if !seen_head || width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE {
+        return None;
+    }
+    let channels = match color {
+        0 => 1,
+        2 => 3,
+        3 => 1,
+        4 => 2,
+        6 => 4,
+        _ => return None,
+    };
+    let (w, h) = (width as usize, height as usize);
+    let stride = w * channels;
+    let want = (stride + 1) * h;
+    let raw = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(&idat, want).ok()?;
+    if raw.len() < want {
+        return None;
+    }
+    // Снять фильтры строк (None, Sub, Up, Average, Paeth).
+    let mut rows: Vec<u8> = Vec::new();
+    rows.try_reserve_exact(stride * h).ok()?;
+    rows.resize(stride * h, 0);
+    for y in 0..h {
+        let filter = raw[y * (stride + 1)];
+        let line = &raw[y * (stride + 1) + 1..(y + 1) * (stride + 1)];
+        for x in 0..stride {
+            let a = if x >= channels { rows[y * stride + x - channels] } else { 0 };
+            let b = if y > 0 { rows[(y - 1) * stride + x] } else { 0 };
+            let c = if y > 0 && x >= channels { rows[(y - 1) * stride + x - channels] } else { 0 };
+            let add = match filter {
+                0 => 0,
+                1 => a,
+                2 => b,
+                3 => ((u16::from(a) + u16::from(b)) / 2) as u8,
+                4 => {
+                    let (pa, pb, pc) = (i32::from(a), i32::from(b), i32::from(c));
+                    let p = pa + pb - pc;
+                    let (da, db, dc) = ((p - pa).abs(), (p - pb).abs(), (p - pc).abs());
+                    if da <= db && da <= dc { a } else if db <= dc { b } else { c }
+                }
+                _ => return None,
+            };
+            rows[y * stride + x] = line[x].wrapping_add(add);
+        }
+    }
+    let mut out: Vec<[u8; 4]> = Vec::new();
+    out.try_reserve_exact(w * h).ok()?;
+    for i in 0..w * h {
+        let px = &rows[i * channels..(i + 1) * channels];
+        out.push(match color {
+            0 => [px[0], px[0], px[0], 255],
+            2 => [px[0], px[1], px[2], 255],
+            3 => {
+                let rgb = palette.get(usize::from(px[0])).copied().unwrap_or([0, 0, 0]);
+                [rgb[0], rgb[1], rgb[2], trns.get(usize::from(px[0])).copied().unwrap_or(255)]
+            }
+            4 => [px[0], px[0], px[0], px[1]],
+            _ => [px[0], px[1], px[2], px[3]],
+        });
+    }
+    Some(PeIcon { width, height, rgba: out })
 }
 
 /// DIB значка (без файлового заголовка, высота удвоена под маску AND).
@@ -414,6 +521,48 @@ mod tests {
                 let _ = extract(&bad[..], 32);
             }
         }
+    }
+
+    /// PNG 2x2 RGBA с фильтрами None и Sub (23.12).
+    fn png_sample() -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.push(0u8);
+        raw.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 128]);
+        // Sub: каждый байт - разность с соседом слева (4 байта назад).
+        raw.push(1u8);
+        raw.extend_from_slice(&[0, 0, 255, 255, 10, 10, 10, 0]);
+        let packed = miniz_oxide::deflate::compress_to_vec_zlib(&raw, 6);
+        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+        let mut chunk = |kind: &[u8; 4], body: &[u8]| {
+            png.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            png.extend_from_slice(kind);
+            png.extend_from_slice(body);
+            png.extend_from_slice(&[0; 4]);
+        };
+        chunk(b"IHDR", &[0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0]);
+        chunk(b"IDAT", &packed);
+        chunk(b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn reads_a_png_icon() {
+        let icon = decode_png(&png_sample()).expect("png");
+        assert_eq!((icon.width, icon.height), (2, 2));
+        assert_eq!(icon.rgba[0], [255, 0, 0, 255]);
+        assert_eq!(icon.rgba[1], [0, 255, 0, 128]);
+        assert_eq!(icon.rgba[2], [0, 0, 255, 255]);
+        // Sub: второй пиксель строки - сумма с первым.
+        assert_eq!(icon.rgba[3], [10, 10, 9, 255]);
+    }
+
+    #[test]
+    fn a_damaged_png_is_refused() {
+        let png = png_sample();
+        for cut in 0..png.len() {
+            let _ = decode_png(&png[..cut]);
+        }
+        assert!(decode_png(b"\x89PNG\r\n\x1a\n").is_none());
     }
 
     #[test]

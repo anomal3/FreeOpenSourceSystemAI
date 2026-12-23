@@ -535,7 +535,8 @@ pub fn resolve(aim: Aim, log: &str) -> Result<(i32, i32)> {
                 })
                 .last()
                 .with_context(|| format!("в журнале нет места '{key}'"))?;
-            (rect.x + x, rect.y + title_h(log) + y)
+            let bar = if own_band(log, title) { 0 } else { title_h(log) };
+            (rect.x + x, rect.y + bar + y)
         }
         // Высота окна из журнала уже включает полосу заголовка, поэтому низ
         // прямоугольника — низ содержимого.
