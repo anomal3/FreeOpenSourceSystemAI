@@ -9271,27 +9271,16 @@ pub fn identify_monitors(ms: u64) {
 /// Size limits of a program window (24.11, WM SDK: `user_abi::SYS_WINLIMITS`
 /// and `xdg_toplevel.set_min_size/set_max_size`). A window outside the new
 /// limits is resized into them at once (the program is asked to redraw).
-pub fn limit_window(task: u32, slot: u32, mut limits: window::SizeLimits) -> Result<(), WindowError> {
+pub fn limit_window(task: u32, slot: u32, limits: window::SizeLimits) -> Result<(), WindowError> {
     let app = App::Program(task, slot);
     with_desktop(|desktop| {
         let focused = desktop.focused_app() == Some(app);
         let name = name_of(desktop, app);
-        // 23.12: the smallest size is not larger than the monitor: 680 points
-        // at 200 % are 1360 px, and a window opened to fit 1280 was stretched
-        // over the edge of the screen.
-        if limits.logical && !limits.fixed() {
-            if let Some(rect) = desktop.rect_of(app) {
-                let scale = desktop.scale();
-                let work = desktop.work_at(Some((rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2)));
-                let (chrome_w, chrome_h) = window::Window::chrome_for(scale);
-                let points = |px: u32| px * 100 / scale.pct().max(1);
-                limits.min.0 = limits.min.0.min(points(work.w.saturating_sub(chrome_w)));
-                limits.min.1 = limits.min.1.min(points(work.h.saturating_sub(chrome_h)));
-            }
-        }
+        let work = desktop.rect_of(app).map(|r| desktop.work_at(Some((r.x + r.w as i32 / 2, r.y + r.h as i32 / 2))));
         let Some(window) = desktop.find(app) else {
             return Err(WindowError::NoWindow);
         };
+        window.room = work.map_or((0, 0), |work| (work.w, work.h));
         if !window.set_limits(limits) {
             return Ok(());
         }
@@ -9310,6 +9299,11 @@ pub fn limit_window(task: u32, slot: u32, mut limits: window::SizeLimits) -> Res
         if !window.fullscreen && window.resizable() {
             let (w, h) = window.clamp_size(before.w, before.h);
             if (w, h) != (before.w, before.h) && window.resize(w, h) {
+                // Grown into its limits - not over the edge (23.12).
+                if let Some(work) = work {
+                    window.rect.x = window.rect.x.min(work.right() - window.rect.w as i32).max(work.x);
+                    window.rect.y = window.rect.y.min(work.bottom() - window.rect.h as i32).max(work.y);
+                }
                 window.draw_decorations(focused);
             }
         }

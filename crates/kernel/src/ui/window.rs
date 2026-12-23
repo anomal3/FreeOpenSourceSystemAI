@@ -542,6 +542,10 @@ pub struct Window {
     /// ms). Zero — shown. Style, owner and place asked right after the
     /// opening are applied to a window nobody has seen yet.
     pub veiled_until: u64,
+    /// Work area of its monitor, px (23.12): the smallest size is never
+    /// larger - 680 points at 200 % are 1360 px, and a window opened to fit
+    /// 1280 was stretched over the edge of the screen. Zero - unknown.
+    pub room: (u32, u32),
     /// Size limits the program declared (24.11, [`SizeLimits`]); empty —
     /// the built-in ones of [`App::min_content`].
     limits: SizeLimits,
@@ -901,6 +905,7 @@ impl Window {
             transient: false,
             told_minimized: false,
             veiled_until: 0,
+            room: (0, 0),
             limits: SizeLimits { min: app.min_content(), max: (0, 0), logical: true },
             stale: false,
             direct_phys: None,
@@ -3224,6 +3229,8 @@ impl Window {
         let (cw, ch) = self.chrome_at(self.scale);
         let min_w = if l.min.0 > 0 { px(l.min.0) + cw } else { 0 }.max(MIN_W);
         let min_h = if l.min.1 > 0 { px(l.min.1) + ch } else { 0 }.max(MIN_H);
+        let cap = |min: u32, room: u32| if room > 0 && !l.fixed() { min.min(room) } else { min };
+        let (min_w, min_h) = (cap(min_w, self.room.0), cap(min_h, self.room.1));
         let max_w = if l.max.0 > 0 { (px(l.max.0) + cw).max(min_w) } else { u32::MAX };
         let max_h = if l.max.1 > 0 { (px(l.max.1) + ch).max(min_h) } else { u32::MAX };
         (min_w, min_h, max_w, max_h)

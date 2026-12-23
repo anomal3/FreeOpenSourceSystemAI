@@ -912,6 +912,7 @@ impl Compositor {
         self.rebuild_taskbar();
         let works: Vec<Rect> = self.windows.iter().map(|window| self.work_rect_under(window.rect)).collect();
         for (window, work) in self.windows.iter_mut().zip(works) {
+            window.room = (work.w, work.h);
             if window.is_maximized() {
                 continue;
             }
