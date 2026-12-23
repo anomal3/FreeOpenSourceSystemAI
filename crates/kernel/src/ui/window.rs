@@ -3742,6 +3742,15 @@ impl Window {
         }
     }
 
+    /// Забыть непрочитанную просьбу закрыться (23.12, завершение работы
+    /// отменили).
+    pub fn forget_close(&mut self) {
+        self.close_asked = 0;
+        if let Content::Program(view) = &mut self.content {
+            view.events.retain(|event| event.kind != user_abi::WIN_CLOSE);
+        }
+    }
+
     /// Положить событие в очередь окна. `false` — очередь полна.
     pub fn push_event(&mut self, event: WinEvent) -> bool {
         let Content::Program(view) = &mut self.content else {

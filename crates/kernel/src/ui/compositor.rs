@@ -93,10 +93,10 @@ const DOT_SIZE: u32 = 1;
 /// Тень — единственное, что отделяет панель задач от обоев там, где обои
 /// светлые: однопиксельной обводки на светлой теме не видно, а без отделения
 /// панель читается как полоса, нарисованная прямо на фоне.
-const SHADOW_SPREAD: u32 = 18;
+pub(super) const SHADOW_SPREAD: u32 = 18;
 
 /// На сколько тень смещена вниз относительно самого слоя.
-const SHADOW_DROP: u32 = 10;
+pub(super) const SHADOW_DROP: u32 = 10;
 
 /// Сколько мониторов стол ведёт одновременно — столько мест под их
 /// прямоугольники лежит в самом столе (см. [`Compositor::out_rects`]).
@@ -2873,28 +2873,62 @@ impl Compositor {
         outcome
     }
 
-    /// Show the «Завершение работы» / «Перезагрузка» screen (24.11) on every
-    /// monitor; the pointer hides.
+    /// Show the «Завершение работы» / «Перезагрузка» screen (24.11; 23.12 -
+    /// the desktop dims and a card stands on the main monitor, `ending`). The
+    /// pointer stays: the card may ask.
     pub fn begin_ending(&mut self, restart: bool) {
         if self.ending.is_some() {
             return;
         }
-        self.ending = Some(super::ending::Screen::new(restart, self.scale));
-        if self.hw_cursor {
+        // Before the screen exists: the picture never sees itself.
+        let under = self.grab(self.union);
+        self.ending = super::ending::Screen::new(restart, self.scale, self.primary, under, self.union);
+        let before = self.pointer.rect();
+        self.pointer.clear_busy();
+        self.pointer.set_custom(None);
+        self.pointer.set_shape(super::pointer::Shape::Arrow);
+        if self.pointer.show() && self.hw_cursor {
             let (x, y) = self.pointer.position();
-            crate::display::cursor_visible(false, x, y);
+            crate::display::cursor_visible(true, x, y);
+        }
+        self.mark(before);
+        if self.hw_cursor {
+            self.hand_cursor(false);
         }
         self.repaint_all();
     }
 
-    /// Next spinner frame of the ending screen (and a new note under it).
-    pub fn ending_tick(&mut self, note: Option<&str>) {
-        let outputs: Vec<Rect> = self.outputs.iter().map(|out| out.rect).collect();
-        let Some(screen) = self.ending.as_mut() else { return };
-        screen.tick(note);
-        let parts: Vec<Rect> = screen.damage(&outputs).collect();
-        for part in parts {
-            self.mark(part);
+    /// The next moment of the ending screen; `false` - nothing changed.
+    pub fn ending_step(&mut self, now_ns: u64) -> bool {
+        let primary = self.primary;
+        self.ending.as_mut().is_some_and(|screen| screen.step(now_ns, primary))
+    }
+
+    /// The mouse or the finger on the ending screen.
+    pub fn ending_pointer(&mut self, event: crate::input::PointerEvent) {
+        let before = self.pointer.rect();
+        match event.absolute {
+            Some((x, y)) => {
+                self.move_pointer_at(x, y);
+            }
+            None if event.dx != 0 || event.dy != 0 => self.move_pointer_by(event.dx, event.dy),
+            None => {}
+        }
+        let after = self.pointer.rect();
+        let (x, y) = self.pointer.position();
+        let drawn = !self.hw_cursor && !theme::is_mobile();
+        if let Some(screen) = self.ending.as_mut() {
+            screen.pointer(x, y, super::ending::left(&event));
+            if drawn && before != after {
+                screen.touch(before);
+                screen.touch(after);
+            }
+        }
+    }
+
+    pub fn ending_key(&mut self, code: crate::input::KeyCode) {
+        if let Some(screen) = self.ending.as_mut() {
+            screen.key(code);
         }
     }
 
@@ -2906,10 +2940,7 @@ impl Compositor {
     /// Take the ending screen away (the machine refused to go down).
     pub fn cancel_ending(&mut self) {
         if self.ending.take().is_some() {
-            if self.hw_cursor {
-                let (x, y) = self.pointer.position();
-                crate::display::cursor_visible(true, x, y);
-            }
+            self.sync_client_cursor();
             self.repaint_all();
         }
     }
@@ -6593,6 +6624,18 @@ impl Compositor {
             self.flight.is_some() || sliding || veiled || trail || spinning || shade_moving || taskbar_moving || peek_moving || snap_waiting || splash_moving || super::icon_holding() || super::gesture_holding() || self.flip_retry,
         );
         self.collect();
+        // 23.12: the ending screen closes everything, so what programs draw
+        // meanwhile is not looked at: only its own places are composed.
+        if let Some(screen) = self.ending.as_mut() {
+            let places = screen.take_damage();
+            let whole = self.damage_overflow || self.damage[..self.damage_count].contains(&self.union);
+            if !whole {
+                self.damage_count = 0;
+                for place in places {
+                    self.mark(place);
+                }
+            }
+        }
         // G3: outputs fully covered by a fullscreen program window go to the
         // screen straight from its pixels; entering and leaving that mode
         // repaints the output once.
@@ -7455,8 +7498,10 @@ impl Compositor {
         let dy = -band.y;
         // «Завершение работы» (24.11) closes everything on every monitor.
         if let Some(screen) = self.ending.as_ref() {
-            let outputs: Vec<Rect> = self.outputs.iter().map(|out| out.rect).collect();
-            screen.compose(back, band, dy, &outputs);
+            screen.compose(back, band, dy);
+            if pointer && !theme::is_mobile() && !self.hw_cursor {
+                self.pointer.draw(back, dy);
+            }
             return;
         }
         // The screensaver (22.11) closes everything, the pointer too.

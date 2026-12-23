@@ -54,6 +54,11 @@ static HISTORY: [Mutex<history::History>; sched::MAX_SESSIONS] =
 /// одно (кадр на пачку, а не на каждое); на телефоне — нет: путь пальца по
 /// экранной клавиатуре и есть набранное слово.
 fn next_pointer() -> Option<input::PointerEvent> {
+    // «Завершение работы» забирает мышь и клавиатуру сама (23.12): её задача
+    // отвечает, даже когда эта ждёт диска.
+    if ui::ending::up() {
+        return None;
+    }
     if mini_ui::theme::is_mobile() { input::next_pointer() } else { input::next_pointer_merged() }
 }
 
@@ -383,6 +388,9 @@ fn next_key(primary: bool, me: usize) -> Option<KeyEvent> {
         return session::next(me);
     }
     loop {
+        if ui::ending::up() {
+            return None;
+        }
         let Some(event) = input::next_event() else {
             // Очередь пуста — следующая порция вставки (14.12): столько,
             // сколько примут очередь ввода, очередь видимой вкладки и
@@ -3392,6 +3400,15 @@ fn ui_status(argument: &str) {
     if let Some(words) = argument.trim().strip_prefix("notes") {
         for line in ui::notes_command(words) {
             sprintln!("  ui notes: {line}");
+        }
+        return;
+    }
+    // The graceful ending as from «Пуск» (23.12, `shutdown-busy`): `ui power shutdown|restart`.
+    if let Some(words) = argument.trim().strip_prefix("power ") {
+        match words.trim() {
+            "shutdown" => crate::power::request_graceful(false),
+            "restart" => crate::power::request_graceful(true),
+            _ => sprintln!("  ui power: shutdown|restart"),
         }
         return;
     }

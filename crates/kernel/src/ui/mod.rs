@@ -2679,14 +2679,42 @@ fn program_windows(desktop: &Compositor) -> alloc::vec::Vec<App> {
     apps
 }
 
-/// Graceful shutdown, first step (24.11, `power::graceful`): the black
-/// «Завершение работы» / «Перезагрузка» screen on every monitor, and every
-/// program window asked to close exactly as by its cross (native programs
-/// get `WIN_CLOSE`, Wayland clients `xdg_toplevel.close`, Wine windows
-/// `WM_CLOSE` through it). Answer — how many windows were asked; `None` —
-/// no desktop.
-pub fn begin_ending(restart: bool) -> Option<usize> {
-    with_desktop_waiting(|desktop| {
+/// The program windows a shutdown waits for: one line per program.
+fn ending_list(desktop: &mut Compositor) -> alloc::vec::Vec<ending::Program> {
+    let mut list: alloc::vec::Vec<ending::Program> = alloc::vec::Vec::new();
+    for app in program_windows(desktop) {
+        let App::Program(task, _) = app else { continue };
+        let Some(window) = desktop.find(app) else { continue };
+        // The words of its title bar, without the mark the card says itself.
+        let mut name = window.label();
+        if let Some(bare) = name.strip_suffix(" (Не отвечает)") {
+            name = String::from(bare);
+        }
+        let mut state = if window.close_pending() { ending::State::Hung } else { ending::State::Busy };
+        if let Some(bare) = name.strip_prefix('●').map(str::trim_start) {
+            if state == ending::State::Busy {
+                state = ending::State::Unsaved;
+            }
+            name = String::from(bare);
+        }
+        match list.iter_mut().find(|known| known.task == task) {
+            // The window that says more names the program.
+            Some(known) if known.state == ending::State::Busy && state != known.state => *known = ending::Program { task, name, state },
+            Some(_) => {}
+            None => list.push(ending::Program { task, name, state }),
+        }
+    }
+    list
+}
+
+/// Graceful shutdown, first step (24.11, `power::graceful`): the
+/// «Завершение работы» / «Перезагрузка» screen, and every program window
+/// asked to close exactly as by its cross (native programs get `WIN_CLOSE`,
+/// Wayland clients `xdg_toplevel.close`, Wine windows `WM_CLOSE` through it).
+/// Answer — how many windows were asked and the programs they belong to;
+/// `None` — no desktop.
+pub fn begin_ending(restart: bool) -> Option<(usize, alloc::vec::Vec<ending::Program>)> {
+    let answer = with_desktop_waiting(|desktop| {
         if desktop.menu_open() {
             if let Some(menu) = desktop.menu_mut() {
                 menu.close();
@@ -2705,9 +2733,16 @@ pub fn begin_ending(restart: bool) -> Option<usize> {
                 kprintln!("  desktop     : ending: close requested of '{name}'");
             }
         }
-        desktop.present();
-        apps.len()
-    })
+        (apps.len(), ending_list(desktop))
+    })?;
+    ending::start();
+    Some(answer)
+}
+
+/// The programs whose windows are still open; `None` - the desktop is busy
+/// this moment (which says nothing about them).
+pub fn ending_programs() -> Option<alloc::vec::Vec<ending::Program>> {
+    with_desktop_waiting(ending_list)
 }
 
 /// «Выйти» (23.12, `logon`): every program window asked to close as by its
@@ -2765,44 +2800,43 @@ pub fn finish_sign_in() {
     kprintln!("  desktop     : the desktop is busy, sign-in not finished");
 }
 
-/// The machine refused to go down (24.11): the desktop comes back.
+/// The machine refused to go down (24.11) or the person thought better of it
+/// (23.12): the desktop comes back. A program that has not read the request
+/// to close forgets it - it must not close by itself once it wakes up.
 pub fn cancel_ending() {
-    with_desktop_waiting(|desktop| {
-        desktop.cancel_ending();
-        desktop.present();
-    });
+    ending::stop();
+    // The desktop may be in the hands of a frame longer than one wait.
+    for _ in 0..10 {
+        let done = with_desktop_waiting(|desktop| {
+            desktop.cancel_ending();
+            // The program that asks «Сохранить изменения?» comes in front.
+            let asks = ending_list(desktop).into_iter().rev().find(|program| program.state != ending::State::Hung).map(|program| program.task);
+            let app = program_windows(desktop).into_iter().rev().find(|app| matches!(app, App::Program(task, _) if Some(*task) == asks));
+            if let Some(index) = app.and_then(|app| desktop.index_of(app)) {
+                desktop.raise(index);
+            }
+            for app in program_windows(desktop) {
+                if let Some(window) = desktop.find(app) {
+                    window.forget_close();
+                }
+            }
+            desktop.present();
+        });
+        if done.is_some() || !graphics() {
+            return;
+        }
+    }
 }
 
-/// Graceful shutdown, while waiting (24.11): next frame of the spinner, a
-/// note under the words; answer — program windows still open.
-pub fn ending_tick(note: Option<&str>) -> usize {
-    with_desktop_waiting(|desktop| {
-        desktop.ending_tick(note);
-        desktop.present();
-        program_windows(desktop).len()
-    })
-    .unwrap_or(0)
-}
-
-/// The black ending screen for an update installed on the way down (03.12)
-/// when no graceful ending put it up (`reboot` in the terminal, the power
-/// button). `false` - no desktop to show it on.
+/// The ending screen for an update installed on the way down (03.12) when no
+/// graceful ending put it up (`reboot` in the terminal, the power button).
+/// `false` - no desktop to show it on.
 pub fn show_ending(restart: bool) -> bool {
-    with_desktop_waiting(|desktop| {
-        desktop.begin_ending(restart);
-        desktop.present();
-    })
-    .is_some()
-}
-
-/// A new note on the ending screen without waiting for the desktop (03.12):
-/// the update writer calls it between pieces and must not stand behind a
-/// frame.
-pub fn ending_note(note: &str) {
-    let _ = with_desktop(|desktop| {
-        desktop.ending_tick(Some(note));
-        desktop.present();
-    });
+    let shown = with_desktop_waiting(|desktop| desktop.begin_ending(restart)).is_some();
+    if shown {
+        ending::start();
+    }
+    shown
 }
 
 pub fn set_screen_off(off: bool) -> bool {
@@ -2870,6 +2904,12 @@ pub fn select_scroll_tick() {
 }
 
 pub fn tick() {
+    // The ending screen (23.12) is drawn by its own task; nothing else of the
+    // desktop is looked after - and nothing may stand on a volume meanwhile.
+    if ending::up() {
+        crate::slot::health_desktop_tick();
+        return;
+    }
     // Запуски программ Windows (21.11): кончились ли, значки — вне замка
     // стола (см. `launch`).
     framegap::phase(&"tick: launches, status");

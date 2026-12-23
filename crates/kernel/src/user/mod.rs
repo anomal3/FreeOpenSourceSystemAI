@@ -6926,16 +6926,58 @@ fn live_processes() -> Vec<(usize, Arc<Mutex<Program>>)> {
     out
 }
 
-/// Linux processes alive now — their pids (24.11, graceful shutdown).
+/// A live process as the graceful shutdown sees it.
+pub struct EndingProcess {
+    pub id: sched::TaskId,
+    pub linux: bool,
+    /// Empty - its lock is taken (see [`ending_processes`]), nothing is known.
+    pub path: alloc::string::String,
+}
+
+/// The processes a graceful shutdown ends (24.11). Never waits (23.12): a
+/// program holds its lock for the whole of an `open` or a `create` that
+/// itself waits for a volume, and asking about it stopped the shutdown (and
+/// then its screen) for as long as the disk was busy. Such a process is in
+/// the list with an empty path. A program that holds a device as its driver
+/// (Д1) is left out: the volumes may still need it for the last flush.
 #[must_use]
-pub fn linux_processes() -> Vec<u32> {
+pub fn ending_processes() -> Vec<EndingProcess> {
     live_processes()
         .into_iter()
-        .filter_map(|(_, process)| {
-            let program = process.lock();
-            (program.linux && !program.ending && program.linux_pid != 0).then_some(program.linux_pid)
+        .filter_map(|(slot, process)| {
+            let Some(program) = process.try_lock() else {
+                return Some(EndingProcess { id: sched::id_of_slot(slot)?, linux: false, path: alloc::string::String::new() });
+            };
+            if program.ending {
+                return None;
+            }
+            if program.linux {
+                return (program.linux_pid != 0).then(|| EndingProcess { id: sched::TaskId::new(program.linux_pid), linux: true, path: program.path.clone() });
+            }
+            if program.devices.iter().any(Option::is_some) {
+                return None;
+            }
+            Some(EndingProcess { id: sched::id_of_slot(slot)?, linux: false, path: program.path.clone() })
         })
         .collect()
+}
+
+/// [`request_kill`] that does not wait for the lock of the program: `false` -
+/// it is taken, ask again.
+pub fn ask_to_end(id: sched::TaskId) -> bool {
+    let Some((slot, _)) = sched::lookup(id) else { return true };
+    let process = {
+        let table = PROGRAMS.lock();
+        table.get(slot).and_then(Option::as_ref).cloned()
+    };
+    let Some(process) = process else { return true };
+    match process.try_lock() {
+        Some(mut program) => program.kill_requested = true,
+        None => return false,
+    }
+    sched::wake_input();
+    sched::wake(id);
+    true
 }
 
 /// Programs that run with the rights of `uid` (23.12, signing out and removing
@@ -7047,9 +7089,7 @@ pub fn linux_proc_info(only: Option<u32>) -> Vec<LinuxProcInfo> {
     out.into_iter().map(|(info, _)| info).collect()
 }
 
-/// Native programs alive now that a graceful shutdown stops: task and path.
-/// A program that holds a device as its driver (Д1) is left to the power-off
-/// — the volumes may still need it for the last flush.
+/// Native programs alive now but for the drivers (Д1): task and path.
 #[must_use]
 pub fn native_programs() -> Vec<(sched::TaskId, alloc::string::String)> {
     live_processes()
@@ -7062,22 +7102,6 @@ pub fn native_programs() -> Vec<(sched::TaskId, alloc::string::String)> {
             Some((sched::id_of_slot(slot)?, program.path.clone()))
         })
         .collect()
-}
-
-/// Stop the native programs (services, 24.11): `init` first, so that it
-/// restarts none of them, then the others, the newest first. Answer — how
-/// many were asked.
-pub fn stop_native_programs() -> usize {
-    let mut programs = native_programs();
-    programs.sort_by_key(|(id, path)| (!path.ends_with("/init"), core::cmp::Reverse(id.as_u32())));
-    let mut asked = 0;
-    for (id, path) in programs {
-        if request_kill(id).is_ok() {
-            kprintln!("  user        : stopping {id} {path}");
-            asked += 1;
-        }
-    }
-    asked
 }
 
 /// Снять остальные потоки процесса, чей главный поток в слоте `slot` только

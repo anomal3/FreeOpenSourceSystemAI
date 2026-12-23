@@ -66,7 +66,7 @@ static REQUEST: AtomicU8 = AtomicU8::new(0);
 const PRESENT: u8 = 1 << 0;
 const RESTART: u8 = 1 << 1;
 const FROM_DESKTOP: u8 = 1 << 2;
-/// Close programs first (24.11): see [`graceful`].
+/// Close programs first (24.11): see [`close_programs`].
 const GRACEFUL: u8 = 1 << 3;
 
 /// Ask for a graceful shutdown or restart (24.11, Start's power menu without
@@ -82,95 +82,206 @@ pub fn request_graceful(restart: bool) {
     sched::wake_irq(IRQ_SOURCE);
 }
 
-/// How long program windows get to close, Linux processes to end after
-/// `SIGTERM`, and services after being stopped (ms).
-const WINDOWS_MS: u64 = 10_000;
+/// Programs close quietly this long; then the person is told which ones do
+/// not and asked (ms).
+const QUIET_MS: u64 = 2_500;
+/// How long the question stands: every program that is left does not even
+/// answer, or some may be asking about an unsaved document (ms).
+const HUNG_ANSWER_MS: u64 = 15_000;
+const ANSWER_MS: u64 = 60_000;
+/// A program whose window has gone may still be writing its document (ms).
+const SAVING_MS: u64 = 3_000;
+/// Linux processes to end after `SIGTERM`, then after `SIGKILL`; services
+/// after being stopped (ms).
+#[cfg(target_arch = "x86_64")]
 const LINUX_MS: u64 = 5_000;
+#[cfg(target_arch = "x86_64")]
+const KILL_MS: u64 = 1_500;
 const SERVICES_MS: u64 = 3_000;
 
-/// Close what runs before the machine goes down (24.11, Roman: «как в
-/// Windows»). In order:
+/// Close the program windows before the machine goes down (24.11, Roman:
+/// «как в Windows»): the ending screen comes up (`ui::ending`) and every
+/// program window is asked to close as by its cross: native programs read
+/// `WIN_CLOSE` and save, Wayland clients get `xdg_toplevel.close`,
+/// Wine/Proton windows get `WM_CLOSE` through it.
 ///
-/// 1. The black «Завершение работы» / «Перезагрузка» screen on every monitor
-///    (`ui::ending`), and every program window asked to close as by its
-///    cross: native programs read `WIN_CLOSE` and save, Wayland clients get
-///    `xdg_toplevel.close`, Wine/Proton windows get `WM_CLOSE` through it.
-///    Up to [`WINDOWS_MS`] for them to go.
-/// 2. `SIGTERM` to every Linux process (what systemd does): Wine processes
-///    end, `wineserver` writes the registry of its prefix on `SIGTERM`, a
-///    shell's children end. Up to [`LINUX_MS`].
-/// 3. Native programs — services (`init` first, so that it restarts nothing,
-///    then the rest, newest first). Up to [`SERVICES_MS`].
-///
-/// Then [`shut_down`] flushes and marks the volumes clean and powers off.
-/// What is still running after a step's time is left to the power-off — the
-/// screen says what it waits for.
-fn graceful(restart: bool) {
+/// A program that is still there after [`QUIET_MS`] may be asking «Сохранить
+/// изменения?» under the screen (23.12: ten silent seconds and it was ended,
+/// the document gone). Now the screen names it, and the person goes back to
+/// it («Отменить»), ends it, or lets the countdown run out. `false` - the
+/// shutdown is cancelled. Services are not touched before the answer: nothing
+/// is left half-stopped.
+fn close_programs(restart: bool) -> bool {
     let what = if restart { "restart" } else { "shutdown" };
-    let asked = crate::ui::begin_ending(restart).unwrap_or(0);
+    crate::ui::ending::say("", None);
+    let Some((asked, first)) = crate::ui::begin_ending(restart) else { return true };
+    crate::ui::ending::stage("windows");
     announce!("  power       : graceful {what}: {asked} program window(s) asked to close");
     let started = crate::time::uptime_ms();
+    let mut deadline = None;
     loop {
-        let left = crate::ui::ending_tick(None);
-        if left == 0 {
-            announce!("  power       : program windows closed in {} ms", crate::time::uptime_ms() - started);
+        // The desktop busy for this moment says nothing about the programs.
+        let Some(left) = crate::ui::ending_programs() else {
+            if !crate::ui::graphics() {
+                return true;
+            }
+            continue;
+        };
+        let now = crate::time::uptime_ms();
+        if left.is_empty() {
+            announce!("  power       : program windows closed in {} ms", now - started);
             break;
         }
-        if crate::time::uptime_ms() - started >= WINDOWS_MS {
-            announce!("  power       : {left} program window(s) did not close in {} s", WINDOWS_MS / 1000);
+        if now - started < QUIET_MS {
+            if now - started > 300 {
+                let mut names = alloc::string::String::new();
+                for program in left.iter().take(3) {
+                    if !names.is_empty() {
+                        names.push_str(", ");
+                    }
+                    names.push_str(&program.name);
+                }
+                if left.len() > 3 {
+                    names.push_str(&alloc::format!(" и ещё {}", left.len() - 3));
+                }
+                crate::ui::ending::say(&alloc::format!("Закрывается: {names}"), None);
+            }
+            sched::sleep_ms(50);
+            continue;
+        }
+        let patience = if left.iter().all(|program| program.state == crate::ui::ending::State::Hung) { HUNG_ANSWER_MS } else { ANSWER_MS };
+        let until = match deadline {
+            Some(until) => core::cmp::min(until, now + patience),
+            None => {
+                for program in &left {
+                    announce!("  power       : '{}' {}", program.name, if program.state == crate::ui::ending::State::Hung { "does not answer" } else { "is still open" });
+                }
+                now + patience
+            }
+        };
+        deadline = Some(until);
+        match crate::ui::ending::answer() {
+            Some(crate::ui::ending::Answer::Cancel) => {
+                crate::ui::ending::stage("");
+                return false;
+            }
+            Some(crate::ui::ending::Answer::Force) => {
+                announce!("  power       : {} program(s) ended by the person after {} ms", left.len(), now - started);
+                break;
+            }
+            None => {}
+        }
+        if now >= until {
+            announce!("  power       : {} program(s) did not close in {} s", left.len(), (now - started) / 1000);
             break;
         }
-        let note = alloc::format!("Закрываются программы: {left}");
-        crate::ui::ending_tick(Some(&note));
-        sched::sleep_ms(80);
+        crate::ui::ending::block(&left, (until - now).div_ceil(1000));
+        sched::sleep_ms(50);
     }
+    // Windows gone, the programs perhaps not yet: let them finish writing.
+    crate::ui::ending::say("Сохраняются данные программ", None);
+    let open: alloc::vec::Vec<u32> = crate::ui::ending_programs().unwrap_or_default().iter().map(|program| program.task).collect();
+    let started = crate::time::uptime_ms();
+    while crate::time::uptime_ms() - started < SAVING_MS {
+        let alive = crate::user::ending_processes();
+        let saving = first.iter().filter(|program| !open.contains(&program.task)).any(|program| alive.iter().any(|p| p.id.as_u32() == program.task));
+        if !saving {
+            break;
+        }
+        sched::sleep_ms(20);
+    }
+    true
+}
 
+/// End everything that still runs, no one is asked: `SIGTERM` to every Linux
+/// process (what systemd does: Wine processes end, `wineserver` writes the
+/// registry of its prefix, a shell's children end), `SIGKILL` to those left;
+/// then the native programs - `init` first, so that it restarts nothing. A
+/// download goes on from its byte after the next start, a package half
+/// installed is finished by `pkg settle`.
+///
+/// Every wait has an end, and none of them stands on the lock of a program
+/// ([`crate::user::ending_processes`]).
+fn stop_processes() {
+    crate::ui::ending::stage("programs");
+    crate::ui::ending::say("Останавливаются фоновые программы", None);
     // The Linux layer exists on x86_64 only.
     #[cfg(target_arch = "x86_64")]
-    let pids = crate::user::linux_processes();
-    #[cfg(target_arch = "x86_64")]
-    if !pids.is_empty() {
-        for pid in &pids {
-            // SIGTERM.
-            crate::linux::signal::send_to_process(*pid, 15, false);
-        }
-        announce!("  power       : SIGTERM sent to {} Linux process(es)", pids.len());
+    for (signal, name, limit) in [(15, "SIGTERM", LINUX_MS), (9, "SIGKILL", KILL_MS)] {
         let started = crate::time::uptime_ms();
-        loop {
-            let left = crate::user::linux_processes().len();
-            if left == 0 {
+        let mut told: alloc::vec::Vec<u32> = alloc::vec::Vec::new();
+        let left = loop {
+            let left: alloc::vec::Vec<_> = crate::user::ending_processes().into_iter().filter(|process| process.linux).collect();
+            if left.is_empty() || crate::time::uptime_ms() - started >= limit {
+                break left;
+            }
+            let before = told.len();
+            for process in &left {
+                let pid = process.id.as_u32();
+                if !told.contains(&pid) {
+                    crate::linux::signal::send_to_process(pid, signal, false);
+                    told.push(pid);
+                }
+            }
+            if before == 0 {
+                announce!("  power       : {name} sent to {} Linux process(es)", told.len());
+            }
+            sched::sleep_ms(20);
+        };
+        if left.is_empty() {
+            if !told.is_empty() {
                 announce!("  power       : Linux processes ended in {} ms", crate::time::uptime_ms() - started);
-                break;
             }
-            if crate::time::uptime_ms() - started >= LINUX_MS {
-                announce!("  power       : {left} Linux process(es) still running after {} s", LINUX_MS / 1000);
-                break;
-            }
-            let note = alloc::format!("Завершаются процессы: {left}");
-            crate::ui::ending_tick(Some(&note));
-            sched::sleep_ms(80);
+            break;
         }
+        announce!("  power       : {} Linux process(es) still running {} ms after {name}, the first is {}", left.len(), limit, left[0].path);
     }
 
-    let stopped = crate::user::stop_native_programs();
-    if stopped > 0 {
-        announce!("  power       : {stopped} service(s) and program(s) asked to stop");
-        let started = crate::time::uptime_ms();
-        loop {
-            let left = crate::user::native_programs().len();
-            if left == 0 {
-                announce!("  power       : services stopped in {} ms", crate::time::uptime_ms() - started);
-                break;
+    let started = crate::time::uptime_ms();
+    let mut told: alloc::vec::Vec<sched::TaskId> = alloc::vec::Vec::new();
+    let mut said = false;
+    loop {
+        let left: alloc::vec::Vec<_> = crate::user::ending_processes().into_iter().filter(|process| !process.linux).collect();
+        let waited = crate::time::uptime_ms() - started;
+        if left.is_empty() {
+            if said {
+                announce!("  power       : services stopped in {waited} ms");
             }
-            if crate::time::uptime_ms() - started >= SERVICES_MS {
-                announce!("  power       : {left} service(s) still running after {} s", SERVICES_MS / 1000);
-                break;
-            }
-            crate::ui::ending_tick(Some("Останавливаются службы"));
-            sched::sleep_ms(80);
+            return;
         }
+        if waited >= SERVICES_MS {
+            announce!("  power       : {} service(s) still running after {} s", left.len(), SERVICES_MS / 1000);
+            for process in &left {
+                announce!("  power       : still running: {} {}", process.id, if process.path.is_empty() { "(busy with a volume)" } else { &process.path });
+            }
+            return;
+        }
+        if left.iter().any(|process| process.path.ends_with("/sysupdate") || process.path.ends_with("/pkg")) {
+            crate::ui::ending::say("Обновление программ продолжится\nпосле включения компьютера", None);
+        }
+        // `init` alone in the first round.
+        let init = left.iter().find(|process| process.path.ends_with("/init") && !told.contains(&process.id));
+        let round: alloc::vec::Vec<_> = match init {
+            Some(init) if waited < 500 => alloc::vec![init],
+            _ => left.iter().filter(|process| !told.contains(&process.id)).collect(),
+        };
+        let only_init = init.is_some() && waited < 500;
+        for process in round {
+            if crate::user::ask_to_end(process.id) {
+                kprintln!("  user        : stopping {} {}", process.id, process.path);
+                told.push(process.id);
+            }
+        }
+        if only_init {
+            sched::sleep_ms(2);
+            continue;
+        }
+        if !said {
+            said = true;
+            announce!("  power       : {} service(s) and program(s) asked to stop", told.len());
+        }
+        sched::sleep_ms(20);
     }
-    crate::ui::ending_tick(Some(""));
 }
 
 /// Попросить систему выключиться (или перезагрузиться).
@@ -222,11 +333,18 @@ pub fn service_task() {
                 Source::PowerButton => announce!("  power       : power button pressed"),
                 Source::Desktop => announce!("  power       : confirmed in the start menu"),
             }
-            // The shutdown sound (29.11): plays while programs close;
+            // The person may think better of it while programs close (23.12).
+            if soft && !close_programs(restart) {
+                REQUEST.store(0, Ordering::Release);
+                announce!("  power       : cancelled, the desktop is back");
+                crate::ui::cancel_ending();
+                continue;
+            }
+            // The shutdown sound (29.11): plays while the rest stops;
             // `shut_down` waits for its end before the power goes.
             crate::ui::sounds::play(crate::ui::sounds::Cue::Shutdown);
             if soft {
-                graceful(restart);
+                stop_processes();
             }
             shut_down(restart);
             // Still here — the machine did not go down: the desktop back.
@@ -284,12 +402,7 @@ pub fn shut_down(restart: bool) {
     // только на чтение, а всё, что пишется, живёт на разделе состояния. Сброс
     // одного корня с этого момента сбрасывал бы ровно тот том, в который никто
     // не писал.
-    for (where_at, result) in crate::fs::sync_all() {
-        match result {
-            Ok(()) => announce!("  volume      : {where_at} flushed and marked clean"),
-            Err(err) => announce!("  volume      : {where_at} flush failed: {err}"),
-        }
-    }
+    flush_volumes();
 
     // Дальше процессор не отдаётся никому. Это и есть «задачи останавливаются»
     // в том объёме, в котором утверждение можно выполнить честно: сброс тома
@@ -314,6 +427,8 @@ pub fn shut_down(restart: bool) {
     // Let the shutdown sound end (29.11, `ui::sounds`) - at most 2 s.
     crate::ui::sounds::finish_shutdown(2_000);
 
+    crate::ui::ending::hold();
+    crate::ui::ending::stage("");
     sched::set_preemption(false);
 
     // Запрет вытеснения держит только **этот** процессор. Соседние продолжали бы
@@ -349,11 +464,58 @@ pub fn shut_down(restart: bool) {
     announce!("  power       : the machine refused to go down");
 }
 
+/// The volumes may take this long; then the power goes as it is: whatever is
+/// broken there, a machine that never goes down is no better (btrfs keeps the
+/// last committed state, ext2 is checked at the next boot).
+const FLUSH_MS: u64 = 120_000;
+/// Silent this long - the person is told not to pull the cord.
+const FLUSH_NOTE_MS: u64 = 2_000;
+
+type Flushed = alloc::vec::Vec<(&'static str, crate::vfs::VfsResult<()>)>;
+static FLUSHED: crate::sync::SpinLock<Option<Flushed>> = crate::sync::SpinLock::new(None);
+
+fn flush_task() {
+    let done = crate::fs::sync_all();
+    *FLUSHED.lock() = Some(done);
+}
+
+/// Flush every volume and mark it clean - in a task of its own (23.12): a
+/// volume may be held by a write in progress, and the wait must have an end.
+fn flush_volumes() {
+    let started = crate::time::uptime_ms();
+    crate::ui::ending::stage("disks");
+    FLUSHED.lock().take();
+    if sched::spawn_daemon("flush", flush_task).is_err() {
+        flush_task();
+    }
+    let mut told = false;
+    let results = loop {
+        if let Some(done) = FLUSHED.lock().take() {
+            break done;
+        }
+        let waited = crate::time::uptime_ms() - started;
+        if waited >= FLUSH_MS {
+            announce!("  volume      : not flushed in {} s, going down as it is", FLUSH_MS / 1000);
+            return;
+        }
+        if !told && waited >= FLUSH_NOTE_MS {
+            told = true;
+            crate::ui::ending::say("Данные сохраняются на диск.\nНе выключайте питание", None);
+        }
+        sched::sleep_ms(10);
+    };
+    for (where_at, result) in results {
+        match result {
+            Ok(()) => announce!("  volume      : {where_at} flushed and marked clean"),
+            Err(err) => announce!("  volume      : {where_at} flush failed: {err}"),
+        }
+    }
+}
+
 /// Write the update waiting for the restart (03.12, Roman: «как в Windows»):
 /// `sysupdate` and «Параметры» only download and check it while the desktop
 /// runs; the slot - root image, kernel, initrd on the ESP, the switch - is
-/// written here, on the black «Перезагрузка» / «Завершение работы» screen,
-/// with «Идёт установка обновления FossAi … — NN%» and «Пожалуйста, не
+/// written here, on the «Перезагрузка» / «Завершение работы» screen, with «Идёт установка обновления FossAi … — NN%» and «Пожалуйста, не
 /// выключайте компьютер» under the title. Programs are closed by now (or
 /// the terminal asked for `reboot`), so nothing waits for the disk behind
 /// the writer. A failed write leaves the slot record as it was: the machine
@@ -367,23 +529,22 @@ fn install_update(restart: bool) {
     let Some(version) = crate::slot::staged_version() else { return };
     let screen = crate::ui::show_ending(restart);
     announce!("  power       : installing the update FossAi {version} before the {}", if restart { "restart" } else { "shutdown" });
-    let note = |percent: u32| alloc::format!("Идёт установка обновления FossAi {version} — {percent}%\nПожалуйста, не выключайте компьютер");
+    let note = |percent: u32| {
+        let words = alloc::format!("Идёт установка обновления FossAi {version} — {percent}%\nПожалуйста, не выключайте компьютер");
+        crate::ui::ending::say(&words, Some(percent));
+    };
     if screen {
-        crate::ui::ending_note(&note(0));
+        crate::ui::ending::stage("update");
+        note(0);
     }
     let mut shown = u32::MAX;
     let mut logged = u32::MAX;
-    let mut at = 0u64;
     INSTALLING.store(true, Ordering::Relaxed);
     let result = crate::slot::install_staged(&mut |permille| {
         let percent = permille / 10;
-        let now = crate::time::uptime_ms();
-        // The spinner turns with the pieces; the words change with the
-        // percent. At most ~10 frames a second.
-        if screen && (percent != shown || now.saturating_sub(at) >= 100) && now.saturating_sub(at) >= 50 {
+        if screen && percent != shown {
             shown = percent;
-            at = now;
-            crate::ui::ending_note(&note(percent));
+            note(percent);
         }
         if percent / 10 != logged {
             logged = percent / 10;
@@ -394,14 +555,14 @@ fn install_update(restart: bool) {
     match result {
         Some(Ok(_)) => {
             if screen {
-                crate::ui::ending_note(&note(100));
+                note(100);
             }
         }
         Some(Err(err)) => {
             announce!("  power       : the update was not installed: {err}");
             if screen {
                 let words = alloc::format!("Не удалось установить обновление: {}\nКомпьютер загрузит прежнюю версию", err.russian());
-                crate::ui::ending_note(&words);
+                crate::ui::ending::say(&words, None);
                 sched::sleep_ms(4_000);
             }
         }

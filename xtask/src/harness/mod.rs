@@ -1309,7 +1309,7 @@ fn execute(
     let _host_repo = if scenario.host_repo {
         let root = paths::test_repo_dir(arch, built.release);
         Some((
-            start_host_repo(root.clone(), ports.repo, matches!(scenario.name, "update-resume" | "components-online"))?,
+            start_host_repo(root.clone(), ports.repo, matches!(scenario.name, "update-resume" | "components-online" | "shutdown-busy"))?,
             start_host_tls_repo(root.clone(), ports.tls, tlskeys::trusted()?)?,
             start_host_tls_repo(root, ports.stranger, tlskeys::stranger()?)?,
         ))
@@ -5128,7 +5128,7 @@ fn prepare_drives(
             }
             // package-in-use, package-power-cut (23.12): the packages the
             // scenario installs over running programs.
-            if matches!(scenario.name, "package-in-use" | "package-power-cut") {
+            if matches!(scenario.name, "package-in-use" | "package-power-cut" | "shutdown-busy") {
                 let hold = crate::cbuild::build_linux_static("pkghold")?;
                 let mut files = Vec::new();
                 if scenario.name == "package-in-use" {
@@ -5144,6 +5144,12 @@ fn prepare_drives(
                 let mut fs = crate::statefs::StateVolume::open(&disk)?;
                 // What an earlier run cut short left waiting: the boot would
                 // install it under the scenario.
+                if scenario.name == "shutdown-busy" {
+                    // Its download begins from the first byte.
+                    for name in ["part", "want"] {
+                        fs.remove_path(&format!("var/cache/components/download.{name}"))?;
+                    }
+                }
                 for name in ["wordcraft", "lxhold"] {
                     fs.remove_path(&format!("var/lib/pkg/pending/{name}.fpk"))?;
                     fs.remove_path(&format!("var/lib/pkg/pending/{name}.manifest"))?;
@@ -5161,7 +5167,7 @@ fn prepare_drives(
             }
             // components-online downloads `demo` 1.0; `demo-2.0.fpk` of
             // `appwiz-traces` on the medium would be taken instead (23.12).
-            if matches!(scenario.name, "components-online" | "components-tools") {
+            if matches!(scenario.name, "components-online" | "components-tools" | "shutdown-busy") {
                 crate::package::hide_media_file(&disk, crate::appwizdemo::FILE)?;
             }
             // driver-find (23.12): the driver of the second card is only on the
