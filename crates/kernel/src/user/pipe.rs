@@ -31,7 +31,7 @@
 //!
 //! # Ожидание
 //!
-//! Через [`sched::block_on_lock`] — тот же механизм, что у замков ядра: задача
+//! Через [`sched::block_on_pipe`] — тот же механизм, что у замков ядра: задача
 //! выходит из очереди и возвращается, когда её разбудят. Адресом ожидания
 //! служит адрес самого канала в куче. Цикла с уступкой здесь нет намеренно:
 //! программа, ждущая ввода, не должна занимать процессор — ровно та же причина,
@@ -219,7 +219,7 @@ impl Reader {
                 return Err(PipeError::WouldBlock);
             }
             let pipe = Arc::clone(&self.pipe);
-            sched::block_on_lock(channel(&self.pipe), move || {
+            sched::block_on_pipe(channel(&self.pipe), move || {
                 let inner = pipe.inner.lock();
                 inner.len > 0 || inner.writers == 0
             });
@@ -341,7 +341,7 @@ impl Writer {
                 return Err(PipeError::WouldBlock);
             }
             let pipe = Arc::clone(&self.pipe);
-            sched::block_on_lock(channel(&self.pipe), move || {
+            sched::block_on_pipe(channel(&self.pipe), move || {
                 let inner = pipe.inner.lock();
                 inner.free() > 0 || inner.readers == 0
             });

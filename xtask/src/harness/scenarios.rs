@@ -3631,6 +3631,27 @@ pub const ALL: &[Scenario] = &[
             Step::Line("mem"),
             Step::Await("frames", 10_000),
             // Композитор обязан быть поднят: строка «windows,» бывает только у
+/// `pipe-idle`, `pipe-idle-smp` (23.12): both sides of a pipe asleep for longer
+/// than the 15 s of the lock watcher (`sched::lock_watch_task`). It took the
+/// address of the pipe for the address of a `Mutex` and followed the
+/// capacity of the ring (0x1000) as a pointer: the kernel fell.
+const PIPE_IDLE_STEPS: &[Step] = &[
+    Step::Await(PROMPT, BOOT),
+    // The reader waits: nothing comes for 25 s, then the end of the file.
+    Step::Line("coreutils sleep 25 | awk END{print(NR+43*100)}"),
+    Step::Await("4300", 90_000),
+    Step::Await(PROMPT, 30_000),
+    // The writer waits: the ring is full and nobody reads for 25 s.
+    Step::Line("seq 400000 | coreutils sleep 25"),
+    Step::Wait(27_000),
+    Step::Line("printf after-%d\\n 77"),
+    Step::Await("after-77", 60_000),
+    Step::Absent("CPU FAULT"),
+    Step::Absent("KERNEL PANIC"),
+    // A pipe is not a kernel lock: the watcher has nothing to say.
+    Step::Absent("lockwatch"),
+];
+
             // работающего окна, а не у оболочки в серийной консоли.
             Step::Line("ui"),
             Step::Await("windows,", 10_000),
@@ -7434,6 +7455,54 @@ pub const ALL: &[Scenario] = &[
             Step::Await("lines,", 30_000),
             Step::Await("bytes in standard input", 30_000),
             // И обратная сторона: программа, чей вывод никто не читает, об этом
+    Scenario {
+        name: "pipe-idle",
+        about: "Канал, в котором 25 секунд ничего не происходит (23.12): читатель ждёт молчащего писателя, писатель - места в полном канале; сторож замков ядра не принимает канал за замок (раньше ядро падало на 16-й секунде).",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: PIPE_IDLE_STEPS,
+    },
+    Scenario {
+        name: "pipe-idle-smp",
+        about: "То же, что `pipe-idle`, на четырёх процессорах.",
+        target: Target::Live,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: false,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        host_repo: false,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &["-smp", "4"],
+        steps: PIPE_IDLE_STEPS,
+    },
             // узнаёт. `run` без канала печатает в окно — значит счётчик строк
             // получил ровно то, что напечатал бы человек.
             Step::Line("run /bin/hello"),

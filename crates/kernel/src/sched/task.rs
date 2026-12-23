@@ -191,6 +191,15 @@ pub enum Wait {
     /// засыпающий держит этот лок, прерывания запрещены и другой задаче не
     /// достанется ни такта.
     Lock(usize),
+    /// Пока другая сторона канала (`user::pipe`) не положит байты, не освободит
+    /// место или не закроет свой конец; число — адрес канала в куче.
+    ///
+    /// Отдельный вид, а не [`Wait::Lock`] (23.12): по адресу `Lock` сторож
+    /// замков (`sched::lock_watch_task`) читает владельца и место захвата
+    /// `Mutex`, а канал — не `Mutex`. До этого канал, на котором 15 секунд
+    /// никто не писал, ронял ядро: ёмкость его кольца (0x1000) читалась как
+    /// указатель на `Location`.
+    Pipe(usize),
     /// Пока кто-нибудь не разбудит по этому ключу — ожидание на адресе,
     /// которым пользуются потоки программы (`SYS_FUTEX_WAIT`).
     ///
@@ -265,6 +274,7 @@ impl TaskState {
                 Some(("waiting for device (with a deadline)", u64::from(source)))
             }
             Self::Blocked(Wait::Lock(address)) => Some(("waiting for a lock at", address as u64)),
+            Self::Blocked(Wait::Pipe(address)) => Some(("waiting for a pipe at", address as u64)),
             _ => None,
         }
     }

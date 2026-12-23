@@ -2074,12 +2074,23 @@ pub fn block_on_input(until: u64, changed: impl FnOnce() -> bool) {
 /// засыпанием не теряется: будящий дождётся, пока мы уснём.
 ///
 /// Срока у ожидания нет намеренно — см. [`Wait::Lock`].
+///
+/// `address` — только адрес [`crate::sync::Mutex`]: сторож замков
+/// ([`lock_watch_task`]) читает по нему поля мьютекса. Каналам —
+/// [`block_on_pipe`].
 pub fn block_on_lock(address: usize, free: impl FnOnce() -> bool) {
     // Through the wait queue of the address (G2): `free` is checked after
     // the waiter is queued, and `wake_lock` takes the queue's bucket after
     // the lock was released - see `waitq`.
     LOCK_SINCE[current_slot()].store(crate::time::uptime_ms().max(1), Ordering::Relaxed);
     let _ = wq_block(waitq::Kind::Lock, &[address], Wait::Lock(address), None, free);
+}
+
+/// То же для канала (`user::pipe`): спать, пока `ready` отвечает `false`. Будит
+/// [`wake_lock`] — очередь по адресу у них одна, а вид ожидания свой: ждать
+/// канал можно сколько угодно, и по его адресу лежит не мьютекс (23.12).
+pub fn block_on_pipe(address: usize, ready: impl FnOnce() -> bool) {
+    let _ = wq_block(waitq::Kind::Lock, &[address], Wait::Pipe(address), None, ready);
 }
 
 /// Заблокироваться до прерывания от источника `source`, но не дольше чем на
@@ -2188,7 +2199,7 @@ pub fn wake_irq(source: u32) {
     // переключается только ввод — см. [`wake_input`].
 }
 
-/// Разбудить тех, кто ждёт лок по адресу `address`.
+/// Разбудить тех, кто ждёт лок или канал по адресу `address`.
 ///
 /// Будятся **все** ждущие, а не один: проснувшиеся попробуют захватить лок по
 /// очереди, и не сумевшие уснут снова.
@@ -2211,7 +2222,7 @@ fn make_ready_slots(slots: &[u16]) {
         let sleeping = sched.tasks[slot].as_ref().is_some_and(|task| {
             matches!(
                 task.state,
-                TaskState::Blocked(Wait::Futex(_) | Wait::FutexUntil(..) | Wait::FutexMany(_) | Wait::Lock(_))
+                TaskState::Blocked(Wait::Futex(_) | Wait::FutexUntil(..) | Wait::FutexMany(_) | Wait::Lock(_) | Wait::Pipe(_))
             )
         });
         if sleeping {
