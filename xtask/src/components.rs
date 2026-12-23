@@ -270,10 +270,13 @@ pub fn build(arches: &[Arch], root: &Path) -> Result<()> {
             None => say!("компоненты: obsos пропущен - нет build/linux/servo-browser-x86_64"),
         }
         // The Craft applications for the same reason.
+        let apps = crate::craft::apps()?;
         for (_, bytes) in crate::craft::packages(arch)? {
             let (name, ..) = name_version(&bytes)?;
+            // «WordCraft — Документы» -> «WordCraft»: имя в уведомлениях.
+            let title = apps.iter().find(|app| app.name == name).and_then(|app| app.caption.split(" — ").next()).unwrap_or(&name);
             let data = crate::image::compress_parallel(&bytes, 9);
-            records.push(record(&name, &name, arch, &bytes, Some(data), dir)?);
+            records.push(record(&name, title, arch, &bytes, Some(data), dir)?);
         }
     }
     write_catalogue(&records, dir)?;

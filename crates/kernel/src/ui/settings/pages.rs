@@ -579,7 +579,7 @@ impl SettingsView {
             };
             y = row(pass, x, y, w, Some(Fi::Download), &title, &desc, ctl, deed);
         }
-        y = pass.note(x, y + pass.ctx.px(4) as i32, w, "Скачивание идёт в фоне и продолжается после перезагрузки. Драйверы ставит «Диспетчер устройств».");
+        y = pass.note(x, y + pass.ctx.px(4) as i32, w, "Скачивание идёт в фоне и продолжается после перезагрузки. Новые версии ставятся сами: система проверяет их раз в сутки. Драйверы ставит «Диспетчер устройств».");
         let _ = y;
     }
 
@@ -614,7 +614,8 @@ impl SettingsView {
             Programs::Choose(found) => {
                 let mut y = pass.group(x, y, w, "Найденные файлы");
                 if found.is_empty() {
-                    pass.note(x, y, w, "На носителе, в домашней папке и на столе файлов .fpk нет.");
+                    y = pass.note(x, y, w, "Файлов .fpk нет ни на флешке, ни в домашней папке, ни на рабочем столе. WordCraft, браузеры и другие программы можно скачать:");
+                    nav_row(pass, x, y, w, Section::Components);
                     return;
                 }
                 for path in found {

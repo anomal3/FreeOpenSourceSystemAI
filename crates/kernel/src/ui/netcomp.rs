@@ -64,11 +64,17 @@ fn driver_fits(id: &str) -> bool {
 }
 
 /// Тяжёлые пакеты, ушедшие из ISO (порядок страницы).
-pub const KNOWN: [Known; 7] = [
+pub const KNOWN: [Known; 12] = [
     Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Wine внутри Proton)", mib: 581, driver: false },
     Known { id: "chromium", title: "Chromium", about: "Браузер Chromium из Debian", mib: 152, driver: false },
     Known { id: "obs", title: "OBS Studio", about: "Запись экрана и трансляции", mib: 245, driver: false },
     Known { id: "vlc", title: "VLC", about: "Проигрыватель видео и музыки", mib: 92, driver: false },
+    // 23.12: on the ISO, but a person who removed one had no way back.
+    Known { id: "obsos", title: "OBSOS", about: "Браузер FossAi на движке Servo", mib: 39, driver: false },
+    Known { id: "wordcraft", title: "WordCraft", about: "Документы: .docx, .odt, .rtf", mib: 43, driver: false },
+    Known { id: "gridcraft", title: "GridCraft", about: "Таблицы: .xlsx, .ods, .csv", mib: 13, driver: false },
+    Known { id: "pdfcraft", title: "PdfCraft", about: "Просмотр и правка PDF", mib: 37, driver: false },
+    Known { id: "mailcraft", title: "MailCraft", about: "Почта (пока на английском)", mib: 19, driver: false },
     // 21.12: the DDK - build, run and test a driver of Linux on this machine.
     Known { id: "ddk", title: "Набор для драйверов (DDK)", about: "Драйверы Linux на C: сборка, проверка и отправка разработчикам", mib: 86, driver: false },
     // 21.12, DDK stage 2: rustc and cargo for drivers in Rust (needs ddk).
@@ -295,6 +301,7 @@ pub fn resume(boot_flags: u64) {
     if boot_flags & boot_info::BOOT_CONSOLE != 0 || mini_ui::theme::is_mobile() || !crate::user::signin::oobe_done() {
         return;
     }
+    NEXT_DAILY.store(crate::time::uptime_ms() + DAILY_LOOK_MS, core::sync::atomic::Ordering::Relaxed);
     let pending = wanted().into_iter().any(|id| {
         let package = state(&id).map_or_else(|| id.clone(), |s| if s.package.is_empty() { id.clone() } else { s.package });
         !installed(&package)
@@ -316,11 +323,14 @@ pub fn resume(boot_flags: u64) {
 /// refresh` приводит стоящие к этому выпуску. Раз на версию системы: отметку
 /// `/var/lib/components/refreshed` пишет сама программа, когда всё получилось.
 /// `pending` - потом докачать и выбранное (`want=`).
+///
+/// С 23.12 ещё и раз в сутки ([`daily`]): программы выходят и без выпуска
+/// системы. Отметка та же, её возраст - время изменения файла.
 pub fn refresh(why: &str, pending: bool) -> Result<bool, String> {
     let text = |path: &str| crate::fs::read(path, 4096).and_then(Result::ok).map_or(String::new(), |(bytes, _)| String::from_utf8_lossy(&bytes).into_owned());
     let done = text("/var/lib/components/refreshed");
     let system = text("/os-release").lines().find_map(|line| line.trim().strip_prefix("version=").map(|version| version.trim().to_string())).unwrap_or_default();
-    if why == "boot" && (system.is_empty() || done.trim() == system) {
+    if why == "boot" && (system.is_empty() || (done.trim() == system && !stale())) {
         return Ok(false);
     }
     if running() {
@@ -331,6 +341,39 @@ pub fn refresh(why: &str, pending: bool) -> Result<bool, String> {
     *TASK.lock() = Some(id);
     kprintln!("  components  : '{line}' started as {id} ({why})");
     Ok(true)
+}
+
+/// Сутки прошли с последней удачной проверки (или её не было).
+fn stale() -> bool {
+    match crate::fs::resolve_as(crate::vfs::perm::Credentials::ROOT, "/var/lib/components/refreshed", crate::vfs::perm::Access::NONE) {
+        Some(Ok(node)) => crate::time::now_unix_u32().abs_diff(node.times().mtime) >= 24 * 3600,
+        _ => true,
+    }
+}
+
+/// Когда [`daily`] смотрит снова (мс работы системы); `u64::MAX` - никогда:
+/// живая система, стенд, не пройдена первая настройка.
+static NEXT_DAILY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+/// Как часто смотреть, не прошли ли сутки: чтение одной отметки на диске.
+const DAILY_LOOK_MS: u64 = 60 * 60 * 1000;
+
+/// Раз в сутки, если машину не выключают: новые версии стоящих программ и
+/// уведомление о новой системе. Стол зовёт на каждом обороте, до срока это
+/// одно сравнение; `sysupdate` живёт несколько секунд.
+pub fn daily() {
+    use core::sync::atomic::Ordering;
+    let now = crate::time::uptime_ms();
+    if now < NEXT_DAILY.load(Ordering::Relaxed) {
+        return;
+    }
+    NEXT_DAILY.store(now + DAILY_LOOK_MS, Ordering::Relaxed);
+    if !stale() {
+        return;
+    }
+    if let Ok(true) = refresh("daily", false) {
+        // Не вышло или ждёт обновления системы - не чаще четырёх раз в сутки.
+        NEXT_DAILY.store(now + 6 * DAILY_LOOK_MS, Ordering::Relaxed);
+    }
 }
 
 /// Строка для человека: что с компонентом сейчас.
@@ -366,6 +409,11 @@ pub fn command(words: &str) -> Result<String, String> {
             Ok(out)
         }
         ["start"] => start("shell").map(|started| String::from(if started { "started" } else { "nothing to start or running" })),
+        // The harness: what `daily` does when its hour comes.
+        ["daily"] => {
+            NEXT_DAILY.store(0, core::sync::atomic::Ordering::Relaxed);
+            Ok(format!("daily check now, stale={}", stale()))
+        }
         ["refresh"] => refresh("shell", false).map(|started| String::from(if started { "started" } else { "not started" })),
         ["add", id] => add(id).map(|()| format!("{id} added")),
         ["accept", id] => accept(id).map(|()| format!("{id} accepted")),

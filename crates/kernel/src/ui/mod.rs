@@ -2987,6 +2987,10 @@ pub fn tick() {
         framegap::step(&"app notes", || appnote::tick(desktop));
         // USB (03.12): a stick plugged or pulled, a device the system did not bring up.
         framegap::step(&"usb notes", || usbnote::tick(desktop));
+        // 23.12: once a day, newer versions of the installed programs.
+        if !volume_busy {
+            netcomp::daily();
+        }
         // A btrfs commit failed (24.11): the batch of changes is lost - say so.
         if let Some(text) = crate::fs::btrfsfs::take_commit_failure() {
             let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));

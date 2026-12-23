@@ -3330,13 +3330,15 @@ fn save_probes(servers: &Servers, probes: &[Option<Probe>], chosen: Option<usize
 //
 // * `install` после образа скачивает более новые драйверы в [`DRIVERS_NEXT`];
 //   ставит их `drvd` новой системы на первой загрузке, без сети;
-// * `refresh` - раз на версию системы, его запускает ядро (`ui::netcomp`):
+// * `refresh` - раз на версию системы и раз в сутки, его запускает ядро (`ui::netcomp`):
 //   то же для драйверов, если машину обновила прежняя версия, и новые версии
 //   стоящих программ каталога `components`. Чего на машине нет - не ставится.
 //   Репозиторий предлагает систему новее - сначала она: его пакеты собраны
 //   для неё.
 
 const REFRESHED: &str = "/var/lib/components/refreshed";
+/// О какой новой версии системы человеку уже сказано.
+const TOLD: &str = "/var/lib/osupdate/told";
 /// Сколько ждать сети (служба не висит в простое: без сети - до следующей
 /// загрузки).
 const REFRESH_NET_WAIT_S: u64 = 600;
@@ -3418,7 +3420,18 @@ fn refresh_installed() -> i64 {
     let Some(trusted) = trusted_keys() else { return 1 };
     let Some(offers) = offers(&servers, &mut trust) else { return 1 };
     if osupdate::newer(offers.best().version(), system.as_str()) {
-        Line::new().str("sysupdate: refresh: сначала обновление системы до ").str(offers.best().version()).end();
+        let version = offers.best().version();
+        Line::new().str("sysupdate: refresh: сначала обновление системы до ").str(version).end();
+        // Раз на версию: система ставится только по слову человека.
+        if read_text(TOLD, 64).is_none_or(|told| told.trim() != version) {
+            let _ = user_progs::notify_post_as(
+                "Обновление системы",
+                &format!("Доступно обновление: FossAi {version}"),
+                "Установить: «Параметры» - «Обновление системы». Новые версии программ придут после него.",
+            );
+            let _ = user_progs::mkdir("/var/lib/osupdate", 0o755);
+            let _ = write_text(TOLD, &format!("{version}\n"));
+        }
         return 3;
     }
 
@@ -3464,7 +3477,7 @@ fn refresh_installed() -> i64 {
                 let size = old.iter().map(|entry| entry.size).sum();
                 let _ = user_progs::notify_post_as(
                     "Обновление программ",
-                    "Программы обновляются вслед за системой",
+                    "Программы обновляются",
                     &format!("{}: {} МБ. Можно работать - это идёт фоном.", names.join(", "), mib(size)),
                 );
             }

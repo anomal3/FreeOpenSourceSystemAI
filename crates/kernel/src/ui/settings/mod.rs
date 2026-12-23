@@ -341,7 +341,7 @@ impl Section {
             Section::Explorer => "Скрытые файлы, расширения, подсказки",
             Section::Apps => "Установка, удаление, программы по умолчанию",
             Section::Packages => "Установленные программы",
-            Section::Components => "Proton, Chromium, OBS, VLC, .NET — из интернета",
+            Section::Components => "WordCraft, OBSOS, Chromium, Proton, OBS, VLC — из интернета",
             Section::Services => "Состояние, запуск и остановка",
             Section::DefaultApps => "Какой программой открывать файлы",
             Section::Accounts => "Пароль, ПИН-код, другие пользователи",
@@ -382,7 +382,7 @@ impl Section {
             Section::Explorer => "проводник файлы папки files скрытые расширения",
             Section::Apps => "приложения программы",
             Section::Packages => "пакеты fpk установить удалить pkg",
-            Section::Components => "загружаемые программы сетевые компоненты скачать proton wine chromium obs vlc интернет загрузка докачка",
+            Section::Components => "загружаемые программы сетевые компоненты скачать установить программу wordcraft gridcraft pdfcraft mailcraft obsos word excel pdf почта браузер proton wine chromium obs vlc интернет загрузка докачка",
             Section::Services => "службы init services",
             Section::DefaultApps => "программы по умолчанию открыть с помощью тип файла расширение блокнот",
             Section::Accounts => "учётные записи пользователь пользователи добавить создать удалить пароль пин администратор root",
@@ -2021,14 +2021,12 @@ impl SettingsView {
             }
             Deed::ChooseFile => {
                 let found = pages::available();
-                let empty = found.is_empty();
                 if self.page != Section::Packages {
                     self.go(Section::Packages);
                 }
                 self.programs = Programs::Choose(found);
                 self.action = 0;
-                self.report =
-                    empty.then(|| Report::bad("файлов .fpk не нашлось ни в /media, ни дома".to_string()));
+                self.report = None;
             }
             Deed::CompGet(id) => {
                 self.report = Some(match super::netcomp::add(&id) {
