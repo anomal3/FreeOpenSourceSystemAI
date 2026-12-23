@@ -1287,6 +1287,8 @@ fn mount_disk_root(info: &BootInfo) {
     let _ = fs::chmod_as(root, "/var/tmp", 0o1777);
     // Files deleted while open in the last run (29.11, fs/orphan.rs).
     fs::orphan::clean();
+    // Замены пакетов, оборванные выключением или отложенные (23.12).
+    user::pkguse::boot();
     // Каталоги именованных мьютексов .NET (`/tmp/.dotnet/shm`): .NET создаёт
     // только верхний, а без второго его мьютексы не открываются.
     for dir in ["/var/tmp/.dotnet", "/var/tmp/.dotnet/shm"] {
@@ -1329,6 +1331,8 @@ const SERVICES: &str = "services";
 /// ждёт, пока договорят остальные задачи, прежде чем напечатать приглашение, а
 /// `exit` останавливает машину, когда живых задач не осталось.
 fn start_services() {
+    // До служб: `drvd` запускает драйверы из пакетов (23.12).
+    user::pkguse::resume();
     kprintln!();
     kprintln!("---- services ---------------------------------------------------");
 

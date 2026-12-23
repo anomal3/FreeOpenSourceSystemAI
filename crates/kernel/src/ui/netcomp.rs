@@ -179,9 +179,12 @@ pub fn needs_consent(command: &str) -> bool {
 
 /// Убрать компонент из `want=`; стоящий пакет снимает `pkg remove`.
 pub fn remove(id: &str) -> Result<(), String> {
+    let package = state(id).map_or_else(|| id.to_string(), |s| s.package);
+    if installed(&package) && !crate::user::pkguse::users(&package).is_empty() {
+        return Err(format!("Сначала закройте «{}»: программа сейчас работает", crate::user::pkguse::caption(&package)));
+    }
     let list: Vec<String> = wanted().into_iter().filter(|have| have != id).collect();
     store(&list)?;
-    let package = state(id).map_or_else(|| id.to_string(), |s| s.package);
     kprintln!("  components  : '{id}' removed from /etc/components.cfg");
     // 21.12: the closed part a non-free component fetched (`to=` of its
     // fetch.cfg, only under /var/lib) goes with it.
@@ -194,7 +197,7 @@ pub fn remove(id: &str) -> Result<(), String> {
         }
     }
     if installed(&package) {
-        let line = format!("/bin/pkg remove {package}");
+        let line = format!("/bin/pkg remove --notify {package}");
         crate::user::spawn(&line, crate::vfs::perm::Credentials::ROOT).map_err(|err| format!("{err:?}"))?;
         kprintln!("  components  : started '{line}'");
     }

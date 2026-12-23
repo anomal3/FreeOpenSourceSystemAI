@@ -2070,7 +2070,7 @@ impl SettingsView {
                 self.action = 0;
             }
             Deed::Remove(name) => {
-                let line = format!("/bin/pkg remove {name}");
+                let line = format!("/bin/pkg remove --notify {name}");
                 self.report = Some(pages::run(&line, "pkg remove"));
                 self.programs = Programs::List;
                 self.action = 0;

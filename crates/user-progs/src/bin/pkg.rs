@@ -87,6 +87,46 @@ static mut DOWNGRADE: bool = false;
 /// Что сказать уведомлением об обновлении (`--notify`, 14.12).
 static mut UPDATED: Option<alloc::string::String> = None;
 
+/// `pkg install --force`, `pkg remove --force` (23.12): менять файлы и под
+/// работающей программой. Она доживает на прежних файлах (`fs::orphan`), но
+/// всё, что откроет потом, будет уже новым.
+static mut FORCE: bool = false;
+
+/// Кто ставит: человек, само обновление (`--auto`: занятое откладывается) или
+/// `pkg settle` - то, что было отложено.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Person,
+    Update,
+    /// `--later` - отложить, даже если свободен: ждёт нужный ему пакет.
+    Later,
+    Settle,
+}
+
+static mut BY: By = By::Person;
+
+fn by() -> By {
+    // SAFETY: the program is single-threaded.
+    unsafe { BY }
+}
+
+fn forced() -> bool {
+    // SAFETY: the program is single-threaded.
+    unsafe { FORCE }
+}
+
+/// Код: из пакета работает программа, ничего не сделано.
+const IN_USE: i64 = 5;
+/// Код: обновление отложено до закрытия программы.
+const DEFERRED: i64 = 6;
+
+/// Скачанные обновления, которые ждут закрытия программы: `<имя>.fpk` и
+/// `<имя>.manifest` рядом.
+const PENDING: &str = "/var/lib/pkg/pending";
+
+/// Сколько ждать закрывающуюся программу, прежде чем отказать человеку.
+const GRACE_MS: u64 = 3_000;
+
 /// Суффикс нового файла, пока прежний на месте (обновление, 14.12).
 const STAGED: &str = ".pkgnew";
 
@@ -109,6 +149,12 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
                     "--notify" => notify = true,
                     // SAFETY: the program is single-threaded.
                     "--downgrade" => unsafe { DOWNGRADE = true },
+                    // SAFETY: the same.
+                    "--force" => unsafe { FORCE = true },
+                    // SAFETY: the same.
+                    "--auto" => unsafe { BY = By::Update },
+                    // SAFETY: the same.
+                    "--later" => unsafe { BY = By::Later },
                     _ if path.is_none() => path = Some(arg),
                     _ => {}
                 }
@@ -127,10 +173,33 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         }
         Some("list") => list(),
         Some("verify") => verify(args.get(2)),
-        Some("remove") => match args.get(2) {
-            Some(name) => remove_package(name),
-            None => usage(),
-        },
+        Some("remove") => {
+            let mut notify = false;
+            let mut name = None;
+            let mut index = 2;
+            while let Some(arg) = args.get(index) {
+                match arg {
+                    "--notify" => notify = true,
+                    // SAFETY: the program is single-threaded.
+                    "--force" => unsafe { FORCE = true },
+                    _ if name.is_none() => name = Some(arg),
+                    _ => {}
+                }
+                index += 1;
+            }
+            match name {
+                Some(name) => {
+                    let code = remove_package(name);
+                    if notify && code == IN_USE {
+                        tell_in_use(name, "Программа не удалена");
+                    }
+                    code
+                }
+                None => usage(),
+            }
+        }
+        // 23.12: the kernel runs it at boot and when a program closes.
+        Some("settle") => settle(),
         _ => usage(),
     };
 
@@ -138,7 +207,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     // disk before saying we are done (27.11, ROADMAP: a plug pulled right
     // after `pkg remove`/`install` left the registry out of step with /opt -
     // native programs had no `sync`).
-    if matches!(args.get(1), Some("install" | "remove")) {
+    if matches!(args.get(1), Some("install" | "remove" | "settle")) {
         if user_progs::sync() {
             println("  pkg: synced to disk");
         } else {
@@ -175,6 +244,13 @@ fn tell(path: &str, code: i64) {
         Line::new().str("pkg: installed from ").str(file).str(" (the desktop tells)").end();
         return;
     }
+    if code == IN_USE {
+        // SAFETY: см. `MANIFEST`.
+        let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
+        let name = user_progs::medium::with_manifest(path, buffer, |manifest| manifest.name().ok().map(alloc::string::String::from));
+        tell_in_use(name.as_deref().unwrap_or(file), "Программа не обновлена");
+        return;
+    }
     let (title, body) = if system {
         ("Это обновление системы", alloc::format!("«{file}» — обновление FossAi, а не пакет программы. Установить: sysupdate apply {path}"))
     } else {
@@ -185,12 +261,16 @@ fn tell(path: &str, code: i64) {
 }
 
 fn usage() -> i64 {
-    println("  usage: pkg install [--notify] [--downgrade] <name | file.fpk>");
+    println("  usage: pkg install [--notify] [--downgrade] [--force] <name | file.fpk>");
     println("         pkg list");
     println("         pkg verify [name]");
-    println("         pkg remove <name>");
+    println("         pkg remove [--notify] [--force] <name>");
+    println("  --force: even while a program of the package runs");
     1
 }
+
+// Коды: 0 - готово, 1 - отказ, 5 - из пакета работает программа, 6 - обновление
+// отложено до её закрытия (`--auto`, `--later`: сама система).
 
 // --- установка --------------------------------------------------------------
 
@@ -487,6 +567,19 @@ fn install_file(path: &str) -> i64 {
         }
     }
     let updating = previous.is_some();
+    // Два `pkg` над одним пакетом (служба обновлений и человек) - по очереди.
+    if !operation(name) {
+        close(fd);
+        return 1;
+    }
+    // 23.12: пакет, из которого работают, не трогается (WordCraft погиб с
+    // несохранённым документом, когда его заменило само обновление).
+    if updating && !forced() {
+        if by() == By::Later || (by() != By::Settle && in_use(name)) || (by() == By::Settle && busy_now(name)) {
+            close(fd);
+            return occupied(path, name, version, &manifest);
+        }
+    }
 
     if !ensure_tree(OPT) || !ensure_tree(REGISTRY) {
         println("pkg: cannot create /opt or the registry directory");
@@ -510,6 +603,9 @@ fn install_file(path: &str) -> i64 {
     let mut files = 0u64;
     let mut bytes = 0u64;
     let mut leftovers = 0u64;
+    if updating {
+        Line::new().str("pkg: copying the new files of ").str(name).str(" next to the old ones").end();
+    }
 
     for entry in manifest.files() {
         let Ok(entry) = entry else {
@@ -587,7 +683,29 @@ fn install_file(path: &str) -> i64 {
             .end();
     }
 
+    let sign = if developer { "developer" } else if header.is_signed() { "trusted" } else { "unsigned" };
     if let Some(old) = &previous {
+        // Отсюда и до конца перестановки программы пакета не стартуют, а
+        // ждут; запущенная, пока копировались файлы, - причина не начинать.
+        match user_progs::package_claim(name, forced()) {
+            0 => {}
+            user_abi::ERR_EXISTS => {
+                drop_staged(&manifest, base);
+                return occupied(path, name, version, &manifest);
+            }
+            code => Line::new().str("pkg: cannot reserve ").str(name).str(" (").signed(code).str("); replacing it anyway").end(),
+        }
+        // Выключение посреди перестановки (23.12): новые файлы целиком на
+        // диске, и запись `<имя>.commit` говорит `pkg settle` следующей
+        // загрузки довести начатое.
+        if !user_progs::sync() || !write_journal(name, sign, manifest.text()) || !user_progs::sync() {
+            println("pkg: cannot write the journal of the update; nothing was changed");
+            remove(&journal_of(name));
+            drop_staged(&manifest, base);
+            Line::new().str("pkg: ").str(name).str(" stays at its previous version").end();
+            return 1;
+        }
+        Line::new().str("pkg: replacing the files of ").str(name).end();
         if !replace_files(name, &manifest, base) {
             return 1;
         }
@@ -608,7 +726,14 @@ fn install_file(path: &str) -> i64 {
         return 1;
     }
     // 21.12: how the package was signed - «Программы и компоненты» show it.
-    write_signature(name, if developer { "developer" } else if header.is_signed() { "trusted" } else { "unsigned" });
+    write_signature(name, sign);
+    if updating {
+        end_journal(name);
+        user_progs::package_release(name);
+    }
+    if by() == By::Settle || !pending_newer(name, version) {
+        drop_pending(name);
+    }
 
     match &previous {
         Some(old) => Line::new()
@@ -747,6 +872,9 @@ fn verify(only: Option<&str>) -> i64 {
 }
 
 fn verify_one(name: &str) -> i64 {
+    if !operation(name) {
+        return 1;
+    }
     // SAFETY: программа однопоточна; буфер не используется ничем другим, пока
     // исполняется эта функция.
     let manifest_bytes = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
@@ -852,6 +980,28 @@ fn remove_package(name: &str) -> i64 {
         return 1;
     };
 
+    if !operation(name) {
+        return 1;
+    }
+    let settling = by() == By::Settle;
+    if !settling && !forced() && in_use(name) {
+        return IN_USE;
+    }
+    if !settling && user_progs::package_claim(name, forced()) == user_abi::ERR_EXISTS {
+        say_in_use(name);
+        return IN_USE;
+    }
+    // Скачанное обновление удаляемой программы не вернёт её обратно.
+    drop_pending(name);
+    // Оборванное удаление `pkg settle` доведёт до конца (23.12).
+    let mark = alloc::format!("{REGISTRY}/{name}.removing");
+    let fd = user_progs::open_write(&mark, true, true);
+    if fd >= 0 {
+        close(fd);
+        user_progs::sync();
+    }
+    Line::new().str("pkg: removing the files of ").str(name).end();
+
     let mut root = root_of(name);
     let base = root.len();
     let mut removed = 0u64;
@@ -894,6 +1044,7 @@ fn remove_package(name: &str) -> i64 {
             .num(failed)
             .str(" file(s) could not be removed")
             .end();
+        remove(&mark);
         return 1;
     }
 
@@ -906,7 +1057,10 @@ fn remove_package(name: &str) -> i64 {
         // package left (its settings, cache, keys) by this list.
         remove(&alloc::format!("{REGISTRY}/{name}.sig"));
         note_removed(name, manifest.version().unwrap_or(""));
+        user_progs::sync();
+        remove(&mark);
     }
+    user_progs::package_release(name);
     registry.truncate(0);
 
     Line::new()
@@ -977,6 +1131,12 @@ fn replace_files(name: &str, manifest: &Manifest<'_>, base: usize) -> bool {
             failed += 1;
             continue;
         }
+        // Нового файла рядом уже нет - он встал до того, как машину
+        // выключили (`pkg settle` повторяет перестановку с начала).
+        let mut info = Stat::default();
+        if !exists(staged.as_str()) && stat(root.as_str(), &mut info) == 0 && info.size == entry.size {
+            continue;
+        }
         remove(root.as_str());
         if rename(staged.as_str(), root.as_str()) < 0 {
             Line::new().str("pkg: cannot put ").str(root.as_str()).str(" in place").end();
@@ -1006,6 +1166,382 @@ fn replace_files(name: &str, manifest: &Manifest<'_>, base: usize) -> bool {
         return false;
     }
     true
+}
+
+// --- занятый пакет, отложенное и оборванное (23.12) --------------------------
+//
+// Правила - в `crates/kernel/src/user/pkguse.rs`: кто работает из пакета и чьи
+// файлы сейчас меняют, знает ядро.
+
+/// Одна работа над пакетом за раз. Имя с `~` пакетом не бывает, и программ
+/// оно не держит; отдаётся с концом программы.
+///
+/// Замену, оборванную выключением, доводит `pkg settle` загрузки: до него
+/// файлы двух версий вперемешку, и остальные (`verify`, `install`, `remove`)
+/// ждут. Не довёл за минуту - значит, и не доведёт: тогда `pkg install` и
+/// есть способ починить пакет.
+fn operation(name: &str) -> bool {
+    let lock = alloc::format!("~{name}");
+    let started = user_progs::uptime_ms();
+    let mut said = false;
+    loop {
+        let waited = user_progs::uptime_ms().saturating_sub(started);
+        if user_progs::package_claim(&lock, true) != user_abi::ERR_AGAIN {
+            if by() == By::Settle || waited >= 60_000 || !interrupted(name) {
+                return true;
+            }
+            user_progs::package_release(&lock);
+        }
+        if waited >= 900_000 {
+            break;
+        }
+        if !said {
+            said = true;
+            Line::new().str("pkg: another pkg is working on ").str(name).str("; waiting for it").end();
+        }
+        user_progs::sleep_ms(200);
+    }
+    Line::new().str("pkg: ").str(name).str(" is still busy with another pkg; giving up").end();
+    false
+}
+
+/// Осталась ли от выключенной машины неоконченная замена или удаление.
+fn interrupted(name: &str) -> bool {
+    exists(&journal_of(name)) || exists(&alloc::format!("{REGISTRY}/{name}.removing"))
+}
+
+fn owner(path: &str) -> Option<u32> {
+    let mut info = Stat::default();
+    (stat(path, &mut info) == 0).then_some(info.uid)
+}
+
+/// `pkg settle` работает от root, а реестр принадлежит первому человеку
+/// машины: чужая запись не должна менять пакет, поставленный root.
+fn may_settle(path: &str, name: &str) -> bool {
+    match owner(path) {
+        Some(0) => true,
+        Some(uid) => owner(root_of(name).as_str()).is_none_or(|package| package == uid),
+        None => false,
+    }
+}
+
+/// Кто мешает менять файлы пакета: программы, работающие из него, или его
+/// файл, открытый кем-то другим.
+fn holders(name: &str) -> alloc::vec::Vec<(u32, alloc::string::String)> {
+    let mut users = user_progs::package_users(name);
+    if users.is_empty() {
+        // SAFETY: the program is single-threaded; the buffer is free here.
+        let buffer = unsafe { &mut *core::ptr::addr_of_mut!(OLD_MANIFEST) };
+        if let Some(manifest) = read_registry(name, buffer) {
+            for entry in manifest.files().flatten() {
+                let path = alloc::format!("{OPT}/{name}/{}", entry.path);
+                if user_progs::file_held(&path) {
+                    users.push((0, path));
+                    break;
+                }
+            }
+        }
+    }
+    users
+}
+
+fn busy_now(name: &str) -> bool {
+    !holders(name).is_empty()
+}
+
+/// Занят ли пакет. Закрывающейся программе - секунды: `pkg remove` сразу
+/// после её окна не должен отказывать.
+fn in_use(name: &str) -> bool {
+    let started = user_progs::uptime_ms();
+    while busy_now(name) {
+        if by() != By::Person || user_progs::uptime_ms().saturating_sub(started) >= GRACE_MS {
+            say_in_use(name);
+            return true;
+        }
+        user_progs::sleep_ms(200);
+    }
+    false
+}
+
+fn say_in_use(name: &str) {
+    for (task, path) in holders(name).iter().take(4) {
+        if *task == 0 {
+            Line::new().str("pkg: ").str(name).str(" is in use: ").str(path).str(" is open").end();
+        } else {
+            Line::new().str("pkg: ").str(name).str(" is in use by #").num(u64::from(*task)).str(" ").str(path).end();
+        }
+    }
+    if by() == By::Person {
+        Line::new().str("pkg: ").str(name).str(" was not changed: close the program first (or --force)").end();
+    }
+}
+
+/// Имя программы для человека: «WordCraft» из «WordCraft — Документы» - в
+/// строку уведомления помещается сорок знаков.
+fn caption_of(name: &str) -> alloc::string::String {
+    // SAFETY: the program is single-threaded; the buffer is free here.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(OLD_MANIFEST) };
+    read_registry(name, buffer)
+        .and_then(|manifest| manifest.field("caption").and_then(|caption| caption.split(" — ").next()).filter(|caption| !caption.is_empty()).map(alloc::string::String::from))
+        .unwrap_or_else(|| alloc::string::String::from(name))
+}
+
+fn tell_in_use(name: &str, title: &str) {
+    let caption = caption_of(name);
+    let _ = user_progs::notify_post_as("Программы", title, &alloc::format!("Сначала закройте {caption}."));
+    Line::new().str("pkg: told '").str(title).str("' for ").str(name).end();
+}
+
+/// Пакет занят: человеку - отказ, само обновление откладывает его.
+fn occupied(path: &str, name: &str, version: &str, manifest: &Manifest<'_>) -> i64 {
+    match by() {
+        By::Person => IN_USE,
+        By::Settle => DEFERRED,
+        // Отложенное ставит root - и только то, что отложил root.
+        By::Update | By::Later if user_progs::uid() != 0 => {
+            Line::new().str("pkg: only the system (root) keeps updates for later; ").str(name).str(" was not changed").end();
+            IN_USE
+        }
+        By::Update | By::Later => defer(path, name, version, manifest),
+    }
+}
+
+/// Отложить обновление до закрытия программы: файл пакета переезжает в
+/// [`PENDING`], качать его снова не придётся. Говорится один раз на версию.
+fn defer(path: &str, name: &str, version: &str, manifest: &Manifest<'_>) -> i64 {
+    let to = alloc::format!("{PENDING}/{name}.fpk");
+    let note = alloc::format!("{PENDING}/{name}.manifest");
+    let told = {
+        // SAFETY: the program is single-threaded; the buffer is free here.
+        let buffer = unsafe { &mut *core::ptr::addr_of_mut!(OLD_MANIFEST) };
+        read_manifest_text(&note, 0, buffer).is_some_and(|old| old.text() == manifest.text())
+    };
+    if !ensure_tree(PENDING) || owner(PENDING) != Some(0) {
+        Line::new().str("pkg: ").str(PENDING).str(" is not a directory of root; the update of ").str(name).str(" is not kept").end();
+        return 1;
+    }
+    // Пока файла пакета нет, отложенного нет: манифест - первым, файл -
+    // последним и сразу целым.
+    remove(&to);
+    remove(&note);
+    let fd = create(&note, 0o644);
+    let put = if fd >= 0 { write(fd, manifest.text().as_bytes()) } else { fd };
+    if fd >= 0 {
+        close(fd);
+    }
+    let mut code = if put == manifest.text().len() as i64 { 0 } else { put.min(-1) };
+    if code == 0 && rename(path, &to) < 0 {
+        code = copy_file(path, &to);
+    }
+    if code < 0 {
+        remove(&note);
+        Line::new().str("pkg: cannot keep the update of ").str(name).str(" in ").str(PENDING).str(" (error ").signed(code).str(")").end();
+        return 1;
+    }
+    user_progs::sync();
+    user_progs::package_pending_changed();
+    Line::new().str("pkg: ").str(name).str(" ").str(version).str(" waits until the program is closed").end();
+    if !told && by() == By::Update {
+        let caption = caption_of(name);
+        let title = alloc::format!("Обновление {caption} готово");
+        let _ = user_progs::notify_post_as("Обновление программ", &title, "Встанет, когда вы закроете программу.");
+    }
+    DEFERRED
+}
+
+/// `0` или код отказа.
+fn copy_file(from: &str, to: &str) -> i64 {
+    let part = alloc::format!("{to}.part");
+    let source = open(from);
+    if source < 0 {
+        return source;
+    }
+    remove(&part);
+    let size = file_size(source);
+    let mut code = if size > 0 { copy_out(source, 0, size as u64, &part, 0o644) } else { -1 };
+    close(source);
+    if code >= 0 {
+        code = rename(&part, to);
+    }
+    if code < 0 {
+        remove(&part);
+    }
+    code.min(0)
+}
+
+fn pending_newer_or_same(name: &str) -> bool {
+    let installed = version_of(name);
+    // SAFETY: the program is single-threaded; the buffer is free here.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(OLD_MANIFEST) };
+    read_manifest_text(&alloc::format!("{PENDING}/{name}.manifest"), 0, buffer)
+        .is_some_and(|manifest| manifest.version().is_ok_and(|waits| compare_versions(waits, installed.as_str()) != core::cmp::Ordering::Less))
+}
+
+/// Новее ли отложенное обновление, чем версия `version`.
+fn pending_newer(name: &str, version: &str) -> bool {
+    // SAFETY: the program is single-threaded; the buffer is free here.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(OLD_MANIFEST) };
+    read_manifest_text(&alloc::format!("{PENDING}/{name}.manifest"), 0, buffer)
+        .is_some_and(|manifest| manifest.version().is_ok_and(|waits| compare_versions(waits, version) == core::cmp::Ordering::Greater))
+}
+
+/// Отложенное обновление пакета больше не нужно.
+fn drop_pending(name: &str) {
+    let file = alloc::format!("{PENDING}/{name}.fpk");
+    if exists(&file) {
+        remove(&file);
+        remove(&alloc::format!("{PENDING}/{name}.manifest"));
+        user_progs::package_pending_changed();
+    }
+}
+
+/// `/var/lib/pkg/<имя>.commit`: перестановка файлов начата. Первая строка -
+/// кем подписан пакет, дальше - манифест новой версии.
+fn journal_of(name: &str) -> alloc::string::String {
+    alloc::format!("{REGISTRY}/{name}.commit")
+}
+
+fn write_journal(name: &str, sign: &str, text: &str) -> bool {
+    let path = journal_of(name);
+    let fresh = alloc::format!("{path}.new");
+    remove(&fresh);
+    let fd = create(&fresh, 0o644);
+    if fd < 0 {
+        return false;
+    }
+    let head = alloc::format!("sign={sign}\n");
+    let good = write(fd, head.as_bytes()) == head.len() as i64 && write(fd, text.as_bytes()) == text.len() as i64;
+    close(fd);
+    remove(&path);
+    good && rename(&fresh, &path) >= 0
+}
+
+fn end_journal(name: &str) {
+    // Запись реестра - на диске раньше, чем исчезнет журнал.
+    user_progs::sync();
+    remove(&journal_of(name));
+}
+
+/// Имена файлов каталога с таким концом, без него.
+fn names_in(dir: &str, suffix: &str) -> alloc::vec::Vec<alloc::string::String> {
+    let mut out = alloc::vec::Vec::new();
+    let fd = open(dir);
+    if fd < 0 {
+        return out;
+    }
+    let mut entry = Dirent::default();
+    while readdir(fd, &mut entry) {
+        if let Some(name) = entry.name().and_then(|name| name.strip_suffix(suffix)).filter(|name| fpk::is_safe_component(name)) {
+            out.push(alloc::string::String::from(name));
+        }
+    }
+    close(fd);
+    out
+}
+
+/// Довести перестановку, оборванную выключением.
+fn finish_update(name: &str) {
+    let path = journal_of(name);
+    if !operation(name) {
+        return;
+    }
+    if !may_settle(&path, name) {
+        Line::new().str("pkg: the journal of ").str(name).str(" is not its owner's; dropping it").end();
+        remove(&path);
+        return;
+    }
+    let by_root = owner(&path) == Some(0);
+    let mut line = [0u8; 32];
+    let fd = open(&path);
+    let got = if fd >= 0 { read(fd, &mut line) } else { -1 };
+    if fd >= 0 {
+        close(fd);
+    }
+    let head = line[..usize::try_from(got).unwrap_or(0)].split(|byte| *byte == b'\n').next().unwrap_or(&[]);
+    let sign = core::str::from_utf8(head).ok().and_then(|head| head.strip_prefix("sign="));
+    // SAFETY: the program is single-threaded; `replace_files` takes the other
+    // buffer.
+    let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
+    let Some((sign, manifest)) = sign.and_then(|sign| Some((sign, read_manifest_text(&path, head.len() as u64 + 1, buffer)?))) else {
+        Line::new().str("pkg: the journal of ").str(name).str(" is unreadable; dropping it").end();
+        remove(&path);
+        return;
+    };
+    user_progs::package_claim(name, true);
+    let base = root_of(name).len();
+    if !replace_files(name, &manifest, base) || !write_registry(name, manifest.text()) {
+        Line::new().str("pkg: the interrupted update of ").str(name).str(" could not be finished; install the package again").end();
+        return;
+    }
+    write_signature(name, sign);
+    end_journal(name);
+    user_progs::package_release(name);
+    Line::new().str("pkg: finished the interrupted update of ").str(name).str(" to ").str(manifest.version().unwrap_or("?")).end();
+    // Команду пакета, который ставил человек, root не исполняет.
+    if by_root {
+        setup(name, manifest.field("setup"));
+    }
+}
+
+/// `pkg settle`: довести оборванное и поставить отложенное, что уже можно.
+/// Запускает ядро - на загрузке до служб и когда программа закрылась.
+fn settle() -> i64 {
+    // SAFETY: the program is single-threaded.
+    unsafe { BY = By::Settle };
+    for name in names_in(REGISTRY, ".commit") {
+        finish_update(&name);
+    }
+    for name in names_in(REGISTRY, ".removing") {
+        if exists(registry_of(&name).as_str()) && may_settle(&alloc::format!("{REGISTRY}/{name}.removing"), &name) {
+            Line::new().str("pkg: finishing the interrupted removal of ").str(&name).end();
+            user_progs::package_claim(&name, true);
+            remove_package(&name);
+        } else {
+            remove(&alloc::format!("{REGISTRY}/{name}.removing"));
+        }
+    }
+    // Отложенное: пакет - после тех, на которых он стоит, драйверы - первыми
+    // (`drvd` на загрузке их ждёт).
+    let mut waiting: alloc::vec::Vec<(alloc::string::String, bool, alloc::vec::Vec<alloc::string::String>)> = names_in(PENDING, ".fpk")
+        .into_iter()
+        .map(|name| {
+            // SAFETY: см. `MANIFEST`.
+            let buffer = unsafe { &mut *core::ptr::addr_of_mut!(MANIFEST) };
+            let manifest = read_manifest_text(&alloc::format!("{PENDING}/{name}.manifest"), 0, buffer);
+            let driver = manifest.as_ref().is_some_and(|manifest| manifest.field("drives").is_some());
+            let requires = manifest.map_or(alloc::vec::Vec::new(), |manifest| manifest.requires().map(alloc::string::String::from).collect());
+            (name, driver, requires)
+        })
+        .collect();
+    waiting.sort_by_key(|(_, driver, _)| !*driver);
+    let mut left: alloc::vec::Vec<alloc::string::String> = waiting.iter().map(|(name, ..)| name.clone()).collect();
+    loop {
+        let Some(at) = waiting.iter().position(|(_, _, requires)| !requires.iter().any(|required| left.contains(required))) else { break };
+        let (name, ..) = waiting.remove(at);
+        let file = alloc::format!("{PENDING}/{name}.fpk");
+        // Программу за это время удалили, поставили новее, или файл положил не
+        // root.
+        if !is_installed(&name) || !pending_newer_or_same(&name) || owner(&file) != Some(0) || owner(PENDING) != Some(0) {
+            drop_pending(&name);
+            left.retain(|have| *have != name);
+            continue;
+        }
+        let caption = caption_of(&name);
+        let code = install_file(&file);
+        if code == DEFERRED {
+            Line::new().str("pkg: ").str(&name).str(" is still in use; its update waits").end();
+            continue;
+        }
+        drop_pending(&name);
+        left.retain(|have| *have != name);
+        let (title, body) = if code == 0 {
+            (alloc::format!("{caption}: обновлено"), alloc::format!("Теперь версия {}.", version_of(&name).as_str()))
+        } else {
+            (alloc::format!("{caption}: не обновлено"), alloc::string::String::from("Прежняя версия работает, как раньше."))
+        };
+        let _ = user_progs::notify_post_as("Обновление программ", &title, &body);
+    }
+    0
 }
 
 /// Сравнить версии по частям между `.`, `-`, `+`, `_`: числа - как числа,
@@ -1283,10 +1819,17 @@ fn note_removed(name: &str, version: &str) {
 /// разбор манифеста требует заголовка. Порча реестра ловится не здесь, а
 /// проверкой файлов: испорченная запись даст пути, которых нет.
 fn read_registry<'a>(name: &str, buffer: &'a mut [u8]) -> Option<Manifest<'a>> {
-    let path = registry_of(name);
-    let fd = open(path.as_str());
+    read_manifest_text(registry_of(name).as_str(), 0, buffer)
+}
+
+/// То же для любого файла с текстом манифеста, начиная с байта `skip`.
+fn read_manifest_text<'a>(path: &str, skip: u64, buffer: &'a mut [u8]) -> Option<Manifest<'a>> {
+    let fd = open(path);
     if fd < 0 {
         return None;
+    }
+    if skip > 0 {
+        user_progs::seek(fd, skip as i64, user_progs::SEEK_SET);
     }
     let mut filled = 0usize;
     loop {

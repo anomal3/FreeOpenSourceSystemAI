@@ -224,7 +224,12 @@ pub fn run_system(job: &str) -> i64 {
                 let line = format!("/bin/pkg remove {}", fields[2]);
                 println(&format!("appwiz: system: {line}"));
                 let code = user_progs::wait(user_progs::spawn(&line));
-                if code == 0 { Outcome::Done { bytes: 0, trash: String::new() } } else { Outcome::Failed(format!("pkg remove: код {code}")) }
+                if code == 0 {
+                    Outcome::Done { bytes: 0, trash: String::new() }
+                } else if code == 5 {
+                    // `pkg`: IN_USE.
+                    Outcome::Failed(String::from("программа сейчас работает - закройте её и повторите"))
+                } else { Outcome::Failed(format!("pkg remove: код {code}")) }
             }
             "comp" if valid_name(fields[2]) && fields.get(3).is_some_and(|p| valid_name(p)) => remove_component(fields[2], fields[3]),
             "path" => {

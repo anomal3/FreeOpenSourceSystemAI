@@ -2206,6 +2206,20 @@ fn installed_package(package: &str) -> Option<(String, [u8; 32])> {
     Some((version, user_progs::medium::manifest_hash(&text)))
 }
 
+/// Обновление пакета уже скачано и ждёт, пока закроют программу (`pkg`,
+/// 23.12)? Качать его снова незачем.
+fn waits_for_close(entry: &comps::Component<'_>) -> bool {
+    let Some(text) = read_bytes(&format!("/var/lib/pkg/pending/{}.manifest", entry.package), fpk::MAX_MANIFEST) else { return false };
+    let mut info = user_abi::Stat::default();
+    if user_progs::stat(&format!("/var/lib/pkg/pending/{}.fpk", entry.package), &mut info) != 0 {
+        return false;
+    }
+    match entry.manifest.as_ref() {
+        Some(manifest) => *manifest == user_progs::medium::manifest_hash(&text),
+        None => String::from_utf8_lossy(&text).lines().any(|line| line.trim().strip_prefix("version=") == Some(entry.version)),
+    }
+}
+
 /// Есть ли у машины адрес.
 fn net_up() -> bool {
     // Как у `drvd` (23.12): карта, а не петля - у машины без карты ядро
@@ -2356,6 +2370,9 @@ fn install_requirements(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Код `pkg install --auto`: программа открыта, пакет отложен.
+const PKG_DEFERRED: i64 = 6;
+
 /// Чем кончилась попытка поставить компонент.
 enum Outcome {
     Installed,
@@ -2363,6 +2380,8 @@ enum Outcome {
     Retry,
     /// Не повторять до следующего запуска.
     GiveUp,
+    /// Обновление скачано и встанет, когда закроют программу (23.12).
+    Deferred,
 }
 
 /// Скачать, разжать и поставить один компонент.
@@ -2405,7 +2424,12 @@ fn process(
         save_status(&dm().list);
         return Outcome::Installed;
     }
+    if updating && waits_for_close(&entry) {
+        Line::new().str("sysupdate: ").str(entry.package).str(" ").str(entry.version).str(" уже скачан и ждёт, пока закроют программу").end();
+        return Outcome::Deferred;
+    }
     // Компоненты, которые ставятся раньше (DDK на ldhost и т. п.).
+    let mut later = false;
     if depth < 3 {
         let needs: Vec<String> = entry.needs().map(ToString::to_string).collect();
         for need in needs {
@@ -2421,6 +2445,8 @@ fn process(
             }
             match process(at, catalogue, servers, trust, depth + 1) {
                 Outcome::Installed => {}
+                // Новая программа не встаёт на старый нужный ей пакет.
+                Outcome::Deferred => later = true,
                 other => {
                     let comp = &mut dm().list[index];
                     comp.state = if matches!(other, Outcome::Retry) { "retry" } else { "failed" };
@@ -2526,8 +2552,21 @@ fn process(
         return Outcome::GiveUp;
     }
     Line::new().str("sysupdate: компоненты: pkg install ").str(&id).end();
-    let code = user_progs::wait(user_progs::spawn(&format!("/bin/pkg install {COMP_PACKAGE}")));
+    let how = if later && updating { "--later " } else if updating { "--auto " } else { "" };
+    let code = user_progs::wait(user_progs::spawn(&format!("/bin/pkg install {how}{COMP_PACKAGE}")));
     let _ = user_progs::remove(COMP_PACKAGE);
+    if code == PKG_DEFERRED {
+        let comp = &mut dm().list[index];
+        comp.state = "installed";
+        comp.done = comp.total;
+        comp.note = String::from("Обновится, когда программу закроют");
+        if let Some((have, _)) = installed_package(entry.package) {
+            comp.version = have;
+        }
+        save_status(&dm().list);
+        Line::new().str("sysupdate: ").str(&id).str(" ").str(entry.version).str(" скачан и ждёт, пока закроют программу").end();
+        return Outcome::Deferred;
+    }
     if code != 0 || !package_installed(entry.package) {
         let comp = &mut dm().list[index];
         comp.state = "failed";
@@ -2833,7 +2872,7 @@ fn components(argument: Option<&str>) -> i64 {
             match process(i, &catalogue, &servers, &mut trust, 0) {
                 Outcome::Installed => installed_now += 1,
                 Outcome::Retry => retry = true,
-                Outcome::GiveUp => {}
+                Outcome::GiveUp | Outcome::Deferred => {}
             }
         }
         if retry {
@@ -3412,6 +3451,13 @@ fn refresh_installed() -> i64 {
                     installed_package(entry.package)
                         .is_some_and(|(have, manifest)| osupdate::replaces(entry.version, entry.manifest.as_ref(), &have, Some(&manifest)))
                 })
+                .filter(|entry| {
+                    let waits = waits_for_close(entry);
+                    if waits {
+                        Line::new().str("sysupdate: программа ").str(entry.name()).str(" ").str(entry.version).str(": уже скачана, ждёт, пока её закроют").end();
+                    }
+                    !waits
+                })
                 .collect();
             if !old.is_empty() {
                 let names: Vec<&str> = old.iter().map(comps::Component::name).collect();
@@ -3438,11 +3484,15 @@ fn refresh_installed() -> i64 {
                         dm().list.len() - 1
                     }
                 };
-                if matches!(process(at, &catalogue, &servers, &mut trust, 0), Outcome::Installed) {
-                    done.push(format!("{} {}", entry.name(), entry.version));
-                } else {
-                    left.push(entry.name());
-                    good = false;
+                match process(at, &catalogue, &servers, &mut trust, 0) {
+                    Outcome::Installed => done.push(format!("{} {}", entry.name(), entry.version)),
+                    // Скачано; остальное сделает `pkg settle` - на закрытии
+                    // программы или на следующей загрузке.
+                    Outcome::Deferred => {}
+                    Outcome::Retry | Outcome::GiveUp => {
+                        left.push(entry.name());
+                        good = false;
+                    }
                 }
             }
             if !left.is_empty() {

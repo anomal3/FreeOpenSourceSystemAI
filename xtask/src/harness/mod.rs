@@ -4648,12 +4648,13 @@ fn prepare_repo(built: &build::Built, scenario: &str) -> Result<()> {
     let dir = paths::test_repo_dir(arch, release);
     // packages-autorefresh (23.12): the system is this release already, only
     // its packages are old.
-    crate::repo::build(&[built], if scenario == "packages-autorefresh" { "0.9" } else { NET_UPDATE_VERSION }, &dir)?;
+    let packages_only = matches!(scenario, "packages-autorefresh" | "package-in-use");
+    crate::repo::build(&[built], if packages_only { "0.9" } else { NET_UPDATE_VERSION }, &dir)?;
     // Репозиторий с чужой подписью лежит **внутри** годного, подкаталогом:
     // сервер раздаёт дерево, и второй каталог рядом означал бы второй адрес в
     // настройках. Путь короткий (`/x/`) намеренно — он уезжает в гостя строкой
     // по серийной линии, а длинная строка на aarch64 теряет хвост.
-    if scenario != "packages-autorefresh" {
+    if !packages_only {
         crate::repo::build_untrusted(&dir, NET_UPDATE_VERSION, arch, &dir.join("x"))?;
     }
     // Сетевые компоненты (21.12): пробный `demo` вместо Proton
@@ -4680,10 +4681,16 @@ fn prepare_repo(built: &build::Built, scenario: &str) -> Result<()> {
                 ("wordcraft", "WordCraft", wordcraft),
             ]
         }
-        "craft-update" => {
+        "craft-update" | "package-in-use" => {
+            let mut tools = Vec::new();
+            if scenario == "package-in-use" {
+                let hold = crate::cbuild::build_linux_static("pkghold")?;
+                tools.push(("lxhold", "Пробная программа Linux", crate::components::hold_package("lxhold", "2.0", &hold, 0)));
+            }
             let app = crate::craft::apps()?.into_iter().find(|app| app.name == "wordcraft").context("versions.toml: нет wordcraft")?;
             let (_, bytes) = crate::craft::package(&app, arch)?.context("craft-update: WordCraft не собран (cargo xtask craft --app wordcraft)")?;
-            vec![("wordcraft", "WordCraft", bytes)]
+            tools.push(("wordcraft", "WordCraft", bytes));
+            tools
         }
         _ => Vec::new(),
     };
@@ -5093,6 +5100,10 @@ fn prepare_drives(
                     }
                 }
                 let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                if scenario.name == "packages-autorefresh" {
+                    // An earlier scenario of the disk may have refreshed it.
+                    fs.remove_path("var/lib/components/refreshed")?;
+                }
                 for (name, bytes) in &old {
                     if scenario.name == "packages-autorefresh" {
                         preinstall(&mut fs, name, bytes)?;
@@ -5103,6 +5114,44 @@ fn prepare_drives(
                     fs.write_file_path(&path, bytes, 0o644, 0, 0)?;
                 }
                 fs.finish()?;
+            }
+            // package-in-use, package-power-cut (23.12): the packages the
+            // scenario installs over running programs.
+            if matches!(scenario.name, "package-in-use" | "package-power-cut") {
+                let hold = crate::cbuild::build_linux_static("pkghold")?;
+                let mut files = Vec::new();
+                if scenario.name == "package-in-use" {
+                    let app = crate::craft::apps()?.into_iter().find(|app| app.name == "wordcraft").context("versions.toml: нет wordcraft")?;
+                    let (_, bytes) = crate::craft::package(&app, arch)?.context("package-in-use: WordCraft не собран (cargo xtask craft --app wordcraft)")?;
+                    files.push(("wordcraft-old", crate::components::with_version(&bytes, "0.18.1.9")?));
+                    files.push(("lxhold-1", crate::components::hold_package("lxhold", "1.0", &hold, 0)));
+                } else {
+                    for (file, version) in [("many-1", "1.0"), ("many-2", "2.0"), ("many-3", "3.0")] {
+                        files.push((file, crate::components::hold_package("many", version, &hold, 1200)));
+                    }
+                }
+                let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                // What an earlier run cut short left waiting: the boot would
+                // install it under the scenario.
+                for name in ["wordcraft", "lxhold"] {
+                    fs.remove_path(&format!("var/lib/pkg/pending/{name}.fpk"))?;
+                    fs.remove_path(&format!("var/lib/pkg/pending/{name}.manifest"))?;
+                }
+                for (name, bytes) in &files {
+                    let path = format!("var/tmp/{name}.fpk");
+                    fs.remove_path(&path)?;
+                    fs.write_file_path(&path, bytes, 0o644, 0, 0)?;
+                }
+                // The document with the unsaved words.
+                let report = std::fs::read(paths::workspace_root().join("xtask/testdata/open-types/report.docx"))?;
+                fs.remove_path("home/roman/in-use.docx")?;
+                fs.write_file_path("home/roman/in-use.docx", &report, 0o644, 1000, 1000)?;
+                fs.finish()?;
+            }
+            // components-online downloads `demo` 1.0; `demo-2.0.fpk` of
+            // `appwiz-traces` on the medium would be taken instead (23.12).
+            if matches!(scenario.name, "components-online" | "components-tools") {
+                crate::package::hide_media_file(&disk, crate::appwizdemo::FILE)?;
             }
             // driver-find (23.12): the driver of the second card is only on the
             // update server.

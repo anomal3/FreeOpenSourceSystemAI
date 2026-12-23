@@ -749,6 +749,11 @@ fn remove(ptr: usize, len: usize) -> i64 {
     if !key.is_empty() && super::symlink::remove(&key) {
         return 0;
     }
+    // Файл, который кто-то держит открытым или исполняет, доживает до
+    // последнего закрытия, как в Unix (23.12, `fs::orphan`).
+    if crate::fs::orphan::unlink_open(super::credentials(), path) {
+        return 0;
+    }
     match crate::fs::remove_as(super::credentials(), path) {
         Some(Ok(())) => {
             // Стёртый каталог уносит ссылки, что были в нём.

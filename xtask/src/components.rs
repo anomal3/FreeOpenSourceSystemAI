@@ -372,6 +372,50 @@ pub fn build_stand_tools(arch: Arch, dir: &Path, packages: &[(&str, &str, Vec<u8
     write_catalogue(&records, &tools)
 }
 
+/// Пакет стенда с программой `pkghold` (23.12, `libc/linux/pkghold.c`) и
+/// `count` мелких файлов: замена такого пакета длится, и её успевают оборвать.
+pub fn hold_package(name: &str, version: &str, hold: &[u8], count: usize) -> Vec<u8> {
+    let mut package = Builder::new(Kind::Package, name, version);
+    package.field("summary", "The harness: a program that stays open while its package is replaced");
+    package.file(&Entry { path: String::from("bin/pkghold"), mode: 0o755, uid: 0, gid: 0, data: hold.to_vec() });
+    package.file(&Entry { path: String::from("share/version.txt"), mode: 0o644, uid: 0, gid: 0, data: format!("{name} {version}\n").into_bytes() });
+    if count > 0 {
+        // Копирование длится и на быстром диске.
+        let data = format!("{name} {version} bulk\n").repeat(3 << 20).into_bytes();
+        package.file(&Entry { path: String::from("share/bulk.txt"), mode: 0o644, uid: 0, gid: 0, data });
+    }
+    for index in 0..count {
+        let data = format!("{name} {version}, file {index}\n").repeat(40).into_bytes();
+        package.file(&Entry { path: format!("share/parts/{:02}/{index:04}.txt", index / 100), mode: 0o644, uid: 0, gid: 0, data });
+    }
+    package.finish()
+}
+
+/// Тот же пакет под другой версией (23.12): настоящая программа как «прошлый
+/// выпуск». Подпись снимается.
+pub fn with_version(bytes: &[u8], version: &str) -> Result<Vec<u8>> {
+    let header = fpk::Header::parse(bytes).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let start = header.manifest_offset() as usize;
+    let manifest = fpk::Manifest::parse(&header, &bytes[start..start + header.manifest_len as usize]).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let name = manifest.name().map_err(|err| anyhow::anyhow!("{err:?}"))?;
+    let mut package = Builder::new(Kind::Package, name, version);
+    for required in manifest.requires() {
+        package.requires(required);
+    }
+    for line in manifest.text().lines().map(str::trim).filter(|line| !line.starts_with('#')) {
+        let Some((key, value)) = line.split_once('=') else { continue };
+        if !matches!(key, "name" | "version" | "kind" | "requires" | "file") {
+            package.field(key, value);
+        }
+    }
+    for entry in manifest.files() {
+        let entry = entry.map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let at = header.payload_offset() as usize + entry.offset as usize;
+        package.file(&Entry { path: entry.path.to_string(), mode: entry.mode, uid: 0, gid: 0, data: bytes[at..at + entry.size as usize].to_vec() });
+    }
+    Ok(package.finish())
+}
+
 /// Пакет-пустышка прошлого выпуска: имя, версия и один файл.
 pub fn old_package(name: &str, version: &str) -> Vec<u8> {
     let mut old = Builder::new(Kind::Package, name, version);

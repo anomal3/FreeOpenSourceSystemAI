@@ -1593,6 +1593,52 @@ pub fn fswatch_read(fd: i64) -> alloc::vec::Vec<FsChange> {
     out
 }
 
+fn package_call(op: usize, name: &str, buffer: &mut [u8]) -> i64 {
+    if name.is_empty() || name.len() > buffer.len() {
+        return user_abi::ERR_BAD_PATH;
+    }
+    buffer[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: буфер свой, длина — его.
+    unsafe { syscall(user_abi::SYS_PROCINFO, op | (name.len() << 8), buffer.as_mut_ptr() as usize, buffer.len()) }
+}
+
+/// Кто работает из пакета `name` (23.12): номера и программы. Пусто — пакет
+/// свободен.
+#[must_use]
+pub fn package_users(name: &str) -> alloc::vec::Vec<(u32, alloc::string::String)> {
+    let mut buffer = alloc::vec![0u8; 8192];
+    let got = package_call(user_abi::PROCINFO_PACKAGE_USERS, name, &mut buffer);
+    let text = core::str::from_utf8(&buffer[..usize::try_from(got).unwrap_or(0)]).unwrap_or("");
+    text.lines().filter_map(|line| line.split_once('\t')).filter_map(|(task, path)| Some((task.parse().ok()?, path.into()))).collect()
+}
+
+/// Взять имя пакета на время замены его файлов: `0`, `ERR_EXISTS` (из пакета
+/// работают, `force` не спрашивает), `ERR_AGAIN` (имя у другого `pkg`).
+pub fn package_claim(name: &str, force: bool) -> i64 {
+    let mut buffer = [0u8; 256];
+    let op = user_abi::PROCINFO_PACKAGE_CLAIM | if force { user_abi::PACKAGE_FORCE << 8 } else { 0 };
+    package_call(op, name, &mut buffer)
+}
+
+/// Отдать взятое имя (конец программы отдаёт его сам).
+pub fn package_release(name: &str) {
+    let mut buffer = [0u8; 256];
+    let _ = package_call(user_abi::PROCINFO_PACKAGE_RELEASE, name, &mut buffer);
+}
+
+/// Сказать ядру, что список отложенных пакетов другой.
+pub fn package_pending_changed() {
+    // SAFETY: аргументы — числа.
+    let _ = unsafe { syscall(user_abi::SYS_PROCINFO, user_abi::PROCINFO_PACKAGE_PENDING, 0, 0) };
+}
+
+/// Держит ли кто-нибудь файл открытым или отображённым.
+#[must_use]
+pub fn file_held(path: &str) -> bool {
+    let mut buffer = [0u8; 256];
+    package_call(user_abi::PROCINFO_FILE_HELD, path, &mut buffer) == 1
+}
+
 /// Дождаться конца задачи и узнать её код возврата.
 ///
 /// Останавливает программу до тех пор, пока та не закончится. `ERR_NO_TASK`

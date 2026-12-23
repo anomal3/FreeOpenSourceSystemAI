@@ -237,6 +237,18 @@ impl Wiz {
     /// «Удалить» в вопросе.
     pub fn confirm(&mut self) {
         let Mode::Confirm(program) = std::mem::take(&mut self.mode) else { return };
+        // 23.12: открытую программу не убивают и не удаляют из-под неё.
+        if program.is_package() {
+            let users = user_progs::package_users(&program.name);
+            if !users.is_empty() {
+                println(&format!("appwiz: '{}' is running ({}), not removed", program.name, users.iter().map(|(task, _)| format!("#{task}")).collect::<Vec<_>>().join(" ")));
+                self.mode = Mode::Done {
+                    title: format!("Сначала закройте {}", program.caption.split(" — ").next().unwrap_or(&program.caption)),
+                    lines: vec![String::from("Программа сейчас работает. Сохраните в ней документы, закройте её и повторите удаление.")],
+                };
+                return;
+            }
+        }
         println(&format!("appwiz: confirmed removal of '{}'", program.name));
         match &program.kind {
             Kind::Package | Kind::Component(_) => {

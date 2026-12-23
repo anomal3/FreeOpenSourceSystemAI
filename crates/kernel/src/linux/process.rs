@@ -426,7 +426,7 @@ fn exec_linux(frame: &mut crate::arch::TrapFrame, linux: String, args: Vec<Vec<u
                 Error::Read(err) => super::vfs_errno(err),
                 Error::NoFilesystem => -e::ENOENT,
                 Error::OutOfMemory | Error::Map(_) => -e::ENOMEM,
-                Error::TooManyTasks | Error::AlreadyRunning => -e::EAGAIN,
+                Error::TooManyTasks | Error::AlreadyRunning | Error::Updating => -e::EAGAIN,
                 err @ (Error::Elf(_) | Error::WriteExecute(_) | Error::TooManySegments) => {
                     // 18.12 (CI 50325562008): why, and what the file starts with - a
                     // bare -8 did not tell a damaged program from a damaged loader.

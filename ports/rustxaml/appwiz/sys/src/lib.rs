@@ -175,6 +175,21 @@ fn registry_call(action: usize, input: &[u8]) -> Result<Vec<u8>, i64> {
     }
 }
 
+/// Кто работает из пакета (`user_progs::package_users`, 23.12).
+pub fn package_users(name: &str) -> Vec<(u32, String)> {
+    let mut buffer = vec![0u8; 8192];
+    if name.is_empty() || name.len() > buffer.len() {
+        return Vec::new();
+    }
+    buffer[..name.len()].copy_from_slice(name.as_bytes());
+    // SAFETY: буфер свой, длина — его.
+    let got = unsafe {
+        syscall(user_abi::SYS_PROCINFO, user_abi::PROCINFO_PACKAGE_USERS | (name.len() << 8), buffer.as_mut_ptr() as usize, buffer.len())
+    };
+    let text = String::from_utf8_lossy(&buffer[..usize::try_from(got).unwrap_or(0)]).into_owned();
+    text.lines().filter_map(|line| line.split_once('\t')).filter_map(|(task, path)| Some((task.parse().ok()?, path.to_string()))).collect()
+}
+
 pub fn reg_remove(scope: &str, key: &str) -> Result<(), i64> {
     registry_call(REG_REMOVE, format!("{scope}\t{key}").as_bytes()).map(|_| ())
 }

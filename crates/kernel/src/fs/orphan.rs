@@ -18,9 +18,14 @@
 //! own folder (a rename never crosses volumes). The last close removes it.
 //! [`DIR`] is emptied at boot ([`clean`]) - what a power cut left there.
 //!
-//! What is not covered: a memory map that outlives the descriptor (the node
-//! stays referenced, the file is removed at the last close all the same), a
-//! `rename` onto an open file (the old target is freed as before).
+//! A mapped file counts as an open one ([`Held`], 23.12): a program reads its
+//! code from its file page by page, and WordCraft died of `#PF` when an
+//! update replaced the file under it. The files of running programs and the
+//! libraries mapped by Linux programs live until the last mapping goes, and
+//! native `remove` asks [`unlink_open`] as `unlink` of the Linux layer does.
+//!
+//! What is not covered: a `rename` onto an open file (the file systems refuse
+//! a taken name, every program removes the target first).
 
 use alloc::collections::BTreeMap;
 use alloc::format;
@@ -54,6 +59,40 @@ pub fn hold(node: &dyn Node) -> Option<Key> {
     }
     OPEN.lock().entry(key).or_insert(Entry { open: 0, orphan: None }).open += 1;
     Some(key)
+}
+
+/// Does anybody hold the file open or mapped?
+#[must_use]
+pub fn is_held(node: &dyn Node) -> bool {
+    node.file_id().is_some_and(|key| OPEN.lock().get(&key).is_some_and(|entry| entry.open > 0))
+}
+
+/// A memory map of a file, counted as an open file of it (23.12).
+pub struct Held(Option<Key>);
+
+impl Held {
+    #[must_use]
+    pub fn new(node: &dyn Node) -> Self {
+        Self(hold(node))
+    }
+}
+
+impl Clone for Held {
+    /// One more map of the same file (a split region, `fork`).
+    fn clone(&self) -> Self {
+        if let Some(key) = self.0 {
+            OPEN.lock().entry(key).or_insert(Entry { open: 0, orphan: None }).open += 1;
+        }
+        Self(self.0)
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        if let Some(key) = self.0 {
+            drop_hold(key);
+        }
+    }
 }
 
 /// The last copy of an open file went away; the file it kept alive after

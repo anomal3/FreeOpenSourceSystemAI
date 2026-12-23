@@ -769,6 +769,14 @@ impl Book {
             if !osupdate::replaces(&package.version, Some(&package.manifest), version, Some(manifest)) {
                 continue;
             }
+            // 23.12: a network, Wi-Fi or card reader driver at work is not
+            // stopped under the person (a download, an open file on the
+            // card): the next boot updates it before it starts.
+            let running = self.entries.iter().any(|entry| entry.package == package.name && entry.state == State::Running);
+            if running && (package.name.starts_with("ldhost") || package.name == "broadcom-wl") {
+                println(&format!("drvd: {}: {version} is at work, {} is {}; it will be updated at the next boot", package.name, package.path, package.version));
+                continue;
+            }
             println(&format!("drvd: {}: {version} is installed, {} is {}; updating it", package.name, package.path, package.version));
             let mut stopped = Vec::new();
             for at in 0..self.entries.len() {
@@ -1250,7 +1258,8 @@ impl Book {
         }
         let file = format!("{DEV_SPOOL}/{name}.fpk");
         println(&format!("drvd: developer package {file}: installing it (driver developer mode)"));
-        let code = wait(spawn(&format!("/bin/pkg install {file}")));
+        // Its previous build may still drive the card; it is stopped below.
+        let code = wait(spawn(&format!("/bin/pkg install --force {file}")));
         if code != 0 {
             println(&format!("drvd: pkg refused the developer package {name} ({code})"));
             return;

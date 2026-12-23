@@ -2119,6 +2119,25 @@ pub const PROCINFO_FILES: usize = 4;
 /// градуса), `volt_mv` (милливольты). Строки нет, если процессор или
 /// гипервизор этого не даёт; пустой ответ - датчиков нет совсем.
 pub const PROCINFO_SENSORS: usize = 5;
+/// [`SYS_PROCINFO`] (23.12): кто работает из пакета. `arg` — длина имени,
+/// само имя лежит в начале буфера; ответ — туда же, по строке
+/// `<процесс>\t<путь>`. Ноль — пакет свободен. Спросивший не считается.
+pub const PROCINFO_PACKAGE_USERS: usize = 6;
+/// [`SYS_PROCINFO`] (23.12): взять имя пакета на время замены его файлов.
+/// `arg` — длина имени | [`PACKAGE_FORCE`]. Пока имя взято, программы пакета
+/// не стартуют, а ждут. `0` — взято; [`ERR_EXISTS`] — из пакета работает
+/// программа; [`ERR_AGAIN`] — имя держит другой. Отдаётся концом программы
+/// или [`PROCINFO_PACKAGE_RELEASE`]. Только тому, кто может писать реестр.
+pub const PROCINFO_PACKAGE_CLAIM: usize = 7;
+/// [`SYS_PROCINFO`]: отдать имя пакета (`arg` — длина).
+pub const PROCINFO_PACKAGE_RELEASE: usize = 8;
+/// [`SYS_PROCINFO`]: в `/var/lib/pkg/pending` что-то положили или убрали.
+pub const PROCINFO_PACKAGE_PENDING: usize = 9;
+/// [`SYS_PROCINFO`]: держит ли кто-нибудь файл (`arg` — длина пути, путь в
+/// буфере) открытым или отображённым: `1` или `0`.
+pub const PROCINFO_FILE_HELD: usize = 10;
+/// [`PROCINFO_PACKAGE_CLAIM`]: не спрашивать, работает ли кто из пакета.
+pub const PACKAGE_FORCE: usize = 1 << 16;
 /// Ссылка в `Dirent::mode` ([`SYS_SYMLINK`]): биты `S_IFLNK` POSIX.
 pub const MODE_SYMLINK: u32 = 0o120_000;
 

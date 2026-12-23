@@ -68,6 +68,7 @@ pub mod accounts;
 pub mod elf;
 pub mod files;
 pub mod pipe;
+pub mod pkguse;
 pub mod procinfo;
 pub mod session;
 /// Пароль, ПИН-код, имя компьютера, первая настройка (29.11).
@@ -520,6 +521,8 @@ struct FileBacking {
     /// Узел. `Arc`, потому что дескриптор, из которого он взят, программа
     /// вправе закрыть в следующей же строке.
     node: Arc<dyn Node>,
+    /// Отображённый файл — тоже открытый (23.12, `fs::orphan`).
+    held: crate::fs::orphan::Held,
     /// Смещение в файле, отвечающее началу области.
     offset: u64,
     /// Подкачанные страницы и стрелка вытеснения ([`Resident`]).
@@ -534,6 +537,9 @@ struct FileBacking {
 struct ImageBacking {
     /// Файл программы.
     node: Arc<dyn Node>,
+    /// Удалённый или заменённый файл работающей программы живёт до её конца
+    /// (23.12, `fs::orphan`): страницы читаются из него по обращению.
+    held: crate::fs::orphan::Held,
     /// Смещение в файле, отвечающее началу области (первой её странице).
     offset: u64,
     /// Сколько байт от начала области приходит из файла; дальше — нули.
@@ -744,6 +750,8 @@ pub enum Error {
     TooManyTasks,
     /// Сегментов в файле больше, чем полагается одной программе областей.
     TooManySegments,
+    /// Пакет программы сейчас заменяют, и дождаться не вышло (23.12).
+    Updating,
 }
 
 impl core::fmt::Display for Error {
@@ -761,6 +769,7 @@ impl core::fmt::Display for Error {
             Self::AlreadyRunning => f.write_str("this task already runs a program"),
             Self::TooManyTasks => f.write_str("the task table is full"),
             Self::TooManySegments => f.write_str("the program has more loadable segments than a task may hold"),
+            Self::Updating => f.write_str("its package is being replaced; try again in a minute"),
         }
     }
 }
@@ -1119,6 +1128,7 @@ impl Program {
             pages,
             blocks: 0,
             source: Source::File(FileBacking {
+                held: crate::fs::orphan::Held::new(&*node),
                 node,
                 offset,
                 resident: Resident::default(),
@@ -1235,6 +1245,7 @@ impl Program {
                     return Err(MmapError::BadRequest);
                 }
                 Source::Image(ImageBacking {
+                    held: crate::fs::orphan::Held::new(&*node),
                     node,
                     offset,
                     file_bytes: bytes,
@@ -1589,6 +1600,7 @@ impl Program {
                 let cut = left * PAGE_SIZE;
                 let right = ImageBacking {
                     node: Arc::clone(&image.node),
+                    held: image.held.clone(),
                     offset: image.offset + cut as u64,
                     file_bytes: image.file_bytes.saturating_sub(cut),
                     flags: image.flags,
@@ -3934,6 +3946,7 @@ fn map_segments(
                         blocks: 0,
                         source: Source::Image(ImageBacking {
                             node: Arc::clone(node),
+                            held: crate::fs::orphan::Held::new(&**node),
                             offset: offset as u64,
                             file_bytes,
                             flags: seg.flags,
@@ -4228,6 +4241,10 @@ fn run(
     // Порядок здесь имеет значение: спросить от имени запускающего, а
     // исполнить от имени другого — это ровно та дыра, ради закрытия которой
     // права запуска и стали свойством программы.
+    //
+    // До первого чтения — очередь за заменой пакета (23.12): из половины
+    // новых и половины старых файлов программа не стартует.
+    let starting = pkguse::enter(path, args.iter().copied()).ok_or(Error::Updating)?;
     let node = match crate::fs::resolve_as(cred, path, Access::SEARCH) {
         Some(Ok(node)) => node,
         Some(Err(err)) => return Err(Error::Read(err)),
@@ -4327,6 +4344,7 @@ fn run(
             mic: Vec::new(),
         })));
     }
+    drop(starting);
     note_linux(slot, linux);
     fresh_signal_state(slot);
     // Признак поднимается после того, как процесс попал в таблицу: обработчик
@@ -4463,6 +4481,8 @@ fn finish(slot: usize, code: i64) -> i64 {
     // здесь» не словесная: порядок теперь обеспечивает счётчик ссылок, а не
     // текст этой функции.
     drop(process);
+    // Закрылась программа, чьё обновление ждало (23.12).
+    pkguse::process_ended(sched::current().as_u32());
 
     // Сокеты закрываются здесь же и по той же причине: программа, снятая по
     // `kill` или отказавшая, ничего не закрывает сама, а незакрытый сокет
@@ -5031,6 +5051,7 @@ impl Mapping {
             Source::ThreadStack => Source::ThreadStack,
             Source::File(file) => Source::File(FileBacking {
                 node: Arc::clone(&file.node),
+                held: file.held.clone(),
                 offset: file.offset,
                 resident: resident(&file.resident),
                 reads: 0,
@@ -5038,6 +5059,7 @@ impl Mapping {
             }),
             Source::Image(image) => Source::Image(ImageBacking {
                 node: Arc::clone(&image.node),
+                held: image.held.clone(),
                 offset: image.offset,
                 file_bytes: image.file_bytes,
                 flags: image.flags,
@@ -5307,6 +5329,7 @@ pub fn exec(frame: &mut arch::TrapFrame, path: &str, args: &[&[u8]], env: &[&[u8
     if pid != sched::current().as_u32() {
         return Err(ExecError::Busy);
     }
+    let _starting = pkguse::enter(path, args.iter().filter_map(|arg| core::str::from_utf8(arg).ok())).ok_or(ExecError::Load(Error::Updating))?;
     let node = match crate::fs::resolve_as(cred, path, Access::SEARCH) {
         Some(Ok(node)) => node,
         Some(Err(err)) => return Err(ExecError::Load(Error::Read(err))),

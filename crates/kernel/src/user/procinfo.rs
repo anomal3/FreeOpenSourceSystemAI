@@ -20,7 +20,8 @@ use core::fmt::Write;
 
 use user_abi::{
     ERR_BAD_ADDRESS, ERR_NOT_FOUND, ERR_PERMISSION, ERR_UNSUPPORTED, PROCINFO_DETAIL, PROCINFO_FILES, PROCINFO_LIST,
-    PROCINFO_SENSORS, PROCINFO_SOCKETS, PROCINFO_SOCKET_CLOSE,
+    PACKAGE_FORCE, PROCINFO_FILE_HELD, PROCINFO_PACKAGE_CLAIM, PROCINFO_PACKAGE_PENDING, PROCINFO_PACKAGE_RELEASE,
+    PROCINFO_PACKAGE_USERS, PROCINFO_SENSORS, PROCINFO_SOCKETS, PROCINFO_SOCKET_CLOSE,
 };
 
 use crate::mm::PageFlags;
@@ -40,6 +41,9 @@ pub fn call(a0: usize, ptr: usize, len: usize) -> i64 {
     if op == PROCINFO_SOCKET_CLOSE {
         return close_socket(arg);
     }
+    if op == PROCINFO_PACKAGE_PENDING {
+        return super::pkguse::reload();
+    }
     if len == 0 {
         return 0;
     }
@@ -55,6 +59,22 @@ pub fn call(a0: usize, ptr: usize, len: usize) -> i64 {
         PROCINFO_SOCKETS => sockets(),
         PROCINFO_FILES => files(),
         PROCINFO_SENSORS => sensors(),
+        PROCINFO_PACKAGE_USERS | PROCINFO_PACKAGE_CLAIM | PROCINFO_PACKAGE_RELEASE | PROCINFO_FILE_HELD => {
+            let size = arg & (PACKAGE_FORCE - 1);
+            if size == 0 || size > len {
+                return ERR_BAD_ADDRESS;
+            }
+            // SAFETY: диапазон проверен выше; `size` не больше `len`.
+            let name = unsafe { core::slice::from_raw_parts(ptr as *const u8, size) };
+            // Копия: ответ ляжет в тот же буфер.
+            let name = String::from_utf8_lossy(name).into_owned();
+            match op {
+                PROCINFO_PACKAGE_USERS => super::pkguse::users_text(&name),
+                PROCINFO_PACKAGE_CLAIM => return super::pkguse::claim(&name, arg & PACKAGE_FORCE != 0),
+                PROCINFO_PACKAGE_RELEASE => return super::pkguse::release(&name),
+                _ => return i64::from(super::pkguse::held(&name)),
+            }
+        }
         _ => return ERR_UNSUPPORTED,
     };
     // SAFETY: диапазон проверен по таблицам программы (как у `SYS_TASKS`).
