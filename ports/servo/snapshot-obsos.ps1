@@ -18,6 +18,9 @@
 # -Src не читается вовсе. Без -Rev — как прежде, рабочее дерево -Src.
 # Для образа (воспроизводимо): -Rev (Get-Content ports\servo\OBSOS_REV -First 1).
 #
+# Свои правки (ports/servo/obsos/*.patch) кладутся на снимок здесь же: в
+# J:\ObsosBrowser FossAi ничего не пишет.
+#
 # Диск J: — без владельцев файлов (git отвергает его как «dubious ownership»),
 # поэтому git зовётся с safe.directory на этот каталог.
 param([string]$Src = 'J:\ObsosBrowser', [string]$Rev = '')
@@ -48,6 +51,14 @@ New-Item -ItemType Directory -Force $dst | Out-Null
         (Join-Path $from 'vendor') (Join-Path $from 'xtask\target') (Join-Path $dst 'vendor') (Join-Path $from 'docs\screenshots') `
     /XF '.obsos-source' | Out-Host
 if ($LASTEXITCODE -ge 8) { throw "robocopy: код $LASTEXITCODE" }
+# Правки OBSOS для FossAi, которых ещё нет в его репозитории (23.12):
+# ports/servo/obsos/*.patch поверх снимка, по порядку имён; не легла - отказ.
+$patches = @(Get-ChildItem (Join-Path $PSScriptRoot 'obsos\*.patch') -ErrorAction SilentlyContinue | Sort-Object Name)
+foreach ($p in $patches) {
+    & git -C $root apply --ignore-whitespace --whitespace=nowarn --directory=build/obsos-src $p.FullName
+    if ($LASTEXITCODE -ne 0) { throw "правка $($p.Name) не легла на снимок OBSOS" }
+    Write-Host "OBSOS: правка $($p.Name)"
+}
 if ($Rev) {
     Remove-Item -Recurse -Force $from
     $status = @()
@@ -66,6 +77,7 @@ $info = @(
     "head: $head"
     "dirty: $(@($status).Count) files (working tree over head)"
     "diff-sha256: $hash"
+    "patches: $($patches.Name -join ' ')"
     "snapshot: $((Get-Date).ToString('yyyy-MM-dd HH:mm'))"
     'changes:'
 ) + ($status | ForEach-Object { "  $_" })

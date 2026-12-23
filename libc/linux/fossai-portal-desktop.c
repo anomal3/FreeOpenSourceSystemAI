@@ -579,7 +579,7 @@ static void chooser_call(DBusMessage *msg, const char *member, const char *sende
 	chooser_options(&options, text, sizeof(text), &multiple, &directory);
 	char head[512];
 	snprintf(head, sizeof(head), "mode\t%s\nowner\t0\ntag\t%s\n%s%s%s%s", save ? "save" : (directory ? "folder" : "open"),
-		 app[0] ? app : "portal", title[0] ? "title\t" : "", title, title[0] ? "\n" : "", multiple ? "multiple\t1\n" : "");
+		 app[0] ? app : "portal", title[0] ? "title\t" : "", title, title[0] ? "\n" : "", multiple ? "multi\t1\n" : "");
 	size_t head_len = strlen(head), text_len = strlen(text);
 	if (head_len + text_len + 1 < sizeof(text)) {
 		memmove(text + head_len, text, text_len + 1);
@@ -597,7 +597,9 @@ static void chooser_call(DBusMessage *msg, const char *member, const char *sende
 		respond_empty(request, sender, 2);
 		return;
 	}
-	char *argv[] = {FILEDLG_PROGRAM, NULL};
+	// --stdin (23.12): without it the window opened, took no request (title,
+	// folder, filters) and gave no answer - every choice came back as cancelled.
+	char *argv[] = {FILEDLG_PROGRAM, "--stdin", NULL};
 	pid_t pid = spawn_io(argv, in[0], out[1]);
 	close(in[0]);
 	close(out[1]);

@@ -1607,6 +1607,7 @@ fn post(file: &[u8], over: Option<&str>) -> Option<String> {
         let url = format!("{base}api/driver-submit");
         let secure = url.starts_with("https://");
         if secure && trust.is_none() {
+            println(&format!("ddk: {url}: skipped, no root certificates (ca.pem)"));
             continue;
         }
         let mut answer = vec![0u8; 4096];

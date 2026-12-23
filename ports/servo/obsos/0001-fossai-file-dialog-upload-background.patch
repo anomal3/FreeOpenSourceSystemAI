@@ -1,0 +1,309 @@
+diff --git a/obsos-core/src/app.rs b/obsos-core/src/app.rs
+index 5232637..5ab84cf 100644
+--- a/obsos-core/src/app.rs
++++ b/obsos-core/src/app.rs
+@@ -163,13 +163,10 @@ fn egui_key(code: u32) -> Option<egui::Key> {
+ fn content_manager(servo: &servo::Servo, profile: &Profile) -> Rc<UserContentManager> {
+     let manager = Rc::new(UserContentManager::new(servo));
+     manager.add_script(Rc::new(UserScript::new(shell::PAGE_SCRIPT.to_string(), None)));
+-    // Белый фон корня, как у других браузеров: страница без своего фона и
+-    // короче окна иначе оставляла под собой куски предыдущей (плитки
+-    // WebRender не перерисовывались). Стиль пользователя — свой фон
+-    // страницы его перекрывает.
+-    if let Ok(url) = url::Url::parse("obsos://style/base.css") {
+-        manager.add_stylesheet(Rc::new(servo::user_contents::UserStyleSheet::new(String::from("html { background-color: #fff; }"), url)));
+-    }
++    // Белый холст под страницей — `shell_background_color_rgba` и очистка
++    // кадра (swgl_ctx.rs), а не стиль `html { background }`: свой фон корня не
++    // давал фону `body` лечь на всё окно, и под короткой тёмной страницей
++    // оставалась белая полоса.
+     let dir = profile.dir.join("userscripts");
+     let mut files: Vec<_> = std::fs::read_dir(&dir).map(|r| r.flatten().map(|e| e.path()).collect()).unwrap_or_default();
+     files.sort();
+diff --git a/obsos-core/src/shell.rs b/obsos-core/src/shell.rs
+index c2bfeca..69cddb2 100644
+--- a/obsos-core/src/shell.rs
++++ b/obsos-core/src/shell.rs
+@@ -1090,6 +1090,11 @@ pub struct DownloadsUi {
+     /// Ждут окна «Сохранить как» (окно — одно за раз).
+     queue: Vec<(u64, String)>,
+     dialog: Option<(DialogFor, window::FileDialog)>,
++    /// `<input type=file>` страницы и окно выбора системы (`None` — ещё не
++    /// открыто: открывает `poll_downloads`, там известно окно-владелец).
++    picker: Option<(FilePicker, Option<window::FileDialog>)>,
++    /// Папка последнего выбранного файла.
++    picked_dir: String,
+     /// Вкладка ушла на адрес файла — вернуть её назад, когда Servo его покажет.
+     leave: Vec<(WebViewId, url::Url, Instant)>,
+     /// Полоса загрузок внизу показана (закрывается крестиком, снова — новой загрузкой).
+@@ -1429,6 +1434,9 @@ impl Shell {
+                     if self.modal.as_ref().and_then(Modal::control_id) == Some(id) {
+                         self.modal = None;
+                     }
++                    if self.dl.picker.as_ref().is_some_and(|(p, _)| p.id() == id) {
++                        self.dl.picker = None;
++                    }
+                 }
+                 Note::Auth(id, request) => self.auth_request(id, request),
+                 Note::Script(id, payload) => self.script_message(id, &payload),
+@@ -1573,8 +1581,10 @@ impl Shell {
+                 Some(Modal::Color(picker, c))
+             }
+             EmbedderControl::FilePicker(picker) => {
+-                let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
+-                Some(Modal::File(picker, format!("{home}/")))
++                // Прежнее окно (если было) закрывается вместе с просьбой.
++                self.dl.picker = Some((picker, None));
++                println!("browser: file picker asked");
++                return;
+             }
+             EmbedderControl::SimpleDialog(dialog) => {
+                 let value = match &dialog {
+@@ -1962,10 +1972,57 @@ impl Shell {
+         }
+     }
+ 
++    /// Окно выбора файла для `<input type=file>`: открыть над окном браузера,
++    /// забрать ответ. Страница и цикл браузера тем временем работают.
++    fn poll_picker(&mut self, window: &Window) -> bool {
++        let Some((mut picker, dialog)) = self.dl.picker.take() else { return false };
++        let Some(mut dialog) = dialog else {
++            let home = std::env::var("HOME").unwrap_or_else(|_| "/home".into());
++            if self.dl.picked_dir.is_empty() {
++                self.dl.picked_dir.clone_from(&home);
++            }
++            let dir = self.dl.picked_dir.clone();
++            let opened = if picker.select_directory() {
++                window::platform().folder_dialog(window, t("Выбор папки", "Choose folder"), &dir)
++            } else {
++                let exts: Vec<String> = picker.filter_patterns().iter().map(|p| p.0.clone()).collect();
++                window::platform().open_dialog(window, t("Открыть", "Open"), &dir, &exts, picker.allow_select_multiple())
++            };
++            match opened {
++                Ok(d) => self.dl.picker = Some((picker, Some(d))),
++                Err(e) => {
++                    println!("browser: no system file window ({e}), own one");
++                    self.modal = Some(Modal::File(picker, format!("{home}/")));
++                }
++            }
++            return true;
++        };
++        let paths: Vec<std::path::PathBuf> = match dialog.poll() {
++            None => {
++                self.dl.picker = Some((picker, Some(dialog)));
++                return false;
++            }
++            Some(window::DialogAnswer::Chosen(path)) => vec![path.into()],
++            Some(window::DialogAnswer::Several(paths)) => paths.into_iter().map(Into::into).collect(),
++            Some(window::DialogAnswer::Cancelled) => Vec::new(),
++        };
++        println!("browser: file picker answered, {} file(s)", paths.len());
++        if paths.is_empty() {
++            picker.dismiss();
++        } else {
++            if let Some(dir) = paths[0].parent() {
++                self.dl.picked_dir = dir.display().to_string();
++            }
++            picker.select(&paths);
++            picker.submit();
++        }
++        true
++    }
++
+     /// Загрузки на каждом витке цикла: проверки ссылок вкладок, окно
+     /// «Сохранить как», уведомления о конце. `true` — оболочку перерисовать.
+     pub fn poll_downloads(&mut self, window: &Window) -> bool {
+-        let mut changed = false;
++        let mut changed = self.poll_picker(window);
+         let downloads = self.delegate.downloads.clone();
+         // Новые документы вкладок — проверить ссылку.
+         let held = std::mem::take(&mut *self.delegate.held_loads.borrow_mut());
+@@ -2045,6 +2102,7 @@ impl Shell {
+             if let Some((purpose, _)) = self.dl.dialog.take() {
+                 let chosen = match answer {
+                     window::DialogAnswer::Chosen(path) => Some(std::path::PathBuf::from(path)),
++                    window::DialogAnswer::Several(paths) => paths.first().map(std::path::PathBuf::from),
+                     window::DialogAnswer::Cancelled => None,
+                 };
+                 match purpose {
+diff --git a/obsos-core/src/swgl_ctx.rs b/obsos-core/src/swgl_ctx.rs
+index 3f4e170..29ccd47 100644
+--- a/obsos-core/src/swgl_ctx.rs
++++ b/obsos-core/src/swgl_ctx.rs
+@@ -234,6 +234,9 @@ pub fn preferences() -> servo::Preferences {
+     prefs.layout_css_container_queries_enabled = true;
+     prefs.layout_css_columns_enabled = true;
+     prefs.layout_css_font_variations_enabled = true;
++    // Холст под страницей белый (по умолчанию — прозрачный, а окно
++    // прозрачности не показывает: незакрашенное выходило чёрным).
++    prefs.shell_background_color_rgba = [1.0, 1.0, 1.0, 1.0];
+     // Дальше — только настольным системам: на freeos это не проверялось.
+     if cfg!(target_os = "freeos") {
+         return prefs;
+@@ -246,9 +249,6 @@ pub fn preferences() -> servo::Preferences {
+     // 3D-страницы (three.js и подобные требуют WebGL2). Рисуется только с
+     // видеокартой: программный вывод подключения к ней не даёт.
+     prefs.dom_webgl2_enabled = true;
+-    // Холст под страницей белый (по умолчанию — прозрачный, а окно
+-    // прозрачности не показывает: незакрашенное выходило чёрным).
+-    prefs.shell_background_color_rgba = [1.0, 1.0, 1.0, 1.0];
+     // Вёрстка и фоновые задачи в несколько потоков: процессоров обычно много
+     // (по умолчанию у Servo 3 и 4). Число потоков вёрстки — по процессорам
+     // (до 0.9 это значило -1).
+diff --git a/obsos-core/src/window.rs b/obsos-core/src/window.rs
+index fd47a4e..a7e1524 100644
+--- a/obsos-core/src/window.rs
++++ b/obsos-core/src/window.rs
+@@ -221,6 +221,8 @@ impl PageFrame {
+ /// Чем кончилось окно выбора файла.
+ pub enum DialogAnswer {
+     Chosen(String),
++    /// Несколько файлов (`open_dialog` с `multiple`).
++    Several(Vec<String>),
+     Cancelled,
+ }
+ 
+@@ -272,6 +274,12 @@ pub trait Platform: Send + Sync {
+     fn save_dialog(&self, owner: &Window, title: &str, dir: &str, name: &str) -> Result<FileDialog, String>;
+     /// «Выбор папки».
+     fn folder_dialog(&self, owner: &Window, title: &str, dir: &str) -> Result<FileDialog, String>;
++    /// «Открыть» для `<input type=file>`: расширения без точки (пусто —
++    /// любые файлы), можно ли несколько. Ошибка — окна у платформы нет,
++    /// оболочка покажет своё.
++    fn open_dialog(&self, _owner: &Window, _title: &str, _dir: &str, _exts: &[String], _multiple: bool) -> Result<FileDialog, String> {
++        Err(String::from("no system file dialog"))
++    }
+     /// Файл с лицензиями (страница obsos://licenses).
+     fn notice_path(&self) -> String;
+     /// Шрифт интерфейса системы (TTF) для оболочки; `None` — встроенный.
+diff --git a/obsos-fossai/src/window.rs b/obsos-fossai/src/window.rs
+index 4e37fe6..0de74eb 100644
+--- a/obsos-fossai/src/window.rs
++++ b/obsos-fossai/src/window.rs
+@@ -217,6 +217,7 @@ const SYS_READ: usize = 6;
+ const SYS_CLOSE: usize = 7;
+ const SYS_PIPE: usize = 39;
+ const SYS_LAUNCH: usize = 40;
++const SYS_KILL: usize = 60;
+ const ERR_AGAIN: isize = -17;
+ 
+ /// Аргумент `SYS_LAUNCH` (ABI `Launch`): команда и концы каналов.
+@@ -246,6 +247,9 @@ fn close_fd(fd: isize) {
+ /// (договор программы выбора файла). Каналы ядра неблокирующие — `poll` не
+ /// ждёт.
+ struct FileDialog {
++    task: isize,
++    /// Ответ получен: окно закрывается само.
++    answered: bool,
+     out: isize,
+     pending: Vec<u8>,
+ }
+@@ -269,6 +273,32 @@ impl FileDialog {
+         Self::start(&format!("mode\tfolder\nowner\t{owner}\ntag\tobsos\ntitle\t{}\ndir\t{}\n", clean(title), clean(dir)))
+     }
+ 
++    /// «Открыть»: свои расширения страницы (`accept`) первыми, за ними «Все
++    /// файлы»; без `accept` — только «Все файлы».
++    fn open(owner: i64, title: &str, dir: &str, exts: &[String], multiple: bool) -> Result<FileDialog, String> {
++        let clean = |t: &str| t.replace(['\n', '\r', '\t'], " ");
++        let mut request = format!("mode\topen\nowner\t{owner}\ntag\tobsos\ntitle\t{}\ndir\t{}\n", clean(title), clean(dir));
++        if multiple {
++            request.push_str("multi\t1\n");
++        }
++        let mut list = String::new();
++        for ext in exts {
++            let ext = clean(ext.trim().trim_start_matches('.'));
++            // `image/*` — сотни расширений: запрос окну не длиннее 16 КБ.
++            if !ext.is_empty() && list.len() + ext.len() < 4096 {
++                if !list.is_empty() {
++                    list.push(';');
++                }
++                list.push_str(&ext);
++            }
++        }
++        if !list.is_empty() {
++            request.push_str(&format!("filter\tПодходящие файлы\t{list}\n"));
++        }
++        request.push_str("filter\tВсе файлы\t\nindex\t0\n");
++        Self::start(&request)
++    }
++
+     fn start(request: &str) -> Result<FileDialog, String> {
+         let (in_read, in_write) = pipe().ok_or("канал не создаётся")?;
+         let Some((out_read, out_write)) = pipe() else {
+@@ -311,7 +341,7 @@ impl FileDialog {
+         }
+         close_fd(in_write);
+         println!("browser: file dialog #{task} started");
+-        Ok(FileDialog { out: out_read, pending: Vec::new() })
++        Ok(FileDialog { task, answered: false, out: out_read, pending: Vec::new() })
+     }
+ 
+ }
+@@ -333,7 +363,12 @@ impl PendingDialog for FileDialog {
+             let line: Vec<u8> = self.pending.drain(..=end).collect();
+             let line = String::from_utf8_lossy(&line[..line.len() - 1]).into_owned();
+             if let Some(rest) = line.strip_prefix("\x1efiledlg-answer\t") {
++                self.answered = true;
+                 return Some(match rest.split_once('\t') {
++                    // Несколько файлов — пути подряд через табуляцию.
++                    Some(("ok", paths)) if paths.contains('\t') => {
++                        DialogAnswer::Several(paths.split('\t').filter(|p| !p.is_empty()).map(String::from).collect())
++                    }
+                     Some(("ok", path)) if !path.is_empty() => DialogAnswer::Chosen(path.to_string()),
+                     _ => DialogAnswer::Cancelled,
+                 });
+@@ -341,12 +376,18 @@ impl PendingDialog for FileDialog {
+                 println!("{line}");
+             }
+         }
++        self.answered |= ended;
+         ended.then_some(DialogAnswer::Cancelled)
+     }
+ }
+ 
+ impl Drop for FileDialog {
+     fn drop(&mut self) {
++        // Просьба снята (вкладка закрыта, страница ушла) — окно не остаётся.
++        if !self.answered {
++            // SAFETY: вызов без адресов.
++            unsafe { syscall3(SYS_KILL, self.task as usize, 0, 0) };
++        }
+         close_fd(self.out);
+     }
+ }
+@@ -421,6 +462,10 @@ impl Platform for FossAi {
+         FileDialog::folder(owner.id(), title, dir).map(|d| Box::new(d) as obsos_core::window::FileDialog)
+     }
+ 
++    fn open_dialog(&self, owner: &obsos_core::window::Window, title: &str, dir: &str, exts: &[String], multiple: bool) -> Result<obsos_core::window::FileDialog, String> {
++        FileDialog::open(owner.id(), title, dir, exts, multiple).map(|d| Box::new(d) as obsos_core::window::FileDialog)
++    }
++
+     fn notice_path(&self) -> String {
+         String::from("/opt/obsos/share/NOTICE.md")
+     }
+diff --git a/xtask/src/main.rs b/xtask/src/main.rs
+index f717819..cc58134 100644
+--- a/xtask/src/main.rs
++++ b/xtask/src/main.rs
+@@ -170,6 +170,19 @@ const SCRIPT_EDITS: &[Edit] = &[
+         new: "        // __obsos__: без паники (patches/README.md).\n        if self.upgrade_transaction.get().is_some_and(|current| &*current == transaction) {\n            self.upgrade_transaction.set(None);\n        }\n",
+         count: 1,
+     },
++    // Отправка выбранного файла (XMLHttpRequest, fetch с File/Blob). Везде.
++    Edit {
++        file: "fetch/body.rs",
++        old: "        if let SendableBody::Stream {\n            source: BodySource::Null,\n            stream,\n            task_source,\n        } = &self.body\n",
++        new: "        // __obsos__: и у файла с диска (`<input type=file>`) - не только у\n        // чужого ReadableStream: без него первый же кусок ронял поток\n        // страницы, и файл не отправлялся (patches/README.md).\n        if let SendableBody::Stream {\n            stream, task_source, ..\n        } = &self.body\n",
++        count: 1,
++    },
++    Edit {
++        file: "fetch/body.rs",
++        old: "                rooted_stream.acquire_default_reader(cx)\n                    .expect(\"Couldn't acquire a reader for the body stream.\");\n",
++        new: "                if rooted_stream.is_locked() {\n                    return;\n                }\n                rooted_stream.acquire_default_reader(cx)\n                    .expect(\"Couldn't acquire a reader for the body stream.\");\n",
++        count: 1,
++    },
+ ];
+ 
+ const NET_EDITS: &[Edit] = &[

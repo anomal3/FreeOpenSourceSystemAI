@@ -37,6 +37,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use user_progs::{
     Args, FileWriter, Line, close, config_path, exit, http, open, print, println, read, time_now,
     uptime_ms,
@@ -71,10 +73,15 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     let mut at = 1;
     let mut ca = None;
     let mut sha = false;
+    let mut post = None;
     loop {
         match args.get(at) {
             Some("--ca") => {
                 ca = args.get(at + 1);
+                at += 2;
+            }
+            Some("--post") => {
+                post = args.get(at + 1);
                 at += 2;
             }
             Some("--sha256") => {
@@ -86,12 +93,58 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
     }
     let Some(url) = args.get(at) else {
         println("usage: fetch [--ca file] [--sha256] <url> [file|-]");
+        println("       fetch [--ca file] --post <file> <url>");
         println("  '-' counts the bytes and throws them away");
         println("  http:// and https:// ; the roots come from /etc/ca.pem or --ca");
         println("  --sha256 hashes the body on the way, as sysupdate does");
+        println("  --post sends the file as application/octet-stream and prints the answer");
         exit(2);
     };
+    if let Some(file) = post {
+        exit(send(url, file, ca));
+    }
     exit(fetch(url, args.get(at + 1), ca, sha));
+}
+
+/// `--post` (23.12): the file whole, the way `ddk submit` and `bugreport`
+/// send theirs.
+fn send(url: &str, file: &str, ca: Option<&str>) -> i64 {
+    let mut info = user_abi::Stat::default();
+    let fd = open(file);
+    if fd < 0 || user_progs::stat(file, &mut info) != 0 {
+        Line::to_log().str("fetch: cannot read ").str(file).end();
+        return 1;
+    }
+    let mut data = alloc::vec![0u8; info.size as usize];
+    let mut got = 0;
+    while got < data.len() {
+        let step = read(fd, &mut data[got..]);
+        if step <= 0 {
+            break;
+        }
+        got += step as usize;
+    }
+    close(fd);
+    let mut trust = roots(ca).map(|roots| {
+        // SAFETY: the static belongs to this single-threaded program.
+        let buffers = unsafe { &mut *core::ptr::addr_of_mut!(TLS_IO) };
+        http::Trust { buffers, roots, now: time_now() as i64 }
+    });
+    // SAFETY: as above.
+    let mut io = unsafe { http::Buffers { wire: &mut *core::ptr::addr_of_mut!(WIRE), body: &mut *core::ptr::addr_of_mut!(BODY) } };
+    let mut answer = [0u8; 2048];
+    match http::post(url, "application/octet-stream", &data[..got], trust.as_mut(), &mut io, &mut answer) {
+        Ok(response) => {
+            let length = (response.length as usize).min(answer.len());
+            Line::new().str("fetch: sent ").num(got as u64).str(" bytes, status ").num(u64::from(response.status)).end();
+            println(core::str::from_utf8(&answer[..length]).unwrap_or("<binary>"));
+            i64::from(!(200..300).contains(&response.status))
+        }
+        Err(err) => {
+            Line::to_log().str("fetch: ").str(err.text()).end();
+            1
+        }
+    }
 }
 
 fn fetch(url: &str, target: Option<&str>, ca: Option<&str>, sha: bool) -> i64 {

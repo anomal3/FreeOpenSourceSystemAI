@@ -673,10 +673,10 @@ pub fn builtins(arch: Arch) -> PathBuf {
 /// `drmprobe`/`nvkprobe` (18.11.2026) — узел DRM nouveau для NVK (общий
 /// `drmprobe.h` рядом); `amdprobe` (22.11.2026) — узел DRM amdgpu для RADV. `evdevprobe` (24.11.2026) —
 /// геймпад `/dev/input/event0` и его sysfs так, как их читает `winebus.sys` Proton.
-const LINUX_PROGRAMS: [&str; 19] = [
+const LINUX_PROGRAMS: [&str; 20] = [
     "hello", "futexv", "sigasync", "shmprobe", "wow32probe", "netlinkprobe", "ntsyncprobe", "heapgrow", "rwxprobe",
     "futexlat", "hangprobe", "drmprobe", "nvkprobe", "forkpoll", "tlblat", "rdlat", "evdevprobe", "prioprobe",
-    "amdprobe",
+    "amdprobe", "nativeout",
 ];
 
 /// Общие флаги проверочных программ Linux.

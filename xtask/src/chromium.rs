@@ -69,6 +69,10 @@ const COMMON_FILES: [&str; 7] = [
     "locales/en-US.pak",
 ];
 
+/// Языки интерфейса (23.12, Роман: «не могу поставить русский»): в пакете был
+/// один английский. Все языки `chromium-l10n` - 118 МБ, поэтому частые.
+const LOCALES: [&str; 13] = ["ru", "en-GB", "uk", "de", "fr", "es", "it", "pl", "pt-BR", "tr", "zh-CN", "ja", "ko"];
+
 /// Шрифты: каталог в пакетах Debian и `fonts.conf`, который смотрит в
 /// `/opt/chromium/fonts`.
 const FONT_DIR: &str = "usr/share/fonts/truetype/dejavu/";
@@ -174,11 +178,14 @@ const UA_RULES: &str = r#"[{
 "#;
 
 /// Пакеты: путь в архиве и SHA-256 из `Packages` bookworm (снимок 20261020).
-const PACKAGES: [(&str, &str); 112] = [
+const PACKAGES: [(&str, &str); 114] = [
     ("pool/main/a/at-spi2-core/at-spi2-common_2.46.0-5_all.deb", "441bc1c6cefdc01f519310abf55823deb868898480dee09a05aa44e8c83cabc2"),
     ("pool/main/c/chromium/chromium_150.0.7871.100-1~deb12u1_amd64.deb", "9eb054fb52bbcd7a8c6407484be2337298ff8b1e19af14af2e7b497fa190ce4f"),
     // Данные ICU, снимки V8, ресурсы и en-US (см. [`COMMON_FILES`]).
     ("pool/main/c/chromium/chromium-common_150.0.7871.100-1~deb12u1_amd64.deb", "31326f6b71ce20a52e7bea9792bf7135d4ff802e1cdbc250960b1b46729998d2"),
+    // Языки интерфейса (23.12, см. [`LOCALES`]) и локаль C.UTF-8.
+    ("pool/main/c/chromium/chromium-l10n_150.0.7871.100-1~deb12u1_all.deb", "53a0c03daea886b9229279170cead35817f786113c9a0f6ac6a01b716ccbf538"),
+    ("pool/main/g/glibc/libc-bin_2.36-9+deb12u14_amd64.deb", "e667401af91fad95f15b3ebd25d1abd8373fd18b00dc32219678413170544e84"),
     ("pool/main/f/fontconfig/fontconfig_2.14.1-4_amd64.deb", "010e57c24a983eecc39aab8a84219a716c10901e03bacd1927331388656f890f"),
     ("pool/main/f/fontconfig/fontconfig-config_2.14.1-4_amd64.deb", "281c66e46b95f045a0282a6c7a03b33de0e9a08d016897a759aaf4a04adfddbe"),
     ("pool/main/f/fonts-dejavu/fonts-dejavu-core_2.37-6_all.deb", "8892669e51aab4dc56682c8e39d8ddb7d70fad83c369344e1e240bf3ca22bb76"),
@@ -345,7 +352,8 @@ pub fn build(arch: Arch) -> Result<()> {
 
     for (path, node) in &extra {
         if let Some(name) = path.strip_prefix("usr/lib/chromium/") {
-            let wanted = name == "chromium" || COMMON_FILES.contains(&name);
+            let locale = name.strip_prefix("locales/").and_then(|file| file.strip_suffix(".pak"));
+            let wanted = name == "chromium" || COMMON_FILES.contains(&name) || locale.is_some_and(|l| LOCALES.contains(&l));
             if wanted && matches!(node, Node::File { .. }) {
                 if let Some((data, mode)) = follow(&extra, path, 0) {
                     files.push((format!("chrome/{name}"), data.clone(), mode));
@@ -366,6 +374,22 @@ pub fn build(arch: Arch) -> Result<()> {
         files.push((String::from("fonts/NotoColorEmoji.ttf"), data.clone(), mode));
     } else {
         bail!("в пакетах нет {EMOJI_FONT}");
+    }
+    // C.UTF-8 корня Debian нет, а в локали «C» Chromium теряет кириллицу в
+    // именах файлов: данные - из libc-bin, и под именем ru_RU (LOCPATH).
+    let mut locale_files = 0;
+    for path in extra.keys() {
+        if let Some(rest) = path.strip_prefix("usr/lib/locale/C.utf8/") {
+            if let Some((data, mode)) = follow(&extra, path, 0) {
+                for name in ["C.utf8", "ru_RU.utf8", "en_US.utf8"] {
+                    files.push((format!("locale/{name}/{rest}"), data.clone(), mode));
+                }
+                locale_files += 1;
+            }
+        }
+    }
+    if locale_files == 0 || !files.iter().any(|(path, _, _)| path == "chrome/locales/ru.pak") {
+        bail!("chromium: в пакетах нет локали C.utf8 или языка ru");
     }
     files.push((String::from("fonts/fonts.conf"), FONTS_CONF.as_bytes().to_vec(), 0o644));
     // Sound (27.11): ALSA settings of libasound2-data and our own - as for
@@ -422,6 +446,9 @@ pub fn build(arch: Arch) -> Result<()> {
     // Chromium 150 сам переписывает на https и на сервере только с HTTP
     // (`svn…:9999`, 29.10) получает обрыв рукопожатия без отката на http.
     // Сайты с https перенаправляют на него сами.
+    // `--test-type` (23.12): песочницы Chromium здесь нет (ядру не хватает
+    // пространств имён и seccomp, docs/roadmap/2026-12-23.md) - это сказано в
+    // описании пакета, а полоса о ключе командной строки человеку не поможет.
     // Zygote включён (30.10, очередь «попробовать», пункт 1): GPU и служебные
     // процессы рождает несандбоксный zygote, страницы — обычный; страница —
     // `fork` готовой заготовки, без `execve` и загрузки сотни библиотек.
@@ -429,15 +456,21 @@ pub fn build(arch: Arch) -> Result<()> {
         # Chromium (фазы 71h, 71i): библиотеки и шрифты — рядом, песочницы нет.\n\
         export LD_LIBRARY_PATH=/opt/chromium/lib:/opt/chromium/lib/pipewire-0.3\n\
         export FONTCONFIG_FILE=/opt/chromium/fonts/fonts.conf\n\
-        export XDG_RUNTIME_DIR=/run/user/0\n\
-        export WAYLAND_DISPLAY=wayland-0\n\
-        # The session bus: dbus-daemon started by bin/fossai-screencast (28.11).\n\
-        export DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/0/bus\n\
         export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket\n\
         # Профиль и сокет профиля — в $HOME (дом того, кто вошёл): новое\n\
         # в / легло бы в корень Debian и пережило бы удаление пакета.\n\
         export HOME=${HOME:-/root}\n\
-        export TMPDIR=${TMPDIR:-$HOME}\n\
+        # A runtime directory of this person (23.12): /run/user/0 belongs to\n\
+        # whoever started Chromium first, and the bus, PipeWire and\n\
+        # fossai-portal (the file window!) did not start for anybody else.\n\
+        # The kernel Wayland socket is named by its full path.\n\
+        export WAYLAND_DISPLAY=/run/user/0/wayland-0\n\
+        export XDG_RUNTIME_DIR=$HOME/.cache/chromium-run\n\
+        mkdir -p \"$XDG_RUNTIME_DIR\" && chmod 700 \"$XDG_RUNTIME_DIR\"\n\
+        # Its temporary folders too: org.chromium.Chromium.* lay in the home.\n\
+        export TMPDIR=$XDG_RUNTIME_DIR\n\
+        # The session bus: dbus-daemon started by bin/fossai-screencast (28.11).\n\
+        export DBUS_SESSION_BUS_ADDRESS=unix:path=$XDG_RUNTIME_DIR/bus\n\
         # Our xdg-open first (29.11): files and folders to FossAi programs;\n\
         # PWA shortcuts start this launcher, not the bare binary.\n\
         export PATH=/opt/chromium/bin:$PATH\n\
@@ -456,7 +489,7 @@ pub fn build(arch: Arch) -> Result<()> {
         # ScreenCast portal and PipeWire only under XDG_SESSION_TYPE=wayland;\n\
         # bin/fossai-screencast starts the bus, PipeWire and fossai-portal.\n\
         export XDG_SESSION_TYPE=wayland\n\
-        export PIPEWIRE_RUNTIME_DIR=/run/user/0 PIPEWIRE_CONFIG_DIR=/opt/chromium/share/pipewire\n\
+        export PIPEWIRE_RUNTIME_DIR=$XDG_RUNTIME_DIR PIPEWIRE_CONFIG_DIR=/opt/chromium/share/pipewire\n\
         export SPA_PLUGIN_DIR=/opt/chromium/lib/spa-0.2 PIPEWIRE_MODULE_DIR=/opt/chromium/lib/pipewire-0.3\n\
         case \" $* \" in *\" --headless\"*) ;; *) \"$BASH\" /opt/chromium/bin/fossai-screencast ;; esac\n\
         platform=--ozone-platform=wayland\n\
@@ -470,9 +503,46 @@ pub fn build(arch: Arch) -> Result<()> {
           [ -z \"$ua_mode\" ] && [ -r \"$f\" ] || continue\n\
           while IFS= read -r l; do case $l in user_agent=*) ua_mode=${l#user_agent=} ;; esac; done < \"$f\"\n\
         done\n\
+        # The extension is loaded from the person's own directory (23.12):\n\
+        # Chromium writes the index of rules.json next to it, and /opt is not\n\
+        # writable - 'Internal error while parsing rules' on every start.\n\
+        ext=$HOME/.cache/chromium-fossai/ua\n\
+        mkdir -p \"$ext\"\n\
+        for f in manifest.json ua.js rules.json; do\n\
+          want=$(< /opt/chromium/share/fossai-ua/$f); have=\n\
+          [ -r \"$ext/$f\" ] && have=$(< \"$ext/$f\")\n\
+          [ \"$want\" = \"$have\" ] || printf '%s\\n' \"$want\" > \"$ext/$f\"\n\
+        done\n\
+        # The language (23.12): of the system - Russian; the key\n\
+        # chromium/language (reg set user chromium/language en-US); or the\n\
+        # first of 'Preferred languages' of Chromium's own settings, once the\n\
+        # person has changed that list (Chromium for Linux has no switch of\n\
+        # its own, it asks LANGUAGE). From the next start.\n\
+        lang=\n\
+        for f in \"$HOME/.config/registry/chromium.reg\" /etc/registry/chromium.reg; do\n\
+          [ -z \"$lang\" ] && [ -r \"$f\" ] || continue\n\
+          while IFS= read -r l; do case $l in language=*) lang=${l#language=} ;; esac; done < \"$f\"\n\
+        done\n\
+        if [ -z \"$lang\" ]; then\n\
+          list=; prefs=$HOME/.config/chromium/Default/Preferences; seen=$HOME/.cache/chromium-fossai/languages\n\
+          if [ -r \"$prefs\" ]; then\n\
+            l=$(< \"$prefs\")\n\
+            case $l in *'\"selected_languages\":\"'*) list=${l#*'\"selected_languages\":\"'}; list=${list%%'\"'*} ;; esac\n\
+          fi\n\
+          if [ -r \"$seen\" ]; then\n\
+            [ \"$list\" != \"$(< \"$seen\")\" ] && lang=${list%%,*}\n\
+          else\n\
+            printf '%s' \"$list\" > \"$seen\"\n\
+          fi\n\
+        fi\n\
+        lang=${lang:-ru}\n\
+        [ -r \"/opt/chromium/chrome/locales/$lang.pak\" ] || lang=${lang%%-*}\n\
+        [ \"$lang\" = en ] && lang=en-US\n\
+        [ -r \"/opt/chromium/chrome/locales/$lang.pak\" ] || lang=en-US\n\
+        { export LOCPATH=/opt/chromium/locale LC_ALL=ru_RU.UTF-8 LANG=ru_RU.UTF-8 LANGUAGE=${lang/-/_}; } 2>/dev/null\n\
         ua=()\n\
-        case $ua_mode in linux|Linux|off|0) ;; *) ua=(\"--user-agent=$WINDOWS_UA\" --load-extension=/opt/chromium/share/fossai-ua) ;; esac\n\
-        exec /opt/chromium/chrome/chromium --no-sandbox --disable-gpu $platform \\\n\
+        case $ua_mode in linux|Linux|off|0) ;; *) ua=(\"--user-agent=$WINDOWS_UA\" \"--load-extension=$ext\") ;; esac\n\
+        exec /opt/chromium/chrome/chromium --no-sandbox --test-type --disable-gpu $platform \\\n\
           --no-first-run --no-default-browser-check --password-store=basic --ipc-connection-timeout=120 \"${ua[@]}\" \\\n\
           --enable-features=WebRTCPipeWireCapturer --disable-features=HttpsUpgrades,OmniboxDefaultTypedNavigationsToHttps,DisableLoadExtensionCommandLineSwitch \"$@\"\n";
     let script = script.replace("$WINDOWS_UA", WINDOWS_UA);
@@ -485,7 +555,7 @@ pub fn build(arch: Arch) -> Result<()> {
 
     let mut builder = Builder::new(Kind::Package, "chromium", "150");
     builder.field("summary", "Chromium 150 from Debian 12 with the libraries it loads; windows through the kernel Wayland server");
-    builder.field("about", "Chromium для программ Linux: в окне стола и без окна");
+    builder.field("about", "Chromium для программ Linux: в окне стола и без окна. Песочницы страниц нет: они работают с правами вашей учётной записи");
     // Строка в меню «FossAi» и значок на столе (фаза 71i): запуск — через
     // bash корня Debian, как из терминала.
     builder.field("caption", "Chromium");

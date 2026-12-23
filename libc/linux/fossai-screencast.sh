@@ -21,8 +21,19 @@ log() {
 	if [ -w /dev/kmsg ]; then printf 'screencast: %s\n' "$*" > /dev/kmsg; else printf 'screencast: %s\n' "$*" >&2; fi
 }
 
+# The directory outlives a restart of the machine: a number from the last
+# session may belong to any other program now, so its name is checked too
+# (23.12: the portal "was running" and the file window never opened).
 alive() {
-	[ -f "$L/$1.pid" ] && kill -0 "$(< "$L/$1.pid")" 2> /dev/null
+	local pid name=$1 cmd=
+	[ -f "$L/$name.pid" ] || return 1
+	pid=$(< "$L/$name.pid")
+	kill -0 "$pid" 2> /dev/null || return 1
+	IFS= read -r -d '' cmd < "/proc/$pid/cmdline" 2> /dev/null
+	case $name:$cmd in
+	dbus:*dbus-daemon*|pipewire:*pipewire*|portal:*fossai-portal*) return 0 ;;
+	esac
+	return 1
 }
 
 # The output of a service: its log file and (pipewire, dbus - their
