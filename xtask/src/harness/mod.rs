@@ -1351,9 +1351,6 @@ fn execute(
     } else {
         String::new()
     };
-    // `{exfat}` — внешний диск exFAT (20.11), распакованный заново: гость в
-    // него пишет, а стенд потом проверяет его чужим `fsck.exfat`.
-    let exfat_arg = if scenario.extra.iter().any(|s| s.contains("{exfat}")) {
     // `{wlstick}` — a stick from another computer with the file of the maker
     // (23.12, `driver-wl-offline`).
     let wlstick_arg = if scenario.extra.iter().any(|s| s.contains("{wlstick}")) {
@@ -1364,6 +1361,9 @@ fn execute(
     } else {
         String::new()
     };
+    // `{exfat}` — внешний диск exFAT (20.11), распакованный заново: гость в
+    // него пишет, а стенд потом проверяет его чужим `fsck.exfat`.
+    let exfat_arg = if scenario.extra.iter().any(|s| s.contains("{exfat}")) {
         let image = paths::test_dir().join(format!("{prefix}-exfat.img"));
         stick::build_exfat(&image)?;
         crate::util::qemu_path(&image)?
@@ -4454,6 +4454,35 @@ fn prepare_installed_disk(arch: Arch, release: bool) -> Result<PathBuf> {
     Ok(disk)
 }
 
+/// `FOSSAI_OLD_ISO=<файл>` (23.12): ISO прошлого выпуска - `iso-install` ставит
+/// с него, а сценарии обновления берут из него настоящие старые пакеты. Так
+/// проверяется переход, который делает машина пользователя: его начинает
+/// `sysupdate` прошлого выпуска.
+fn old_iso() -> Option<PathBuf> {
+    std::env::var_os("FOSSAI_OLD_ISO").filter(|value| !value.is_empty()).map(PathBuf::from)
+}
+
+/// Пакет, который уже стоит: файлы в `/opt/<имя>` и запись реестра (она и есть
+/// манифест).
+fn preinstall(fs: &mut crate::statefs::StateVolume, name: &str, bytes: &[u8]) -> Result<()> {
+    let header = fpk::Header::parse(bytes).map_err(|err| anyhow::anyhow!("{name}: {err:?}"))?;
+    let start = header.manifest_offset() as usize;
+    let manifest = fpk::Manifest::parse(&header, &bytes[start..start + header.manifest_len as usize]).map_err(|err| anyhow::anyhow!("{name}: {err:?}"))?;
+    let mut put = |path: String, data: &[u8], mode: u16| -> Result<()> {
+        fs.remove_path(&path)?;
+        fs.write_file_path(&path, data, mode, 0, 0)?;
+        Ok(())
+    };
+    let mut at = header.payload_offset() as usize;
+    for entry in manifest.files() {
+        let entry = entry.map_err(|err| anyhow::anyhow!("{name}: {err:?}"))?;
+        let size = entry.size as usize;
+        put(format!("opt/{name}/{}", entry.path), &bytes[at..at + size], entry.mode)?;
+        at += size;
+    }
+    put(format!("var/lib/pkg/{name}.pkg"), manifest.text().as_bytes(), 0o644)
+}
+
 /// Собрать репозиторий для стенда: годный и, подкаталогом, с чужой подписью.
 ///
 /// Версия — [`NET_UPDATE_VERSION`], и она **выше** той, что несёт обновление в
@@ -4462,6 +4491,10 @@ fn prepare_installed_disk(arch: Arch, release: bool) -> Result<PathBuf> {
 /// запретом отката — то есть проверка сети утонула бы в проверке версий.
 fn prepare_repo(built: &build::Built, scenario: &str) -> Result<()> {
     let (arch, release) = (built.arch, built.release);
+    // 21.12: `ddk-rust*` and `ddk-settings` - Rust for drivers too.
+    let ddk = scenario.starts_with("ddk-");
+    let ddk_rust = scenario.starts_with("ddk-rust") || scenario == "ddk-settings";
+    let wl = scenario == "broadcom-wl";
     let dir = paths::test_repo_dir(arch, release);
     // packages-autorefresh (23.12): the system is this release already, only
     // its packages are old.
@@ -4483,6 +4516,28 @@ fn prepare_repo(built: &build::Built, scenario: &str) -> Result<()> {
     // `mirror=`; it never goes into a release.
     let wl = if wl { Some(crate::broadcom_wl::package(arch, release)?) } else { None };
     crate::components::build_stand(arch, &dir, ddk.as_deref(), ddk_rust.as_deref(), wl.as_deref())?;
+    // 23.12: the release `tools` (`tools/` of the mirror). `components-tools`:
+    // a newer demo there than next to the index; `update-packages`: what the
+    // release has for the programs of the machine it updates.
+    let tools = match scenario {
+        "components-tools" => vec![("demo", "Пробный компонент", crate::components::demo_package("1.1", " of the release tools"))],
+        "update-packages" | "update-from-release" | "packages-autorefresh" => {
+            let obsos = crate::package::servo_live(arch)?.context("нет build/linux/servo-browser-x86_64")?;
+            let wordcraft = crate::craft::packages(arch)?.into_iter().find(|(file, _)| file.starts_with("wordcraft-")).context("нет собранного WordCraft")?.1;
+            vec![
+                ("demo", "Пробный компонент", crate::components::demo_package("1.0", " of the new release")),
+                ("obsos", "OBSOS", obsos),
+                ("wordcraft", "WordCraft", wordcraft),
+            ]
+        }
+        "craft-update" => {
+            let app = crate::craft::apps()?.into_iter().find(|app| app.name == "wordcraft").context("versions.toml: нет wordcraft")?;
+            let (_, bytes) = crate::craft::package(&app, arch)?.context("craft-update: WordCraft не собран (cargo xtask craft --app wordcraft)")?;
+            vec![("wordcraft", "WordCraft", bytes)]
+        }
+        _ => Vec::new(),
+    };
+    crate::components::build_stand_tools(arch, &dir, &tools)?;
     if wl.is_some() {
         let tarball = crate::broadcom_wl::stand_tarball()?;
         let fetch = dir.join("fetch");
@@ -4603,35 +4658,6 @@ fn place_dotnet(disk_path: &std::path::Path, with_sdk: bool) -> Result<()> {
     let mut files: Vec<(&str, PathBuf)> = vec![(crate::dotnet::PACKAGE_FILE, crate::dotnet::package_path())];
     if with_sdk {
         files.push((crate::dotnet::LINUX_PACKAGE_FILE, crate::dotnet::linux_package_path()));
-/// `FOSSAI_OLD_ISO=<файл>` (23.12): ISO прошлого выпуска - `iso-install` ставит
-/// с него, а сценарии обновления берут из него настоящие старые пакеты. Так
-/// проверяется переход, который делает машина пользователя: его начинает
-/// `sysupdate` прошлого выпуска.
-fn old_iso() -> Option<PathBuf> {
-    std::env::var_os("FOSSAI_OLD_ISO").filter(|value| !value.is_empty()).map(PathBuf::from)
-}
-
-/// Пакет, который уже стоит: файлы в `/opt/<имя>` и запись реестра (она и есть
-/// манифест).
-fn preinstall(fs: &mut crate::statefs::StateVolume, name: &str, bytes: &[u8]) -> Result<()> {
-    let header = fpk::Header::parse(bytes).map_err(|err| anyhow::anyhow!("{name}: {err:?}"))?;
-    let start = header.manifest_offset() as usize;
-    let manifest = fpk::Manifest::parse(&header, &bytes[start..start + header.manifest_len as usize]).map_err(|err| anyhow::anyhow!("{name}: {err:?}"))?;
-    let mut put = |path: String, data: &[u8], mode: u16| -> Result<()> {
-        fs.remove_path(&path)?;
-        fs.write_file_path(&path, data, mode, 0, 0)?;
-        Ok(())
-    };
-    let mut at = header.payload_offset() as usize;
-    for entry in manifest.files() {
-        let entry = entry.map_err(|err| anyhow::anyhow!("{name}: {err:?}"))?;
-        let size = entry.size as usize;
-        put(format!("opt/{name}/{}", entry.path), &bytes[at..at + size], entry.mode)?;
-        at += size;
-    }
-    put(format!("var/lib/pkg/{name}.pkg"), manifest.text().as_bytes(), 0o644)
-}
-
         files.push((crate::dotnet::SDK_PACKAGE_FILE, crate::dotnet::sdk_package_path()));
     } else {
         crate::dotnet::build_icu()?;
@@ -4640,10 +4666,6 @@ fn preinstall(fs: &mut crate::statefs::StateVolume, name: &str, bytes: &[u8]) ->
     }
     // The Debian root of this build in /media (`pkg install debian` by name):
     // the one the disk was installed with may predate its `permissions`.
-    // 21.12: `ddk-rust*` and `ddk-settings` - Rust for drivers too.
-    let ddk = scenario.starts_with("ddk-");
-    let ddk_rust = scenario.starts_with("ddk-rust") || scenario == "ddk-settings";
-    let wl = scenario == "broadcom-wl";
     let debian = crate::debian::package_path();
     if debian.is_file() {
         let bytes = std::fs::read(&debian).with_context(|| format!("{}: не читается", debian.display()))?;
@@ -4661,28 +4683,6 @@ fn preinstall(fs: &mut crate::statefs::StateVolume, name: &str, bytes: &[u8]) ->
 }
 
 /// Корень стенда - гостю в `/etc/ca.pem` (без `/etc/update.cfg`): ядро
-    // 23.12: the release `tools` (`tools/` of the mirror). `components-tools`:
-    // a newer demo there than next to the index; `update-packages`: what the
-    // release has for the programs of the machine it updates.
-    let tools = match scenario {
-        "components-tools" => vec![("demo", "Пробный компонент", crate::components::demo_package("1.1", " of the release tools"))],
-        "update-packages" | "update-from-release" | "packages-autorefresh" => {
-            let obsos = crate::package::servo_live(arch)?.context("нет build/linux/servo-browser-x86_64")?;
-            let wordcraft = crate::craft::packages(arch)?.into_iter().find(|(file, _)| file.starts_with("wordcraft-")).context("нет собранного WordCraft")?.1;
-            vec![
-                ("demo", "Пробный компонент", crate::components::demo_package("1.0", " of the new release")),
-                ("obsos", "OBSOS", obsos),
-                ("wordcraft", "WordCraft", wordcraft),
-            ]
-        }
-        "craft-update" => {
-            let app = crate::craft::apps()?.into_iter().find(|app| app.name == "wordcraft").context("versions.toml: нет wordcraft")?;
-            let (_, bytes) = crate::craft::package(&app, arch)?.context("craft-update: WordCraft не собран (cargo xtask craft --app wordcraft)")?;
-            vec![("wordcraft", "WordCraft", bytes)]
-        }
-        _ => Vec::new(),
-    };
-    crate::components::build_stand_tools(arch, &dir, &tools)?;
 /// добавляет его к корням Mozilla в `/etc/ssl/certs/ca-certificates.crt`
 /// программ Linux, и Wine ему доверяет.
 fn place_ca_root(disk_path: &std::path::Path) -> Result<()> {
@@ -4920,6 +4920,53 @@ fn prepare_drives(
                     crate::package::place_media_file(&disk, &name, &bytes)?;
                 }
             }
+            // 23.12: the machine of an earlier release - an older `edu` in
+            // `/media`, old packages to install in /var/tmp.
+            if matches!(scenario.name, "update-packages" | "update-from-release" | "packages-autorefresh") {
+                let edu = crate::package::edu_driver_version(arch, built.release, "0.9")?;
+                crate::package::place_media_file(&disk, "edu-1.0.fpk", &edu)?;
+                // The programs of an earlier release: stand-ins, or with
+                // FOSSAI_OLD_ISO=<release ISO> the real ones it carried.
+                let mut old = vec![
+                    ("obsos", crate::components::old_package("obsos", "0.1")),
+                    ("wordcraft", crate::components::old_package("wordcraft", "0.18.1.2")),
+                    ("demo", crate::components::demo_package("1.0", " of the old release")),
+                ];
+                if let Some(iso) = old_iso() {
+                    let bytes = std::fs::read(&iso).with_context(|| format!("не удалось прочитать {}", iso.display()))?;
+                    for (slot, short) in [(0, "OBSOS"), (1, "WORDCRAF")] {
+                        old[slot].1 = crate::release::package_of(&bytes, short)?.with_context(|| format!("{}: нет {short}", iso.display()))?.0;
+                    }
+                }
+                let mut fs = crate::statefs::StateVolume::open(&disk)?;
+                for (name, bytes) in &old {
+                    if scenario.name == "packages-autorefresh" {
+                        preinstall(&mut fs, name, bytes)?;
+                        continue;
+                    }
+                    let path = format!("var/tmp/{name}-old.fpk");
+                    fs.remove_path(&path)?;
+                    fs.write_file_path(&path, bytes, 0o644, 0, 0)?;
+                }
+                fs.finish()?;
+            }
+            // driver-find (23.12): the driver of the second card is only on the
+            // update server.
+            if scenario.name == "driver-find" {
+                for file in [String::from(crate::package::LDHOST_NET_FILE), crate::ldnetfw::file_name()] {
+                    crate::package::hide_media_file(&disk, &file)?;
+                }
+            }
+            // driver-wl-offline (23.12): every release medium has the open part
+            // of Broadcom wl; the bench disk is installed without it.
+            if scenario.name == "broadcom-wl" {
+                // The download path: nothing on the medium.
+                crate::package::hide_media_file(&disk, crate::broadcom_wl::FILE)?;
+            }
+            if scenario.name == "driver-wl-offline" {
+                let bytes = crate::broadcom_wl::package(arch, built.release)?;
+                crate::package::place_media_file(&disk, crate::broadcom_wl::FILE, &bytes)?;
+            }
             // drvd-firstboot-nonet (21.12): a package naming only cards with a
             // subsystem, as ldhost-wifi names brcmfmac's BCM4365.
             if scenario.name == "drvd-firstboot-nonet" {
@@ -5069,53 +5116,6 @@ fn prepare_drives(
                 // The others build what the environment says, as before.
                 let bytes = if hwsim {
                     let bytes = crate::ldhost_c::with_wifi(Some("hwsim"), || {
-            // 23.12: the machine of an earlier release - an older `edu` in
-            // `/media`, old packages to install in /var/tmp.
-            if matches!(scenario.name, "update-packages" | "update-from-release" | "packages-autorefresh") {
-                let edu = crate::package::edu_driver_version(arch, built.release, "0.9")?;
-                crate::package::place_media_file(&disk, "edu-1.0.fpk", &edu)?;
-                // The programs of an earlier release: stand-ins, or with
-                // FOSSAI_OLD_ISO=<release ISO> the real ones it carried.
-                let mut old = vec![
-                    ("obsos", crate::components::old_package("obsos", "0.1")),
-                    ("wordcraft", crate::components::old_package("wordcraft", "0.18.1.2")),
-                    ("demo", crate::components::demo_package("1.0", " of the old release")),
-                ];
-                if let Some(iso) = old_iso() {
-                    let bytes = std::fs::read(&iso).with_context(|| format!("не удалось прочитать {}", iso.display()))?;
-                    for (slot, short) in [(0, "OBSOS"), (1, "WORDCRAF")] {
-                        old[slot].1 = crate::release::package_of(&bytes, short)?.with_context(|| format!("{}: нет {short}", iso.display()))?.0;
-                    }
-                }
-                let mut fs = crate::statefs::StateVolume::open(&disk)?;
-                for (name, bytes) in &old {
-                    if scenario.name == "packages-autorefresh" {
-                        preinstall(&mut fs, name, bytes)?;
-                        continue;
-                    }
-                    let path = format!("var/tmp/{name}-old.fpk");
-                    fs.remove_path(&path)?;
-                    fs.write_file_path(&path, bytes, 0o644, 0, 0)?;
-                }
-                fs.finish()?;
-            }
-            // driver-find (23.12): the driver of the second card is only on the
-            // update server.
-            if scenario.name == "driver-find" {
-                for file in [String::from(crate::package::LDHOST_NET_FILE), crate::ldnetfw::file_name()] {
-                    crate::package::hide_media_file(&disk, &file)?;
-                }
-            }
-            // driver-wl-offline (23.12): every release medium has the open part
-            // of Broadcom wl; the bench disk is installed without it.
-            if scenario.name == "broadcom-wl" {
-                // The download path: nothing on the medium.
-                crate::package::hide_media_file(&disk, crate::broadcom_wl::FILE)?;
-            }
-            if scenario.name == "driver-wl-offline" {
-                let bytes = crate::broadcom_wl::package(arch, built.release)?;
-                crate::package::place_media_file(&disk, crate::broadcom_wl::FILE, &bytes)?;
-            }
                         crate::build::build_ldhost(arch, built.release)?;
                         crate::package::ldhost_net(arch, built.release, false)
                     })?;

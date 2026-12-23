@@ -27579,73 +27579,6 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
-    // Несвободный компонент `broadcom-wl` (21.12): Broadcom wl в драйвер-хосте.
-    // Карты в QEMU нет - сценарий проверяет установку, согласие с лицензией,
-    // загрузку закрытой части (архив Broadcom раздаёт сервер стенда как
-    // `mirror=`), загрузчик (`ldhost wl-selftest`: объект ниже 2 ГиБ, 41 351
-    // перемещение, `wlc_chipmatch` самого Broadcom) и выбор `drvd` для BCM43142.
-    Scenario {
-        name: "broadcom-wl",
-        about: "Несвободный компонент broadcom-wl (21.12): sysupdate components accept broadcom-wl -> окно UAC (пароль) -> accept= и want= в /etc/components.cfg -> каталог компонентов стенда, пакет broadcom-wl (хост wl: открытая часть Broadcom под ISC + загрузчик) -> fetch.cfg: архив Broadcom с mirror= стенда, SHA-256, из tar.gz - lib/wlc_hybrid.o_shipped и LICENSE.txt в /var/lib/broadcom-wl -> ldhost wl-selftest грузит объект ниже 2 ГиБ, применяет перемещения, wlc_chipmatch Broadcom узнаёт 4365/43b1/4727 -> drvd which 14e4:4365/105b:e071 выбирает broadcom-wl, а 14e4:4365/14e4:4365 (BCM4365 brcmfmac) - нет -> ui components remove убирает пакет и закрытую часть.",
-        target: Target::Installed,
-        usb_only: false,
-        tablet: false,
-        ohci: false,
-        ehci: false,
-        disk_bus: DiskBus::Virtio,
-        network: true,
-        e1000: false,
-        guest_port: 0,
-        host_echo: false,
-        // The components catalogue with broadcom-wl of this build and
-        // Broadcom's tarball under fetch/ (`prepare_repo`), `mirror=` in the
-        // guest's /etc/components.cfg (`place_components_mirror`).
-        host_repo: true,
-        host_site: false,
-        arches: &[Arch::X86_64],
-        reboots: false,
-        updates: false,
-        big_file: false,
-        ssh_key: false,
-        memory: "",
-        extra: &[],
-        steps: &[
-            Step::Await(PROMPT, BOOT),
-            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
-            Step::Wait(2_000),
-            Step::Line("power never"),
-            Step::Await("screen off: never", 15_000),
-            // A run before may have left it installed.
-            Step::Line("ui components remove broadcom-wl"),
-            Step::Wait(8_000),
-            // The device manager's button does the same: the licence first.
-            Step::Line("sysupdate components accept broadcom-wl"),
-            Step::Await("uac         : shown, password asked", 60_000),
-            Step::Wait(1_000),
-            Step::Shot("broadcom-wl-uac"),
-            Step::Type("freeos"),
-            Step::Key("ret"),
-            Step::Await("uac         : confirmed", 15_000),
-            Step::Await("components  : the licence of 'broadcom-wl' accepted", 15_000),
-            Step::Await("components  : '/bin/sysupdate components' started as", 15_000),
-            Step::Await("подпись каталога компонентов верна", 120_000),
-            Step::Await("sysupdate: компоненты: pkg install broadcom-wl", 600_000),
-            Step::Await("sysupdate: компоненты: закрытая часть broadcom-wl: hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz", 120_000),
-            Step::Await("sysupdate: скачано и проверено: hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz", 300_000),
-            Step::Await("sysupdate: компоненты: /var/lib/broadcom-wl/wlc_hybrid.o_shipped на месте (7350128 байт, SHA-256 сходится)", 60_000),
-            Step::Await("sysupdate: компонент установлен: broadcom-wl 6.30.223.271-1", 60_000),
-            Step::Absent("не сходится с SHA-256"),
-            Step::Wait(3_000),
-            // The loader without a card: Broadcom's own answer.
-            Step::Line("run /opt/broadcom-wl/bin/ldhost wl-selftest"),
-            Step::Await("broadcom-wl: 41351 relocations applied", 60_000),
-            Step::Await("broadcom-wl: selftest: wlc_chipmatch(14e4:4365) = 1", 30_000),
-            Step::Await("broadcom-wl: selftest: wlc_chipmatch(14e4:1234) = 0", 30_000),
-            Step::Await("broadcom-wl: selftest passed", 30_000),
-            // drvd: BCM43142 of the VAIO goes to it, BCM4365 of brcmfmac not.
-            Step::Line("drvd which 14e4:4365/105b:e071"),
-            Step::Await("drvd: 14e4:4365/105b:e071: installed broadcom-wl 6.30.223.271-1", 30_000),
-            Step::Line("drvd which 14e4:4365/14e4:4365"),
     Scenario {
         name: "components-tools",
         about: "Постоянный выпуск программ (23.12, тег tools GitHub / tools/ зеркала): каталог components и файл берутся из tools/ (там demo 1.1), а не рядом с индексом (demo 1.0); файла demo-1.1 нет больше нигде.",
@@ -28065,6 +27998,84 @@ pub const ALL: &[Scenario] = &[
             Step::Absent("KERNEL PANIC"),
         ],
     },
+    // Несвободный компонент `broadcom-wl` (21.12): Broadcom wl в драйвер-хосте.
+    // Карты в QEMU нет - сценарий проверяет установку, согласие с лицензией,
+    // загрузку закрытой части (архив Broadcom раздаёт сервер стенда как
+    // `mirror=`), загрузчик (`ldhost wl-selftest`: объект ниже 2 ГиБ, 41 351
+    // перемещение, `wlc_chipmatch` самого Broadcom) и выбор `drvd` для BCM43142.
+    Scenario {
+        name: "broadcom-wl",
+        about: "Несвободный компонент broadcom-wl (21.12): sysupdate components accept broadcom-wl -> окно UAC (пароль) -> accept= и want= в /etc/components.cfg -> каталог компонентов стенда, пакет broadcom-wl (хост wl: открытая часть Broadcom под ISC + загрузчик) -> fetch.cfg: архив Broadcom с mirror= стенда, SHA-256, из tar.gz - lib/wlc_hybrid.o_shipped и LICENSE.txt в /var/lib/broadcom-wl -> ldhost wl-selftest грузит объект ниже 2 ГиБ, применяет перемещения, wlc_chipmatch Broadcom узнаёт 4365/43b1/4727 -> drvd which 14e4:4365/105b:e071 выбирает broadcom-wl, а 14e4:4365/14e4:4365 (BCM4365 brcmfmac) - нет -> ui components remove убирает пакет и закрытую часть.",
+        target: Target::Installed,
+        usb_only: false,
+        tablet: false,
+        ohci: false,
+        ehci: false,
+        disk_bus: DiskBus::Virtio,
+        network: true,
+        e1000: false,
+        guest_port: 0,
+        host_echo: false,
+        // The components catalogue with broadcom-wl of this build and
+        // Broadcom's tarball under fetch/ (`prepare_repo`), `mirror=` in the
+        // guest's /etc/components.cfg (`place_components_mirror`).
+        host_repo: true,
+        host_site: false,
+        arches: &[Arch::X86_64],
+        reboots: false,
+        updates: false,
+        big_file: false,
+        ssh_key: false,
+        memory: "",
+        extra: &[],
+        steps: &[
+            Step::Await(PROMPT, BOOT),
+            Step::AwaitAny("dhcp: lease 10.0.2.15/24", 120_000),
+            Step::Wait(2_000),
+            Step::Line("power never"),
+            Step::Await("screen off: never", 15_000),
+            // A run before may have left it installed.
+            Step::Line("ui components remove broadcom-wl"),
+            Step::Wait(8_000),
+            // Without the person's consent nothing of Broadcom's is fetched
+            // (23.12): the open part alone, and the reason.
+            Step::Line("ui components set broadcom-wl"),
+            Step::Await("sysupdate: компоненты: broadcom-wl: Нужно согласие с лицензией", 600_000),
+            Step::Absent("закрытая часть broadcom-wl:"),
+            Step::Line("ls /var/lib/broadcom-wl"),
+            Step::Wait(2_000),
+            Step::Absent("wlc_hybrid.o_shipped на месте"),
+            Step::Line("ui components remove broadcom-wl"),
+            Step::Wait(8_000),
+            // The device manager's button does the same: the licence first.
+            Step::Line("sysupdate components accept broadcom-wl"),
+            Step::Await("uac         : shown, password asked", 60_000),
+            Step::Wait(1_000),
+            Step::Shot("broadcom-wl-uac"),
+            Step::Type("freeos"),
+            Step::Key("ret"),
+            Step::Await("uac         : confirmed", 15_000),
+            Step::Await("components  : the licence of 'broadcom-wl' accepted", 15_000),
+            Step::Await("components  : '/bin/sysupdate components' started as", 15_000),
+            Step::Await("подпись каталога компонентов верна", 120_000),
+            Step::Await("sysupdate: компоненты: pkg install broadcom-wl", 600_000),
+            Step::Await("sysupdate: компоненты: закрытая часть broadcom-wl: hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz", 120_000),
+            Step::Await("sysupdate: скачано и проверено: hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz", 300_000),
+            Step::Await("sysupdate: компоненты: /var/lib/broadcom-wl/wlc_hybrid.o_shipped на месте (7350128 байт, SHA-256 сходится)", 60_000),
+            Step::Await("sysupdate: компонент установлен: broadcom-wl 6.30.223.271-1", 60_000),
+            Step::AwaitAny("notify      : 'Загружаемые программы' posts #", 15_000),
+            Step::Absent("не сходится с SHA-256"),
+            Step::Wait(3_000),
+            // The loader without a card: Broadcom's own answer.
+            Step::Line("run /opt/broadcom-wl/bin/ldhost wl-selftest"),
+            Step::Await("broadcom-wl: 41351 relocations applied", 60_000),
+            Step::Await("broadcom-wl: selftest: wlc_chipmatch(14e4:4365) = 1", 30_000),
+            Step::Await("broadcom-wl: selftest: wlc_chipmatch(14e4:1234) = 0", 30_000),
+            Step::Await("broadcom-wl: selftest passed", 30_000),
+            // drvd: BCM43142 of the VAIO goes to it, BCM4365 of brcmfmac not.
+            Step::Line("drvd which 14e4:4365/105b:e071"),
+            Step::Await("drvd: 14e4:4365/105b:e071: installed broadcom-wl 6.30.223.271-1", 30_000),
+            Step::Line("drvd which 14e4:4365/14e4:4365"),
             Step::Await("drvd: 14e4:4365/14e4:4365:", 30_000),
             Step::Absent("drvd: 14e4:4365/14e4:4365: installed broadcom-wl"),
             Step::Line("ui components status"),
@@ -28104,16 +28115,6 @@ pub const ALL: &[Scenario] = &[
         steps: &[
             Step::Hmp("set_link net0 off"),
             Step::Await(PROMPT, BOOT),
-            // Without the person's consent nothing of Broadcom's is fetched
-            // (23.12): the open part alone, and the reason.
-            Step::Line("ui components set broadcom-wl"),
-            Step::Await("sysupdate: компоненты: broadcom-wl: Нужно согласие с лицензией", 600_000),
-            Step::Absent("закрытая часть broadcom-wl:"),
-            Step::Line("ls /var/lib/broadcom-wl"),
-            Step::Wait(2_000),
-            Step::Absent("wlc_hybrid.o_shipped на месте"),
-            Step::Line("ui components remove broadcom-wl"),
-            Step::Wait(8_000),
             Step::Wait(3_000),
             Step::Line("ui components remove demo"),
             Step::Wait(5_000),
@@ -28130,7 +28131,6 @@ pub const ALL: &[Scenario] = &[
             Step::Await("подпись каталога компонентов верна", 90_000),
             Step::Await("sysupdate: компонент установлен: demo 1.0", 600_000),
             Step::Await("sysupdate: компоненты: готово (установлено сейчас: 1, не ставится: 0)", 30_000),
-            Step::AwaitAny("notify      : 'Загружаемые программы' posts #", 15_000),
             Step::Line("ui components status"),
             Step::Await("demo installed", 15_000),
             Step::Line("ls /opt/demo/share"),
@@ -29820,6 +29820,9 @@ pub const ALL: &[Scenario] = &[
                 "drvd: no driver for 1b36:0005, neither installed nor on the medium, and there is no network to ask",
                 30_000,
             ),
+            // 23.12: the outcome in the window - what to do without a network.
+            Step::Await("devmgr: search for 1b36:0005 answered", 15_000),
+            Step::AwaitAny("devmgr: verdict 'Драйвера здесь нет, а сети нет'", 5_000),
             Step::Wait(1_500),
             Step::Shot("drvd-nonet-find"),
             // BCM43142 of the VAIO: the id of BCM4365, another subsystem.
@@ -29886,9 +29889,6 @@ pub const ALL: &[Scenario] = &[
         ssh_key: false,
         memory: "",
         extra: &[],
-            // 23.12: the outcome in the window - what to do without a network.
-            Step::Await("devmgr: search for 1b36:0005 answered", 15_000),
-            Step::AwaitAny("devmgr: verdict 'Драйвера здесь нет, а сети нет'", 5_000),
         steps: &[
             Step::AwaitAny("init: 'drvd' finished", BOOT),
             Step::AwaitAny(PROMPT, BOOT),
