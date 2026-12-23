@@ -27,7 +27,7 @@
 
 #![no_std]
 
-#[cfg(feature = "build")]
+#[cfg(any(feature = "build", test))]
 extern crate alloc;
 
 pub mod components;
@@ -108,6 +108,18 @@ pub(crate) fn format_of(text: &str) -> Option<u32> {
 
 /// Имя алгоритма в обоих текстовых файлах — и в `/os-keys`, и в `index.sig`.
 pub const ALGORITHM: &str = "ed25519";
+
+/// Надо ли заменить стоящий пакет предложенным (23.12): предложенный новее -
+/// или та же версия, но другое содержимое (SHA-256 манифеста). До 23.12 у
+/// драйверов и части программ версия не росла вовсе, и обновлённая машина
+/// оставалась со старыми пакетами. Старше стоящего - никогда.
+#[must_use]
+pub fn replaces(offered: &str, manifest: Option<&[u8; 32]>, have: &str, have_manifest: Option<&[u8; 32]>) -> bool {
+    if newer(offered, have) {
+        return true;
+    }
+    !newer(have, offered) && matches!((manifest, have_manifest), (Some(a), Some(b)) if a != b)
+}
 
 /// Новее ли `offered`, чем `have`.
 ///

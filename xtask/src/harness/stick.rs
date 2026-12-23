@@ -261,6 +261,36 @@ pub fn build_rufus(path: &Path, iso: &Path, system: bool) -> Result<()> {
     Ok(())
 }
 
+/// An exFAT stick (as sold: MBR, one partition) with `files` in its root, long
+/// names and all (23.12, `driver-wl-offline`): what a person carries from
+/// another computer.
+pub fn build_files(path: &Path, files: &[(&str, Vec<u8>)]) -> Result<()> {
+    const SECTORS: u64 = SIZE_MIB * 2048;
+    // 2026-12-23 12:00 UTC.
+    const NOW: u64 = 1_798_027_200;
+    let _ = std::fs::remove_file(path);
+    let file = std::fs::File::create(path).map_err(|err| anyhow!("{}: {err}", path.display()))?;
+    file.set_len(SECTORS * 512).map_err(|err| anyhow!("{}: {err}", path.display()))?;
+    drop(file);
+    let mut dev = crate::diskfile::DiskFile::open(path, 512)?;
+    let mut mbr = vec![0u8; 512];
+    mbr[446 + 4] = 0x07;
+    mbr[446 + 8..446 + 12].copy_from_slice(&(FIRST_LBA as u32).to_le_bytes());
+    mbr[446 + 12..446 + 16].copy_from_slice(&((SECTORS - FIRST_LBA) as u32).to_le_bytes());
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+    disk::BlockDevice::write(&mut dev, 0, &mbr).map_err(|err| anyhow!("stick: {err}"))?;
+    format_exfat(&mut dev, FIRST_LBA, SECTORS - FIRST_LBA, "FLASHKA")?;
+    let fail = |err: disk::exfat::Error| anyhow!("stick, exFAT: {err}");
+    let mut volume = disk::exfat::Volume::mount(dev, FIRST_LBA, SECTORS - FIRST_LBA, false).map_err(fail)?;
+    for (name, bytes) in files {
+        let root = volume.root();
+        let node = volume.create(&root, name, false, NOW).map_err(fail)?;
+        volume.write(&node, 0, bytes, NOW).map_err(fail)?;
+    }
+    volume.close().map_err(fail)
+}
+
 /// Format an exFAT volume (one FAT, 128 KiB clusters, sectors of 512) of
 /// `sectors` sectors at `base`: boot region and its backup with the checksum,
 /// FAT, allocation bitmap, up-case table (ASCII letters; compressed runs for

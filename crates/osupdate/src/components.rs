@@ -43,6 +43,8 @@
 //!   unpacked=2001622515  байт пакета после разжатия (только у .fzc)
 //!   needs=               другие компоненты, которые ставятся раньше
 //!   title=Proton         имя для человека
+//!   kind=driver          это драйвер, а не программа (23.12): предлагать его
+//!   drives=14e4:4365 ... только на машине с такой картой
 //! ```
 
 use crate::from_hex;
@@ -132,9 +134,29 @@ pub struct Component<'a> {
     pub needs: &'a str,
     /// Имя для человека (пусто — `id`).
     pub title: &'a str,
+    /// Что это (23.12): `driver` — драйвер, пусто — программа.
+    pub kind: &'a str,
+    /// Карты драйвера, как `drives` манифеста (`vvvv:dddd[/ssss:ssss]`).
+    pub drives: &'a str,
+    /// SHA-256 манифеста пакета (23.12): в нём хеши всех файлов, а запись
+    /// реестра машины - он же. Та же версия с другим содержимым видна по нему.
+    pub manifest: Option<[u8; 32]>,
 }
 
 impl Component<'_> {
+    /// Драйвер, а не программа (23.12): человеку предлагается только там, где
+    /// есть карта из `drives`.
+    #[must_use]
+    pub fn driver(&self) -> bool {
+        self.kind == "driver"
+    }
+
+    /// Называет ли запись карту `vendor:device`.
+    #[must_use]
+    pub fn drives(&self, vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> bool {
+        self.drives.split_whitespace().filter_map(fpk::Drive::parse).any(|drive| drive.matches(vendor, device, subsystem))
+    }
+
     /// Сжат ли файл контейнером `fzc` (его надо разжать в `.fpk`).
     #[must_use]
     pub fn packed(&self) -> bool {
@@ -234,6 +256,9 @@ impl<'a> Iterator for Records<'a> {
                 "unpacked" => partial.unpacked = value.parse::<u64>().ok(),
                 "needs" => partial.needs = value,
                 "title" => partial.title = value,
+                "kind" => partial.kind = value,
+                "drives" => partial.drives = value,
+                "manifest" => partial.manifest = from_hex::<32>(value),
                 // Неизвестное поле — не ошибка: каталог пишет более новая сборка.
                 _ => {}
             }
@@ -253,6 +278,9 @@ struct Partial<'a> {
     unpacked: Option<u64>,
     needs: &'a str,
     title: &'a str,
+    kind: &'a str,
+    drives: &'a str,
+    manifest: Option<[u8; 32]>,
 }
 
 impl<'a> Partial<'a> {
@@ -281,7 +309,7 @@ impl<'a> Partial<'a> {
         if self.needs.split([' ', ',']).any(|need| !need.is_empty() && !valid_id(need)) {
             return Err(Error::Field("the catalogue entry needs a component with a bad name"));
         }
-        Ok(Component { id, arch, package, version, file, size, sha256, unpacked, needs: self.needs, title: self.title })
+        Ok(Component { id, arch, package, version, file, size, sha256, unpacked, needs: self.needs, title: self.title, kind: self.kind, drives: self.drives, manifest: self.manifest })
     }
 }
 
@@ -314,6 +342,10 @@ pub mod build {
         pub unpacked: u64,
         pub needs: &'a str,
         pub title: &'a str,
+        /// Карты драйвера; пусто — это программа (23.12).
+        pub drives: &'a str,
+        /// SHA-256 манифеста пакета.
+        pub manifest: Option<[u8; 32]>,
     }
 
     /// Составить текст каталога.
@@ -333,6 +365,9 @@ pub mod build {
             out.push_str(&alloc::format!("file={}\n", offer.file));
             out.push_str(&alloc::format!("size={}\n", offer.size));
             out.push_str(&alloc::format!("sha256={}\n", to_hex(&offer.sha256)));
+            if let Some(manifest) = &offer.manifest {
+                out.push_str(&alloc::format!("manifest={}\n", to_hex(manifest)));
+            }
             if offer.unpacked > 0 {
                 out.push_str(&alloc::format!("unpacked={}\n", offer.unpacked));
             }
@@ -341,6 +376,9 @@ pub mod build {
             }
             if !offer.title.is_empty() {
                 out.push_str(&alloc::format!("title={}\n", offer.title));
+            }
+            if !offer.drives.is_empty() {
+                out.push_str(&alloc::format!("kind=driver\ndrives={}\n", offer.drives));
             }
         }
         out

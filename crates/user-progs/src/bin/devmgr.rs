@@ -72,7 +72,7 @@ use core::cell::RefCell;
 
 use user_progs::{
     Dirent, NetInfo, SysInfo, WIN_KEY_DOWN, WIN_KEY_END, WIN_KEY_HOME, WIN_KEY_LEFT, WIN_KEY_PAGE_DOWN, WIN_KEY_PAGE_UP,
-    WIN_KEY_RIGHT, WIN_KEY_UP, close, create, devices, kernel_command, netinfo, open, println, read, readdir, spawn,
+    WIN_KEY_RIGHT, WIN_KEY_UP, close, create, devices, kernel_command, netinfo, open, println, read, readdir, spawn, uptime_ms,
 };
 
 const SPEC: Spec = Spec {
@@ -586,6 +586,12 @@ const REGISTRY: &str = "/var/lib/pkg";
 /// Имя, которым ядро называет в переписи драйвер-программу.
 const PROGRAM_DRIVER: &str = "a driver program";
 
+/// Ведёт ли устройство программа из пакета: безымянная или драйвер
+/// драйвер-хоста, который ядро зовёт по имени (`e1000e (linux)`).
+fn by_program(device: &Device) -> bool {
+    device.driver.as_deref().is_some_and(|driver| driver == PROGRAM_DRIVER || driver.ends_with(" (linux)") || driver.ends_with(" (rust)"))
+}
+
 /// Что служба знает об устройстве — строка `device` её файла состояния.
 #[derive(Clone)]
 struct Served {
@@ -599,7 +605,6 @@ struct Served {
 #[derive(Clone)]
 struct Offered {
     id: String,
-    package: String,
     version: String,
     kind: String,
 }
@@ -624,6 +629,14 @@ struct DrvView {
     catalogue_time: u64,
     /// `/etc/drivers.cfg` (13.12): карты, отданные драйверу Linux.
     choice: String,
+    /// Когда служба ответила на «Найти драйвер» (23.12): устройство и время
+    /// работы системы, мс.
+    answers: Vec<(String, u64)>,
+    /// Установка Broadcom wl: состояние, готово, всего, пояснение - строка
+    /// `/var/lib/components/status`.
+    wl: Option<(String, u64, u64, String)>,
+    /// Загрузка драйвера: готово и всего, байт (`/var/lib/drvd/progress`).
+    progress: Option<(u64, u64)>,
     /// The machine has a network with an address (21.12): without one the
     /// catalogue waits, and the page says so.
     online: bool,
@@ -685,19 +698,33 @@ fn read_drv_view() -> DrvView {
             }),
             Some("offer") if fields.len() >= 5 => view.offers.push(Offered {
                 id: fields[1].to_string(),
-                package: fields[2].to_string(),
                 version: fields[3].to_string(),
                 kind: fields[4].to_string(),
             }),
+            Some("answer") if fields.len() >= 3 => view.answers.push((fields[1].to_string(), fields[2].parse().unwrap_or(0))),
             Some("catalogue") if fields.len() >= 2 => view.catalogue_time = fields[1].parse().unwrap_or(0),
             _ => {}
         }
     }
     view.packages = driver_packages();
+    read_progress(&mut view);
     view.online = network_usable();
     view.choice =
         read_bytes(devnames::choice::PATH, 16 * 1024).and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
     view
+}
+
+/// Ход загрузок (23.12): драйвера службой `drvd` и Broadcom wl - компонентом.
+fn read_progress(view: &mut DrvView) {
+    let text = |path: &str| read_bytes(path, 16 * 1024).and_then(|bytes| String::from_utf8(bytes).ok()).unwrap_or_default();
+    view.progress = text("/var/lib/drvd/progress")
+        .trim()
+        .split_once('\t')
+        .and_then(|(done, total)| Some((done.parse().ok()?, total.parse().ok()?)));
+    view.wl = text("/var/lib/components/status").lines().find(|line| line.starts_with(&format!("id={WL_PACKAGE}\t"))).map(|line| {
+        let field = |key: &str| line.split('\t').find_map(|f| f.strip_prefix(key)).unwrap_or("").to_string();
+        (field("state="), field("done=").parse().unwrap_or(0), field("total=").parse().unwrap_or(0), field("note="))
+    });
 }
 
 /// Пакеты реестра, у которых есть поле `drives`, — пакеты-драйверы.
@@ -777,16 +804,13 @@ fn ask_drvd(verb: &str, argument: &str) -> bool {
 const WL_PACKAGE: &str = "broadcom-wl";
 
 /// What the person agrees to before `broadcom-wl` is installed.
-const WL_TERMS: &str = "Broadcom wl - несвободный драйвер: закрытая часть Broadcom под лицензией Broadcom (только с картами Broadcom, без изменений и обратной разработки, без гарантий). FossAi её не распространяет: после согласия эта машина скачает архив с сайта Broadcom и проверит его SHA-256. Нажмите «Принять лицензию и установить», чтобы согласиться";
+const WL_TERMS: &str = "Драйвер несвободный: его часть принадлежит Broadcom и даётся только для карт Broadcom, без изменений и без гарантий. FossAi её не распространяет - после согласия этот компьютер сам скачает её с сайта Broadcom (3 МБ) и проверит.";
 
-/// Is a package installed (`/var/lib/pkg/<name>.pkg`).
-fn component_installed(package: &str) -> bool {
-    let fd = open(&format!("/var/lib/pkg/{package}.pkg"));
-    if fd >= 0 {
-        close(fd);
-    }
-    fd >= 0
-}
+/// The file a machine without a network needs from another computer.
+const WL_FILE: &str = "hybrid-v35_64-nodebug-pcoem-6_30_223_271.tar.gz";
+
+/// Что делать без сети - одними словами во всех случаях.
+const NO_NET: &str = "Подключите телефон по USB и включите на нём «USB-модем» или вставьте сетевой кабель - драйвер найдётся сам. Нет ни того, ни другого - скачайте файл драйвера (.fpk) со страницы выпуска FossAi на GitHub на другом компьютере и вставьте флешку с ним.";
 
 /// `vendor`, `device` and the subsystem of a device (21.12).
 fn pci_triple(device: &Device) -> Option<(u16, u16, Option<(u16, u16)>)> {
@@ -817,25 +841,48 @@ fn network_usable() -> bool {
         && info.address & 0xFF != 127
 }
 
-/// Что служба делает с устройством - словами.
-fn served_text(state: &str) -> &'static str {
+/// Главное о драйвере устройства - карточкой вверху вкладки «Драйвер» (23.12,
+/// Роман: «драйверов нет - как качать?»): что случилось и что делать.
+struct Verdict {
+    tone: Tone,
+    title: String,
+    text: String,
+    /// Ход загрузки: готово и всего, байт (всего 0 - неизвестно).
+    progress: Option<(u64, u64)>,
+    /// Служба занята этим устройством: кнопка поиска ждёт.
+    busy: bool,
+}
+
+impl Verdict {
+    fn new(tone: Tone, title: &str, text: impl Into<String>) -> Self {
+        Self { tone, title: String::from(title), text: text.into(), progress: None, busy: false }
+    }
+
+    fn busy(title: &str, text: impl Into<String>, progress: Option<(u64, u64)>) -> Self {
+        Self { tone: Tone::Accent, title: String::from(title), text: text.into(), progress: Some(progress.unwrap_or((0, 0))), busy: true }
+    }
+}
+
+/// «3 из 9 МБ» - или ничего, пока размер неизвестен.
+fn megabytes(progress: Option<(u64, u64)>) -> String {
+    let mib = |bytes: u64| (bytes + (1 << 19)) >> 20;
+    match progress {
+        Some((done, total)) if total >= 1 << 20 => format!("Скачано {} из {} МБ.", mib(done), mib(total)),
+        Some((done, total)) if total > 0 => format!("Скачано {} из {} КБ.", done >> 10, total >> 10),
+        _ => String::from("Спрашиваю сервер обновлений."),
+    }
+}
+
+/// Где служба уже смотрела - одной строкой.
+fn searched_text(state: &str) -> &'static str {
     match state {
-        "running" => "Драйвер работает; служба перезапустит его, если он упадёт",
-        "restarting" => "Драйвер упал — служба запускает его снова",
-        "ended" => "Драйвер закончил работу",
-        "failed" => "Драйвер падал раз за разом — служба его больше не запускает",
-        "missing" => "Драйвера нет ни в системе, ни на носителе, ни в каталоге",
-        "not-asked" => "Каталог недавно ответил «нет» — служба спросит снова через сутки",
-        "no-network" => "Драйвера нет ни в системе, ни на носителе; каталог драйверов служба спросит, когда появится сеть",
-        // 21.12: the boot pass writes its file before the first device.
-        "queued" => "Служба посмотрит это устройство в проходе при загрузке - он ещё идёт",
-        "waiting-network" => "Драйвера нет ни в системе, ни на носителе; служба ждёт адреса сети, чтобы спросить каталог",
-        "refused" => "Установщик отверг пакет драйвера",
-        "unreachable" => "Каталог драйверов не ответил",
-        "declined" => "Вы удалили драйвер — служба не ищет его сама",
-        "searching" => "Служба ищет драйвер…",
-        "firmware" => "Пакет прошивки установлен — драйвер ядра загрузит её сам",
-        _ => "Служба drvd ещё не смотрела это устройство",
+        "missing" | "not-asked" => "В системе, на носителе, на сервере обновлений - нет",
+        "no-network" | "waiting-network" => "В системе и на носителе - нет; на сервере - когда появится сеть",
+        "unreachable" => "В системе и на носителе - нет; сервер не ответил",
+        "licence" => "Свободного драйвера нет нигде",
+        "declined" => "Драйвер удалён вами",
+        "queued" | "searching" => "Поиск идёт",
+        _ => "Ещё не искали",
     }
 }
 
@@ -853,6 +900,8 @@ enum Act {
     /// Поставить несвободный компонент Broadcom wl (21.12): первое нажатие -
     /// условия лицензии, второе - согласие (окно UAC) и установка.
     Wl,
+    /// Не соглашаться с лицензией (23.12).
+    Cancel,
 }
 
 impl Act {
@@ -866,6 +915,7 @@ impl Act {
             Act::UseLinux => "linux",
             Act::UseNative => "native",
             Act::Wl => "wl",
+            Act::Cancel => "cancel",
         }
     }
 }
@@ -1052,6 +1102,13 @@ struct Manager {
     spots: RefCell<String>,
     /// Последняя строка журнала о драйвере выбранного устройства.
     told_driver: String,
+    /// Последний заголовок карточки в журнале.
+    told_verdict: String,
+    /// «Найти драйвер» нажата: устройство и когда (время работы, мс), пока
+    /// служба не ответила (23.12).
+    asked: Option<(String, u64)>,
+    /// Когда последний раз смотрели ход поиска ([`Manager::step`]).
+    looked: u64,
 }
 
 impl Manager {
@@ -1081,6 +1138,9 @@ impl Manager {
             wl_armed: None,
             spots: RefCell::new(String::new()),
             told_driver: String::new(),
+            told_verdict: String::new(),
+            asked: None,
+            looked: 0,
         };
         manager.refresh();
         manager.read_log();
@@ -1304,47 +1364,111 @@ impl Manager {
     /// Обслуживает ли устройство драйвер-программа — или могла бы.
     fn package_side(device: &Device) -> bool {
         device.bus == Bus::Pci
-            && (device.driver.as_deref() == Some(PROGRAM_DRIVER) || matches!(device.state, State::Missing | State::Firmware))
+            && (by_program(device) || matches!(device.state, State::Missing | State::Firmware))
     }
 
     fn source_of(&self, device: &Device) -> String {
         match self.drv.package(device) {
-            Some(package) if device.driver.as_deref() == Some(PROGRAM_DRIVER) => {
+            Some(package) if by_program(device) => {
                 format!("Пакет {} {}", package.name, package.version)
             }
             _ => String::from("FossAi"),
         }
     }
 
+    /// Что сказать об этом устройстве - главное, понятными словами.
+    fn verdict(&self, device: &Device) -> Verdict {
+        let served = self.drv.served(device).map_or("", |served| served.state.as_str());
+        let online = self.drv.online;
+        if self.wl_armed == Some(self.selected) {
+            return Verdict::new(Tone::Warn, "Лицензия Broadcom", WL_TERMS);
+        }
+        // Broadcom wl ставится: ход пишет служба компонентов.
+        if let Some((state, done, total, note)) = self.drv.wl.as_ref().filter(|_| self.offers_wl(device)) {
+            match state.as_str() {
+                "downloading" => return Verdict::busy("Скачиваю драйвер Broadcom", megabytes(Some((*done, *total))), Some((*done, *total))),
+                "queued" | "unpacking" | "installing" | "waiting" => return Verdict::busy("Ставлю драйвер Broadcom", "Это займёт меньше минуты.", None),
+                "network" => {
+                    return Verdict::new(
+                        Tone::Warn,
+                        "Драйвер Broadcom ждёт сети",
+                        format!("Подключите телефон по USB («USB-модем») или кабель - установка продолжится сама. Или скачайте на другом компьютере {WL_FILE} с сайта docs.broadcom.com и вставьте флешку с ним."),
+                    );
+                }
+                "retry" | "failed" => {
+                    return Verdict::new(Tone::Warn, "Драйвер Broadcom не установился", format!("{note}. Нажмите «Установить драйвер Broadcom» ещё раз."));
+                }
+                _ => {}
+            }
+        }
+        // Ответа на кнопку ещё нет - или служба говорит, что занята.
+        let waiting = self.asked.as_ref().is_some_and(|(id, _)| *id == device.id);
+        if !by_program(device) && (waiting || matches!(served, "searching" | "queued")) {
+            let note = self.drv.served(device).map_or("", |served| served.note.as_str());
+            if self.drv.progress.is_some() {
+                return Verdict::busy("Скачиваю драйвер", megabytes(self.drv.progress), self.drv.progress);
+            }
+            if note.starts_with("installing") {
+                return Verdict::busy("Ставлю драйвер", "Он нашёлся на этом компьютере или на флешке.", None);
+            }
+            return Verdict::busy("Ищу драйвер", "Смотрю в системе и на носителе, потом на сервере обновлений.", None);
+        }
+        if by_program(device) {
+            return match self.drv.offer(&device.id).filter(|offer| offer.kind == "update") {
+                Some(offer) => Verdict::new(Tone::Accent, "Есть новая версия драйвера", format!("Стоит и работает; на сервере - {}. Нажмите «Обновить драйвер».", offer.version)),
+                None => Verdict::new(Tone::Ok, "Драйвер установлен и работает", ""),
+            };
+        }
+        if device.state == State::Firmware && served == "firmware" {
+            return Verdict::new(Tone::Ok, "Прошивка установлена", "Встроенный драйвер загрузит её сам. Если карта не заработала - перезагрузите компьютер.");
+        }
+        let closed = pci_triple(device).is_some_and(|(v, d, s)| devnames::support::closed_only(v, d, s));
+        if closed || served == "licence" {
+            let mut text = String::from("Свободного драйвера для этой карты не существует - ни в FossAi, ни в Linux. Несвободный драйвер ставится здесь, с вашего согласия.");
+            if !online {
+                text.push_str(&format!(" Сети нет: подключите телефон по USB («USB-модем») или кабель. Или скачайте на другом компьютере {WL_FILE} с сайта docs.broadcom.com и вставьте флешку с ним."));
+            }
+            return Verdict::new(Tone::Warn, "Нужен драйвер Broadcom", text);
+        }
+        match served {
+            "missing" | "not-asked" => {
+                let known = device_note(device).unwrap_or("Мы не нашли его ни на этом компьютере, ни на сервере обновлений.");
+                Verdict::new(Tone::Warn, "Драйвера для этого устройства пока нет", format!("{known} Нажмите «Сообщить о нехватке» - так мы узнаем, что он нужен. Остальное в компьютере работает без него."))
+            }
+            "no-network" | "waiting-network" => Verdict::new(Tone::Warn, "Драйвера здесь нет, а сети нет", NO_NET),
+            "unreachable" if online => Verdict::new(Tone::Warn, "Драйвер не скачался", "Сервер обновлений не ответил. Проверьте интернет и нажмите «Найти драйвер» ещё раз."),
+            "unreachable" => Verdict::new(Tone::Warn, "Драйвера здесь нет, а сети нет", NO_NET),
+            "refused" => Verdict::new(Tone::Warn, "Драйвер не установился", "Пакет драйвера повреждён или не подписан FossAi, поэтому система его не приняла. Нажмите «Найти драйвер», чтобы скачать его заново."),
+            "failed" | "restarting" => Verdict::new(Tone::Warn, "Драйвер установлен, но останавливается", "Нажмите «Найти драйвер», чтобы запустить его снова. Не помогло - «Сообщить о нехватке»: к отчёту приложится журнал."),
+            "declined" => Verdict::new(Tone::Warn, "Вы удалили драйвер", "Без него устройство не работает. «Найти драйвер» поставит его снова."),
+            "running" => Verdict::new(Tone::Accent, "Драйвер запускается", "Обычно это несколько секунд. Если устройство так и не заработало - нажмите «Сообщить о нехватке»."),
+            "ended" => Verdict::new(Tone::Accent, "Драйвер закончил работу", ""),
+            _ => Verdict::new(Tone::Warn, "Для устройства нет драйвера", "Нажмите «Найти драйвер»: система посмотрит на этом компьютере, на флешке и на сервере обновлений и поставит его сама."),
+        }
+    }
+
+    /// Предлагать ли здесь Broadcom wl: карту ведёт только он (или открытый
+    /// драйвер ещё не перенесён), и он ещё не работает.
+    fn offers_wl(&self, device: &Device) -> bool {
+        !by_program(device) && pci_triple(device).is_some_and(|(v, d, s)| devnames::support::wl_runs(v, d, s))
+    }
+
+    /// Факты под карточкой: что это за устройство и где искали.
     fn driver_facts(&self, device: &Device) -> Vec<(&'static str, String)> {
         if Self::package_side(device) {
             let mut facts = Vec::new();
             match self.drv.package(device) {
                 Some(package) => {
                     facts.push(("Драйвер", format!("Пакет {} {}", package.name, package.version)));
-                    facts.push(("Программа", package.program.clone()));
+                    if by_program(device) {
+                        facts.push(("Программа", package.program.clone()));
+                    }
                 }
-                None => facts.push(("Драйвер", String::from("Нет"))),
-            }
-            // 21.12: BCM43142 and the like - why there is none.
-            if let Some(why) = device_note(device) {
-                facts.push(("Почему", why.to_string()));
-            }
-            let served = self.drv.served(device);
-            facts.push(("Служба drvd", served_text(served.map_or("", |served| served.state.as_str())).to_string()));
-            if let Some(note) = served.map(|served| served.note.clone()).filter(|note| !note.is_empty()) {
-                facts.push(("Подробно", note));
-            }
-            let catalogue = match self.drv.offer(&device.id) {
-                Some(offer) if offer.kind == "update" => format!("Есть новее: {} {}", offer.package, offer.version),
-                Some(offer) => format!("Есть драйвер: {} {}", offer.package, offer.version),
-                None if self.drv.catalogue_time == 0 && !self.drv.online => {
-                    String::from("Сети нет: каталог драйверов служба проверит, когда она появится")
+                None => {
+                    let served = self.drv.served(device).map_or("", |served| served.state.as_str());
+                    facts.push(("Искали", searched_text(served).to_string()));
                 }
-                None if self.drv.catalogue_time == 0 => String::from("Каталог драйверов ещё не проверялся"),
-                None => String::from("Нового для устройства в каталоге нет"),
-            };
-            facts.push(("Каталог", catalogue));
+            }
             facts.push(("Устройство", display_name(device)));
             facts.push(("Идентификатор", device.id.clone()));
             if let Some(subsystem) = &device.subsystem {
@@ -1395,18 +1519,27 @@ impl Manager {
             return out;
         }
         let package = self.drv.package(device).is_some();
-        if device.driver.as_deref() == Some(PROGRAM_DRIVER) {
+        if by_program(device) {
             let newer = self.drv.offer(&device.id).is_some_and(|offer| offer.kind == "update");
             out.push((Act::Update, "Обновить драйвер", if newer { Weight::Primary } else { Weight::Normal }));
         } else {
-            out.push((Act::Find, "Найти драйвер", Weight::Primary));
-            // 21.12: no open driver (BCM43142...) or not ported (b43) - the
-            // non-free component, if it is not there yet.
-            if pci_triple(device).is_some_and(|(v, d, s)| devnames::support::wl_runs(v, d, s)) && !component_installed(WL_PACKAGE) {
-                let armed = self.wl_armed == Some(self.selected);
-                out.push((Act::Wl, if armed { "Принять лицензию и установить" } else { "Установить Broadcom wl" }, Weight::Normal));
+            if self.verdict(device).busy {
+                return out;
             }
-            out.push((Act::Report, "Сообщить о нехватке", Weight::Normal));
+            // 21.12: no open driver (BCM43142...) or not ported (b43) - the
+            // non-free one. 23.12: the only thing to offer there, first.
+            if self.offers_wl(device) {
+                let armed = self.wl_armed == Some(self.selected);
+                out.push((Act::Wl, if armed { "Принять и установить" } else { "Установить драйвер Broadcom" }, Weight::Primary));
+                if armed {
+                    out.push((Act::Cancel, "Отмена", Weight::Normal));
+                    return out;
+                }
+            }
+            if !pci_triple(device).is_some_and(|(v, d, s)| devnames::support::closed_only(v, d, s)) {
+                out.push((Act::Find, "Найти драйвер", if out.is_empty() { Weight::Primary } else { Weight::Normal }));
+                out.push((Act::Report, "Сообщить о нехватке", Weight::Normal));
+            }
         }
         if package {
             let armed = self.remove_armed == Some(self.selected);
@@ -1443,13 +1576,23 @@ impl Manager {
 
     fn action_rects(&self, ctx: Ctx, plan: &Plan, device: &Device) -> Vec<(Act, Rect, &'static str, Weight)> {
         let area = tab_area(ctx, plan);
-        let step = line_h(ctx, Role::Body) + ctx.px(10) as i32;
-        let y = area.y + facts_rows(ctx, area, &self.driver_facts(device)) as i32 * step + ctx.px(6) as i32;
+        // 23.12: у устройства без драйвера кнопки - сразу под карточкой с
+        // причиной, а не под таблицей сведений.
+        let mut y = if Self::package_side(device) {
+            area.y + verdict_height(ctx, area, &self.verdict(device)) as i32 + ctx.px(14) as i32
+        } else {
+            let step = line_h(ctx, Role::Body) + ctx.px(10) as i32;
+            area.y + facts_rows(ctx, area, &self.driver_facts(device)) as i32 * step + ctx.px(6) as i32
+        };
         let h = ctx.px(34);
         let mut x = area.x;
-        let mut out = Vec::new();
+        let mut out: Vec<(Act, Rect, &'static str, Weight)> = Vec::new();
         for (act, label, weight) in self.actions(device) {
             let w = ctx.face(Role::Body).width(label) + ctx.px(36);
+            if x > area.x && x + w as i32 > area.right() {
+                x = area.x;
+                y += (h + ctx.px(8)) as i32;
+            }
             out.push((act, Rect::new(x, y, w, h), label, weight));
             x += (w + ctx.px(10)) as i32;
         }
@@ -1459,8 +1602,16 @@ impl Manager {
     fn draw_driver_tab(&self, s: &mut Surface, ctx: Ctx, plan: &Plan, device: &Device) {
         let area = tab_area(ctx, plan);
         let facts = self.driver_facts(device);
-        let bottom = facts_table(ctx, s, area, area.y, &facts);
         let rects = self.action_rects(ctx, plan, device);
+        let bottom = if Self::package_side(device) {
+            let verdict = self.verdict(device);
+            let card = Rect::new(area.x, area.y, area.w, verdict_height(ctx, area, &verdict));
+            draw_verdict(ctx, s, card, &verdict);
+            let below = rects.last().map_or(card.bottom(), |(_, rect, ..)| rect.bottom()) + ctx.px(18) as i32;
+            facts_table(ctx, s, area, below, &facts)
+        } else {
+            facts_table(ctx, s, area, area.y, &facts)
+        };
         let mut spots = String::new();
         for (act, rect, label, weight) in &rects {
             paint::button(ctx, s, *rect, *weight, label, false);
@@ -1472,7 +1623,7 @@ impl Manager {
             ));
         }
         if let Some(notice) = &self.notice {
-            let y = rects.first().map_or(bottom, |(_, rect, ..)| rect.bottom()) + ctx.px(14) as i32;
+            let y = rects.last().map_or(bottom, |(_, rect, ..)| rect.bottom()).max(bottom) + ctx.px(14) as i32;
             if y + ctx.px(46) as i32 <= area.bottom() {
                 banner(ctx, s, Rect::new(area.x, y, area.w, area.bottom().saturating_sub(y) as u32), notice, Tone::Accent);
             }
@@ -1515,6 +1666,13 @@ impl Manager {
             println(&line);
             self.told_driver = line;
         }
+        if Self::package_side(device) {
+            let title = self.verdict(device).title;
+            if title != self.told_verdict {
+                println(&format!("devmgr: verdict '{title}'"));
+                self.told_verdict = title;
+            }
+        }
     }
 
     /// Нажата кнопка вкладки «Драйвер».
@@ -1524,31 +1682,22 @@ impl Manager {
         };
         let id = device.id.clone();
         let name = display_name(device);
-        let why = device_note(device);
         let online = self.drv.online;
         let (what, place) = (device.what.clone(), device.place.clone());
         let refused = String::from("Служба drvd не принимает просьбы — она запущена?");
         match act {
+            // 23.12: ход и итог - карточкой вкладки ([`Manager::verdict`]).
             Act::Find => {
-                self.notice = Some(if ask_drvd("find", &id) {
+                if ask_drvd("find", &id) {
                     println(&format!("devmgr: asked drvd to find a driver for {id}"));
-                    // 21.12: without a network the person should not wait for
-                    // the catalogue; and BCM43142 has no open driver at all.
-                    let look = if online {
-                        format!("Служба drvd ищет драйвер для {id}: установленные пакеты, носитель, каталог в сети")
-                    } else {
+                    if !online {
                         println("devmgr: no network: drvd looks at the installed packages and the medium, the catalogue waits for the network");
-                        format!(
-                            "Сети нет: служба drvd ищет драйвер для {id} в установленных пакетах и на носителе, а каталог в сети спросит, когда сеть появится"
-                        )
-                    };
-                    match why {
-                        Some(why) => format!("{why}. {look}"),
-                        None => look,
                     }
+                    self.asked = Some((id, uptime_ms()));
+                    self.notice = None;
                 } else {
-                    refused
-                });
+                    self.notice = Some(refused);
+                }
             }
             Act::Update => {
                 self.notice = Some(if ask_drvd("update", &id) {
@@ -1594,19 +1743,21 @@ impl Manager {
                 if self.wl_armed != Some(self.selected) {
                     self.wl_armed = Some(self.selected);
                     println(&format!("devmgr: {id}: the licence of the non-free Broadcom wl shown"));
-                    self.notice = Some(String::from(WL_TERMS));
+                    self.notice = None;
                     return;
                 }
                 self.wl_armed = None;
                 let task = spawn(&format!("/bin/sysupdate components accept {WL_PACKAGE}"));
                 println(&format!("devmgr: {id}: asked to accept the licence of {WL_PACKAGE} and install it (#{task})"));
                 self.notice = Some(if task >= 0 {
-                    String::from(
-                        "Подтвердите согласие в окне системы. Потом служба поставит компонент и скачает закрытую часть с сайта Broadcom; ход - в «Параметры › Приложения › Сетевые компоненты»",
-                    )
+                    String::from("Подтвердите согласие в окне системы")
                 } else {
                     format!("sysupdate не запустился ({task})")
                 });
+            }
+            Act::Cancel => {
+                self.wl_armed = None;
+                self.notice = None;
             }
             Act::Report => {
                 // Отчёт видит человек: это его кнопка, и «Конфиденциальность»
@@ -1799,7 +1950,7 @@ impl Manager {
                 let (text, tone) = match device.state {
                     State::Active => (String::from("Устройство работает нормально."), Tone::Ok),
                     State::Idle => (format!("Драйвер {} есть в ядре, но этим устройством не занят.", device.driver.as_deref().unwrap_or("—")), Tone::Accent),
-                    State::Missing => (String::from("Драйвера для этого устройства в системе нет."), Tone::Warn),
+                    State::Missing => (String::from("Нет драйвера. Что делать - на вкладке «Драйвер»."), Tone::Warn),
                     State::NotNeeded => (String::from("Устройство настраивает прошивка — драйвер не нужен."), Tone::Muted),
                     State::Firmware => (
                         format!("Драйвер {} встроен в ядро, но прошивки для устройства нет — её ставит служба drvd пакетом.", device.driver.as_deref().unwrap_or("—")),
@@ -1890,6 +2041,11 @@ impl Manager {
 }
 
 impl App for Manager {
+    /// The name for the person; the harness aims by the Latin one.
+    fn title(&self) -> Option<String> {
+        Some(String::from("Device Manager\u{1f}Диспетчер устройств"))
+    }
+
     /// Smallest window (24.11, WM SDK): the toolbar, the device tree with
     /// names and the card of the chosen device with its tabs.
     fn size_limits(&self) -> app::SizeLimits {
@@ -2071,6 +2227,38 @@ impl App for Manager {
         self.scroll.hover(None, 0, 0)
     }
 
+    /// Поиск драйвера идёт (23.12): ход и ответ службы видны сразу, а не раз в
+    /// три секунды. Вне поиска - ничего не читается.
+    fn step(&mut self) -> bool {
+        let busy = self.tab == Tab::Driver && self.devices.get(self.selected).is_some_and(|device| Self::package_side(device) && self.verdict(device).busy);
+        if !busy && self.asked.is_none() {
+            return false;
+        }
+        let now = uptime_ms();
+        if now.saturating_sub(self.looked) < 400 {
+            return false;
+        }
+        self.looked = now;
+        let was = self.drv.progress;
+        self.refresh();
+        if self.drv.progress != was {
+            if let Some((done, total)) = self.drv.progress.filter(|(_, total)| *total > 0) {
+                println(&format!("devmgr: driver download {done} of {total}"));
+            }
+        }
+        if let Some((id, when)) = &self.asked {
+            // Ответа нет две минуты - служба занята или не идёт: карточка
+            // показывает то, что известно, а не вечный поиск.
+            let answered = self.drv.answers.iter().any(|(have, at)| have == id && at >= when);
+            if answered || now.saturating_sub(*when) > 120_000 && self.drv.progress.is_none() {
+                println(&format!("devmgr: search for {id} {}", if answered { "answered" } else { "timed out" }));
+                self.asked = None;
+                self.tell_driver();
+            }
+        }
+        true
+    }
+
     fn tick(&mut self, _info: &SysInfo) -> bool {
         self.refresh();
         true
@@ -2148,6 +2336,51 @@ fn banner(ctx: Ctx, s: &mut Surface, area: Rect, text: &str, tone: Tone) -> i32 
     rect.bottom() + ctx.px(20) as i32
 }
 
+/// Строки текста карточки: до восьми, по словам.
+fn verdict_lines(ctx: Ctx, area: Rect, verdict: &Verdict) -> Vec<String> {
+    if verdict.text.is_empty() {
+        return Vec::new();
+    }
+    wrap_text(ctx, &verdict.text, area.w.saturating_sub(ctx.px(60)), 8)
+}
+
+fn verdict_height(ctx: Ctx, area: Rect, verdict: &Verdict) -> u32 {
+    let lines = verdict_lines(ctx, area, verdict).len() as u32;
+    let body = lines * (line_h(ctx, Role::Body) as u32 + ctx.px(4));
+    let bar = if verdict.progress.is_some() { ctx.px(18) } else { 0 };
+    ctx.px(28) + line_h(ctx, Role::Strong) as u32 + if lines > 0 { ctx.px(4) } else { 0 } + body + bar
+}
+
+/// Карточка [`Verdict`]: значок, заголовок, текст, полоса хода.
+fn draw_verdict(ctx: Ctx, s: &mut Surface, card: Rect, verdict: &Verdict) {
+    let p = ctx.palette;
+    let (fill, edge, ink, icon) = match verdict.tone {
+        Tone::Ok => (p.okbg, p.okline, p.ok_ink, Fi::Check),
+        Tone::Warn => (p.warnbg, p.warnline, p.warn, Fi::Warning),
+        Tone::Accent => (p.acctint, p.accedge, p.acc_ink, if verdict.busy { Fi::Search } else { Fi::Info }),
+        _ => (p.ghost, p.line3.color, p.ink3, Fi::Info),
+    };
+    draw::rounded(s, card, ctx.px(8), ctx.flat(fill), 255);
+    draw::rounded_stroke(s, card, ctx.px(8), edge, 255);
+    let g = ctx.px(18);
+    let mut y = card.y + ctx.px(14) as i32;
+    iconset::draw(s, icon, card.x + ctx.px(14) as i32, y, g, ink, 255);
+    let tx = card.x + ctx.px(44) as i32;
+    let room = card.w.saturating_sub(ctx.px(56));
+    paint::text_clipped(ctx, s, Role::Strong, tx, y, room, &verdict.title, p.ink);
+    y += line_h(ctx, Role::Strong) + ctx.px(4) as i32;
+    for line in verdict_lines(ctx, card, verdict) {
+        paint::text_clipped(ctx, s, Role::Body, tx, y, room, &line, p.ink2);
+        y += line_h(ctx, Role::Body) + ctx.px(4) as i32;
+    }
+    if let Some((done, total)) = verdict.progress {
+        let bar = Rect::new(tx, y + ctx.px(6) as i32, room, ctx.px(6));
+        // Размер неизвестен - пустая дорожка: дело идёт, доли нет.
+        let permille = if total == 0 { 0 } else { (done.min(total) * 1000 / total) as u32 };
+        paint::progress(ctx, s, bar, permille, 1000, Tone::Accent);
+    }
+}
+
 /// Пары «подпись — значение» в две колонки.
 fn facts_table(ctx: Ctx, s: &mut Surface, area: Rect, y: i32, facts: &[(&str, String)]) -> i32 {
     let p = ctx.palette;
@@ -2185,6 +2418,11 @@ fn facts_rows(ctx: Ctx, area: Rect, facts: &[(&str, String)]) -> usize {
 /// A value of the table in lines no wider than `width`, by words; at most
 /// four lines (the last one is clipped).
 fn wrap_value(ctx: Ctx, text: &str, width: u32) -> Vec<String> {
+    wrap_text(ctx, text, width, 4)
+}
+
+/// `text` in at most `most` lines no wider than `width`, by words.
+fn wrap_text(ctx: Ctx, text: &str, width: u32, most: usize) -> Vec<String> {
     let face = ctx.face(Role::Body);
     if width == 0 || face.width(text) <= width {
         return vec![text.to_string()];
@@ -2203,9 +2441,9 @@ fn wrap_value(ctx: Ctx, text: &str, width: u32) -> Vec<String> {
     if !line.is_empty() {
         lines.push(line);
     }
-    if lines.len() > 4 {
-        let rest = lines[3..].join(" ");
-        lines.truncate(3);
+    if lines.len() > most {
+        let rest = lines[most - 1..].join(" ");
+        lines.truncate(most - 1);
         lines.push(rest);
     }
     lines

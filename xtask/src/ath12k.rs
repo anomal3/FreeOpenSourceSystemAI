@@ -166,7 +166,11 @@ pub fn package(arch: Arch, release: bool) -> Result<Option<Vec<u8>>> {
     }
     let program = build::packaged_program(arch, release, "ath12kfw")?;
     let program_bytes = fs::read(&program).with_context(|| format!("cannot read {}", program.display()))?;
-    let mut pkg = Builder::new(Kind::Package, PACKAGE, VERSION);
+    let mut pkg = Builder::new(
+        Kind::Package,
+        PACKAGE,
+        &crate::package::revised(VERSION, &["crates/ath12k", "crates/user-progs/src/bin/ath12kfw.rs", "xtask/src/ath12k.rs"]),
+    );
     pkg.field("summary", "Firmware of the Qualcomm FastConnect 7800 (WCN7850) Wi-Fi card for the kernel driver ath12k");
     pkg.field("caption", "Qualcomm Wi-Fi 7 (WCN7850)");
     pkg.field("about", "прошивка Wi-Fi Qualcomm FastConnect 7800 из linux-firmware");

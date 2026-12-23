@@ -93,12 +93,12 @@ pub fn wl_runs(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> bool 
 pub fn note(vendor: u16, device: u16, subsystem: Option<(u16, u16)>) -> Option<&'static str> {
     Some(match support(vendor, device, subsystem)? {
         Support::ClosedOnly => {
-            "Открытого драйвера для этой карты нет нигде, и в Linux тоже: её обслуживает только несвободный драйвер Broadcom wl. Есть несвободный компонент Broadcom wl: Параметры › Приложения › Сетевые компоненты"
+            "Открытого драйвера для этой карты нет нигде, и в Linux тоже: её обслуживает только несвободный драйвер Broadcom wl. Поставить его можно здесь: «Установить драйвер Broadcom»."
         }
         Support::OpenAndWl(_) => {
-            "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет. Есть несвободный компонент Broadcom wl: Параметры › Приложения › Сетевые компоненты"
+            "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет. Можно поставить несвободный: «Установить драйвер Broadcom»."
         }
-        Support::Open(_) => "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет",
+        Support::Open(_) => "Открытый драйвер Linux (b43) для этой карты есть, но в FossAi его пока нет.",
     })
 }
 

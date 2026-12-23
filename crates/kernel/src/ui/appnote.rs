@@ -85,6 +85,15 @@ pub fn post_program(app: &str, title: &str, body: &str) -> u32 {
     post(PROGRAM_OWNER, &note, None)
 }
 
+/// The window a card of a system service opens (23.12): the service itself is
+/// gone by the time the person clicks, and «Открыть» did nothing.
+fn opens(owner: usize, app: &str) -> &'static str {
+    match app {
+        "Диспетчер устройств" if owner == PROGRAM_OWNER => "/bin/devmgr",
+        _ => "",
+    }
+}
+
 /// The biggest picture side taken.
 const ICON_SIDE: u32 = 128;
 
@@ -215,11 +224,17 @@ pub fn tick(desktop: &mut Compositor) {
     };
     let (area, panel_top) = desktop.toast_place();
     let head = if post.app.is_empty() { "Уведомление" } else { post.app.as_str() };
-    let action = if post.action.is_empty() { "Открыть" } else { post.action.as_str() };
+    let start = opens(post.owner, &post.app);
+    let action = match post.action.as_str() {
+        // Nothing to open: the button must not promise it.
+        "" if post.owner == PROGRAM_OWNER && start.is_empty() => "Понятно",
+        "" => "Открыть",
+        named => named,
+    };
     let title = if post.title.is_empty() { head } else { post.title.as_str() };
     // The body may have simple markup (`<b>`, `<a>`): plain text shown.
     let body = strip_markup(&post.body);
-    let Some(toast) = Toast::notice(head, title, &body, action, &art, String::new(), fpk::Rights::NONE, area, panel_top, desktop.scale()) else { return };
+    let Some(toast) = Toast::notice(head, title, &body, action, &art, String::from(start), if start.is_empty() { fpk::Rights::NONE } else { fpk::Rights::ALL }, area, panel_top, desktop.scale()) else { return };
     let replacing = {
         let state = STATE.lock();
         state.shown

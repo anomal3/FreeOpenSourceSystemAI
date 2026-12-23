@@ -13,6 +13,8 @@
 //!   sysupdate components [--once]
 //!                            скачать и поставить сетевые компоненты из
 //!                            /etc/components.cfg (21.12, см. конец файла)
+//!   sysupdate refresh        после обновления системы: новые версии стоящих
+//!                            драйверов и программ (23.12, см. конец файла)
 //! ```
 //!
 //! # GitHub основным, докачка (14.12)
@@ -133,6 +135,15 @@ const CACHE_FILE: &str = "/var/cache/updates/system.fpk";
 const CACHE_DRIVERS: &str = "/var/cache/drivers";
 const DRIVER_FILE: &str = "/var/cache/drivers/driver.fpk";
 
+/// Ход загрузки драйвера («готово<TAB>всего» байт), пока она идёт (23.12).
+const DRIVER_PROGRESS: &str = "/var/lib/drvd/progress";
+
+/// Драйверы новой версии системы, скачанные до перезагрузки (23.12): файлы
+/// пакетов и `version` - для какой версии. `drvd` новой системы перекладывает
+/// их в `/media` и ставит вместо стоящих; старая их не трогает - кольца
+/// драйвер-хоста могут отличаться.
+const DRIVERS_NEXT: &str = "/var/cache/drivers/next";
+
 /// Куда `drivers` кладёт проверенный каталог драйверов (03.12): по нему служба
 /// `drvd` считает «необязательные обновления драйверов».
 const CATALOGUE_FILE: &str = "/var/cache/drivers/catalogue";
@@ -214,13 +225,25 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         "check" => exit(check(argument)),
         "get" => exit(get(argument)),
         "apply" => exit(apply(argument.unwrap_or(CACHE_FILE))),
-        "install" => exit(install(argument)),
+        "install" => {
+            // `prefetch_drivers` reads the packages' manifests (up to 2 MiB).
+            let _ = user_progs::heap_size(16 * 1024 * 1024);
+            exit(install(argument))
+        }
         "driver" => exit(driver(argument, args.get(3))),
         "drivers" => exit(keep_catalogue(argument)),
         // 21.12: network components (Proton, Chromium, OBS, VLC).
         // 21.12: `components accept <id>` - the licence of a non-free one.
         "components" if argument == Some("accept") => exit(components_accept(args.get(3))),
         "components" => exit(components(argument)),
+        // 23.12: what the system image does not carry - driver packages, OBSOS,
+        // Craft and the downloaded programs - brought to the system's release.
+        "refresh" => {
+            let code = refresh_installed();
+            // The kernel starts one service at boot: what `want=` still waits
+            // for comes after the update of what is there.
+            exit(if argument == Some("--components") { components(None) } else { code })
+        }
         _ => {
             usage();
             exit(2);
@@ -235,6 +258,7 @@ fn usage() {
     println("               sysupdate drivers [путь в репозитории]");
     println("               sysupdate components [--once]");
     println("               sysupdate components accept <компонент>  (лицензия несвободного: окно UAC)");
+    println("               sysupdate refresh  (новые версии установленных драйверов и программ)");
     println("  check — есть ли обновление; install — скачать и установить;");
     println("  серверы перечислены в /etc/update.cfg или в умолчаниях образа");
 }
@@ -349,6 +373,26 @@ impl Server {
 struct Servers {
     list: [Server; MAX_SERVERS],
     len: usize,
+}
+
+impl Servers {
+    /// Где у этих репозиториев лежат загружаемые программы (23.12,
+    /// `osupdate::servers::tools_base`): выпуск `tools` на GitHub, каталог
+    /// `tools/` на своём сервере.
+    fn tools(&self) -> Servers {
+        let mut out = Servers { list: [const { Server { base: Text::new() } }; MAX_SERVERS], len: 0 };
+        for server in &self.list[..self.len] {
+            let entry = &mut out.list[out.len];
+            let mut fits = true;
+            osupdate::servers::tools_base(server.base.as_str(), &mut |part| fits &= entry.base.push(part));
+            if fits {
+                out.len += 1;
+            } else {
+                entry.base.len = 0;
+            }
+        }
+        out
+    }
 }
 
 /// Прочитать настройки и собрать список репозиториев.
@@ -993,14 +1037,19 @@ fn get(path: Option<&str>) -> i64 {
 /// (03.12) — «Скачать и установить» в «Параметрах» зовёт именно её.
 fn install(path: Option<&str>) -> i64 {
     match fetch_update(path) {
-        Ok(()) => apply(CACHE_FILE),
+        Ok(version) => {
+            // 23.12: драйверы новой версии - до перезагрузки: у машины, чья
+            // сетевая карта живёт на пакете, после неё сети может не быть.
+            prefetch_drivers(path, &version);
+            apply(CACHE_FILE)
+        }
         Err(code) => code,
     }
 }
 
 /// Найти обновление, скачать и сверить его — общее у `get` и `install`.
 /// `Err` — код возврата программы (3 — новее ничего нет).
-fn fetch_update(path: Option<&str>) -> Result<(), i64> {
+fn fetch_update(path: Option<&str>) -> Result<String, i64> {
     if uid() != 0 {
         println("sysupdate: скачивать обновления может только root");
         return Err(1);
@@ -1073,7 +1122,7 @@ fn fetch_update(path: Option<&str>) -> Result<(), i64> {
                     .str(CACHE_FILE)
                     .end();
                 report("verifying", offer.version(), offer.size, "");
-                return Ok(());
+                return Ok(offer.version().to_string());
             }
             Err(Failure::Fatal(why)) => {
                 report("failed", offer.version(), offer.size, why);
@@ -1124,6 +1173,8 @@ enum Tell {
     Update,
     /// Файлу состояния сетевых компонентов (21.12, `components`).
     Component,
+    /// Файлу хода поиска драйвера (23.12): его показывает Диспетчер устройств.
+    Driver,
 }
 
 impl Tell {
@@ -1132,6 +1183,9 @@ impl Tell {
             Self::Quiet => {}
             Self::Update => report_bytes(done, total),
             Self::Component => component_progress(done, total),
+            Self::Driver => {
+                let _ = write_text(DRIVER_PROGRESS, &format!("{done}\t{total}\n"));
+            }
         }
     }
 }
@@ -1596,19 +1650,25 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
         usage();
         return 2;
     };
-    let Some((vendor, device)) = fpk::parse_drive(id) else {
+    // 23.12: `vvvv:dddd/ssss:ssss` - карта с этой подсистемой.
+    let Some(fpk::Drive { vendor, device, subsystem }) = fpk::Drive::parse(id) else {
         Line::new().str("sysupdate: '").str(id).str("' — не vendor:device").end();
         return 2;
     };
     let Some((servers, mut trust)) = prepare(path) else { return 1 };
     let Some(trusted) = trusted_keys() else { return 1 };
 
+    // 23.12: «сервер не ответил» и «драйвера в каталоге нет» - разные ответы:
+    // второй служба помнит сутки, и человеку говорят разное.
+    let mut answered = false;
+    let mut failed = false;
     for index in 0..servers.len {
         let server = &servers.list[index];
         let Some(text) = signed_text(server, &CATALOGUE_FILES, &trusted, &mut trust) else {
             continue;
         };
-        let found = match Catalogue::parse(text).and_then(|catalogue| catalogue.find(vendor, device, ARCH)) {
+        answered = true;
+        let found = match Catalogue::parse(text).and_then(|catalogue| catalogue.find(vendor, device, subsystem, ARCH)) {
             Ok(found) => found,
             Err(err) => {
                 Line::new().str("sysupdate: ").str(err.text()).end();
@@ -1626,8 +1686,32 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
 
         let _ = user_progs::mkdir(CACHE_DIR, 0o755);
         let _ = user_progs::mkdir(CACHE_DRIVERS, 0o755);
+        // Прошивки, без которых пакет не встанет (23.12, `requires`): с
+        // носителя, а если там нет - из этого же каталога.
+        let _ = write_text(DRIVER_PROGRESS, "0\t0\n");
+        let mut ready = true;
+        for required in found.requires.split_whitespace() {
+            if package_installed(required) || pkg_install(required) {
+                continue;
+            }
+            let Ok(firmware) = Catalogue::parse(text).and_then(|catalogue| catalogue.package(required, ARCH)) else {
+                Line::to_log().str("sysupdate: ").str(found.package).str(" требует ").str(required).str(", а в каталоге его нет").end();
+                ready = false;
+                break;
+            };
+            Line::new().str("sysupdate: сначала прошивка: ").str(firmware.package).str(" ").str(firmware.version).end();
+            if download(&servers, &[index], firmware.file, firmware.size, &firmware.sha256, &DRIVER_TARGET, &mut trust, Tell::Driver).is_err()
+                || !pkg_install(DRIVER_FILE)
+            {
+                ready = false;
+                break;
+            }
+        }
         // Пакет — у того же репозитория, что отдал подписанный каталог.
-        if download(&servers, &[index], found.file, found.size, &found.sha256, &DRIVER_TARGET, &mut trust, Tell::Quiet).is_err() {
+        let got = ready && download(&servers, &[index], found.file, found.size, &found.sha256, &DRIVER_TARGET, &mut trust, Tell::Driver).is_ok();
+        let _ = user_progs::remove(DRIVER_PROGRESS);
+        if !got {
+            failed = true;
             continue;
         }
         Line::new()
@@ -1641,6 +1725,14 @@ fn driver(id: Option<&str>, path: Option<&str>) -> i64 {
         return 0;
     }
 
+    if failed {
+        Line::to_log().str("sysupdate: драйвер для ").str(id).str(" есть в каталоге, но не скачался").end();
+        return 1;
+    }
+    if !answered {
+        println("sysupdate: ни один репозиторий не отдал каталог драйверов");
+        return 1;
+    }
     Line::new().str("sysupdate: ни один репозиторий не предложил драйвер для ").str(id).end();
     3
 }
@@ -1922,6 +2014,12 @@ struct Comp {
 }
 
 struct Daemon {
+    /// `refresh` (23.12): стоящее старой версии качается и ставится поверх.
+    update: bool,
+    /// Каталог взят из постоянного выпуска `tools` (23.12) - файлы ищутся
+    /// сначала там; иначе рядом с индексом, без круга повторов по пустым
+    /// адресам.
+    tools: bool,
     list: Vec<Comp>,
     /// Какой компонент сейчас качается (для хода загрузки).
     current: usize,
@@ -1970,7 +2068,11 @@ fn component_progress(done: u64, total: u64) {
 }
 
 fn notify(title: &str, body: &str) {
-    let _ = user_progs::notify_post_as("Сетевые компоненты", title, body);
+    // `refresh` (23.12): одна карточка в начале и одна в конце на все
+    // программы, а не по пять на каждую; подробности - в журнале.
+    if !daemon().is_some_and(|d| d.update) {
+        let _ = user_progs::notify_post_as("Загружаемые программы", title, body);
+    }
     Line::new().str("sysupdate: компоненты: ").str(title).str(" — ").str(body).end();
 }
 
@@ -2082,10 +2184,40 @@ fn package_installed(package: &str) -> bool {
     !package.is_empty() && user_progs::stat(&format!("/var/lib/pkg/{package}.pkg"), &mut info) == 0
 }
 
+/// `pkg install <что>`: имя (с носителя) или путь; `true` - стоит.
+fn pkg_install(what: &str) -> bool {
+    user_progs::wait(user_progs::spawn(&format!("/bin/pkg install {what}"))) == 0
+}
+
+/// Драйвер с закрытой частью встал (23.12): служба `drvd` запустит его сейчас,
+/// а не на следующей загрузке.
+fn wake_drvd(package: &str) {
+    if fetch_plan(package).is_some() {
+        let _ = write_text("/var/lib/drvd/ask/scan", "");
+    }
+}
+
+/// Версия и SHA-256 манифеста стоящего пакета - по записи реестра (она и
+/// есть манифест).
+fn installed_package(package: &str) -> Option<(String, [u8; 32])> {
+    let text = read_bytes(&format!("/var/lib/pkg/{package}.pkg"), fpk::MAX_MANIFEST)?;
+    let head = String::from_utf8_lossy(&text[..text.len().min(1024)]);
+    let version = head.lines().find_map(|line| line.trim().strip_prefix("version="))?.trim().to_string();
+    Some((version, user_progs::medium::manifest_hash(&text)))
+}
+
 /// Есть ли у машины адрес.
 fn net_up() -> bool {
+    // Как у `drvd` (23.12): карта, а не петля - у машины без карты ядро
+    // отвечает адресом `lo`, и служба ходила по серверам вместо «нет сети».
     let mut info = user_abi::NetInfo::default();
-    user_progs::netinfo(&mut info) >= 0 && info.address != 0
+    user_progs::netinfo(&mut info) >= 0
+        && info.present != 0
+        && info.mac != [0u8; 6]
+        && info.address != 0
+        && info.gateway != 0
+        && info.address >> 24 != 127
+        && info.address & 0xFF != 127
 }
 
 /// Идёт ли ещё установка программ с носителя (задача ядра `firstpkgs`):
@@ -2261,10 +2393,11 @@ fn process(
         comp.version = entry.version.to_string();
         comp.total = entry.size;
     }
-    if package_installed(entry.package) {
+    let updating = dm().update && installed_package(entry.package).is_some_and(|(have, manifest)| osupdate::replaces(entry.version, entry.manifest.as_ref(), &have, Some(&manifest)));
+    if package_installed(entry.package) && !updating {
         // 21.12: a non-free one is installed when its closed part is here too.
         if !fetched(entry.package) {
-            return fetch_closed(index, entry.package, trust);
+            return fetch_closed(index, entry.package, trust, false);
         }
         let comp = &mut dm().list[index];
         comp.state = "installed";
@@ -2299,6 +2432,13 @@ fn process(
         }
     }
 
+    // 23.12: the same or a newer one on the medium (the open part of Broadcom
+    // wl is on every ISO, a package on a stick) - nothing to download.
+    if !updating {
+        if let Some(outcome) = install_from_medium(index, Some(entry.version), trust, false) {
+            return outcome;
+        }
+    }
     let title = dm().list[index].title.clone();
     let _ = user_progs::mkdir(CACHE_DIR, 0o755);
     let _ = user_progs::mkdir(COMP_DIR, 0o755);
@@ -2309,8 +2449,23 @@ fn process(
     dm().list[index].note = String::new();
     save_status(&dm().list);
     notify(&format!("Скачивается {title}"), &format!("{} МБ из интернета. Можно работать — это идёт фоном.", mib(entry.size)));
-    let mirrors: Vec<usize> = (0..servers.len).collect();
-    match download(servers, &mirrors, entry.file, entry.size, &entry.sha256, &COMP_TARGET, trust, Tell::Component) {
+    // 23.12: сначала постоянный выпуск программ (`tools`), потом, как раньше,
+    // рядом с индексом. Недокачанное с первого продолжает второй: файл тот же
+    // (хеш из подписанного каталога).
+    let mut got = Err(Failure::Mirrors(""));
+    if dm().tools {
+        let tools = servers.tools();
+        let mirrors: Vec<usize> = (0..tools.len).collect();
+        got = download(&tools, &mirrors, entry.file, entry.size, &entry.sha256, &COMP_TARGET, trust, Tell::Component);
+        if matches!(got, Err(Failure::Mirrors(_))) {
+            println("sysupdate: компоненты: в tools файла нет или он не скачался - ищу рядом с индексом");
+        }
+    }
+    if matches!(got, Err(Failure::Mirrors(_))) {
+        let mirrors: Vec<usize> = (0..servers.len).collect();
+        got = download(servers, &mirrors, entry.file, entry.size, &entry.sha256, &COMP_TARGET, trust, Tell::Component);
+    }
+    match got {
         Ok(()) => {}
         Err(Failure::Mirrors(why) | Failure::Fatal(why)) => {
             let comp = &mut dm().list[index];
@@ -2384,19 +2539,66 @@ fn process(
     }
     // 21.12: the closed part of a non-free component, from its maker.
     if !fetched(entry.package) {
-        match fetch_closed(index, entry.package, trust) {
+        match fetch_closed(index, entry.package, trust, false) {
             Outcome::Installed => {}
             other => return other,
         }
     }
+    wake_drvd(entry.package);
     let comp = &mut dm().list[index];
     comp.state = "installed";
     comp.done = comp.total;
     comp.note = String::new();
     save_status(&dm().list);
     Line::new().str("sysupdate: компонент установлен: ").str(&id).str(" ").str(entry.version).end();
-    notify(&format!("{title} установлен"), "Программа в меню «Пуск».");
+    if updating {
+        notify(&format!("{title} обновлён"), &format!("Теперь версия {}.", entry.version));
+    } else if entry.driver() {
+        notify(&format!("{title} установлен"), "Драйвер запустится сам; состояние — в Диспетчере устройств.");
+    } else {
+        notify(&format!("{title} установлен"), "Программа в меню «Пуск».");
+    }
     Outcome::Installed
+}
+
+/// Поставить компонент `index` пакетом с носителя (23.12): `/media`, ISO,
+/// флешка. `least` - версия каталога: старее неё носитель не годится. `None` -
+/// на носителе ничего подходящего (и ничего не сделано).
+fn install_from_medium(index: usize, least: Option<&str>, trust: &mut Option<http::Trust<'static>>, local: bool) -> Option<Outcome> {
+    let name = dm().list[index].package.clone();
+    if !package_installed(&name) {
+        let mut buffer = alloc::vec![0u8; fpk::MAX_MANIFEST];
+        let found = user_progs::medium::find(&name, &mut buffer).filter(|found| found.name == name)?;
+        drop(buffer);
+        if least.is_some_and(|least| osupdate::newer(least, &found.version)) {
+            return None;
+        }
+        Line::new().str("sysupdate: компоненты: ").str(&name).str(" ").str(&found.version).str(" есть на носителе: ").str(&found.path).end();
+        dm().list[index].state = "installing";
+        dm().list[index].note = String::new();
+        save_status(&dm().list);
+        if !pkg_install(&found.path) {
+            Line::to_log().str("sysupdate: компоненты: ").str(&name).str(" с носителя не встал").end();
+            return None;
+        }
+        dm().list[index].version = found.version;
+    }
+    if !fetched(&name) {
+        match fetch_closed(index, &name, trust, local) {
+            Outcome::Installed => {}
+            other => return Some(other),
+        }
+    }
+    wake_drvd(&name);
+    let comp = &mut dm().list[index];
+    comp.state = "installed";
+    comp.done = comp.total;
+    comp.note = String::new();
+    let (id, version, title) = (comp.id.clone(), comp.version.clone(), comp.title.clone());
+    save_status(&dm().list);
+    Line::new().str("sysupdate: компонент установлен: ").str(&id).str(" ").str(&version).end();
+    notify(&format!("{title}: установлено"), "Поставлено с носителя, ничего скачивать не пришлось.");
+    Some(Outcome::Installed)
 }
 
 fn new_comp(id: &str) -> Comp {
@@ -2462,6 +2664,20 @@ fn old_comp(comp: &Comp) -> Comp {
 
 /// Подписанный каталог компонентов с первого репозитория, который его отдал.
 fn fetch_components(servers: &Servers, trusted: &Trusted, trust: &mut Option<http::Trust<'static>>) -> Option<String> {
+    // 23.12: сначала каталог постоянного выпуска программ (`tools`): его
+    // обновляют, не выпуская системы. Нет там каталога - рядом с индексом.
+    let tools = servers.tools();
+    for server in &tools.list[..tools.len] {
+        let Some(text) = signed_text(server, &COMPONENT_FILES, trusted, trust) else { continue };
+        if comps::Catalogue::parse(text).is_ok() {
+            Line::new().str("sysupdate: компоненты: каталог из ").str(server.base.as_str()).end();
+            let _ = write_text(COMP_CATALOGUE, text);
+            dm().tools = true;
+            return Some(text.to_string());
+        }
+    }
+    dm().tools = false;
+    println("sysupdate: компоненты: в tools каталога нет - беру рядом с индексом");
     let mut probes: [Option<Probe>; MAX_SERVERS] = [const { None }; MAX_SERVERS];
     for index in 0..servers.len {
         let started = probe_start();
@@ -2517,7 +2733,7 @@ fn components(argument: Option<&str>) -> i64 {
     let _ = user_progs::mkdir(COMP_STATE_DIR, 0o755);
     // SAFETY: программа однопоточная, служба одна.
     unsafe {
-        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0 });
+        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { update: false, tools: false, list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0 });
     }
     let mut delay = 1u64;
     let mut said_offline = false;
@@ -2525,6 +2741,7 @@ fn components(argument: Option<&str>) -> i64 {
     // человеку, только если её нет дольше 20 с.
     let mut offline_since: Option<u64> = None;
     let mut installed_now = 0u32;
+    let mut medium = String::new();
     loop {
         refresh();
         save_status(&dm().list);
@@ -2541,7 +2758,32 @@ fn components(argument: Option<&str>) -> i64 {
             return if failed > 0 { 2 } else { 0 };
         }
         if !net_up() {
+            // 23.12: без сети - то, что есть на носителе: пакет с флешки или
+            // ISO, закрытая часть Broadcom, скачанная на другом компьютере.
+            // Флешки перечитываются, только когда список их пакетов другой;
+            // сам файл производителя ищется по имени и размеру (`stat`).
+            let now = user_progs::medium::signature();
+            let changed = now != medium;
+            medium = now;
+            let mut local = 0;
             for &i in &pending {
+                let half = package_installed(&dm().list[i].package);
+                if !changed && !half {
+                    continue;
+                }
+                if matches!(install_from_medium(i, None, &mut None, true), Some(Outcome::Installed)) {
+                    local += 1;
+                }
+            }
+            if local > 0 {
+                installed_now += local;
+                continue;
+            }
+            for &i in &pending {
+                // Причина закрытой части (что скачать и куда положить) уже там.
+                if dm().list[i].state == "network" && !dm().list[i].note.is_empty() {
+                    continue;
+                }
                 dm().list[i].state = "network";
                 dm().list[i].note = String::from("Ждёт подключения к сети");
             }
@@ -2709,14 +2951,17 @@ fn fetch_failed(index: usize, why: String, give_up: bool) -> Outcome {
 }
 
 /// Скачать и разложить закрытую часть компонента `index` (пакет `package`).
-fn fetch_closed(index: usize, package: &str, trust: &mut Option<http::Trust<'static>>) -> Outcome {
+///
+/// `local` (23.12) - сети нет: только файл производителя с флешки
+/// ([`closed_on_medium`]).
+fn fetch_closed(index: usize, package: &str, trust: &mut Option<http::Trust<'static>>, local: bool) -> Outcome {
     let id = dm().list[index].id.clone();
     let Some(plan) = fetch_plan(package) else { return Outcome::Installed };
     if !config_words("accept").iter().any(|have| *have == id) {
         return fetch_failed(
             index,
             format!(
-                "Нужно согласие с лицензией ({}): Диспетчер устройств › «Установить Broadcom wl» или sysupdate components accept {id}",
+                "Нужно согласие с лицензией ({}): Диспетчер устройств › карта › «Установить драйвер Broadcom»",
                 plan.licence
             ),
             true,
@@ -2727,6 +2972,26 @@ fn fetch_closed(index: usize, package: &str, trust: &mut Option<http::Trust<'sta
     };
     if plan.size == 0 || plan.members.is_empty() || plan.urls.iter().any(|url| !url.ends_with(&format!("/{file}"))) {
         return fetch_failed(index, String::from("fetch.cfg испорчен"), true);
+    }
+    // 23.12: the maker's file brought on a stick - the same hash.
+    if let Some(from) = closed_on_medium(&file, plan.size) {
+        let archive = read_bytes(&from, plan.size as usize + 1).filter(|bytes| {
+            let mut hasher = fpk::Hasher::new();
+            hasher.update(bytes);
+            hasher.finish() == plan.sha256
+        });
+        if let Some(archive) = archive {
+            Line::new().str("sysupdate: компоненты: закрытая часть ").str(&id).str(" с носителя: ").str(&from).end();
+            return place_closed(index, &file, &archive, &plan);
+        }
+        Line::to_log().str("sysupdate: ").str(&from).str(" не сходится с SHA-256 производителя").end();
+    }
+    if local {
+        let comp = &mut dm().list[index];
+        comp.state = "network";
+        comp.note = format!("Нужен файл производителя: подключите сеть или скачайте на другом компьютере {} и положите на флешку", plan.urls[0]);
+        save_status(&dm().list);
+        return Outcome::Retry;
     }
     // Свой сервер (mirror=) первым, потом адреса производителя.
     let mut servers = Servers { list: [const { Server { base: Text::new() } }; MAX_SERVERS], len: 0 };
@@ -2758,7 +3023,24 @@ fn fetch_closed(index: usize, package: &str, trust: &mut Option<http::Trust<'sta
     Line::new().str("sysupdate: скачано и проверено: ").str(&file).end();
     let archive = read_bytes(FETCH_TARGET.file, plan.size as usize + 1);
     let _ = user_progs::remove(FETCH_TARGET.file);
-    let Some(tar) = archive.as_deref().and_then(gunzip) else {
+    match archive {
+        Some(archive) => place_closed(index, &file, &archive, &plan),
+        None => fetch_failed(index, format!("{file}: не читается"), false),
+    }
+}
+
+/// The maker's archive on a stick or in `/media` (23.12), by name and size.
+fn closed_on_medium(file: &str, size: u64) -> Option<String> {
+    let mut info = user_abi::Stat::default();
+    user_progs::medium::PLACES
+        .iter()
+        .map(|place| format!("{place}/{file}"))
+        .find(|path| user_progs::stat(path, &mut info) == 0 && info.size == size)
+}
+
+/// Разложить архив производителя (хеш уже сверен) по `fetch.cfg`.
+fn place_closed(index: usize, file: &str, archive: &[u8], plan: &FetchPlan) -> Outcome {
+    let Some(tar) = gunzip(archive) else {
         return fetch_failed(index, format!("{file}: не gzip"), false);
     };
     for member in &plan.members {
@@ -2998,4 +3280,192 @@ fn save_probes(servers: &Servers, probes: &[Option<Probe>], chosen: Option<usize
     if write_text(STATUS_FILE, &out) {
         Line::new().str("sysupdate: итоги опроса серверов записаны в ").str(STATUS_FILE).end();
     }
+}
+
+// ── Обновление стоящего вместе с системой (23.12) ───────────────────────────
+//
+// Образ обновления несёт только систему. Пакеты-драйверы (`ldhost-*`, прошивки
+// Wi-Fi), OBSOS, Craft и загружаемые программы лежат на разделе состояния и
+// оставались той версии, с которой машину поставили: Роман обновился до
+// 0.9.1384 и увидел прежний браузер. Теперь:
+//
+// * `install` после образа скачивает более новые драйверы в [`DRIVERS_NEXT`];
+//   ставит их `drvd` новой системы на первой загрузке, без сети;
+// * `refresh` - раз на версию системы, его запускает ядро (`ui::netcomp`):
+//   то же для драйверов, если машину обновила прежняя версия, и новые версии
+//   стоящих программ каталога `components`. Чего на машине нет - не ставится.
+//   Репозиторий предлагает систему новее - сначала она: его пакеты собраны
+//   для неё.
+
+const REFRESHED: &str = "/var/lib/components/refreshed";
+/// Сколько ждать сети (служба не висит в простое: без сети - до следующей
+/// загрузки).
+const REFRESH_NET_WAIT_S: u64 = 600;
+
+/// Скачать пакеты-драйверы новее тех, что есть у машины, и отдать каждый
+/// готовый файл в `keep(пакет, версия)`. `false` - что-то не скачалось.
+fn newer_drivers(servers: &Servers, trusted: &Trusted, trust: &mut Option<http::Trust<'static>>, keep: &mut dyn FnMut(&str, &str) -> bool) -> bool {
+    let mut buffer = alloc::vec![0u8; fpk::MAX_MANIFEST];
+    let on_medium = user_progs::medium::packages(&mut buffer, |_, manifest| {
+        manifest.field("drives").is_some() || manifest.name().is_ok_and(|name| name.ends_with("-firmware"))
+    });
+    drop(buffer);
+    for index in 0..servers.len {
+        let Some(text) = signed_text(&servers.list[index], &CATALOGUE_FILES, trusted, trust) else { continue };
+        let text = text.to_string();
+        let Ok(catalogue) = Catalogue::parse(&text) else { continue };
+        let mut good = true;
+        let mut count = 0u64;
+        for entry in catalogue.entries(ARCH) {
+            // Сверяется носитель, а не только стоящее: из `/media` драйвер
+            // ставится карте, которая появится потом. Нет на носителе -
+            // стоящее; нет нигде - найдёт `drvd`, если появится карта.
+            let medium = on_medium.iter().find(|have| have.name == entry.package).map(|have| (have.version.clone(), have.manifest));
+            let Some((have, manifest)) = medium.or_else(|| installed_package(entry.package)) else { continue };
+            if !osupdate::replaces(entry.version, entry.manifest.as_ref(), &have, Some(&manifest)) {
+                continue;
+            }
+            Line::new().str("sysupdate: драйвер ").str(entry.package).str(": есть ").str(&have).str(", в каталоге ").str(entry.version).end();
+            if download(servers, &[index], entry.file, entry.size, &entry.sha256, &DRIVER_TARGET, trust, Tell::Quiet).is_err() || !keep(entry.package, entry.version) {
+                good = false;
+                continue;
+            }
+            count += 1;
+        }
+        Line::new().str("sysupdate: драйверы: новее стоящих - ").num(count).str(if good { "" } else { ", не всё скачалось" }).end();
+        return good;
+    }
+    false
+}
+
+/// До установки обновления: драйверы версии `version` - в [`DRIVERS_NEXT`].
+/// Отказ обновлению не мешает: `refresh` повторит после перезагрузки.
+fn prefetch_drivers(path: Option<&str>, version: &str) {
+    let Some((servers, mut trust)) = prepare(path) else { return };
+    let Some(trusted) = trusted_keys() else { return };
+    let _ = user_progs::mkdir(CACHE_DIR, 0o755);
+    let _ = user_progs::mkdir(CACHE_DRIVERS, 0o755);
+    let _ = user_progs::mkdir(DRIVERS_NEXT, 0o755);
+    let _ = write_text(&format!("{DRIVERS_NEXT}/version"), &format!("{version}\n"));
+    newer_drivers(&servers, &trusted, &mut trust, &mut |package, version| {
+        let to = format!("{DRIVERS_NEXT}/{package}-{version}.fpk");
+        let _ = user_progs::remove(&to);
+        user_progs::rename(DRIVER_FILE, &to) >= 0
+    });
+}
+
+/// `refresh`: 0 - всё стоящее не старее каталогов, 1 - не вышло (сеть,
+/// сервер), 3 - репозиторий предлагает систему новее, сначала она.
+fn refresh_installed() -> i64 {
+    if uid() != 0 {
+        println("sysupdate: обновлять драйверы и программы может только root");
+        return 1;
+    }
+    let _ = user_progs::heap_size(48 * 1024 * 1024);
+    for dir in [CACHE_DIR, CACHE_DRIVERS, COMP_DIR, "/var/lib", COMP_STATE_DIR] {
+        let _ = user_progs::mkdir(dir, 0o755);
+    }
+    let Some(system) = installed_version() else { return 1 };
+    let mut waited = 0;
+    while !net_up() {
+        if waited >= REFRESH_NET_WAIT_S {
+            println("sysupdate: refresh: сети нет - до следующей загрузки");
+            return 1;
+        }
+        sleep_ms(3_000);
+        waited += 3;
+    }
+    let Some((servers, mut trust)) = prepare(None) else { return 1 };
+    let Some(trusted) = trusted_keys() else { return 1 };
+    let Some(offers) = offers(&servers, &mut trust) else { return 1 };
+    if osupdate::newer(offers.best().version(), system.as_str()) {
+        Line::new().str("sysupdate: refresh: сначала обновление системы до ").str(offers.best().version()).end();
+        return 3;
+    }
+
+    // Драйверы - в /media: оттуда их берёт `drvd` (просьба `medium`).
+    let mut drivers_came = false;
+    let mut good = newer_drivers(&servers, &trusted, &mut trust, &mut |package, version| {
+        let mut buffer = alloc::vec![0u8; fpk::MAX_MANIFEST];
+        let done = user_progs::medium::put(DRIVER_FILE, package, version, &mut buffer);
+        let _ = user_progs::remove(DRIVER_FILE);
+        drivers_came |= done;
+        done
+    });
+    if drivers_came {
+        let _ = write_text("/var/lib/drvd/ask/medium", "");
+    }
+
+    // Программы: каталог components, только стоящие и только новее.
+    // SAFETY: программа однопоточная, служба одна.
+    unsafe {
+        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { update: true, tools: false, list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0 });
+    }
+    refresh();
+    match fetch_components(&servers, &trusted, &mut trust) {
+        Some(text) => {
+            let Ok(catalogue) = comps::Catalogue::parse(&text) else { return 1 };
+            // Удалённое человеком не возвращается: сверяется только стоящее.
+            let old: Vec<comps::Component<'_>> = catalogue
+                .entries(ARCH)
+                .filter(|entry| {
+                    installed_package(entry.package)
+                        .is_some_and(|(have, manifest)| osupdate::replaces(entry.version, entry.manifest.as_ref(), &have, Some(&manifest)))
+                })
+                .collect();
+            if !old.is_empty() {
+                let names: Vec<&str> = old.iter().map(comps::Component::name).collect();
+                let size = old.iter().map(|entry| entry.size).sum();
+                let _ = user_progs::notify_post_as(
+                    "Обновление программ",
+                    "Программы обновляются вслед за системой",
+                    &format!("{}: {} МБ. Можно работать - это идёт фоном.", names.join(", "), mib(size)),
+                );
+            }
+            let mut done: Vec<String> = Vec::new();
+            let mut left: Vec<&str> = Vec::new();
+            for entry in &old {
+                let Some((have, manifest)) = installed_package(entry.package) else { continue };
+                // Одна программа могла поставить другую новее (`needs`).
+                if !osupdate::replaces(entry.version, entry.manifest.as_ref(), &have, Some(&manifest)) {
+                    continue;
+                }
+                Line::new().str("sysupdate: программа ").str(entry.name()).str(": стоит ").str(&have).str(", в каталоге ").str(entry.version).end();
+                let at = match dm().list.iter().position(|comp| comp.id == entry.id) {
+                    Some(at) => at,
+                    None => {
+                        dm().list.push(new_comp(entry.id));
+                        dm().list.len() - 1
+                    }
+                };
+                if matches!(process(at, &catalogue, &servers, &mut trust, 0), Outcome::Installed) {
+                    done.push(format!("{} {}", entry.name(), entry.version));
+                } else {
+                    left.push(entry.name());
+                    good = false;
+                }
+            }
+            if !left.is_empty() {
+                let _ = user_progs::notify_post_as(
+                    "Обновление программ",
+                    "Обновились не все программы",
+                    &format!("Не вышло: {}. Прежние версии работают; повторю при следующем включении.", left.join(", ")),
+                );
+            } else if !done.is_empty() {
+                let _ = user_progs::notify_post_as("Обновление программ", "Программы обновлены", &format!("{}.", done.join(", ")));
+            }
+        }
+        None => good = false,
+    }
+    // Файл состояния - снова только то, что выбрал человек (`want=`).
+    let wanted = wanted_ids();
+    dm().list.retain(|comp| wanted.contains(&comp.id));
+    save_status(&dm().list);
+    if good {
+        let _ = write_text(REFRESHED, &format!("{}\n", system.as_str()));
+        println("sysupdate: refresh: драйверы и программы соответствуют системе");
+        return 0;
+    }
+    println("sysupdate: refresh: обновилось не всё - повторю на следующей загрузке");
+    1
 }

@@ -428,7 +428,7 @@ pub mod size {
     /// Диспетчер задач.
     pub const TASKMGR: (u32, u32) = (900, 620);
     /// Диспетчер устройств.
-    pub const DEVMGR: (u32, u32) = (760, 560);
+    pub const DEVMGR: (u32, u32) = (840, 640);
     /// Калькулятор — узкий и невысокий, как «Обычный» у Windows.
     pub const CALC: (u32, u32) = (320, 460);
 }

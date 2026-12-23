@@ -48,7 +48,7 @@ pub struct Component {
 /// The catalog, in the order of the screen. The texts are in `lang.rs`
 /// (`Wiz::components`, same order).
 pub const CATALOG: [Component; 12] = [
-    Component { id: "obsos", files: &["obsos-0.1.fpk"], needs: &[], required: true, recommended: true },
+    Component { id: "obsos", files: &["obsos.fpk"], needs: &[], required: true, recommended: true },
     Component { id: "sshd", files: &[], needs: &[], required: false, recommended: true },
     Component { id: "pdfcraft", files: &["pdfcraft.fpk"], needs: &["craftupd"], required: false, recommended: true },
     Component { id: "wordcraft", files: &["wordcraft.fpk"], needs: &["craftupd"], required: false, recommended: true },
@@ -110,7 +110,7 @@ const HIDDEN: [(&str, &[&str]); 2] = [("debian", &["debian-12.fpk"]), ("craftupd
 
 /// Small packages every system gets: sample packages and the edu driver
 /// (`drvd` looks for drivers in `/media`).
-const ALWAYS: [&str; 14] = [
+const ALWAYS: [&str; 15] = [
     "hello-1.0.fpk",
     "extra-1.0.fpk",
     "orphan-1.0.fpk",
@@ -137,6 +137,9 @@ const ALWAYS: [&str; 14] = [
     // The host of the card readers (22.12): an SD card in a Realtek reader or
     // an SD host controller, without a network.
     "ldhost-storage-1.0.fpk",
+    // The open part of Broadcom wl (23.12): `drvd` offers it to a machine with
+    // such a card (BCM43142 ...); nothing is installed without the person.
+    "broadcom-wl-6.30.fpk",
 ];
 
 /// Index of the component with this id.

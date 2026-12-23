@@ -4945,8 +4945,14 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         // A program's notification (29.11): the card or its button activates
         // it, the cross / «Закрыть» dismisses - the program is told.
         if let Some(id) = desktop.toast_note() {
-            appnote::clicked(id, hit != toast::Hit::Close);
-            desktop.close_toast();
+            let activated = hit != toast::Hit::Close;
+            appnote::clicked(id, activated);
+            // 23.12: a native program does not wait for the answer - its card
+            // opens the window it names itself (`appnote::opens`).
+            let start = desktop.close_toast();
+            if let Some((start, rights)) = start.filter(|(start, _)| activated && !start.is_empty()) {
+                run_choice(desktop, panel::Choice::Command(start, rights));
+            }
             desktop.refresh_panel(status);
             return;
         }

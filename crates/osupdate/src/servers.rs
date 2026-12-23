@@ -55,6 +55,29 @@ pub fn is_official(value: &str) -> bool {
     value.trim_end_matches('/').eq_ignore_ascii_case(GITHUB.trim_end_matches('/'))
 }
 
+/// Хвост адреса «последний выпуск GitHub» и постоянный выпуск программ.
+const LATEST: &str = "/releases/latest/download/";
+const TOOLS: &str = "/releases/download/tools/";
+
+/// Где у репозитория `base` лежат загружаемые программы (23.12): у GitHub —
+/// отдельный постоянный выпуск с тегом `tools` (выпуск системы не выкладывает
+/// гигабайты заново), у своего сервера — каталог `tools/`. Адрес отдаётся в
+/// `out` двумя кусками подряд. Нет там каталога компонентов или файла —
+/// ищут, как раньше, рядом с индексом.
+pub fn tools_base(base: &str, out: &mut dyn FnMut(&str)) {
+    let trimmed = base.trim().trim_end_matches('/');
+    match trimmed.strip_suffix(LATEST.trim_end_matches('/')) {
+        Some(project) => {
+            out(project);
+            out(TOOLS);
+        }
+        None => {
+            out(trimmed);
+            out("/tools/");
+        }
+    }
+}
+
 /// Итоги последнего опроса серверов (21.12): `sysupdate` пишет строку на
 /// сервер после `check`, `install`, каталога драйверов и компонентов, а
 /// «Параметры › Обновление системы» показывают по ним «GitHub — доступен»
@@ -147,7 +170,20 @@ pub fn is_stock(text: &str) -> bool {
 
 #[cfg(test)]
 mod label_tests {
-    use super::{GITHUB, Label, label, same};
+    use super::{GITHUB, Label, label, same, tools_base};
+
+    #[test]
+    fn tools_live_next_to_every_repository() {
+        let at = |base: &str| {
+            let mut text = alloc::string::String::new();
+            tools_base(base, &mut |part| text.push_str(part));
+            text
+        };
+        assert_eq!(at(GITHUB), "https://github.com/anomal3/FreeOpenSourceSystemAI/releases/download/tools/");
+        assert_eq!(at("https://update.fossai.blueboxproduction.ru/freeos/"), "https://update.fossai.blueboxproduction.ru/freeos/tools/");
+        assert_eq!(at("http://10.0.2.2:27001/"), "http://10.0.2.2:27001/tools/");
+        assert_eq!(label(&at(GITHUB)), Label::GitHub);
+    }
 
     #[test]
     fn names_of_the_stock_servers() {

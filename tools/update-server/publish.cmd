@@ -3,11 +3,11 @@ rem Publish a FreeOS update repository to the update server.
 rem
 rem   cargo xtask repo -r            builds and signs build\repo (index, index.sig,
 rem                                  freeos-<version>-<arch>.fpk, drivers*,
-rem                                  components, components.sig and the packed
-rem                                  network components *.fzc - 21.12)
-rem   set FREEOS_SKIP_FZC=1           do not upload *.fzc (they are live already
-rem                                  with the same names; publish-swap.sh checks
-rem                                  size and sha256 of the live copies)
+rem                                  components, components.sig); the packed
+rem                                  programs *.fzc are in build\repo\tools
+rem                                  (23.12): "release.cmd tools" puts them up
+rem                                  first, publish-swap.sh checks their size
+rem                                  and sha256 here
 rem   tools\update-server\publish.cmd [dir]
 rem
 rem The signing key never leaves the PC (build\keys\, git-ignored): the server
@@ -28,10 +28,7 @@ if not exist "%REPO%\index" if not exist "%REPO%\drivers" (
   exit /b 1
 )
 ssh -o BatchMode=yes -o StrictHostKeyChecking=accept-new %FREEOS_SERVER% "mkdir -p /var/www/freeos-incoming && rm -rf /var/www/freeos-incoming/*" || exit /b 1
-if "%FREEOS_SKIP_FZC%"=="1" (
-  for %%F in ("%REPO%\*") do if /i not "%%~xF"==".fzc" scp -q -o BatchMode=yes "%%~fF" %FREEOS_SERVER%:/var/www/freeos-incoming/ || exit /b 1
-) else (
-  scp -q -o BatchMode=yes "%REPO%\*" %FREEOS_SERVER%:/var/www/freeos-incoming/ || exit /b 1
-)
+rem Files only: the programs (tools\) go with tools\release\release.cmd tools.
+for %%F in ("%REPO%\*") do scp -q -o BatchMode=yes "%%~fF" %FREEOS_SERVER%:/var/www/freeos-incoming/ || exit /b 1
 ssh -o BatchMode=yes %FREEOS_SERVER% "bash -s" < "%HERE%publish-swap.sh" || exit /b 1
 curl.exe -s -o NUL -w "https://update.fossai.blueboxproduction.ru/freeos/index: %%{http_code}\n" https://update.fossai.blueboxproduction.ru/freeos/index

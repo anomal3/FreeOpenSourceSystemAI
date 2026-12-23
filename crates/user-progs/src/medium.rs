@@ -26,7 +26,7 @@ use fpk::{Header, Kind, Manifest};
 use crate::{Dirent, close, open, read_at, readdir};
 
 /// Where packages lie, in order of preference for the same version.
-pub const PLACES: [&str; 13] = [
+pub const PLACES: [&str; 17] = [
     "/media",
     "/iso-usb/FREEOS/PKG",
     "/iso-usb1/FREEOS/PKG",
@@ -40,10 +40,16 @@ pub const PLACES: [&str; 13] = [
     "/usb1/FREEOS/PKG",
     "/usb2/FREEOS/PKG",
     "/usb3/FREEOS/PKG",
+    // 23.12: a package downloaded on another computer and simply copied onto a
+    // stick (a machine whose only network card waits for its driver).
+    "/usb",
+    "/usb1",
+    "/usb2",
+    "/usb3",
 ];
 
 /// Words for messages: where a package was looked for.
-pub const WHERE: &str = "/media, /iso-usb*/FREEOS/PKG, /iso*/FREEOS/PKG, /usb*/FREEOS/PKG";
+pub const WHERE: &str = "/media, /iso-usb*/FREEOS/PKG, /iso*/FREEOS/PKG, /usb*/FREEOS/PKG, /usb*";
 
 /// A package file on the medium.
 #[derive(Clone)]
@@ -54,6 +60,59 @@ pub struct Package {
     pub name: String,
     /// The version from its manifest.
     pub version: String,
+    /// SHA-256 of its manifest (23.12), as the catalogues and the registry
+    /// have it: the same version with another content.
+    pub manifest: [u8; 32],
+}
+
+/// SHA-256 of a manifest.
+#[must_use]
+pub fn manifest_hash(text: &[u8]) -> [u8; 32] {
+    let mut hasher = fpk::Hasher::new();
+    hasher.update(text);
+    hasher.finish()
+}
+
+/// Put the downloaded package file `from` into `/media` as
+/// `<package>-<version>.fpk` and remove the older files of the same package
+/// there (23.12): `/media` is what a machine without a network installs from,
+/// so after a system update it holds the packages of that release. `buffer`
+/// holds a manifest.
+pub fn put(from: &str, package: &str, version: &str, buffer: &mut [u8]) -> bool {
+    let to = alloc::format!("/media/{package}-{version}.fpk");
+    let part = alloc::format!("{to}.part");
+    let source = open(from);
+    let target = crate::open_write(&part, true, true);
+    let mut chunk = alloc::vec![0u8; 128 * 1024];
+    let mut good = source >= 0 && target >= 0;
+    while good {
+        let got = crate::read(source, &mut chunk);
+        if got == 0 {
+            break;
+        }
+        good = got > 0 && crate::write(target, &chunk[..got as usize]) == got;
+    }
+    for fd in [source, target] {
+        if fd >= 0 {
+            close(fd);
+        }
+    }
+    if good {
+        // `rename` does not replace a file on btrfs and ext2. The earlier
+        // release may have had the same name (`edu-1.0.fpk` with 0.9 inside);
+        // the package that came is whole on the disk by now.
+        let _ = crate::remove(&to);
+    }
+    if !good || crate::rename(&part, &to) < 0 {
+        let _ = crate::remove(&part);
+        return false;
+    }
+    for (_, path) in files_of("/media") {
+        if path != to && with_manifest(&path, buffer, |manifest| manifest.name().is_ok_and(|name| name == package).then_some(())).is_some() {
+            let _ = crate::remove(&path);
+        }
+    }
+    true
 }
 
 /// Is `path` a file in one of the [`PLACES`] (a package named by its path on
@@ -138,21 +197,21 @@ pub fn packages(buffer: &mut [u8], mut wanted: impl FnMut(&str, &Manifest<'_>) -
     let mut found: Vec<Package> = Vec::new();
     for place in PLACES {
         for (file, path) in files_of(place) {
-            let Some((name, version)) = with_manifest(&path, buffer, |manifest| {
+            let Some((name, version, hash)) = with_manifest(&path, buffer, |manifest| {
                 if !wanted(&file, manifest) {
                     return None;
                 }
-                Some((manifest.name().ok()?.to_string(), manifest.version().unwrap_or("0").to_string()))
+                Some((manifest.name().ok()?.to_string(), manifest.version().unwrap_or("0").to_string(), manifest_hash(manifest.text().as_bytes())))
             }) else {
                 continue;
             };
             match found.iter_mut().find(|have| have.name == name) {
                 Some(have) => {
                     if osupdate::newer(&version, &have.version) {
-                        *have = Package { path, name, version };
+                        *have = Package { path, name, version, manifest: hash };
                     }
                 }
-                None => found.push(Package { path, name, version }),
+                None => found.push(Package { path, name, version, manifest: hash }),
             }
         }
     }
@@ -197,11 +256,4 @@ pub fn serves(manifest: &Manifest<'_>, vendor: u16, device: u16, subsystem: Opti
         .drives()
         .flatten()
         .any(|drive| drive.matches(vendor, device, subsystem) && (drive.subsystem.is_some() || !closed))
-}
-
-/// The package on the medium that drives the PCI/USB device `vendor:device`
-/// with the subsystem `subsystem` (its `drives` field names it, [`serves`]):
-/// the newest of a name; of several names - the first found.
-pub fn driving(vendor: u16, device: u16, subsystem: Option<(u16, u16)>, buffer: &mut [u8]) -> Option<Package> {
-    packages(buffer, |_, manifest| serves(manifest, vendor, device, subsystem)).into_iter().next()
 }

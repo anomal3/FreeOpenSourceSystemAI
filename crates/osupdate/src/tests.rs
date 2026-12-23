@@ -176,6 +176,8 @@ fn the_driver_catalogue_finds_by_device_and_arch() {
         file,
         size: 4096,
         sha256: [byte; 32],
+        requires: "",
+        manifest: None,
     };
     let text = drivers::build::render(&[
         offer("x86_64", "edu-1.0-x86_64.fpk", 0x11),
@@ -183,15 +185,15 @@ fn the_driver_catalogue_finds_by_device_and_arch() {
     ]);
     let catalogue = Catalogue::parse(&text).expect("каталог разбирается");
 
-    let found = catalogue.find(0x1234, 0x11e8, "aarch64").expect("драйвер есть");
+    let found = catalogue.find(0x1234, 0x11e8, None, "aarch64").expect("драйвер есть");
     assert_eq!(found.package, "edu");
     assert_eq!(found.file, "edu-1.0-aarch64.fpk");
     assert_eq!(found.sha256, [0x22; 32]);
     // Второе устройство той же записи.
-    assert_eq!(catalogue.find(0x1234, 0x11e9, "x86_64").expect("и второе").sha256, [0x11; 32]);
+    assert_eq!(catalogue.find(0x1234, 0x11e9, None, "x86_64").expect("и второе").sha256, [0x11; 32]);
     // Чужого устройства и чужой архитектуры нет — а не первая попавшаяся запись.
-    assert_eq!(catalogue.find(0x8086, 0x100e, "x86_64").unwrap_err(), drivers::Error::NoDriver);
-    assert_eq!(catalogue.find(0x1234, 0x11e8, "riscv64").unwrap_err(), drivers::Error::NoDriver);
+    assert_eq!(catalogue.find(0x8086, 0x100e, None, "x86_64").unwrap_err(), drivers::Error::NoDriver);
+    assert_eq!(catalogue.find(0x1234, 0x11e8, None, "riscv64").unwrap_err(), drivers::Error::NoDriver);
 }
 
 /// Каталог с путём в имени файла и каталог чужого формата отвергаются.
@@ -208,7 +210,7 @@ size=1
 sha256=00
 ";
     let catalogue = Catalogue::parse(text).expect("заголовок разбирается");
-    assert!(matches!(catalogue.find(0x1234, 0x11e8, "x86_64"), Err(drivers::Error::Field(_))));
+    assert!(matches!(catalogue.find(0x1234, 0x11e8, None, "x86_64"), Err(drivers::Error::Field(_))));
 
     assert_eq!(Catalogue::parse("format=2
 ").unwrap_err(), drivers::Error::Format(2));
@@ -224,7 +226,7 @@ sha256=00
         sha256: [0; 32],
     }]);
     let catalogue = Catalogue::parse(&index_text).expect("заголовок общий");
-    assert_eq!(catalogue.find(0x1234, 0x11e8, "x86_64").unwrap_err(), drivers::Error::NoDriver);
+    assert_eq!(catalogue.find(0x1234, 0x11e8, None, "x86_64").unwrap_err(), drivers::Error::NoDriver);
 }
 
 /// Подпись индекса не годится как подпись каталога, даже по тем же байтам.
@@ -329,6 +331,8 @@ fn the_component_catalogue_finds_by_id_and_arch() {
         unpacked,
         needs,
         title: "Proton",
+        drives: "",
+        manifest: Some([5; 32]),
     };
     let text = components::build::render(&[
         offer("proton", "x86_64", "proton-11-x86_64.fzc", 4000, ""),
@@ -341,6 +345,7 @@ fn the_component_catalogue_finds_by_id_and_arch() {
     assert!(found.packed());
     assert_eq!(found.unpacked, 4000);
     assert_eq!(found.name(), "Proton");
+    assert_eq!(found.manifest, Some([5; 32]));
     let ddk = catalogue.find("ddk", "x86_64").expect("второй");
     assert!(!ddk.packed());
     assert_eq!(ddk.needs().collect::<alloc::vec::Vec<_>>(), ["proton"]);
@@ -382,4 +387,55 @@ fn a_bad_component_record_or_a_foreign_signature_is_refused() {
     let own = key.sign(&components::digest(good.as_bytes())).to_bytes();
     let parsed = index::parse_signature(&components::build::render_signature(&own)).expect("строка подписи");
     assert!(trusted.verifies(&components::digest(good.as_bytes()), &parsed));
+}
+
+/// 23.12: драйвер-хост называет карты с подсистемой и требует прошивку,
+/// запись которой `drives` не несёт: по карте её не находят, по имени - да.
+#[test]
+fn a_driver_names_the_firmware_it_requires() {
+    let offer = |package, drives, requires| drivers::build::Offer {
+        drives,
+        arch: "x86_64",
+        package,
+        version: "1.0.17",
+        file: "f.fpk",
+        size: 1,
+        sha256: [1; 32],
+        requires,
+        manifest: Some([7; 32]),
+    };
+    let text = drivers::build::render(&[
+        offer("ldhost-wifi", "14e4:4365/14e4:4365 10ec:8852", "wifi-iwlwifi ldhost-wifi-firmware"),
+        offer("ldhost-wifi-firmware", "", ""),
+    ]);
+    let catalogue = drivers::Catalogue::parse(&text).expect("каталог разбирается");
+    let wifi = catalogue.find(0x10ec, 0x8852, Some((1, 2)), "x86_64").expect("карта названа");
+    assert_eq!(wifi.requires, "wifi-iwlwifi ldhost-wifi-firmware");
+    assert!(catalogue.find(0x14e4, 0x4365, Some((0x14e4, 0x4365)), "x86_64").is_ok());
+    assert_eq!(catalogue.find(0x14e4, 0x4365, Some((0x105b, 0xe071)), "x86_64").unwrap_err(), drivers::Error::NoDriver);
+    assert_eq!(catalogue.package("ldhost-wifi-firmware", "x86_64").expect("прошивка").version, "1.0.17");
+    assert_eq!(catalogue.entries("x86_64").count(), 2);
+}
+
+/// 23.12: запись-драйвер каталога компонентов предлагается по карте.
+#[test]
+fn a_driver_component_is_offered_by_the_card() {
+    use crate::components::{self, build::Offer};
+    let offer = |id, drives| Offer { id, arch: "x86_64", package: id, version: "1", file: "x.fpk", size: 1, sha256: [0; 32], unpacked: 0, needs: "", title: "", drives, manifest: None };
+    let text = components::build::render(&[offer("broadcom-wl", "14e4:4365 14e4:43a0"), offer("vlc", "")]);
+    let catalogue = components::Catalogue::parse(&text).expect("каталог разбирается");
+    let wl = catalogue.find("broadcom-wl", "x86_64").expect("запись");
+    assert!(wl.driver() && wl.drives(0x14e4, 0x43a0, None) && !wl.drives(0x8086, 0x43a0, None));
+    assert!(!catalogue.find("vlc", "x86_64").expect("запись").driver());
+}
+
+#[test]
+fn the_same_version_with_another_content_replaces() {
+    use crate::replaces;
+    let (a, b) = ([1u8; 32], [2u8; 32]);
+    assert!(replaces("0.2.2", None, "0.1", None));
+    assert!(replaces("1.0", Some(&a), "1.0", Some(&b)));
+    assert!(!replaces("1.0", Some(&a), "1.0", Some(&a)));
+    assert!(!replaces("1.0", None, "1.0", Some(&b)));
+    assert!(!replaces("1.0", Some(&a), "1.0.17", Some(&b)), "никогда не назад");
 }

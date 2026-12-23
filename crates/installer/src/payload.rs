@@ -641,7 +641,7 @@ const DOTNET: [(&CStr16, &str); 3] = [
 ///
 /// Их отсутствие — не отказ: пакеты собирает `xtask`, и носитель, собранный без
 /// них, остаётся годным установочным носителем.
-const PACKAGES: [(&CStr16, &str); 35] = [
+const PACKAGES: [(&CStr16, &str); 36] = [
     (cstr16!("\\FREEOS\\PKG\\HELLO.FPK"), "hello-1.0.fpk"),
     (cstr16!("\\FREEOS\\PKG\\EXTRA.FPK"), "extra-1.0.fpk"),
     // Requires a package no medium carries: `pkg` refuses it (13.12).
@@ -672,6 +672,8 @@ const PACKAGES: [(&CStr16, &str); 35] = [
     (cstr16!("\\FREEOS\\PKG\\LDHOSTST.FPK"), "ldhost-storage-1.0.fpk"),
     // Its firmware other than Intel's (20.12: rtw88, ...).
     (cstr16!("\\FREEOS\\PKG\\LDHWIFFW.FPK"), "ldhost-wifi-firmware-20261124.fpk"),
+    // The open part of the non-free Broadcom wl (23.12): offered, not installed.
+    (cstr16!("\\FREEOS\\PKG\\BCMWL.FPK"), "broadcom-wl-6.30.fpk"),
     // Doom на SDL2 с данными Freedoom (фаза 68d) — едет, только если собран
     // `cargo xtask thirdparty`.
     (cstr16!("\\FREEOS\\PKG\\FREEDOOM.FPK"), "freedoom-0.13.fpk"),
@@ -693,7 +695,7 @@ const PACKAGES: [(&CStr16, &str); 35] = [
     (cstr16!("\\FREEOS\\PKG\\TMNF.FPK"), "tmnf-2.11.fpk"),
     // Браузер OBSOS на движке Servo (N4–N7, 08.11.2026) — только если собран
     // Linux-хостом сборки (ports/servo/builder).
-    (cstr16!("\\FREEOS\\PKG\\OBSOS.FPK"), "obsos-0.1.fpk"),
+    (cstr16!("\\FREEOS\\PKG\\OBSOS.FPK"), "obsos.fpk"),
     // OBS Studio из Debian 13 (23.11.2026) — только если собран и
     // `FOSSAI_WITH_OBS=1`.
     (cstr16!("\\FREEOS\\PKG\\OBS.FPK"), "obs-30.fpk"),
@@ -980,7 +982,7 @@ impl Payload {
             .map(|(_, item)| item.size)
     }
 
-    /// Пункт описи пакета с таким именем в `/media` (`obsos-0.1.fpk`).
+    /// Пункт описи пакета с таким именем в `/media` (`obsos.fpk`).
     #[must_use]
     pub fn package(&self, name: &str) -> Option<usize> {
         self.items.iter().position(|item| item.what == What::Package && item.target == name)

@@ -13,8 +13,9 @@
 //! лицензией скачивает архив с сайта Broadcom на его машине, сверяет SHA-256 и
 //! кладёт объект в `/var/lib/broadcom-wl/`; хост загружает его при запуске.
 //!
-//! В ISO и в `ldhost-wifi` компонент не входит; в каталог компонентов
-//! выпуска - да ([`crate::components::build`]). Стенду архив с сайта Broadcom
+//! В `ldhost-wifi` компонент не входит; открытая часть едет в ISO (23.12,
+//! [`FILE`]: все сетевые драйверы - на носителе) и в каталог загружаемых
+//! программ ([`crate::components::build`]) с `kind=driver` и картами. Стенду архив с сайта Broadcom
 //! качает [`stand_tarball`] в `build/thirdparty` (на машине разработчика, не
 //! в выпуск), сервер стенда раздаёт его как `mirror=` (сценарий `broadcom-wl`).
 
@@ -123,7 +124,11 @@ pub fn package(arch: Arch, release: bool) -> Result<Vec<u8>> {
     crate::ldhost_c::with_wifi_env(|| build::build_ldhost(arch, release))?;
     let gpl = paths::workspace_root().join("tools/ldhost/LICENSE");
     let gpl = fs::read(&gpl).with_context(|| format!("не удалось прочитать {}", gpl.display()))?;
-    let mut package = Builder::new(Kind::Package, PACKAGE, VERSION);
+    let mut package = Builder::new(
+        Kind::Package,
+        PACKAGE,
+        &crate::package::revised(VERSION, &["tools/ldhost", "xtask/src/ldhost_c.rs", "xtask/src/broadcom_wl.rs"]),
+    );
     package.field("summary", "Broadcom's closed Wi-Fi driver wl (broadcom-sta 6.30.223.271) in the Linux driver host: the open part and the loader; the closed part is fetched from Broadcom on this machine after the licence is accepted (NON-FREE)");
     package.field("caption", "Broadcom wl (несвободный)");
     package.field("about", "Несвободный драйвер Wi-Fi Broadcom для карт без открытого драйвера (BCM43142, BCM4352, BCM4360) и карт b43; закрытую часть эта машина скачивает с сайта Broadcom после согласия с лицензией");

@@ -17,6 +17,14 @@
 //!   `<пакет>-<версия>-<арх>.fzc`, плюс `components` и `components.sig`.
 //!   Сжатое кэшируется в `build/components-cache` по размеру и времени
 //!   исходного пакета.
+//!   С 23.12 файлы и каталог - в подкаталоге [`TOOLS`] репозитория: это
+//!   отдельный постоянный выпуск GitHub с тегом `tools` (и `tools/` на
+//!   зеркале), который `release.cmd tools` дополняет только изменившимся. В
+//!   имени файла - начало его SHA-256: другое содержимое - другое имя, и
+//!   выложенный раньше каталог не остаётся с подменённым файлом. Копия
+//!   `components` и `components.sig` лежит и рядом с индексом - её читают
+//!   машины до 23.12 (файлы они берут с зеркала, где `tools/` и корень -
+//!   жёсткие ссылки на одно).
 //! * [`build_stand`] — то же для стенда: лёгкий пробный компонент `demo` вместо
 //!   двух гигабайт Proton (сценарии `components-online`, `components-nonet`).
 
@@ -33,6 +41,9 @@ use crate::{keys, paths};
 
 /// GitHub allows 2 GiB per release asset; keep 64 MiB of margin (as `release`).
 const ASSET_LIMIT: u64 = 2 * 1024 * 1024 * 1024 - 64 * 1024 * 1024;
+
+/// Подкаталог репозитория и тег постоянного выпуска программ (23.12).
+pub const TOOLS: &str = "tools";
 
 /// Тяжёлый пакет, который стал сетевым компонентом.
 pub struct Heavy {
@@ -87,17 +98,23 @@ struct Record {
     unpacked: u64,
     /// Компоненты, которые ставятся раньше (`needs=`; 21.12: `ddk-rust` -> `ddk`).
     needs: &'static str,
+    /// Карты драйвера (`kind=driver`, 23.12): предлагать только на машине с ними.
+    drives: &'static str,
+    /// SHA-256 манифеста.
+    manifest: [u8; 32],
 }
 
 /// Имя и версия пакета из его манифеста (как их потом прочитает `pkg`).
-fn name_version(bytes: &[u8]) -> Result<(String, String)> {
+fn name_version(bytes: &[u8]) -> Result<(String, String, [u8; 32])> {
     let header = fpk::Header::parse(bytes).map_err(|err| anyhow::anyhow!("пакет не разбирается: {err:?}"))?;
     let start = header.manifest_offset() as usize;
     let manifest_bytes = &bytes[start..start + header.manifest_len as usize];
     let manifest = fpk::Manifest::parse(&header, manifest_bytes).map_err(|err| anyhow::anyhow!("манифест не разбирается: {err:?}"))?;
     let name = manifest.name().map_err(|err| anyhow::anyhow!("{err:?}"))?;
     let version = manifest.version().map_err(|err| anyhow::anyhow!("{err:?}"))?;
-    Ok((name.to_string(), version.to_string()))
+    // Запись реестра машины - манифест как есть: по его хешу видно другое
+    // содержимое той же версии.
+    Ok((name.to_string(), version.to_string(), osupdate::index::build::hash(manifest.text().as_bytes())))
 }
 
 /// Сжать пакет в `fzc`, с кэшем по размеру и времени исходника.
@@ -133,8 +150,8 @@ fn packed(id: &str, source: &Path, bytes: &[u8]) -> Result<Vec<u8>> {
 
 /// Положить файл компонента в репозиторий и составить запись.
 fn record(id: &str, title: &str, arch: Arch, bytes: &[u8], data: Option<Vec<u8>>, dir: &Path) -> Result<Record> {
-    let (package, version) = name_version(bytes)?;
-    let (file, body, unpacked) = match data {
+    let (package, version, manifest) = name_version(bytes)?;
+    let (mut file, body, unpacked) = match data {
         Some(data) => (format!("{package}-{version}-{}.fzc", arch.name()), data, bytes.len() as u64),
         None => (format!("{package}-{version}-{}.fpk", arch.name()), bytes.to_vec(), 0),
     };
@@ -143,6 +160,13 @@ fn record(id: &str, title: &str, arch: Arch, bytes: &[u8], data: Option<Vec<u8>>
             "компонент {id}: {file} - {} байт, больше предела ассета GitHub ({ASSET_LIMIT}); нужна выкладка частями",
             body.len()
         );
+    }
+    let sha256 = osupdate::index::build::hash(&body);
+    // Выпуск: имя по содержимому (см. заголовок). У стенда имена простые.
+    if dir.file_name().is_some_and(|name| name == TOOLS) && id != "demo" {
+        if let Some((stem, extension)) = file.rsplit_once('.') {
+            file = format!("{stem}-{}.{extension}", osupdate::to_hex(&sha256[..4]));
+        }
     }
     let target = dir.join(&file);
     fs::write(&target, &body).with_context(|| format!("не удалось записать {}", target.display()))?;
@@ -155,9 +179,11 @@ fn record(id: &str, title: &str, arch: Arch, bytes: &[u8], data: Option<Vec<u8>>
         version,
         file,
         size: body.len() as u64,
-        sha256: osupdate::index::build::hash(&body),
+        sha256,
         unpacked,
         needs: "",
+        drives: if id == crate::broadcom_wl::PACKAGE { crate::broadcom_wl::DRIVES } else { "" },
+        manifest,
     })
 }
 
@@ -176,6 +202,8 @@ fn write_catalogue(records: &[Record], dir: &Path) -> Result<()> {
             unpacked: r.unpacked,
             needs: r.needs,
             title: &r.title,
+            drives: r.drives,
+            manifest: Some(r.manifest),
         })
         .collect();
     let path = dir.join(components::FILE);
@@ -192,7 +220,9 @@ fn write_catalogue(records: &[Record], dir: &Path) -> Result<()> {
 /// Каталог компонентов выпуска: все собранные тяжёлые пакеты (x86-64 - их
 /// другой архитектуры нет), сжатые `fzc`. Один каталог на все архитектуры,
 /// как индекс.
-pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
+pub fn build(arches: &[Arch], root: &Path) -> Result<()> {
+    let tools = root.join(TOOLS);
+    let dir = tools.as_path();
     fs::create_dir_all(dir).with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
     let mut records = Vec::new();
     if let Some(&arch) = arches.iter().find(|arch| **arch == Arch::X86_64) {
@@ -228,8 +258,37 @@ pub fn build(arches: &[Arch], dir: &Path) -> Result<()> {
         let wl = crate::broadcom_wl::package(arch, true)?;
         let data = crate::image::compress_parallel(&wl, 6);
         records.push(record(crate::broadcom_wl::PACKAGE, crate::broadcom_wl::TITLE, arch, &wl, Some(data), dir)?);
+        // 23.12: OBSOS is on every ISO, but the system update does not carry
+        // it - an installed machine kept its first version for ever. From here
+        // it gets the newer one (`sysupdate refresh`). Without the probes of
+        // the engine.
+        match crate::package::servo_live(arch)? {
+            Some(bytes) => {
+                let data = crate::image::compress_parallel(&bytes, 9);
+                records.push(record("obsos", "OBSOS", arch, &bytes, Some(data), dir)?);
+            }
+            None => say!("компоненты: obsos пропущен - нет build/linux/servo-browser-x86_64"),
+        }
+        // The Craft applications for the same reason.
+        for (_, bytes) in crate::craft::packages(arch)? {
+            let (name, ..) = name_version(&bytes)?;
+            let data = crate::image::compress_parallel(&bytes, 9);
+            records.push(record(&name, &name, arch, &bytes, Some(data), dir)?);
+        }
     }
-    write_catalogue(&records, dir)
+    write_catalogue(&records, dir)?;
+    // Файлы прошлой сборки, которых каталог больше не называет.
+    for entry in fs::read_dir(dir)?.flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".fzc") && !records.iter().any(|record| record.file == name) {
+            fs::remove_file(entry.path())?;
+            say!("компоненты: убран прежний {name}");
+        }
+    }
+    for name in [components::FILE, components::SIGNATURE_FILE] {
+        fs::copy(dir.join(name), root.join(name)).with_context(|| format!("не удалось скопировать {name} к индексу"))?;
+    }
+    Ok(())
 }
 
 /// Запись `ddk-rust` (нужен `ddk`).
@@ -247,7 +306,9 @@ const DDK_TITLE: &str = "Набор для драйверов (DDK)";
 /// Пробный компонент стенда: `demo` 1.0, около 3 МиБ (половина — текст,
 /// половина — плохо сжимаемое), чтобы файл `fzc` был больше мегабайта и
 /// сервер стенда мог оборвать его на середине.
-fn demo_package() -> Vec<u8> {
+///
+/// `edition` - строка `share/readme.txt`: другое содержимое той же версии.
+pub fn demo_package(version: &str, edition: &str) -> Vec<u8> {
     let mut text = Vec::with_capacity(3 << 19);
     let mut n = 0u32;
     while text.len() < 3 << 19 {
@@ -262,9 +323,9 @@ fn demo_package() -> Vec<u8> {
         x ^= x << 17;
         *byte = x as u8;
     }
-    let mut demo = Builder::new(Kind::Package, "demo", "1.0");
+    let mut demo = Builder::new(Kind::Package, "demo", version);
     demo.field("summary", "A test network component of the harness");
-    demo.file(&Entry { path: String::from("share/readme.txt"), mode: 0o644, uid: 0, gid: 0, data: b"FossAi network component: demo\n".to_vec() });
+    demo.file(&Entry { path: String::from("share/readme.txt"), mode: 0o644, uid: 0, gid: 0, data: format!("FossAi network component: demo{edition}\n").into_bytes() });
     demo.file(&Entry { path: String::from("share/text.txt"), mode: 0o644, uid: 0, gid: 0, data: text });
     demo.file(&Entry { path: String::from("share/noise.bin"), mode: 0o644, uid: 0, gid: 0, data: noise });
     demo.finish()
@@ -275,7 +336,7 @@ fn demo_package() -> Vec<u8> {
 /// (сценарий `broadcom-wl`).
 pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>, ddk_rust: Option<&Path>, wl: Option<&[u8]>) -> Result<()> {
     fs::create_dir_all(dir).with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
-    let bytes = demo_package();
+    let bytes = demo_package("1.0", "");
     let data = crate::image::compress_parallel(&bytes, 6);
     let mut records = vec![record("demo", "Пробный компонент", arch, &bytes, Some(data), dir)?];
     if let Some(ddk) = ddk {
@@ -291,4 +352,30 @@ pub fn build_stand(arch: Arch, dir: &Path, ddk: Option<&Path>, ddk_rust: Option<
         records.push(record(crate::broadcom_wl::PACKAGE, crate::broadcom_wl::TITLE, arch, wl, Some(data), dir)?);
     }
     write_catalogue(&records, dir)
+}
+
+/// Постоянный выпуск программ стенда (23.12): `<dir>/tools` с пакетами
+/// `packages` (id, имя, пакет) и своим подписанным каталогом. Пустой список -
+/// каталога `tools/` нет, как у серверов до 23.12.
+pub fn build_stand_tools(arch: Arch, dir: &Path, packages: &[(&str, &str, Vec<u8>)]) -> Result<()> {
+    let tools = dir.join(TOOLS);
+    let _ = fs::remove_dir_all(&tools);
+    if packages.is_empty() {
+        return Ok(());
+    }
+    fs::create_dir_all(&tools).with_context(|| format!("не удалось создать каталог {}", tools.display()))?;
+    let mut records = Vec::new();
+    for (id, title, bytes) in packages {
+        let data = crate::image::compress_parallel(bytes, 6);
+        records.push(record(id, title, arch, bytes, Some(data), &tools)?);
+    }
+    write_catalogue(&records, &tools)
+}
+
+/// Пакет-пустышка прошлого выпуска: имя, версия и один файл.
+pub fn old_package(name: &str, version: &str) -> Vec<u8> {
+    let mut old = Builder::new(Kind::Package, name, version);
+    old.field("summary", "The harness: this package as an earlier release had it");
+    old.file(&Entry { path: String::from("share/old.txt"), mode: 0o644, uid: 0, gid: 0, data: format!("{name} {version}\n").into_bytes() });
+    old.finish()
 }

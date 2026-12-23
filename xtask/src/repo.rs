@@ -153,6 +153,8 @@ pub fn build_drivers(builds: &[&build::Built], dir: &Path) -> Result<()> {
         file: String,
         size: u64,
         sha256: [u8; 32],
+        requires: String,
+        manifest: [u8; 32],
     }
     let mut records: Vec<Record> = Vec::new();
     for built in builds {
@@ -166,9 +168,12 @@ pub fn build_drivers(builds: &[&build::Built], dir: &Path) -> Result<()> {
                 .map_err(|err| anyhow::anyhow!("манифест пакета-драйвера не разбирается: {err:?}"))?;
             let name = manifest.name().map_err(|err| anyhow::anyhow!("{err:?}"))?;
             let version = manifest.version().map_err(|err| anyhow::anyhow!("{err:?}"))?;
-            let Some(drives) = manifest.field("drives") else {
+            // 23.12: прошивка драйвер-хоста карт не называет - её требует
+            // (`requires`) пакет-драйвер из этого же каталога.
+            let drives = manifest.field("drives").unwrap_or("");
+            if drives.is_empty() && !name.ends_with("-firmware") {
                 anyhow::bail!("пакет {name} попал в каталог драйверов, но не называет устройств (drives=)");
-            };
+            }
             if manifest.drives().any(|drive| drive.is_none()) {
                 anyhow::bail!("пакет {name}: поле drives= не разбирается как vendor:device");
             }
@@ -185,6 +190,8 @@ pub fn build_drivers(builds: &[&build::Built], dir: &Path) -> Result<()> {
                 file,
                 size: bytes.len() as u64,
                 sha256: hash(&bytes),
+                requires: manifest.requires().collect::<Vec<_>>().join(" "),
+                manifest: hash(manifest_bytes),
             });
         }
     }
@@ -199,10 +206,21 @@ pub fn build_drivers(builds: &[&build::Built], dir: &Path) -> Result<()> {
             file: &record.file,
             size: record.size,
             sha256: record.sha256,
+            requires: &record.requires,
+            manifest: Some(record.manifest),
         })
         .collect();
     let path = dir.join(drivers::FILE);
-    fs::write(&path, drivers::build::render(&offers).as_bytes())
+    let text = drivers::build::render(&offers);
+    // Машина читает каталог в буфер этого размера - больше она отвергнет целиком.
+    anyhow::ensure!(
+        text.len() <= drivers::LIMIT,
+        "каталог драйверов - {} байт, больше предела разбора {} (osupdate::drivers::LIMIT)",
+        text.len(),
+        drivers::LIMIT
+    );
+    say!("каталог драйверов: {} записей, {} байт из {}", offers.len(), text.len(), drivers::LIMIT);
+    fs::write(&path, text.as_bytes())
         .with_context(|| format!("не удалось записать {}", path.display()))?;
     // Подпись — по записанным байтам, как у индекса.
     let signature = keys::sign_catalogue(&fs::read(&path)?)?;

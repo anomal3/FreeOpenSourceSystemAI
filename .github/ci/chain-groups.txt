@@ -62,3 +62,6 @@ noafter iso-installed-pkgs wayland-wine-monitors proton-gl radv-soft-vk nvk-soft
 # with error -14 and waits out its step cap (run 50159771223: 25 min each).
 # These end with debian removed: no debian user after them in one segment.
 noafter linux-debian linux-net wayland wayland-flip chromium chromium-window chromium-media | linux-debian linux-net pkg-remove-reset wayland wayland-classic wayland-flip wayland-clipboard snip-wayland wayland-multihead wayland-wine-monitors proton-mouse chromium proton obs obs-dmabuf obs-monitors obs-cursor obs-tear obs-tear-old rec-colors ai-agents bluegent linux-args-links shell-flags ai-bun vlc proton-gl proton-gl-run proton-keep nvk-soft-vk radv-soft-vk radv-debug proton-d3d proton-net proton-tmnf proton-perf proton-hw14 proton-tmnf-run proton-sound proton-sound-hda proton-winedevice proton-gamepad proton-run winapps-real proton-rupor proton-cef proton-hw21 rupor-linux proton-prefix proton-prefix-fetch chromium-window chromium-media chromium-screenshare chromium-screenshare-pick chromium-desktop btrfs-churn chromium-ready
+# Each ends at 0.11 and needs an older system (23.12, `update-packages`).
+apart update-packages | update-from-release update-net update-ui update-resume
+apart update-from-release | update-net update-ui update-resume

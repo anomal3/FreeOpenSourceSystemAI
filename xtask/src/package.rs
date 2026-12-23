@@ -188,6 +188,9 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
     if arch == Arch::X86_64 && ldhost_wifi_wanted() {
         samples.push((Box::leak(crate::ldwififw::file_name().into_boxed_str()), crate::ldwififw::package()?));
         samples.push((LDHOST_WIFI_FILE, ldhost_wifi(arch, release)?));
+        // 23.12: the open part of Broadcom wl too - every network driver is on
+        // the medium. `drvd` only offers it (the licence of the closed part).
+        samples.push((crate::broadcom_wl::FILE, crate::broadcom_wl::package(arch, release)?));
     }
     if let Some(game) = freedoom(arch)? {
         samples.push(("freedoom-0.13.fpk", game));
@@ -202,7 +205,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
         samples.push(("llama-0.7.0.fpk", llm));
     }
     if let Some(engine) = servo(arch)? {
-        samples.push((SERVO_PACKAGE, engine));
+        samples.push((Box::leak(obsos_file(arch).into_boxed_str()), engine));
     }
     // Приложения Craft (ports/craft, `cargo xtask craft`): что собрано — то и
     // едет. Имя файла с версией выпуска, поэтому строка, а не константа.
@@ -338,7 +341,7 @@ pub fn build_samples(arch: Arch, release: bool) -> Result<Vec<Package>> {
 /// Пакеты игр: только на установочный носитель, не в RAM-диск живой системы.
 /// Там же llama.cpp (фаза 70d) — по той же причине: десятки мегабайт.
 /// NetSurf (начато 03.11) — тоже: пять мегабайт, которые нужны не каждому.
-pub const GAMES: [&str; 14] = [
+pub const GAMES: [&str; 13] = [
     "freedoom-0.13.fpk",
     "sopwith-2.9.0.fpk",
     "netsurf-3.11.fpk",
@@ -352,14 +355,30 @@ pub const GAMES: [&str; 14] = [
     crate::vlc::PACKAGE_FILE,
     crate::rupor::PACKAGE_FILE,
     crate::nodejs::PACKAGE_FILE,
-    SERVO_PACKAGE,
 ];
+
+/// Пакет только для установочного носителя, не для RAM-диска живой системы:
+/// игры, OBSOS (23.12: в имени файла - его версия), драйвер-хост Linux.
+pub fn medium_only(file_name: &str) -> bool {
+    GAMES.contains(&file_name)
+        || file_name.starts_with("obsos-")
+        || file_name == crate::iwlfw::file_name()
+        || file_name == LDHOST_NET_FILE
+        || file_name == LDHOST_WIFI_FILE
+        || file_name == LDHOST_STORAGE_FILE
+        || file_name == crate::broadcom_wl::FILE
+        || file_name == crate::ldwififw::file_name()
+        || file_name == crate::ldnetfw::file_name()
+}
 
 /// Браузер на Servo (план «Servo нативно», N4–N9) — пакетом, как и задумано
 /// в N9: движок — десятки мегабайт, RAM-диску живой системы они не по силам.
-/// Имя файла осталось прежним (установщик, `\FREEOS\PKG\OBSOS.FPK`,
-/// сценарии); версия OBSOS — в описи пакета (`obsos_version`, 21.12: 0.2.2).
-pub const SERVO_PACKAGE: &str = "obsos-0.1.fpk";
+/// С 23.12 в имени файла версия браузера (было `obsos-0.1.fpk` при OBSOS
+/// 0.2.2 внутри); на носителе он `\FREEOS\PKG\OBSOS.FPK`, в `/media`
+/// установленной системы - `obsos.fpk`.
+pub fn obsos_file(arch: Arch) -> String {
+    format!("obsos-{}.fpk", obsos_version(obsos_browser(arch).as_deref()).0)
+}
 
 /// Пакет `servo`: программы, собранные Linux-хостом сборки
 /// (`ports/servo/builder/build-jsprobe.sh` → `build/linux/<имя>-<арх>`).
@@ -412,6 +431,24 @@ fn obsos_version(browser: Option<&std::path::Path>) -> (String, String) {
     (obsos, servo)
 }
 
+/// Программа без таблиц символов (23.12): у OBSOS `.symtab` и `.strtab` - 32 МБ
+/// из 131, а в FossAi их не читает никто - экран паники и отчёты берут адреса.
+/// Файл сборки остаётся с символами: по нему адреса и разбирают.
+fn stripped(program: &Path) -> Result<Vec<u8>> {
+    let dir = output_dir().join("stripped");
+    fs::create_dir_all(&dir).with_context(|| format!("не удалось создать каталог {}", dir.display()))?;
+    let name = program.file_name().and_then(|name| name.to_str()).unwrap_or("program");
+    // Своё имя у каждого процесса: сборки идут рядом.
+    let out = dir.join(format!("{name}.{}", std::process::id()));
+    let status = std::process::Command::new(crate::phone::objcopy()?).arg("--strip-all").arg(program).arg(&out).status().context("llvm-objcopy не запустился")?;
+    if !status.success() {
+        bail!("llvm-objcopy --strip-all {}: {status}", program.display());
+    }
+    let data = fs::read(&out).with_context(|| format!("не удалось прочитать {}", out.display()))?;
+    let _ = fs::remove_file(&out);
+    Ok(data)
+}
+
 fn servo_package(arch: Arch, probes: bool) -> Result<Option<Vec<u8>>> {
     let jsprobe = crate::ruststd::linux_host_program("jsprobe", arch);
     if probes && jsprobe.is_none() {
@@ -436,23 +473,23 @@ fn servo_package(arch: Arch, probes: bool) -> Result<Option<Vec<u8>>> {
     // SpiderMonkey пойдёт с JIT (N12).
     servo.field("permissions", "windows files net");
     if let Some(jsprobe) = jsprobe.filter(|_| probes) {
-        let data = fs::read(&jsprobe).with_context(|| format!("не удалось прочитать {}", jsprobe.display()))?;
+        let data = stripped(&jsprobe)?;
         servo.file(&Entry { path: String::from("bin/jsprobe"), mode: 0o755, uid: 0, gid: 0, data });
     }
     // Остальные C/C++-зависимости движка (HarfBuzz, FreeType, OTS, aws-lc,
     // SQLite, zstd) — `build-depsprobe.sh`; нет — пакет и без неё.
     if let Some(deps) = crate::ruststd::linux_host_program("depsprobe", arch).filter(|_| probes) {
-        let data = fs::read(&deps).with_context(|| format!("не удалось прочитать {}", deps.display()))?;
+        let data = stripped(&deps)?;
         servo.file(&Entry { path: String::from("bin/depsprobe"), mode: 0o755, uid: 0, gid: 0, data });
     }
     // Сам Servo без окна: страница → снимок (N5/N6, `build-servoprobe.sh`).
     if let Some(probe) = crate::ruststd::linux_host_program("servoprobe", arch).filter(|_| probes) {
-        let data = fs::read(&probe).with_context(|| format!("не удалось прочитать {}", probe.display()))?;
+        let data = stripped(&probe)?;
         servo.file(&Entry { path: String::from("bin/servoprobe"), mode: 0o755, uid: 0, gid: 0, data });
     }
     // Servo в окне (N7, первая видимая версия): программа «Servo» в меню.
     if let Some(browser) = obsos_browser(arch) {
-        let data = fs::read(&browser).with_context(|| format!("не удалось прочитать {}", browser.display()))?;
+        let data = stripped(&browser)?;
         servo.file(&Entry { path: String::from("bin/obsos"), mode: 0o755, uid: 0, gid: 0, data });
         // Имя с пояснением — по одному «OBSOS» непонятно, что это (Роман).
         servo.field("caption", "OBSOS (BETA) — Браузер");
@@ -588,10 +625,16 @@ fn netsurf(arch: Arch) -> Result<Option<Vec<u8>>> {
 /// репозитории (Д4): два сборщика одного пакета однажды разошлись бы полем
 /// манифеста, и `drvd` находил бы по сети не то, что на носителе.
 pub fn edu_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
+    edu_driver_version(arch, release, "1.0")
+}
+
+/// Тот же пакет другой версии (23.12, `update-packages`: драйвер прошлого
+/// выпуска на машине, которую обновляют).
+pub fn edu_driver_version(arch: Arch, release: bool, version: &str) -> Result<Vec<u8>> {
     let edudrv = build::packaged_program(arch, release, "edudrv")?;
     let edudrv_bytes = fs::read(&edudrv)
         .with_context(|| format!("не удалось прочитать {}", edudrv.display()))?;
-    let mut edu = Builder::new(Kind::Package, "edu", "1.0");
+    let mut edu = Builder::new(Kind::Package, "edu", version);
     edu.field("summary", "A driver for the QEMU edu card, run as a program");
     edu.field("permissions", "devices");
     edu.field("drives", "1234:11e8");
@@ -603,6 +646,33 @@ pub fn edu_driver(arch: Arch, release: bool) -> Result<Vec<u8>> {
     let mut bytes = edu.finish();
     crate::keys::sign(&mut bytes, &crate::keys::release()?);
     Ok(bytes)
+}
+
+/// Версия `base.N`, где N - число коммитов, менявших `sources` (23.12). У
+/// пакетов-драйверов версия была постоянной («1.0»), и установленная машина
+/// никогда не узнавала, что драйвер новее. Число коммитов растёт только с
+/// правкой самого драйвера: выпуск без неё не заставит машины качать пакет
+/// заново. Нет git - `base`.
+pub fn revised(base: &str, sources: &[&str]) -> String {
+    let count = std::process::Command::new("git")
+        .args(["rev-list", "--count", "HEAD", "--"])
+        .args(sources)
+        .current_dir(paths::workspace_root())
+        .output()
+        .ok()
+        .filter(|out| out.status.success())
+        .and_then(|out| String::from_utf8(out.stdout).ok())
+        .and_then(|text| text.trim().parse::<u32>().ok())
+        .filter(|count| *count > 0);
+    match count {
+        Some(count) => format!("{base}.{count}"),
+        None => String::from(base),
+    }
+}
+
+/// The version of the packages of the Linux driver host.
+fn ldhost_version() -> String {
+    revised("1.0", &["tools/ldhost", "xtask/src/ldhost_c.rs"])
 }
 
 /// The name of the package of the Linux driver host with its wired network
@@ -661,7 +731,7 @@ pub fn ldhost_net(arch: Arch, release: bool, with_firmware: bool) -> Result<Vec<
         bail!("драйвер-хост: ни один модуль из tools/ldhost/linux/MODULES не назвал карт (pci_device_id)");
     }
     let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
-    let mut package = Builder::new(Kind::Package, LDHOST_NET, "1.0");
+    let mut package = Builder::new(Kind::Package, LDHOST_NET, &ldhost_version());
     package.field("summary", "The Linux driver host with wired network drivers of Linux v6.12 (e1000, e1000e, igb, igc, r8169, tg3, ...): they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы сетевых карт из Linux");
     package.field("about", "проводные сетевые карты, для которых в ядре нет своего драйвера; драйверы Linux работают в отдельной программе");
@@ -730,7 +800,7 @@ pub fn ldhost_wifi(arch: Arch, release: bool) -> Result<Vec<u8>> {
     // 21.12: `14e4:4365/14e4:4365`, `14e4:4355/14e4:4355` (brcmfmac's
     // `BRCMF_PCIE_DEVICE_SUB`) - not BCM43142 `14e4:4365` of other boards.
     let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
-    let mut package = Builder::new(Kind::Package, LDHOST_WIFI, "1.0");
+    let mut package = Builder::new(Kind::Package, LDHOST_WIFI, &ldhost_version());
     package.field("summary", "The Linux driver host with the Wi-Fi stack and drivers of Linux v6.12 (cfg80211, mac80211, iwlwifi with iwlmvm and iwldvm, rtw88, rtw89, rtlwifi, ath9k, ath10k, mt7921e, mt7925e, brcmfmac, brcmsmac on bcma): they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы Wi-Fi из Linux");
     package.field("about", "Wi-Fi-карты Intel, Realtek (rtw88, rtw89 - Wi-Fi 6/6E/7), MediaTek (mt7921e, mt7925e - Wi-Fi 6/6E/7) и Qualcomm Atheros (ath9k, ath10k - Wi-Fi 5), Realtek rtlwifi (802.11n), Broadcom (brcmfmac - BCM4350-4371, 43602; brcmsmac - BCM4313, BCM43224/43225) драйверами Linux в отдельной программе; Intel по умолчанию работает на своём драйвере ядра, драйвер Linux включается в Диспетчере устройств");
@@ -805,7 +875,7 @@ pub fn ldhost_storage(arch: Arch, release: bool) -> Result<Vec<u8>> {
     let license_path = paths::workspace_root().join("tools/ldhost/LICENSE");
     let license = fs::read(&license_path).with_context(|| format!("не удалось прочитать {}", license_path.display()))?;
     let drives: Vec<String> = drives.iter().map(ToString::to_string).collect();
-    let mut package = Builder::new(Kind::Package, LDHOST_STORAGE, "1.0");
+    let mut package = Builder::new(Kind::Package, LDHOST_STORAGE, &ldhost_version());
     package.field("summary", "The Linux driver host with the MMC core and SD card reader drivers of Linux v6.12 (rtsx_pci with rtsx_pci_sdmmc, sdhci-pci): an SD card is a removable disk of the system; they run in a program, outside the kernel (GPL-2.0-only)");
     package.field("caption", "Драйверы кардридеров из Linux");
     package.field("about", "кардридеры Realtek (RTS5209, RTS5227, RTS5229, RTS522A, RTS5249, RTS524A, RTS525A, RTS5260, RTS5261, RTS5228, RTL8411) и SD-контроллеры SDHCI драйверами Linux в отдельной программе; карта SD видна как флешка");
@@ -846,6 +916,19 @@ pub fn drivers(arch: Arch, release: bool) -> Result<Vec<Vec<u8>>> {
         if let Some(firmware) = crate::iwlfw::package_if_possible()? {
             out.push(firmware);
         }
+    }
+    // The Linux driver host (23.12): a machine installed from an older ISO, or
+    // one whose driver got newer, takes it from here; the firmware it requires
+    // is in the catalogue too (`requires=`). The storage and Wi-Fi hosts are
+    // built only when the run builds them for the medium.
+    let net_firmware = crate::ldnetfw::package_if_possible()?;
+    let with_firmware = net_firmware.is_some();
+    out.extend(net_firmware);
+    out.push(ldhost_net(arch, release, with_firmware)?);
+    if arch == Arch::X86_64 && ldhost_wifi_wanted() {
+        out.push(ldhost_storage(arch, release)?);
+        out.push(crate::ldwififw::package()?);
+        out.push(ldhost_wifi(arch, release)?);
     }
     Ok(out)
 }

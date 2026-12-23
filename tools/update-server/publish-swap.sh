@@ -4,7 +4,9 @@
 # update.fossai.blueboxproduction.ru (18.12) serves as
 # https://update.fossai.blueboxproduction.ru/freeos/ and over plain http too.
 # FREEOS_LIVE overrides the live directory (the old server had
-# /var/www/html/freeos).
+# /var/www/html/freeos). FREEOS_LINK (23.12, `release.cmd tools`: FREEOS_LIVE is
+# .../freeos/tools): the packed programs are hard-linked into that directory too -
+# machines before 23.12 look for them next to the index.
 #
 # Order matters for a machine asking in the middle: images first, the signed
 # catalogues and index last, index.sig and index renamed back to back. Every
@@ -53,6 +55,12 @@ for f in *.fpk *.fzc; do
     [ -e "$f" ] || continue
     install -m 644 "$f" "$LIVE/.$f.part" && mv -f "$LIVE/.$f.part" "$LIVE/$f"
 done
+if [ -n "${FREEOS_LINK:-}" ]; then
+    for f in "$LIVE"/*.fzc; do
+        [ -e "$f" ] || continue
+        ln -f "$f" "$FREEOS_LINK/$(basename "$f")"
+    done
+fi
 # The driver catalogue: drivers.sig, then drivers (a client reads drivers first).
 if [ -f drivers ]; then
     install -m 644 drivers.sig "$LIVE/.drivers.sig.part"

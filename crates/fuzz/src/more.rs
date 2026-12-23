@@ -1235,6 +1235,8 @@ pub fn update_texts() -> Vec<Vec<u8>> {
         file: "net-rtl-1.0.fpk",
         size: 4096,
         sha256: [0x02; 32],
+        requires: "net-rtl-firmware",
+        manifest: Some([0x03; 32]),
     }]);
     let keys = format!("# trusted\ned25519 {}\ned25519 {} spare\nrsa nonsense\n", "ab".repeat(32), "01".repeat(32));
     let signature = osupdate::index::build::render_signature(&[0x5a; 64]);
@@ -1250,8 +1252,10 @@ pub fn update_run(bytes: &[u8]) {
         let _ = index.image("");
     }
     if let Ok(catalogue) = osupdate::drivers::Catalogue::parse(text) {
-        let _ = catalogue.find(0x10ec, 0x8168, "x86_64");
-        let _ = catalogue.find(0, 0, "");
+        let _ = catalogue.find(0x10ec, 0x8168, Some((0x1043, 0x8168)), "x86_64");
+        let _ = catalogue.find(0, 0, None, "");
+        let _ = catalogue.package("net-rtl-firmware", "x86_64");
+        let _ = catalogue.entries("x86_64").count();
     }
     let trusted = osupdate::Trusted::parse(text);
     let _ = (trusted.len(), trusted.dropped());

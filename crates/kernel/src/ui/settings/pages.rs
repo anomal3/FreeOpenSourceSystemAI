@@ -541,13 +541,12 @@ impl SettingsView {
         let running = netcomp::running();
         let mut y = pass.group(x, y, w, "Скачиваются из интернета бесплатно");
         // Known first, then whatever else `want=` names (DDK and others).
-        let mut ids: Vec<(String, String, String)> = netcomp::KNOWN
-            .iter()
-            .filter(|k| k.id != "broadcom-wl" || netcomp::installed(k.id))
+        let mut ids: Vec<(String, String, String)> = netcomp::offered()
+            .filter(|k| !k.driver || netcomp::installed(k.id))
             .map(|k| (k.id.to_string(), k.title.to_string(), format!("{} · загрузка ~{} МБ", k.about, k.mib)))
             .collect();
         for id in wanted.iter().chain(states.iter().map(|s| &s.id)) {
-            let driver = id == "broadcom-wl";
+            let driver = netcomp::KNOWN.iter().any(|k| k.driver && k.id == id.as_str());
             if !driver && !ids.iter().any(|(have, ..)| have == id) {
                 ids.push((id.clone(), id.clone(), String::new()));
             }

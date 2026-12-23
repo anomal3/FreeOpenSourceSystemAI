@@ -128,6 +128,9 @@ enum Command {
     /// `build/release/`: sizes, SHA-256, fails at 2 GiB - 64 MiB (GitHub).
     /// Publishes nothing.
     ReleaseIso(ReleaseArgs),
+    /// Read a finished release ISO back and check that every network driver
+    /// package is on it (`release-iso` does it itself).
+    ReleaseCheck { iso: std::path::PathBuf },
     /// Перевести значки макета (`assets/icons/freeos-icons.svg`) в таблицу
     /// `crates/mini-ui/src/iconset_data.rs`.
     Icons,
@@ -942,6 +945,8 @@ fn real_main() -> Result<()> {
 
         Command::ReleaseIso(args) => release::release_iso(args.arch)?,
 
+        Command::ReleaseCheck { iso } => release::check_iso(&iso)?,
+
         Command::Install(args) => {
             let built = build::build_all(&build::BuildOptions {
                 arch: args.arch,
@@ -1189,7 +1194,7 @@ fn real_main() -> Result<()> {
                 components::build(&arches, &dir)?;
                 say!();
                 say!("каталог компонентов собран: {}", dir.display());
-                say!("выложите components, components.sig и файлы .fzc рядом с index (GitHub и зеркало)");
+                say!("выложите то, что изменилось: tools\\release\\release.cmd tools");
             } else if args.drivers {
                 repo::build_drivers(&builds, &dir)?;
                 say!();

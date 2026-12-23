@@ -92,6 +92,11 @@ pub struct Driver<'a> {
     pub file: &'a str,
     pub size: u64,
     pub sha256: [u8; 32],
+    /// Пакеты, без которых этот не ставится (23.12, `requires` манифеста:
+    /// прошивки драйвер-хоста), через пробел; их записи — в этом же каталоге.
+    pub requires: &'a str,
+    /// SHA-256 манифеста пакета (23.12): та же версия, но другое содержимое.
+    pub manifest: Option<[u8; 32]>,
 }
 
 /// Разобранный каталог: ссылка на текст, записи — срезы поверх него.
@@ -115,31 +120,64 @@ impl<'a> Catalogue<'a> {
     /// Первую подходящую запись: на пару «устройство, архитектура» каталог
     /// обязан предлагать один пакет, и выбор из нескольких означал бы, что
     /// сервер предлагает машине решить, что ей ставить.
-    pub fn find(&self, vendor: u16, device: u16, arch: &str) -> Result<Driver<'a>, Error> {
+    ///
+    /// `subsystem` — подсистема карты (23.12): запись `drives` с подсистемой
+    /// (`vvvv:dddd/ssss:ssss`) берёт только такую карту; без неё у вызывающего
+    /// (`None`) — только записи без подсистемы.
+    pub fn find(&self, vendor: u16, device: u16, subsystem: Option<(u16, u16)>, arch: &str) -> Result<Driver<'a>, Error> {
+        self.records().find(|partial| partial.serves(vendor, device, subsystem, arch)).ok_or(Error::NoDriver)?.finish()
+    }
+
+    /// Пакет по имени (23.12: прошивка, которую требует драйвер; обновление
+    /// стоящих пакетов-драйверов).
+    pub fn package(&self, name: &str, arch: &str) -> Result<Driver<'a>, Error> {
+        self.records()
+            .find(|partial| partial.arch == Some(arch) && partial.package == Some(name))
+            .ok_or(Error::NoDriver)?
+            .finish()
+    }
+
+    /// Все годные записи архитектуры (испорченные пропускаются).
+    pub fn entries(&self, arch: &'a str) -> impl Iterator<Item = Driver<'a>> + 'a {
+        self.records().filter(move |partial| partial.arch == Some(arch)).filter_map(|partial| partial.finish().ok())
+    }
+
+    fn records(&self) -> Records<'a> {
+        Records { lines: self.text.lines() }
+    }
+}
+
+struct Records<'a> {
+    lines: core::str::Lines<'a>,
+}
+
+impl<'a> Iterator for Records<'a> {
+    type Item = Partial<'a>;
+
+    fn next(&mut self) -> Option<Partial<'a>> {
+        // Поля до первой `[driver]` — заголовок файла (`format=`).
         let mut record: Option<Partial<'a>> = None;
-        for line in self.text.lines() {
+        while let Some(line) = self.lines.clone().next() {
             let line = line.trim();
+            if line == RECORD {
+                if record.is_some() {
+                    return record;
+                }
+                record = Some(Partial::default());
+                self.lines.next();
+                continue;
+            }
+            self.lines.next();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            if line == RECORD {
-                if let Some(partial) = record.take() {
-                    if partial.serves(vendor, device, arch) {
-                        return partial.finish();
-                    }
-                }
-                record = Some(Partial::default());
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
+            let (Some(partial), Some((key, value))) = (record.as_mut(), line.split_once('=')) else {
                 continue;
             };
-            let (key, value) = (key.trim(), value.trim());
-            let Some(partial) = record.as_mut() else {
-                // Поля до первой `[driver]` — заголовок файла (`format=`).
-                continue;
-            };
-            match key {
+            let value = value.trim();
+            match key.trim() {
+                "requires" => partial.requires = value,
+                "manifest" => partial.manifest = from_hex::<32>(value),
                 "drives" => partial.drives = Some(value),
                 "arch" => partial.arch = Some(value),
                 "package" => partial.package = Some(value),
@@ -152,10 +190,7 @@ impl<'a> Catalogue<'a> {
                 _ => {}
             }
         }
-        match record {
-            Some(partial) if partial.serves(vendor, device, arch) => partial.finish(),
-            _ => Err(Error::NoDriver),
-        }
+        record
     }
 }
 
@@ -171,19 +206,22 @@ struct Partial<'a> {
     file: Option<&'a str>,
     size: Option<u64>,
     sha256: Option<[u8; 32]>,
+    requires: &'a str,
+    manifest: Option<[u8; 32]>,
 }
 
 impl<'a> Partial<'a> {
-    /// Та ли это запись. Разбор `vendor:device` — общий с манифестом пакета
-    /// (`fpk::parse_drive`): разойдись они, каталог называл бы одно, а
+    /// Та ли это запись. Разбор `drives` — общий с манифестом пакета
+    /// (`fpk::Drive`): разойдись они, каталог называл бы одно, а
     /// установленный пакет — другое.
-    fn serves(&self, vendor: u16, device: u16, arch: &str) -> bool {
+    fn serves(&self, vendor: u16, device: u16, subsystem: Option<(u16, u16)>, arch: &str) -> bool {
         self.arch == Some(arch)
             && self
                 .drives
                 .unwrap_or("")
                 .split_whitespace()
-                .any(|drive| fpk::parse_drive(drive) == Some((vendor, device)))
+                .filter_map(fpk::Drive::parse)
+                .any(|drive| drive.matches(vendor, device, subsystem))
     }
 
     fn finish(self) -> Result<Driver<'a>, Error> {
@@ -198,7 +236,7 @@ impl<'a> Partial<'a> {
             // в нём означал бы, что каталог волен назвать любой файл.
             return Err(Error::Field("the catalogue names a file with a path in it"));
         }
-        Ok(Driver { package, version, arch, file, size, sha256 })
+        Ok(Driver { package, version, arch, file, size, sha256, requires: self.requires, manifest: self.manifest })
     }
 }
 
@@ -229,6 +267,11 @@ pub mod build {
         pub file: &'a str,
         pub size: u64,
         pub sha256: [u8; 32],
+        /// `requires` манифеста через пробел (23.12); у прошивки, которую
+        /// требуют, `drives` пуст.
+        pub requires: &'a str,
+        /// SHA-256 манифеста пакета.
+        pub manifest: Option<[u8; 32]>,
     }
 
     /// Составить текст каталога. Хозяин формата один — этот крейт.
@@ -248,6 +291,12 @@ pub mod build {
             out.push_str(&alloc::format!("file={}\n", offer.file));
             out.push_str(&alloc::format!("size={}\n", offer.size));
             out.push_str(&alloc::format!("sha256={}\n", to_hex(&offer.sha256)));
+            if let Some(manifest) = &offer.manifest {
+                out.push_str(&alloc::format!("manifest={}\n", to_hex(manifest)));
+            }
+            if !offer.requires.is_empty() {
+                out.push_str(&alloc::format!("requires={}\n", offer.requires));
+            }
         }
         out
     }

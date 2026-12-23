@@ -624,7 +624,7 @@ fn link_address(elf: &Path) -> Result<u64> {
 ///
 /// Не «какой найдётся в PATH»: на машине может стоять objcopy от другого
 /// набора инструментов, не понимающий наш ELF.
-fn objcopy() -> Result<PathBuf> {
+pub fn objcopy() -> Result<PathBuf> {
     let sysroot = std::process::Command::new(
         std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()),
     )

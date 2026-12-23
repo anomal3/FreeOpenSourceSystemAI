@@ -29,6 +29,13 @@ fn release_env() {
                 std::env::set_var(key, "1");
             }
         }
+        // 23.12: the Wi-Fi drivers of Linux (and the open part of Broadcom wl)
+        // are a part of every release, not an option of release.cmd.
+        std::env::set_var("FOSSAI_LDHOST_WIFI_PACKAGE", "1");
+        for key in ["FOSSAI_WITH_IWLWIFI", "FOSSAI_WITH_LDHOST_FW"] {
+            // "1" - a package that cannot be built is an error, not a warning.
+            std::env::set_var(key, "1");
+        }
         if std::env::var_os("FOSSAI_LIVE_APPS").is_none() {
             std::env::set_var("FOSSAI_LIVE_APPS", "0");
         }
@@ -53,6 +60,96 @@ fn release_env() {
         // A synthetic big file is a test thing too.
         std::env::remove_var("FOSSAI_ISO_BIGTEST");
     }
+}
+
+/// Packages every x86-64 release must carry (23.12, the owner: the network
+/// works - the rest can be downloaded): 8.3 name in `FREEOS/PKG` and the name
+/// in the manifest.
+const REQUIRED: [(&str, &str); 9] = [
+    ("LDHOSTNT", crate::package::LDHOST_NET),
+    ("LDHNETFW", crate::ldnetfw::PACKAGE),
+    ("LDHOSTWF", crate::package::LDHOST_WIFI),
+    ("LDHWIFFW", crate::ldwififw::PACKAGE),
+    ("LDHOSTST", crate::package::LDHOST_STORAGE),
+    ("IWLWIFI", crate::iwlfw::PACKAGE),
+    ("ATH12K", crate::ath12k::PACKAGE),
+    ("BCMWL", crate::broadcom_wl::PACKAGE),
+    ("OBSOS", "obsos"),
+];
+
+/// Drivers that are programs of the kernel's own (built in): nothing to look
+/// for on the medium.
+const BUILT_IN: &str = "Realtek r8169/r8125, Intel e1000/e1000e/igb/igc, Atheros alx/atl1c, Broadcom tg3, Marvell sky2, Aquantia, virtio-net, USB RNDIS/ECM, ath9k, iwlwifi, ath12k";
+
+/// One package of the finished ISO: `X.FZC` unpacked or `X.FPK` as it is.
+pub fn package_of(iso: &[u8], short: &str) -> Result<Option<(Vec<u8>, usize)>> {
+    if let Some(packed) = disk::iso9660::read_file(iso, &format!("FREEOS/PKG/{short}.FZC")) {
+        let mut source: &[u8] = packed;
+        let mut reader = fzc::Reader::open(&mut source, 1).map_err(|err| anyhow::anyhow!("{short}.FZC: {err}"))?;
+        let mut data = vec![0u8; usize::try_from(reader.size())?];
+        let mut at = 0;
+        while at < data.len() {
+            let got = reader.read_at(&mut source, at as u64, &mut data[at..]).map_err(|err| anyhow::anyhow!("{short}.FZC: {err}"))?;
+            if got == 0 {
+                bail!("{short}.FZC: обрывается на {at} байт");
+            }
+            at += got;
+        }
+        return Ok(Some((data, packed.len())));
+    }
+    Ok(disk::iso9660::read_file(iso, &format!("FREEOS/PKG/{short}.FPK")).map(|data| (data.to_vec(), data.len())))
+}
+
+/// `cargo xtask release-check <iso>`: what the finished ISO really carries -
+/// read back from the file, not from the list it was built of. Fails when a
+/// network driver package is missing, unsigned, or requires a package the ISO
+/// has not got.
+pub fn check_iso(path: &std::path::Path) -> Result<()> {
+    let iso = fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+    say!("=== {} ({} bytes): packages read back from the ISO ===", path.display(), iso.len());
+    let mut missing = Vec::new();
+    let mut have: Vec<String> = Vec::new();
+    let mut wanted: Vec<(String, String)> = Vec::new();
+    for (short, name) in REQUIRED {
+        let Some((data, stored)) = package_of(&iso, short)? else {
+            missing.push(format!("{name}: no FREEOS/PKG/{short}.FZC or .FPK"));
+            continue;
+        };
+        let header = fpk::Header::parse(&data).map_err(|err| anyhow::anyhow!("{short}: {err:?}"))?;
+        let start = usize::try_from(header.manifest_offset())?;
+        let manifest = fpk::Manifest::parse(&header, &data[start..start + header.manifest_len as usize]).map_err(|err| anyhow::anyhow!("{short}: {err:?}"))?;
+        let found = manifest.name().map_err(|err| anyhow::anyhow!("{short}: {err:?}"))?;
+        let version = manifest.version().map_err(|err| anyhow::anyhow!("{short}: {err:?}"))?;
+        say!(
+            "  {short:<9} {found} {version}: {} cards, {:.1} MiB packed, {:.1} MiB unpacked{}",
+            manifest.drives().flatten().count(),
+            stored as f64 / 1048576.0,
+            data.len() as f64 / 1048576.0,
+            if header.is_signed() { ", signed" } else { "" }
+        );
+        if short == "OBSOS" {
+            say!("            {}", manifest.field("summary").unwrap_or(""));
+        }
+        if found != name {
+            missing.push(format!("{short} holds the package {found}, not {name}"));
+        }
+        if !header.is_signed() {
+            missing.push(format!("{name} is not signed"));
+        }
+        have.push(found.to_string());
+        wanted.extend(manifest.requires().map(|required| (found.to_string(), required.to_string())));
+    }
+    for (who, required) in wanted {
+        if !have.contains(&required) {
+            missing.push(format!("{who} requires {required}, which is not on the ISO"));
+        }
+    }
+    say!("  built into the kernel: {BUILT_IN}");
+    if !missing.is_empty() {
+        bail!("the release ISO lacks what every machine needs to get on the network:\n  {}", missing.join("\n  "));
+    }
+    say!("ok: every network driver package is on the ISO");
+    Ok(())
 }
 
 fn sha256(path: &std::path::Path) -> Result<String> {
@@ -87,6 +184,9 @@ pub fn release_iso(arch: Arch) -> Result<()> {
     // A leftover of an earlier build of the same name must not survive.
     let _ = fs::remove_file(&target);
     fs::copy(&iso, &target).with_context(|| format!("cannot copy {} to {}", iso.display(), target.display()))?;
+    if arch == Arch::X86_64 {
+        check_iso(&target)?;
+    }
     done.push(target);
 
     say!();
@@ -114,8 +214,8 @@ pub fn release_iso(arch: Arch) -> Result<()> {
     }
     if crate::components::online() {
         say!("network components (Proton, Chromium, OBS, VLC) are NOT on the ISO:");
-        say!("  cargo xtask repo -r -a {} puts components, components.sig and the .fzc files into build/repo -", arch.name());
-        say!("  publish them with the index (GitHub release and the mirror)");
+        say!("  cargo xtask repo -r -a {} puts them into build/repo/tools (components, components.sig, *.fzc) -", arch.name());
+        say!("  tools\\release\\release.cmd tools uploads what changed (GitHub release 'tools', mirror tools/)");
     }
     say!("ok: every file is below the GitHub limit; nothing was published");
     Ok(())

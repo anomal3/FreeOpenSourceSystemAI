@@ -1,9 +1,9 @@
-//! Сетевые компоненты (21.12): Proton, Chromium, OBS и VLC больше не едут
+//! Загружаемые программы (до 23.12 «сетевые компоненты», 21.12): Proton, Chromium, OBS и VLC больше не едут
 //! в ISO — их скачивает установленная система.
 //!
 //! Что качать, лежит в `/etc/components.cfg` (`want=proton obs`): его пишет
 //! установщик для отмеченных «из интернета» и правит страница «Параметры ›
-//! Приложения › Сетевые компоненты». Качает и ставит программа
+//! Приложения › Загружаемые программы». Качает и ставит программа
 //! `/bin/sysupdate components` (подписанный каталог `components` репозитория,
 //! докачка, разжатие `fzc`, `pkg install`); ход она пишет в
 //! `/var/lib/components/status`, который читает страница.
@@ -12,7 +12,7 @@
 //! программами с носителя, `oobe::start_packages`), на каждой загрузке
 //! установленной системы, пока в `want=` есть неустановленное, и по кнопке
 //! «Скачать»/«Повторить». Одна служба за раз: задача запоминается.
-//! Оболочка: `ui components [status|start|add <id>|remove <id>|set <id>...]`.
+//! Оболочка: `ui components [status|start|refresh|add <id>|remove <id>|set <id>...]`.
 //!
 //! Несвободный компонент (21.12, `broadcom-wl`): пакет - наша открытая
 //! обвязка, а закрытую часть Broadcom служба скачивает на этой машине, только
@@ -40,25 +40,47 @@ pub struct Known {
     pub about: &'static str,
     /// Примерно столько качать, МБ (сжатый файл выпуска 0.9.1292).
     pub mib: u64,
+    /// Драйвер, а не программа (23.12, `kind=driver` каталога): предлагается
+    /// только на машине с картой, которую он ведёт ([`offered`]); ставят его
+    /// из Диспетчера устройств.
+    pub driver: bool,
+}
+
+/// Что показывать на странице «Загружаемые программы» (23.12): программы -
+/// всегда, драйвер - если в машине есть его карта или он уже стоит.
+pub fn offered() -> impl Iterator<Item = &'static Known> {
+    KNOWN.iter().filter(|known| !known.driver || installed(known.id) || driver_fits(known.id))
+}
+
+/// Есть ли в машине карта, которую ведёт драйвер `id`.
+fn driver_fits(id: &str) -> bool {
+    id == "broadcom-wl"
+        && crate::devices::report().lines().filter(|line| line.starts_with("pci\t")).any(|line| {
+            let mut fields = line.split('\t').skip(2);
+            let id = fields.next().and_then(devnames::parse_id);
+            let subsystem = fields.nth(5).and_then(devnames::parse_id);
+            id.is_some_and(|(vendor, device)| devnames::support::wl_runs(vendor, device, subsystem))
+        })
 }
 
 /// Тяжёлые пакеты, ушедшие из ISO (порядок страницы).
 pub const KNOWN: [Known; 7] = [
-    Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Wine внутри Proton)", mib: 581 },
-    Known { id: "chromium", title: "Chromium", about: "Браузер Chromium из Debian", mib: 152 },
-    Known { id: "obs", title: "OBS Studio", about: "Запись экрана и трансляции", mib: 245 },
-    Known { id: "vlc", title: "VLC", about: "Проигрыватель видео и музыки", mib: 92 },
+    Known { id: "proton", title: "Proton", about: "Игры и программы Windows (Wine внутри Proton)", mib: 581, driver: false },
+    Known { id: "chromium", title: "Chromium", about: "Браузер Chromium из Debian", mib: 152, driver: false },
+    Known { id: "obs", title: "OBS Studio", about: "Запись экрана и трансляции", mib: 245, driver: false },
+    Known { id: "vlc", title: "VLC", about: "Проигрыватель видео и музыки", mib: 92, driver: false },
     // 21.12: the DDK - build, run and test a driver of Linux on this machine.
-    Known { id: "ddk", title: "Набор для драйверов (DDK)", about: "Драйверы Linux на C: сборка, проверка и отправка разработчикам", mib: 86 },
+    Known { id: "ddk", title: "Набор для драйверов (DDK)", about: "Драйверы Linux на C: сборка, проверка и отправка разработчикам", mib: 86, driver: false },
     // 21.12, DDK stage 2: rustc and cargo for drivers in Rust (needs ddk).
-    Known { id: "ddk-rust", title: "Rust для драйверов (DDK)", about: "Драйверы на Rust: rustc и cargo в системе, крейт fossai-driver (нужен DDK)", mib: 170 },
+    Known { id: "ddk-rust", title: "Rust для драйверов (DDK)", about: "Драйверы на Rust: rustc и cargo в системе, крейт fossai-driver (нужен DDK)", mib: 170, driver: false },
     // 21.12: non-free - Broadcom's closed part is fetched by this machine
     // from Broadcom after the person accepts its licence.
     Known {
         id: "broadcom-wl",
         title: "Broadcom wl (несвободный)",
-        about: "Несвободный драйвер Wi-Fi Broadcom (BCM43142, BCM4352, BCM4360, b43-карты); закрытую часть машина скачает с сайта Broadcom после согласия с лицензией",
+        about: "Несвободный драйвер Wi-Fi Broadcom (BCM43142, BCM4352, BCM4360, b43-карты); закрытую часть машина скачает с сайта Broadcom после вашего согласия",
         mib: 8,
+        driver: true,
     },
 ];
 
@@ -274,11 +296,38 @@ pub fn resume(boot_flags: u64) {
         let package = state(&id).map_or_else(|| id.clone(), |s| if s.package.is_empty() { id.clone() } else { s.package });
         !installed(&package)
     });
+    // Обновить стоящее - первым (23.12): компонент, которого нет в каталоге,
+    // ждал бы вечно, и OBSOS с Craft не обновились бы никогда.
+    if matches!(refresh("boot", pending), Ok(true)) {
+        return;
+    }
     if pending {
         if let Err(err) = start("boot") {
             kprintln!("  components  : not started: {err}");
         }
     }
+}
+
+/// Систему обновили (23.12): пакеты-драйверы, OBSOS, Craft и загружаемые
+/// программы лежат на разделе состояния, образ их не несёт - `sysupdate
+/// refresh` приводит стоящие к этому выпуску. Раз на версию системы: отметку
+/// `/var/lib/components/refreshed` пишет сама программа, когда всё получилось.
+/// `pending` - потом докачать и выбранное (`want=`).
+pub fn refresh(why: &str, pending: bool) -> Result<bool, String> {
+    let text = |path: &str| crate::fs::read(path, 4096).and_then(Result::ok).map_or(String::new(), |(bytes, _)| String::from_utf8_lossy(&bytes).into_owned());
+    let done = text("/var/lib/components/refreshed");
+    let system = text("/os-release").lines().find_map(|line| line.trim().strip_prefix("version=").map(|version| version.trim().to_string())).unwrap_or_default();
+    if why == "boot" && (system.is_empty() || done.trim() == system) {
+        return Ok(false);
+    }
+    if running() {
+        return Err(String::from("служба загрузки занята"));
+    }
+    let line = if pending { "/bin/sysupdate refresh --components" } else { "/bin/sysupdate refresh" };
+    let id = crate::user::spawn_with(line, crate::vfs::perm::Credentials::ROOT, true).map_err(|err| format!("{err:?}"))?;
+    *TASK.lock() = Some(id);
+    kprintln!("  components  : '{line}' started as {id} ({why})");
+    Ok(true)
 }
 
 /// Строка для человека: что с компонентом сейчас.
@@ -314,6 +363,7 @@ pub fn command(words: &str) -> Result<String, String> {
             Ok(out)
         }
         ["start"] => start("shell").map(|started| String::from(if started { "started" } else { "nothing to start or running" })),
+        ["refresh"] => refresh("shell", false).map(|started| String::from(if started { "started" } else { "not started" })),
         ["add", id] => add(id).map(|()| format!("{id} added")),
         ["accept", id] => accept(id).map(|()| format!("{id} accepted")),
         // The whole list at once (the harness: `ui components set demo`).
@@ -327,6 +377,6 @@ pub fn command(words: &str) -> Result<String, String> {
             start("shell").map(|started| format!("want={} ({})", list.join(" "), if started { "started" } else { "not started" }))
         }
         ["remove", id] => remove(id).map(|()| format!("{id} removed")),
-        _ => Err(String::from("usage: ui components [status|start|add <id>|accept <id>|remove <id>|set <id>...]")),
+        _ => Err(String::from("usage: ui components [status|start|refresh|add <id>|accept <id>|remove <id>|set <id>...]")),
     }
 }

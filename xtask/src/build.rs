@@ -222,17 +222,9 @@ pub fn build_all(opts: &BuildOptions) -> Result<Built> {
                 // Intel Wi-Fi firmware (03.12, 29 MB) — the RAM disk has no
                 // room; the live kernel reads it from the stick
                 // (`\FREEOS\PKG\IWLWIFI.FPK`).
-                if crate::package::GAMES.contains(&package.file_name.as_str())
-                    || crate::craft::is_package_file(&package.file_name)
-                    || package.file_name == crate::iwlfw::file_name()
-                    // The Linux driver host and its firmware (13.12): packages
-                    // of the medium only (`\FREEOS\PKG\LDHOSTNT.FPK`, `LDHNETFW.FPK`).
-                    || package.file_name == crate::package::LDHOST_NET_FILE
-                    || package.file_name == crate::package::LDHOST_WIFI_FILE
-                    || package.file_name == crate::package::LDHOST_STORAGE_FILE
-                    || package.file_name == crate::ldwififw::file_name()
-                    || package.file_name == crate::ldnetfw::file_name()
-                {
+                // The Linux driver host and its firmware (13.12): packages
+                // of the medium only (`\FREEOS\PKG\LDHOSTNT.FPK`, `LDHNETFW.FPK`).
+                if crate::package::medium_only(&package.file_name) || crate::craft::is_package_file(&package.file_name) {
                     continue;
                 }
                 extra.push((format!("media/{}", package.file_name), package.path));

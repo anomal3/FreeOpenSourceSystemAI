@@ -3,8 +3,11 @@ chcp 65001 >nul
 setlocal EnableDelayedExpansion
 rem FossAi release in one script: build, check, publish.
 rem
-rem   tools\release\release.cmd build     - release ISO + update repo (index, drivers, components + .fzc)
+rem   tools\release\release.cmd build     - release ISO + update repo (index, drivers) + build\repo\tools (programs)
 rem   tools\release\release.cmd test      - ISO scenarios on the built image (SCEN overrides the list)
+rem   tools\release\release.cmd tools     - downloadable programs (build\repo\tools): release "tools" on GitHub
+rem                                         and tools/ of the mirror; uploads only what changed (SHA-256)
+rem   tools\release\release.cmd tools dry - the same, says what would be uploaded, uploads nothing
 rem   tools\release\release.cmd publish   - GitHub release (Latest) + mirrors; needs build\release\notes-<ver>.md
 rem   tools\release\release.cmd all       - build, test, then stop: publish is always a separate, deliberate step
 rem
@@ -25,8 +28,9 @@ call :version || exit /b 9
 if /i "%STEP%"=="build"   goto build
 if /i "%STEP%"=="test"    goto test
 if /i "%STEP%"=="publish" goto publish
+if /i "%STEP%"=="tools"   goto tools
 if /i "%STEP%"=="all"     goto build
-echo unknown step "%STEP%" (build ^| test ^| publish ^| all)
+echo unknown step "%STEP%" (build ^| test ^| tools [dry] ^| publish ^| all)
 exit /b 9
 
 rem ===================================================================
@@ -100,6 +104,19 @@ echo === tests OK !VER!. Next: write %LOGS%\notes-!VER!.md and run "release.cmd 
 exit /b 0
 
 rem ===================================================================
+rem Proton, Chromium, .NET, OBSOS, ... live in a release of their own (tag "tools", 23.12): a system
+rem release does not upload two gigabytes again, and a program may be updated without a system release.
+:tools
+if /i "%~2"=="dry" (
+  powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools.ps1" -Dry
+  if errorlevel 10 exit /b 0
+  if errorlevel 1 exit /b 1
+  exit /b 0
+)
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools.ps1" || exit /b 1
+exit /b 0
+
+rem ===================================================================
 :publish
 set "ISO=build\release\FossAi_%VER%_x86_64_release.iso"
 if not exist "%ISO%" (echo no %ISO% & exit /b 6)
@@ -107,8 +124,12 @@ if not exist "%LOGS%\tested-%VER%.txt" (echo STOP: %VER% was not tested - run "r
 if not exist "%LOGS%\notes-%VER%.md" (echo STOP: write release notes %LOGS%\notes-%VER%.md & exit /b 6)
 set /p SRC=<"%LOGS%\source-%VER%.txt"
 call :check_files || exit /b 6
+rem The catalogue "components" goes out with the system too (machines before 23.12 read it there),
+rem so the programs it names must be up already.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0tools.ps1" -Dry
+if errorlevel 1 (echo STOP: downloadable programs are not uploaded yet - run "release.cmd tools" first & exit /b 6)
 rem GitHub keeps assets under 2 GiB.
-for %%F in ("%ISO%" build\repo\*.fzc build\repo\*.fpk) do if %%~zF GEQ 2147483648 (echo STOP: %%F is over 2 GiB & exit /b 6)
+for %%F in ("%ISO%" build\repo\*.fpk) do if %%~zF GEQ 2147483648 (echo STOP: %%F is over 2 GiB & exit /b 6)
 
 echo === SHA256SUMS
 set "SUMS=%LOGS%\SHA256SUMS-%VER%.txt"
@@ -164,7 +185,14 @@ for %%F in ("build\release\FossAi_%VER%_x86_64_release.iso" build\repo\index bui
   if not exist %%F (echo STOP: missing %%F & exit /b 1)
 )
 set "NFZC=0"
-for %%F in (build\repo\*.fzc) do set /a NFZC+=1
-echo components: !NFZC! .fzc
-if !NFZC! LSS 8 (echo STOP: expected at least 8 components .fzc ^(proton chromium obs vlc dotnet dotnet-sdk ddk ddk-rust broadcom-wl^) & exit /b 1)
+for %%F in (build\repo\tools\*.fzc) do set /a NFZC+=1
+echo downloadable programs: !NFZC! .fzc in build\repo\tools
+for %%I in (proton chromium obs vlc dotnet dotnet-icu dotnet-linux dotnet-sdk ddk ddk-rust broadcom-wl obsos wordcraft gridcraft pdfcraft mailcraft) do (
+  findstr /x /c:"id=%%I" build\repo\tools\components >nul || (echo STOP: build\repo\tools\components has no %%I & exit /b 1)
+)
+rem Every network driver package: installed machines take newer ones from the catalogue (the ISO is
+rem checked by release-iso itself, "cargo xtask release-check").
+for %%I in (ldhost-net ldhost-net-firmware ldhost-wifi ldhost-wifi-firmware ldhost-storage wifi-iwlwifi wifi-ath12k) do (
+  findstr /x /c:"package=%%I" build\repo\drivers >nul || (echo STOP: build\repo\drivers has no %%I & exit /b 1)
+)
 exit /b 0
