@@ -32,6 +32,11 @@ use crate::{build, paths};
 pub const PACKAGE: &str = "broadcom-wl";
 /// Версия: версия драйвера Broadcom и наша ревизия обвязки.
 pub const VERSION: &str = "6.30.223.271-1";
+/// Файл на носителе (23.12): только открытая часть. `drvd` предлагает её
+/// человеку, у которого есть такая карта, и сам не ставит (нужно согласие с
+/// лицензией закрытой части).
+pub const FILE: &str = "broadcom-wl-6.30.fpk";
+pub const ESP_NAME: &str = "BCMWL";
 /// Имя для человека (каталог компонентов).
 pub const TITLE: &str = "Broadcom wl (несвободный)";
 

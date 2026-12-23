@@ -1222,7 +1222,7 @@ fn start_page(pass: &mut Pass, x: i32, y: i32, w: u32) {
     y = row(pass, x, y, w, Some(Fi::List), "Все программы", "Список по алфавиту с папками", Ctl::Toggle(cfg.all), Some(Deed::Start(StartDeed::All(!cfg.all))));
     y = row(pass, x, y, w, Some(Fi::History), "Недавние файлы", "Файлы, открытые со стола и из «Пуска»", Ctl::Toggle(cfg.recent), Some(Deed::Start(StartDeed::Recent(!cfg.recent))));
     y = pass.group(x, y, w, "Закреплённые");
-    y = row(pass, x, y, w, Some(Fi::Undo), "Вернуть как было", "Терминал, Параметры, Файлы, папки «Системные утилиты» и «SDK C#»", Ctl::Button("Вернуть", Weight::Normal), Some(Deed::Start(StartDeed::ResetPins)));
+    y = row(pass, x, y, w, Some(Fi::Undo), "Вернуть как было", "Терминал, Параметры, Файлы, папки «Стандартные программы», «Служебные» и «SDK C#»", Ctl::Button("Вернуть", Weight::Normal), Some(Deed::Start(StartDeed::ResetPins)));
     pass.note(x, y, w, "Закрепить или открепить программу — правой кнопкой в «Пуске».");
 }
 

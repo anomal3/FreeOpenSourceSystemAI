@@ -651,6 +651,7 @@ dependencies = [
  "rdp",
  "smb",
  "ssh",
+ "sysconf",
  "tls",
  "usb-hid",
  "wpa",
@@ -819,8 +820,8 @@ dependencies = [
  "nvgpu",
  "osupdate",
  "qrcode",
- "rtl-nic",
  "relayout",
+ "rtl-nic",
  "slots",
  "smb",
  "swipe",
@@ -1116,7 +1117,6 @@ dependencies = [
 ]
 
 [[package]]
-[[package]]
 name = "relayout"
 version = "0.9.0"
 dependencies = [
@@ -1126,6 +1126,7 @@ dependencies = [
  "slots",
 ]
 
+[[package]]
 name = "rfc6979"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

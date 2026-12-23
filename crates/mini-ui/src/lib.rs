@@ -47,6 +47,7 @@ pub mod classic;
 pub mod click;
 pub mod draw;
 /// Окно «Открыть» / «Сохранить как» — одно на все программы (20.11).
+pub mod caret;
 pub mod filedlg;
 pub mod font;
 pub mod glyphicon;

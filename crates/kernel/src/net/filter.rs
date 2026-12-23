@@ -1,4 +1,4 @@
-//! Сетевой фильтр входящих (23.12, «Администрирование › Сетевой фильтр»).
+//! Сетевой фильтр входящих (23.12, «Панель управления › Сетевой фильтр»).
 //!
 //! # Что он делает
 //!
@@ -10,6 +10,10 @@
 //!
 //! # Как решает (как брандмауэр Windows)
 //!
+//! 0. Датаграмма UDP — ответ на нашу (мы недавно писали этому собеседнику с
+//!    этого порта: DNS, DHCP, время) — пустить при любых правилах, как ответы
+//!    по начатому нами TCP. Иначе «запретить udp 1-65535» оставляло машину
+//!    без адреса и имён.
 //! 1. Фильтр выключен или пакет с петли (`127.0.0.0/8`) — пустить.
 //! 2. Подходит правило «запретить» — отбросить (запрет сильнее разрешения).
 //! 3. Подходит правило «разрешить» — пустить.
@@ -17,9 +21,10 @@
 //!    `/etc/rdp.cfg`, SSH — из `/etc/sshd.cfg`) — пустить. Выключенная служба
 //!    порт не слушает, так что входящее к ней не пройдёт и так.
 //! 5. Иначе — по профилю сети: «Частная» пускает к любому слушающему порту,
-//!    «Общественная» отбрасывает входящие TCP; UDP пускает (ответы DNS и DHCP
-//!    приходят датаграммами, а состояния UDP фильтр не помнит — это честно
-//!    записано в ROADMAP).
+//!    «Общественная» отбрасывает входящие TCP и непрошеные датаграммы UDP.
+//!
+//! Нет файла или строка в нём не разобралась — фильтр включён с профилем
+//! «Частная»: удалённый рабочий стол и SSH доступны, как были до фильтра.
 //!
 //! Отброшенный `SYN` не получает `RST` (как у Windows: порт «молчит»).
 //!
@@ -139,7 +144,9 @@ pub struct Rule {
 }
 
 impl Rule {
-    /// `allow|deny tcp|udp|any PORT[-PORT] [any|lan|ADDR[/N]] [on|off] [имя…]`.
+    /// `allow|deny tcp|udp|any PORT[-PORT] [any|lan|ADDR[/N] [on|off] [имя…]]`.
+    /// Слово после порта — всегда «откуда»: описка («lam») прежде становилась
+    /// именем, а правило — «откуда угодно».
     fn parse(text: &str) -> Result<Self, String> {
         let mut words = text.split_whitespace().peekable();
         let allow = match words.next() {
@@ -160,12 +167,10 @@ impl Rule {
             return Err(format!("порт '{ports}': число 1-65535 или диапазон 100-200"));
         }
         let mut from = Source::Any;
-        if let Some(word) = words.peek() {
-            if let Some(source) = Source::parse(word) {
-                from = source;
+        if let Some(&word) = words.peek() {
+            if !matches!(word, "on" | "off") {
+                from = Source::parse(&word.to_ascii_lowercase()).ok_or_else(|| format!("откуда '{word}': any, lan или адрес A.B.C.D[/N]"))?;
                 words.next();
-            } else if word.contains('.') || word.contains('/') {
-                return Err(format!("откуда '{word}': any, lan или адрес A.B.C.D[/N]"));
             }
         }
         let mut on = true;
@@ -182,6 +187,22 @@ impl Rule {
 
     fn ports(&self) -> String {
         if self.low == self.high { format!("{}", self.low) } else { format!("{}-{}", self.low, self.high) }
+    }
+
+    /// Правило словами - для карточки UAC.
+    fn words(&self) -> String {
+        let from = match self.from {
+            Source::Any => String::from("откуда угодно"),
+            Source::Lan => String::from("из своей сети"),
+            Source::Net(..) => format!("с {}", self.from.text()),
+        };
+        let proto = match self.proto {
+            Proto::Tcp => "TCP",
+            Proto::Udp => "UDP",
+            Proto::Any => "TCP и UDP",
+        };
+        let name = if self.name.is_empty() { String::new() } else { format!(" «{}»", self.name) };
+        format!("{} {proto}, порт {}, {from}{name}", if self.allow { "разрешить" } else { "запретить" }, self.ports())
     }
 
     /// Строка файла (и вывода `netfw`) без счётчика.
@@ -236,10 +257,71 @@ static STATE: SpinLock<State> = SpinLock::new(State {
     logged: 0,
 });
 
-/// Пустить ли входящее: `SYN` (TCP) или датаграмму (UDP) к порту `port`.
-/// Вызывается на пути пакета под замком интерфейса: только память.
-pub fn admits(proto: Proto, port: u16, from: Ipv4, ours: Ipv4, mask: Ipv4) -> bool {
+/// Кому мы писали по UDP: свой порт, собеседник и его порт, когда (мс).
+#[derive(Clone, Copy)]
+struct Flow {
+    port: u16,
+    peer: Ipv4,
+    peer_port: u16,
+    at: u64,
+}
+
+/// Сколько разговоров UDP помнить; вытесняется самый давний.
+const FLOWS: usize = 64;
+/// Сколько после последней датаграммы ждать ответа (как у Windows, 2 мин).
+const FLOW_MS: u64 = 120_000;
+
+static TALKS: SpinLock<[Flow; FLOWS]> = SpinLock::new([Flow { port: 0, peer: Ipv4(0), peer_port: 0, at: 0 }; FLOWS]);
+
+/// Ушла датаграмма UDP: ответ на неё — не непрошеное входящее.
+pub fn note_sent(port: u16, peer: Ipv4, peer_port: u16) {
+    let now = crate::time::uptime_ms();
+    let mut talks = TALKS.lock();
+    let mut oldest = 0;
+    for index in 0..FLOWS {
+        let flow = talks[index];
+        if flow.port == port && flow.peer == peer && flow.peer_port == peer_port {
+            talks[index].at = now;
+            return;
+        }
+        if flow.at < talks[oldest].at {
+            oldest = index;
+        }
+    }
+    talks[oldest] = Flow { port, peer, peer_port, at: now };
+}
+
+/// Ответ ли это на нашу датаграмму. Мы писали «всем» (DHCP, поиск в сети) —
+/// ответить может любой, с того же порта.
+fn answers(port: u16, from: Ipv4, from_port: u16, mask: Ipv4) -> bool {
+    let now = crate::time::uptime_ms();
+    let mut talks = TALKS.lock();
+    for flow in talks.iter_mut() {
+        if flow.port != port || flow.port == 0 || flow.peer_port != from_port || now.saturating_sub(flow.at) > FLOW_MS {
+            continue;
+        }
+        let to_all = flow.peer.is_broadcast()
+            || flow.peer.to_bytes()[0] & 0xF0 == 224
+            || (!mask.is_unspecified() && flow.peer.0 | mask.0 == u32::MAX);
+        if flow.peer == from {
+            flow.at = now;
+            return true;
+        }
+        if to_all {
+            return true;
+        }
+    }
+    false
+}
+
+/// Пустить ли входящее: `SYN` (TCP) или датаграмму (UDP) от `from`:`from_port`
+/// к порту `port`. Вызывается на пути пакета под замком интерфейса: только
+/// память, строки — лишь для отброшенного.
+pub fn admits(proto: Proto, port: u16, from: Ipv4, from_port: u16, ours: Ipv4, mask: Ipv4) -> bool {
     if from.is_loopback() || (from == ours && !ours.is_unspecified()) {
+        return true;
+    }
+    if proto == Proto::Udp && answers(port, from, from_port, mask) {
         return true;
     }
     let mut state = STATE.lock();
@@ -258,13 +340,13 @@ pub fn admits(proto: Proto, port: u16, from: Ipv4, ours: Ipv4, mask: Ipv4) -> bo
             }
         }
     }
-    let (pass, why) = match verdict {
+    let pass = match verdict {
         Some((pass, index)) => {
             state.rules[index].hits += 1;
-            (pass, format!("rule #{}", index + 1))
+            pass
         }
-        None if proto == Proto::Tcp && state.services.iter().any(|s| s.enabled && s.port == port) => (true, String::new()),
-        None => (!(state.public && proto == Proto::Tcp), String::from("public profile")),
+        None if proto == Proto::Tcp && state.services.iter().any(|s| s.enabled && s.port == port) => true,
+        None => !state.public,
     };
     if !pass {
         state.dropped += 1;
@@ -273,6 +355,7 @@ pub fn admits(proto: Proto, port: u16, from: Ipv4, ours: Ipv4, mask: Ipv4) -> bo
         // журнала событий, но не поток на каждый пакет сканера.
         if state.logged <= 20 || state.logged % 100 == 0 {
             drop(state);
+            let why = verdict.map_or_else(|| String::from("public profile"), |(_, index)| format!("rule #{}", index + 1));
             crate::kprintln!("  netfw       : dropped {} {from} -> port {port} ({why})", proto.word());
         }
     }
@@ -308,7 +391,7 @@ pub fn load() {
         if let Some(v) = line.strip_prefix("enabled=") {
             on = !matches!(v.trim(), "0" | "no" | "off");
         } else if let Some(v) = line.strip_prefix("profile=") {
-            public = v.trim() == "public";
+            public = v.trim().eq_ignore_ascii_case("public");
         } else if let Some(v) = line.strip_prefix("rule=") {
             match Rule::parse(v) {
                 Ok(rule) if rules.len() < MAX_RULES => rules.push(rule),
@@ -344,7 +427,7 @@ fn store() -> Result<(), String> {
         (state.on, state.public, state.rules.iter().map(Rule::line).collect::<Vec<_>>())
     };
     let mut text = String::from(
-        "# Сетевой фильтр входящих FossAi (netfw, «Администрирование › Сетевой фильтр»).\n\
+        "# Сетевой фильтр входящих FossAi (netfw, «Панель управления › Сетевой фильтр»).\n\
          # rule=allow|deny tcp|udp|any ПОРТ[-ПОРТ] any|lan|АДРЕС[/N] on|off [имя]\n",
     );
     text.push_str(&format!("enabled={}\nprofile={}\n", u8::from(on), if public { "public" } else { "private" }));
@@ -383,12 +466,22 @@ pub fn describe(command: &str) -> Option<String> {
         ["off"] => String::from("Сетевой фильтр: выключить — все слушающие порты станут доступны из сети"),
         ["profile", "public"] => String::from("Сетевой фильтр: профиль «Общественная сеть» (входящие TCP только к включённым службам и по правилам)"),
         ["profile", _] => String::from("Сетевой фильтр: профиль «Частная сеть»"),
-        ["add", rule @ ..] => format!("Сетевой фильтр: новое правило «{}»", rule.join(" ")),
-        ["del", n] => format!("Сетевой фильтр: удалить правило №{n}"),
-        ["enable", n] => format!("Сетевой фильтр: включить правило №{n}"),
-        ["disable", n] => format!("Сетевой фильтр: выключить правило №{n}"),
+        ["add", rule @ ..] => {
+            let text = rule.join(" ");
+            format!("Сетевой фильтр: новое правило - {}", Rule::parse(&text).map_or(text, |rule| rule.words()))
+        }
+        ["del", n] => format!("Сетевой фильтр: удалить правило №{n}{}", named(n)),
+        ["enable", n] => format!("Сетевой фильтр: включить правило №{n}{}", named(n)),
+        ["disable", n] => format!("Сетевой фильтр: выключить правило №{n}{}", named(n)),
         _ => String::from("Изменить сетевой фильтр"),
     })
+}
+
+/// Само правило — для карточки UAC: по одному номеру не понять, на что
+/// соглашаешься.
+fn named(n: &str) -> String {
+    let state = STATE.lock();
+    n.parse::<usize>().ok().and_then(|n| state.rules.get(n.checked_sub(1)?)).map_or_else(String::new, |rule| format!(" - {}", rule.words()))
 }
 
 /// Вывод `netfw show`: строки для оболочки и окна.
@@ -414,6 +507,10 @@ fn rule_index(word: &str) -> Result<usize, String> {
 /// Команда оболочки `netfw …`: строки ответа (ошибка — `error …`).
 pub fn command(argument: &str) -> Vec<String> {
     let words: Vec<&str> = argument.split_whitespace().collect();
+    let before = {
+        let state = STATE.lock();
+        (state.on, state.public, state.rules.clone())
+    };
     let result: Result<String, String> = (|| {
         let done = match words.as_slice() {
             [] | ["show"] => return Ok(String::new()),
@@ -453,7 +550,13 @@ pub fn command(argument: &str) -> Vec<String> {
             _ => return Err(String::from("usage: netfw [show|on|off|reload|profile private|public|add allow|deny tcp|udp|any PORT[-PORT] [any|lan|ADDR[/N]] [on|off] [name]|del N|enable N|disable N]")),
         };
         if words.first() != Some(&"reload") {
-            store()?;
+            if let Err(why) = store() {
+                // Не записалось — и не действует: после перезагрузки правила
+                // были бы другими, чем видел человек.
+                let mut state = STATE.lock();
+                (state.on, state.public, state.rules) = before;
+                return Err(why);
+            }
         }
         Ok(done)
     })();

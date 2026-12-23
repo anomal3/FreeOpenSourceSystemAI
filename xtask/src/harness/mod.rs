@@ -4892,6 +4892,11 @@ fn prepare_drives(
                 let bytes = std::fs::read(&path).with_context(|| format!("sdk-dotnet: нет пакета {}: dotnet new fossai-winforms -n SdkDemo, dotnet build -c Release в build/sdk-test", path.display()))?;
                 crate::package::place_media_file(&disk, "sdkdemo.fpk", &bytes)?;
             }
+            // start-remove (23.12): the same sample package, without its traces.
+            if scenario.name == "start-remove" {
+                let bytes = crate::appwizdemo::package(arch, built.release)?;
+                crate::package::place_media_file(&disk, crate::appwizdemo::FILE, &bytes)?;
+            }
             // appwiz-traces (21.12): the sample package `demo` in `/media` and
             // the system traces a service of it would leave (root's files in
             // /etc and /var, the system hive `demo`) - «Программы и

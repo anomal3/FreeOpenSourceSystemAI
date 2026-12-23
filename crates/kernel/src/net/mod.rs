@@ -1243,6 +1243,8 @@ pub fn socket_send(owner: TaskId, index: usize, data: &[u8]) -> Result<usize, Ne
     );
     send_ipv4(iface, destination, ipv4::PROTOCOL_UDP, &message[..len])?;
     iface.counters.udp_out += 1;
+    // 23.12: the answer to it is not an unasked-for datagram (`filter`).
+    filter::note_sent(local_port, destination, remote_port);
     if remote_port == 67 {
         iface.counters.dhcp_out += 1;
     }
@@ -1297,7 +1299,12 @@ pub fn stream_listen(owner: TaskId, index: usize) -> Result<(), NetError> {
         let port = iface.sockets.pick_port().map_err(NetError::Socket)?;
         iface.streams.bind(owner, index, port).map_err(NetError::Stream)?;
     }
-    iface.streams.listen(owner, index).map_err(NetError::Stream)
+    iface.streams.listen(owner, index).map_err(NetError::Stream)?;
+    drop(guard);
+    // 23.12: a port moved in the file of its service (rdpd reads it by
+    // itself) is let in from the moment the service listens on it.
+    filter::refresh_services();
+    Ok(())
 }
 
 /// Забрать установленное соединение из очереди слушающего.
@@ -2026,7 +2033,7 @@ fn handle_udp(iface: &mut Interface, source: Ipv4, destination: Ipv4, payload: &
     }
 
     // 23.12: the filter of incoming datagrams (`filter`).
-    if !filter::admits(filter::Proto::Udp, datagram.destination_port, source, iface.address, iface.netmask) {
+    if !filter::admits(filter::Proto::Udp, datagram.destination_port, source, datagram.source_port, iface.address, iface.netmask) {
         return;
     }
     if !iface.sockets.deliver(
@@ -2071,7 +2078,7 @@ fn handle_tcp(
         if segment.has(tcp::SYN) && !segment.has(tcp::ACK) {
             // 23.12: a connection the filter does not let in gets no answer at
             // all (no `RST`), as with Windows: the port stays silent.
-            if !filter::admits(filter::Proto::Tcp, segment.destination_port, source, iface.address, iface.netmask) {
+            if !filter::admits(filter::Proto::Tcp, segment.destination_port, source, segment.source_port, iface.address, iface.netmask) {
                 return;
             }
             if let Some(listener) = iface.streams.listener_for(segment.destination_port) {

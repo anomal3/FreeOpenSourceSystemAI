@@ -61,12 +61,16 @@ pub const WINDOWS_FOLDER: &str = "folder:windows";
 
 pub static FOLDERS: [Folder; 4] = [
     Folder { key: WINDOWS_FOLDER, caption: "Программы Windows", about: "поставленные в Wine и Proton" },
-    Folder { key: "folder:utils", caption: "Системные утилиты", about: "калькулятор, блокнот и другие" },
+    Folder { key: "folder:utils", caption: "Стандартные программы", about: "калькулятор, блокнот и другие" },
     Folder { key: "folder:sdk", caption: "SDK C#", about: "примеры WinForms и .NET" },
-    // Как «Инструменты Windows» (20.11): журнал, службы, очистка и оба
-    // диспетчера (у них есть и свои кнопки в «Пуске»).
-    Folder { key: "folder:admin", caption: "Средства администрирования", about: "администрирование, журнал, службы, диски" },
+    // 23.12, `docs/UX_STRUCTURE.md`: девять вещей, за которыми лезут, когда
+    // что-то не так. Остальные инструменты - в «Панели управления» и в поиске.
+    Folder { key: "folder:admin", caption: "Служебные", about: "диспетчеры, реестр, журнал, панель управления" },
 ];
+
+/// «Папка» строк, которых нет в списке: их находит поиск «Пуска» и открывает
+/// «Панель управления» (23.12) - второй папки с инструментами не нужно.
+pub const SEARCH_ONLY: &str = "search";
 
 /// Всё, что ставит в «Пуск» сама система. Порядок — порядок клавиатурного
 /// обхода: первые четыре строки («Терминал», «Параметры», «О системе»,
@@ -77,7 +81,7 @@ pub static ENTRIES: [Entry; 26] = [
         key: "terminal",
         caption: "Терминал",
         about: "командная строка",
-        folder: "",
+        folder: "folder:admin",
         art: "terminal",
         icon: Icon::Terminal,
         launch: Launch::App(App::Terminal),
@@ -123,7 +127,7 @@ pub static ENTRIES: [Entry; 26] = [
         key: "taskmgr",
         caption: "Диспетчер задач",
         about: "процессы, память и службы",
-        folder: "",
+        folder: "folder:admin",
         art: "task-manager",
         icon: Icon::Chart,
         launch: Launch::Program("taskmgr", ""),
@@ -134,7 +138,7 @@ pub static ENTRIES: [Entry; 26] = [
         key: "devmgr",
         caption: "Диспетчер устройств",
         about: "устройства и их драйверы",
-        folder: "",
+        folder: "folder:admin",
         art: "device-manager",
         icon: Icon::Devices,
         launch: Launch::Program("devmgr", ""),
@@ -176,13 +180,13 @@ pub static ENTRIES: [Entry; 26] = [
         needs: "/usr/share/dotnet/samples/gallery.dll",
         group: "",
     },
-    // Системные инструменты (фаза П1/П2, 20.11): в «Системные утилиты» —
-    // то, что нужно каждому, в «Средства администрирования» — остальное.
+    // Системные инструменты (фаза П1/П2, 20.11): в «Стандартные программы» —
+    // то, что нужно каждому, в «Служебные» — остальное.
     Entry {
         key: "run",
         caption: "Выполнить",
         about: "открыть программу, папку или файл по имени (Win+R)",
-        folder: "folder:utils",
+        folder: "folder:admin",
         art: "",
         icon: Icon::Prompt,
         launch: Launch::Program("run", ""),
@@ -235,24 +239,25 @@ pub static ENTRIES: [Entry; 26] = [
         needs: "",
         group: "/bin/mstsc",
     },
-    // «Администрирование» (П3, 20.11) — первой строкой папки: центр, из
-    // которого открывается всё остальное (ещё кнопка у питания и Win+X).
+    // «Панель управления» (23.12, прежде «Администрирование» - ключ прежний,
+    // по нему она закреплена у человека) — центр, из которого открывается всё
+    // остальное (ещё кнопка у питания и Win+X).
     Entry {
         key: "admin",
-        caption: "Администрирование",
-        about: "все настройки и инструменты по группам",
+        caption: "Панель управления",
+        about: "все инструменты компьютера по категориям",
         folder: "folder:admin",
         art: "",
         icon: Icon::Settings,
-        launch: Launch::Program("admin", ""),
+        launch: Launch::Program("control", ""),
         needs: "",
-        group: "/bin/admin",
+        group: "/bin/control",
     },
     Entry {
         key: "compmgmt",
         caption: "Управление компьютером",
         about: "журнал, службы, устройства, диски, пользователи",
-        folder: "folder:admin",
+        folder: SEARCH_ONLY,
         art: "",
         icon: Icon::Computer,
         launch: Launch::Program("compmgmt", ""),
@@ -274,7 +279,7 @@ pub static ENTRIES: [Entry; 26] = [
         key: "services",
         caption: "Службы",
         about: "службы системы: состояние, перезапуск",
-        folder: "folder:admin",
+        folder: SEARCH_ONLY,
         art: "",
         icon: Icon::Service,
         launch: Launch::Program("services", ""),
@@ -285,7 +290,7 @@ pub static ENTRIES: [Entry; 26] = [
         key: "cleanmgr",
         caption: "Очистка диска",
         about: "временные файлы, корзина, кэши",
-        folder: "folder:admin",
+        folder: SEARCH_ONLY,
         art: "",
         icon: Icon::Disk,
         launch: Launch::Program("cleanmgr", ""),
@@ -293,21 +298,10 @@ pub static ENTRIES: [Entry; 26] = [
         group: "/bin/cleanmgr",
     },
     Entry {
-        key: "resmon",
-        caption: "Монитор ресурсов",
-        about: "процессор по ядрам, память, диск, сеть",
-        folder: "folder:admin",
-        art: "",
-        icon: Icon::Chart,
-        launch: Launch::Program("resmon", ""),
-        needs: "",
-        group: "/bin/resmon",
-    },
-    Entry {
         key: "startup",
         caption: "Автозагрузка",
         about: "программы при входе и службы при запуске",
-        folder: "folder:admin",
+        folder: SEARCH_ONLY,
         art: "",
         icon: Icon::Power,
         launch: Launch::Program("startup", ""),
@@ -318,35 +312,12 @@ pub static ENTRIES: [Entry; 26] = [
         key: "cfgedit",
         caption: "Редактор конфигурации",
         about: "файлы /etc с проверкой",
-        folder: "folder:admin",
+        folder: SEARCH_ONLY,
         art: "",
         icon: Icon::File,
         launch: Launch::Program("cfgedit", ""),
         needs: "",
         group: "/bin/cfgedit",
-    },
-    // Оба диспетчера — ещё и в папке (их строки верхнего уровня остаются).
-    Entry {
-        key: "admin:taskmgr",
-        caption: "Диспетчер задач",
-        about: "процессы, память и службы",
-        folder: "folder:admin",
-        art: "task-manager",
-        icon: Icon::Chart,
-        launch: Launch::Program("taskmgr", ""),
-        needs: "",
-        group: "/bin/taskmgr",
-    },
-    Entry {
-        key: "admin:devmgr",
-        caption: "Диспетчер устройств",
-        about: "устройства и их драйверы",
-        folder: "folder:admin",
-        art: "device-manager",
-        icon: Icon::Devices,
-        launch: Launch::Program("devmgr", ""),
-        needs: "",
-        group: "/bin/devmgr",
     },
     // Запись экрана (22.11) — последней в «Системных утилитах», чтобы не
     // сдвигать строки, на которые считают нажатия сценарии стенда.
@@ -374,13 +345,47 @@ pub static ENTRIES: [Entry; 26] = [
         needs: "",
         group: "/bin/photos",
     },
+    // «Служебные» (23.12): в конце таблицы - порядок прежних строк не меняется.
+    Entry {
+        key: "appwiz",
+        caption: "Программы и компоненты",
+        about: "удаление программ",
+        folder: "folder:admin",
+        art: "packages",
+        icon: Icon::Package,
+        launch: Launch::Program("appwiz", ""),
+        needs: "",
+        group: "/bin/appwiz",
+    },
+    Entry {
+        key: "regedit",
+        caption: "Редактор реестра",
+        about: "настройки программ и системы",
+        folder: "folder:admin",
+        art: "doc-config",
+        icon: Icon::File,
+        launch: Launch::Program("regedit", ""),
+        needs: "",
+        group: "/bin/regedit",
+    },
+    Entry {
+        key: "diskmgmt",
+        caption: "Управление дисками",
+        about: "разделы: создать, изменить, форматировать",
+        folder: "folder:admin",
+        art: "disk-manager",
+        icon: Icon::Disk,
+        launch: Launch::Program("compmgmt", "--page disks"),
+        needs: "",
+        group: "/bin/compmgmt",
+    },
 ];
 
 /// Закреплённое в «Пуске», пока человек ничего не менял.
 /// Браузер OBSOS (`pkg:obsos`, 20.11: Роман — «браузер мне в сборку») стоит
 /// плиткой и кнопкой панели, когда пакет установлен (на живой флешке — сам
 /// с `\FREEOS\PKG\OBSOS.FPK`); без пакета ключ молча пропускается.
-pub static DEFAULT_PINS: [&str; 9] = ["terminal", "settings", "about", "files", "pkg:obsos", "taskmgr", "folder:utils", "folder:admin", "folder:sdk"];
+pub static DEFAULT_PINS: [&str; 8] = ["terminal", "settings", "about", "files", "pkg:obsos", "folder:utils", "folder:admin", "folder:sdk"];
 
 /// Закреплённое на панели задач по умолчанию.
 pub static DEFAULT_TASK_PINS: [&str; 4] = ["files", "pkg:obsos", "terminal", "settings"];

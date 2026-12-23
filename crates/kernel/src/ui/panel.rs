@@ -2623,11 +2623,11 @@ enum Target {
 }
 
 /// Маленькие кнопки слева от питания: диспетчер задач, диспетчер
-/// устройств, «Администрирование» (П3), параметры (Роман, 20.11).
+/// устройств, «Панель управления» (П3, 23.12), параметры (Роман, 20.11).
 const TOOLS: [(&str, Fi); 4] = [
     ("Диспетчер задач", Fi::Activity),
     ("Диспетчер устройств", Fi::Cpu),
-    ("Администрирование", Fi::ShieldAdmin),
+    ("Панель управления", Fi::ShieldAdmin),
     ("Параметры", Fi::Sliders),
 ];
 
@@ -2645,6 +2645,9 @@ enum PopAct {
     /// «Расположение файла» (25.11): «Файлы» on the program's folder with
     /// the program selected.
     Location(String),
+    /// «Удалить» (23.12): «Программы и компоненты» ask about this program
+    /// (`/bin/appwiz --remove <package or caption>`).
+    Remove(String),
     Account,
     Lock,
     Logout,
@@ -3017,6 +3020,18 @@ impl Menu {
         match self.items.get(index)?.choice(&self.packages)? {
             Choice::Program(name, _) => Some(alloc::format!("/bin/{name}")),
             Choice::Command(command, _) => sysconf::store::command_program(&command).filter(|file| file.starts_with('/')).map(String::from),
+            _ => None,
+        }
+    }
+
+    /// How «Программы и компоненты» know row `index`: the name of its package,
+    /// the caption of a Windows program; `None` — a part of the system.
+    fn removable(&self, index: usize) -> Option<String> {
+        if self.windows_file(index).is_some() {
+            return Some(String::from(self.items[index].caption(&self.packages)));
+        }
+        match self.items.get(index)? {
+            Item::Package(n) => self.packages.get(*n).map(|launcher| launcher.name.clone()),
             _ => None,
         }
     }
@@ -3923,7 +3938,7 @@ impl Menu {
             Target::Tool(tool) => MenuClick::Launch(match tool {
                 0 => Choice::Program("taskmgr", ""),
                 1 => Choice::Program("devmgr", ""),
-                2 => Choice::Program("admin", ""),
+                2 => Choice::Program("control", ""),
                 _ => Choice::App(App::Settings),
             }),
             Target::Bar(list) => {
@@ -4039,6 +4054,11 @@ impl Menu {
         if let Some(file) = item.and_then(|index| self.location_of(index)) {
             rows.push((String::from("Расположение файла"), PopAct::Location(file), true));
         }
+        // 23.12: what was installed is removed from here, as in Windows; the
+        // programs of the system itself have no such row.
+        if let Some(name) = item.and_then(|index| self.removable(index)) {
+            rows.push((String::from("Удалить"), PopAct::Remove(name), true));
+        }
         crate::kprintln!("  desktop     : start context menu for '{key}'");
         self.open_popup(Popup::Menu { at, rows });
         self.hot = None;
@@ -4102,6 +4122,10 @@ impl Menu {
                 stay(self)
             }
             PopAct::Location(file) => MenuClick::Launch(Choice::Recent(String::from("/bin/files"), file)),
+            PopAct::Remove(name) => {
+                crate::kprintln!("  desktop     : start asks to remove '{name}'");
+                MenuClick::Launch(Choice::Command(alloc::format!("/bin/appwiz --remove {name}"), fpk::Rights::ALL))
+            }
             PopAct::Account => MenuClick::Launch(Choice::Settings(super::settings::Section::Accounts)),
             PopAct::Lock => MenuClick::Launch(Choice::Lock),
             PopAct::Logout => MenuClick::Launch(Choice::SignOut),
@@ -4480,6 +4504,7 @@ impl Menu {
                         PopAct::First(_) => Some(Fi::ArrowUp),
                         PopAct::Desk(_) => Some(Fi::Monitor),
                         PopAct::Location(_) => Some(Fi::FolderOpen),
+                        PopAct::Remove(_) => Some(Fi::Trash),
                         _ => Some(Fi::Pin),
                     };
                     let classic_lit = lit && *enabled && theme::is_classic();

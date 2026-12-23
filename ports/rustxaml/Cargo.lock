@@ -175,6 +175,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "boot-info"
+version = "0.9.0"
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -276,6 +280,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4ca0197aee26d1ae37445ee532fefce43251d24cc7c166799f4d46817f1d3973"
 dependencies = [
  "crossbeam-utils",
+]
+
+[[package]]
+name = "control"
+version = "0.1.0"
+dependencies = [
+ "mini-ui",
+ "rustxaml",
+ "user-abi",
 ]
 
 [[package]]
@@ -584,6 +597,12 @@ checksum = "835ae9d781464a79026cde387f9cbc650c9a4909d7cf7e658b127e3c35d2f35d"
 dependencies = [
  "bytemuck",
 ]
+
+[[package]]
+name = "font8x8"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
 name = "fontconfig-parser"
@@ -921,6 +940,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "6b0ca1155a9ecc25aa12e8313a119f32edf0255fea2f44839c4ac0a12b2ac157"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "mini-ui"
+version = "0.9.0"
+dependencies = [
+ "boot-info",
+ "font8x8",
 ]
 
 [[package]]
@@ -1699,6 +1726,7 @@ name = "rxapps"
 version = "0.1.0"
 dependencies = [
  "appwiz",
+ "control",
  "regedit",
  "taskmgr",
 ]

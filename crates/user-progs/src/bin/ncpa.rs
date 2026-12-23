@@ -642,7 +642,7 @@ impl Ncpa {
             selected: None,
             hover_crumb: None,
             control_panel: {
-                let fd = user_progs::open("/bin/admin");
+                let fd = user_progs::open("/bin/control");
                 if fd >= 0 {
                     user_progs::close(fd);
                 }
@@ -790,8 +790,8 @@ impl Ncpa {
     /// Can a part of the address bar be clicked (the last one is «here»).
     fn crumb_target(&self, index: usize) -> bool {
         match index {
-            // «Панель управления» — our «Администрирование» (`control` of
-            // «Выполнить» starts it too); a build without it — plain text.
+            // «Панель управления» (`/bin/control`); a build without it —
+            // plain text.
             0 => self.control_panel,
             // «Сеть и Интернет» — the page «Сеть» of «Параметры».
             1 => !self.solo,
@@ -803,8 +803,8 @@ impl Ncpa {
         println(&format!("ncpa: breadcrumb '{}'", CRUMBS[index]));
         match index {
             0 => {
-                let pid = user_progs::spawn("/bin/admin");
-                println(&format!("ncpa: started /bin/admin as {pid}"));
+                let pid = user_progs::spawn("/bin/control --page network");
+                println(&format!("ncpa: started /bin/control as {pid}"));
                 if pid < 0 {
                     self.message = Some((format!("«Панель управления» не открылась: код {pid}"), false));
                 }

@@ -1276,7 +1276,54 @@ impl Compositor {
         // значка, из середины своего места. До конца роста оно в списке и
         // принимает ввод, но на месте не рисуется (см. `hidden_by_flight`).
         let app = self.windows[self.focus].app;
-        self.start_zoom(app, rect, true);
+        if self.windows[self.focus].veiled_until == 0 {
+            self.start_zoom(app, rect, true);
+        }
+    }
+
+    /// Show a window that waited for its first picture (23.12,
+    /// [`Window::veiled_until`]): it grows at the place it has now, after the
+    /// style and the owner the program asked for.
+    pub fn reveal(&mut self, app: App) {
+        let Some(window) = self.find(app) else {
+            return;
+        };
+        if window.veiled_until == 0 {
+            return;
+        }
+        window.veiled_until = 0;
+        // «Открыть» asked by a program that does not know its window (the
+        // portal of the Linux programs): it belongs to the program window it
+        // came over - in the middle of it, above it, no button of its own. Not
+        // modal: the guess must not lock somebody else's window.
+        if window.owner.is_none() && window.group == FILE_DIALOG {
+            let below = self.windows.iter().rev().find(|w| w.app != app && !w.popup && !w.minimized && w.veiled_until == 0 && matches!(w.app, App::Program(..))).map(|w| w.app);
+            if let Some(owner) = below {
+                if self.set_owner(app, Some(owner), false) {
+                    self.center_over(app, owner);
+                }
+            }
+        }
+        let Some(window) = self.find(app) else {
+            return;
+        };
+        let (rect, minimized) = (window.rect, window.minimized);
+        let name = self.caption_of(app).unwrap_or_else(|| alloc::string::String::from(app.title()));
+        crate::kprintln!("  desktop     : first frame of '{name}' at {},{}", rect.x, rect.y);
+        self.mark_layer(rect);
+        if !minimized {
+            self.start_zoom(app, rect, true);
+        }
+    }
+
+    /// Windows whose program is slow with its first picture are shown as they
+    /// are. `true` — some window still waits.
+    fn reveal_late(&mut self) -> bool {
+        let now = crate::time::uptime_ms();
+        while let Some(app) = self.windows.iter().find(|w| w.veiled_until != 0 && w.veiled_until <= now).map(|w| w.app) {
+            self.reveal(app);
+        }
+        self.windows.iter().any(|w| w.veiled_until != 0)
     }
 
     /// Добавить всплывающее окно программы над её окном `owner` (фаза 62e).
@@ -1392,6 +1439,9 @@ impl Compositor {
 
     /// Не рисуется ли окно на своём месте, потому что ещё растёт из плитки.
     fn hidden_by_flight(&self, window: &Window) -> bool {
+        if window.veiled_until != 0 {
+            return true;
+        }
         self.flight
             .as_ref()
             .is_some_and(|flight| flight.hides_window() && flight.app == window.app)
@@ -1733,12 +1783,12 @@ impl Compositor {
             // Всплывающему окну кнопка не положена: меню — часть формы.
             // Модальному подчинённому (20.11, «Сохранить как») — тоже: кнопка
             // одна, у владельца, и она активна, пока активен его вопрос.
-            .filter(|(_, window)| !window.popup && !(window.modal && window.owner.is_some()))
+            .filter(|(_, window)| !window.popup && !question_of(window))
             .map(|(index, window)| super::panel::Entry {
                 app: window.app,
                 caption: window.label(),
                 focused: index == self.focus
-                    || self.windows.get(self.focus).is_some_and(|top| top.modal && top.owner == Some(window.app)),
+                    || self.windows.get(self.focus).is_some_and(|top| question_of(top) && top.owner == Some(window.app)),
                 minimized: window.minimized,
                 art: window.icon_art(),
                 group: if window.group.is_empty() { alloc::string::String::from(window.app.title()) } else { window.group.clone() },
@@ -4164,7 +4214,7 @@ impl Compositor {
         }
         // Видимое окно уходит в свою плитку. Свёрнутое — нет: его на экране и
         // так не было.
-        if !window.minimized && self.start_zoom(app, window.rect, false) {
+        if !window.minimized && window.veiled_until == 0 && self.start_zoom(app, window.rect, false) {
             self.closing = Some(window);
         }
         true
@@ -6336,11 +6386,12 @@ impl Compositor {
             self.mark(was);
         }
         super::check_icon_hold(self);
+        let veiled = self.reveal_late();
         self.sync_front();
         // Палец держат на полоске жеста — задержку считает `ui::tick`, и
         // будить его надо кадрами, как и долгое нажатие на значок.
         super::set_animating(
-            self.flight.is_some() || trail || spinning || shade_moving || taskbar_moving || peek_moving || snap_waiting || splash_moving || super::icon_holding() || super::gesture_holding() || self.flip_retry,
+            self.flight.is_some() || veiled || trail || spinning || shade_moving || taskbar_moving || peek_moving || snap_waiting || splash_moving || super::icon_holding() || super::gesture_holding() || self.flip_retry,
         );
         self.collect();
         // G3: outputs fully covered by a fullscreen program window go to the
@@ -8166,6 +8217,15 @@ fn uncovered(from: Rect, to: Rect) -> impl Iterator<Item = Rect> {
         parts[3] = Rect::new(overlap.right(), overlap.y, gap(overlap.right(), from.right()), overlap.h);
     }
     parts.into_iter().filter(|part| !part.is_empty())
+}
+
+/// The program of the «Открыть» / «Сохранить как» window.
+const FILE_DIALOG: &str = "/bin/filedlg";
+
+/// A question of another window (a modal one, «Открыть»): the button on the
+/// taskbar is its owner's (`Compositor::buttons`).
+fn question_of(window: &Window) -> bool {
+    window.owner.is_some() && (window.modal || window.group == FILE_DIALOG)
 }
 
 /// Затемняет ли окно стол под собой: диалоги, которые ждут ответа (макет 18).

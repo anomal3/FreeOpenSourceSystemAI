@@ -410,7 +410,7 @@ fn user_triple(arch: Arch) -> &'static str {
 }
 
 /// Имена пользовательских программ. Они же — имена файлов в `/bin`.
-pub const USER_PROGRAMS: [&str; 73] = [
+pub const USER_PROGRAMS: [&str; 72] = [
     "hello", "crash", "peek", "perms", "count", "spin", "forever", "nap", "save", "wc", "ls",
     "ask", "vec", "mc", "pkg", "init", "svclog", "svcbad", "dhcp", "echod", "echoc", "sockfd", "sshd",
     "cat", "sysupdate", "fetch", "memtest", "filemap", "posix", "winshow", "sysmon", "files",
@@ -425,7 +425,7 @@ pub const USER_PROGRAMS: [&str; 73] = [
     // Окно «Открыть» / «Сохранить как» / «Выбор папки» для всех программ (20.11).
     "filedlg",
     // «Администрирование» и его инструменты (фаза П3, 20.11).
-    "admin", "compmgmt", "resmon", "startup", "autorun", "cfgedit",
+    "admin", "compmgmt", "startup", "autorun", "cfgedit",
     // Сетевые инструменты, удалённый доступ, сетевой фильтр, Proton (23.12).
     "admtools",
     // «Запись экрана» (22.11): окно, запись по Win+Alt+R, проверка файла.

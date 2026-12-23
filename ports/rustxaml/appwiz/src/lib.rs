@@ -451,7 +451,9 @@ impl AppwizWindow {
 pub fn main(args: Vec<String>) {
     let mut args = args.into_iter();
     let first = args.next().unwrap_or_default();
-    let second = args.next();
+    // Имя программы Windows бывает из нескольких слов.
+    let rest: Vec<String> = args.collect();
+    let second = (!rest.is_empty()).then(|| rest.join(" "));
     if first == "--system" {
         let code = second.as_deref().map_or(2, act::run_system);
         std::process::exit(code as i32);

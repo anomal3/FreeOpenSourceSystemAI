@@ -76,11 +76,15 @@ const ALIASES: &[(&str, &str, &str)] = &[
     ("services", "/bin/services", "Службы"),
     ("cleanmgr", "/bin/cleanmgr", "Очистка диска"),
     ("perfmon", "/bin/sysmon", "Монитор системы"),
-    ("resmon", "/bin/resmon", "Монитор ресурсов"),
+    // «Монитор ресурсов» влит в Диспетчер задач (23.12): старое имя открывает его «Производительность».
+    ("resmon", "/bin/resmon", "Диспетчер задач — производительность"),
     ("perfmon.msc", "/bin/sysmon", "Монитор системы"),
-    // П3 (20.11): «Администрирование» и его инструменты.
-    ("control", "/bin/admin", "Администрирование"),
-    ("admin", "/bin/admin", "Администрирование"),
+    // П3 (20.11), с 23.12 «Панель управления» и её инструменты.
+    ("control", "/bin/control", "Панель управления"),
+    ("control.exe", "/bin/control", "Панель управления"),
+    ("admin", "/bin/control", "Панель управления"),
+    ("wf.msc", "/bin/admtools --page firewall", "Сетевой фильтр"),
+    ("mstsc", "/bin/mstsc", "Подключение к удалённому рабочему столу"),
     ("compmgmt.msc", "/bin/compmgmt", "Управление компьютером"),
     ("compmgmt", "/bin/compmgmt", "Управление компьютером"),
     ("diskmgmt.msc", "/bin/compmgmt --page disks", "Диски и тома"),
@@ -421,7 +425,7 @@ impl App for Runner {
         let inner = Rect::new(fx, plan.field.y, froom, plan.field.h);
         draw_shifted(field_ctx, s, inner, &self.input, shift, p.ink);
         let caret_x = fx + face.width(&before) as i32 - shift as i32;
-        s.fill(Rect::new(caret_x + 1, plan.field.y + ctx.px(8) as i32, ctx.px(2).max(1), plan.field.h.saturating_sub(ctx.px(16))), p.acc);
+        mini_ui::caret::draw(s, Rect::new(caret_x + 1, plan.field.y + ctx.px(8) as i32, ctx.px(2).max(1), plan.field.h.saturating_sub(ctx.px(16))), p.acc);
         let chev = ctx.px(14);
         iconset::draw(s, if self.open { Fi::ChevronUp } else { Fi::ChevronDown }, plan.field.right() - ctx.px(24) as i32, plan.field.y + (plan.field.h - chev) as i32 / 2, chev, p.ink3, 255);
 

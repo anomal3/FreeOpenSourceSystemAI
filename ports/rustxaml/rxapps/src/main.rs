@@ -8,7 +8,7 @@
 //! можно и прямо: `rxapps regedit <аргументы>`.
 
 /// Имена программ (они же - заглушки в `/bin`).
-const APPS: [&str; 3] = ["appwiz", "regedit", "taskmgr"];
+const APPS: [&str; 5] = ["appwiz", "control", "regedit", "taskmgr", "resmon"];
 
 fn main() {
     let mut args: Vec<String> = std::env::args().collect();
@@ -20,8 +20,15 @@ fn main() {
     let rest: Vec<String> = args.into_iter().skip(1).collect();
     match name.as_str() {
         "appwiz" => appwiz::main(rest),
+        "control" => control::main(rest),
         "regedit" => regedit::main(rest),
         "taskmgr" => taskmgr::main(rest),
+        // «Монитор ресурсов» влит в Диспетчер задач (23.12): старое имя открывает «Производительность».
+        "resmon" => {
+            let mut with_page = vec![String::from("--page"), String::from("performance")];
+            with_page.extend(rest);
+            taskmgr::main(with_page)
+        }
         _ => {
             println!("rxapps: unknown program '{name}', one of: {}", APPS.join(", "));
             std::process::exit(2);

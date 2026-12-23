@@ -198,7 +198,14 @@ impl Wiz {
     }
 
     pub fn ask_remove_named(&mut self, name: &str) {
-        if let Some(at) = self.view.iter().position(|&i| self.programs[i].name == name) {
+        // «Удалить» in Start (23.12) knows a Windows program by the caption of
+        // its shortcut; its Uninstall record often adds a version to it.
+        let wanted = lower(name);
+        let known = |test: &dyn Fn(&Program) -> bool| self.view.iter().position(|&i| test(&self.programs[i]));
+        let found = known(&|p| p.name == name)
+            .or_else(|| known(&|p| lower(&p.caption) == wanted))
+            .or_else(|| known(&|p| !p.is_package() && !wanted.is_empty() && lower(&p.caption).starts_with(&wanted)));
+        if let Some(at) = found {
             self.selected = at;
             self.ask_remove();
         } else {

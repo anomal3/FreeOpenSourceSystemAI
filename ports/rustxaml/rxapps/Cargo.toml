@@ -12,5 +12,6 @@ path = "src/main.rs"
 
 [dependencies]
 appwiz = { path = "../appwiz" }
+control = { path = "../control" }
 regedit = { path = "../regedit" }
 taskmgr = { path = "../taskmgr" }

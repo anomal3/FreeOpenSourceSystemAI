@@ -534,6 +534,14 @@ pub struct Window {
     /// A menu-like window (29.11, `user_abi::WIN_STYLE_TRANSIENT`, Win+X):
     /// a click elsewhere or the focus going away closes it.
     pub transient: bool,
+    /// Программе уже сказано, что окно свёрнуто (`user_abi::WIN_SHOWN`, 23.12).
+    pub told_minimized: bool,
+    /// Opened by a program and not painted by it yet (23.12): the window is
+    /// in the list and takes input, but is not drawn until its first commit
+    /// ([`super::compositor::Compositor::reveal`]) or this moment (uptime,
+    /// ms). Zero — shown. Style, owner and place asked right after the
+    /// opening are applied to a window nobody has seen yet.
+    pub veiled_until: u64,
     /// Size limits the program declared (24.11, [`SizeLimits`]); empty —
     /// the built-in ones of [`App::min_content`].
     limits: SizeLimits,
@@ -891,6 +899,8 @@ impl Window {
             self_sized: false,
             dialog: false,
             transient: false,
+            told_minimized: false,
+            veiled_until: 0,
             limits: SizeLimits { min: app.min_content(), max: (0, 0), logical: true },
             stale: false,
             direct_phys: None,

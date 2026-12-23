@@ -197,7 +197,7 @@ unsafe fn dispatch(number: usize, a0: usize, a1: usize, a2: usize) -> i64 {
         // Фаза N7d: форма выросла из кода.
         user_abi::SYS_WINRESIZE => winresize(a0 as i64, a1),
         // Фаза 62b: окно говорит, что умеет, — размер у него меняет человек.
-        user_abi::SYS_WINSTYLE => winstyle(a0 as i64, a1),
+        user_abi::SYS_WINSTYLE => winstyle(a0 as i64, a1, a2),
         // 24.11: smallest and largest size of the window (WM SDK).
         user_abi::SYS_WINLIMITS => winlimits(a0 as i64, a1, a2),
         // 09.11.2026: форма указателя над окном (браузер: ссылки, поля).
@@ -1671,7 +1671,7 @@ pub(crate) fn sdk_gateway(number: usize, a0: usize, a1: usize, a2: usize) -> Opt
         SYS_WINEVENT => Some(winevent(a0 as i64, a1)),
         SYS_WINCLOSE => Some(winclose(a0 as i64)),
         user_abi::SYS_WINRESIZE => Some(winresize(a0 as i64, a1)),
-        user_abi::SYS_WINSTYLE => Some(winstyle(a0 as i64, a1)),
+        user_abi::SYS_WINSTYLE => Some(winstyle(a0 as i64, a1, a2)),
         user_abi::SYS_WINLIMITS => Some(winlimits(a0 as i64, a1, a2)),
         user_abi::SYS_WINCURSOR => Some(wincursor(a0 as i64, a1, a2)),
         user_abi::SYS_WINTITLE => Some(wintitle(a0 as i64, a1, a2)),

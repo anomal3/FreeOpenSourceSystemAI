@@ -1,4 +1,4 @@
-//! Инструменты «Администрирования» (23.12): «Сетевые инструменты»,
+//! Инструменты «Панели управления» (23.12): «Проверка связи»,
 //! «Удалённый доступ», «Сетевой фильтр» и «Игры и Proton» — то, что в
 //! «Администрировании» стояло с пометкой «запланировано».
 //!
@@ -91,7 +91,7 @@ impl Page {
 
     const fn title(self) -> &'static str {
         match self {
-            Self::Tools => "Сетевые инструменты",
+            Self::Tools => "Проверка связи",
             Self::Remote => "Удалённый доступ",
             Self::Firewall => "Сетевой фильтр",
             Self::Proton => "Игры и Proton",
@@ -100,10 +100,10 @@ impl Page {
 
     const fn about(self) -> &'static str {
         match self {
-            Self::Tools => "Проверка связи, имена DNS, слушающие порты и соединения",
-            Self::Remote => "RDP и SSH этого компьютера, клиент mstsc и закладки подключений",
-            Self::Firewall => "Какие входящие соединения пускать: профиль сети, службы и правила",
-            Self::Proton => "Префиксы Wine/Proton, DXVK и журналы последнего запуска",
+            Self::Tools => "Отвечает ли узел, адрес по имени, порты и соединения",
+            Self::Remote => "Вход на этот компьютер и закладки для подключения к другим",
+            Self::Firewall => "Кого пускать к этому компьютеру: вид сети, службы и правила",
+            Self::Proton => "Папки программ и игр Windows, журналы запуска",
         }
     }
 
@@ -547,7 +547,7 @@ const PROTOS: [&str; 3] = ["tcp", "udp", "any"];
 impl Tools {
     fn new(page: Page, tabs: bool) -> Self {
         let mut fields: [String; FIELDS] = Default::default();
-        fields[F_FW_FROM] = String::from("any");
+        fields[F_FW_FROM] = String::from("любой");
         let mut tools = Self {
             page,
             tabs,
@@ -980,7 +980,7 @@ impl Tools {
                 }
             }
             Act::PxInstall => match kernel("ui open settings components") {
-                Ok(_) => self.say(String::from("«Параметры › Сетевые компоненты»: отметьте Proton и нажмите «Установить»"), true),
+                Ok(_) => self.say(String::from("«Параметры › Загружаемые программы»: отметьте Proton и нажмите «Установить»"), true),
                 Err(why) => self.say(why, false),
             },
             Act::PxSelect(index) => {
@@ -1056,7 +1056,7 @@ impl Tools {
         }
         if focused {
             let caret = tx + ctx.face(Role::Body).width(text).min(room) as i32;
-            s.fill(Rect::new(caret + 1, rect.y + ctx.px(8) as i32, ctx.px(2).max(1), rect.h.saturating_sub(ctx.px(16))), p.acc);
+            mini_ui::caret::draw(s, Rect::new(caret + 1, rect.y + ctx.px(8) as i32, ctx.px(2).max(1), rect.h.saturating_sub(ctx.px(16))), p.acc);
         }
         self.hit(rect, Act::Focus(index));
         rect.right() + ctx.px(8) as i32
@@ -1131,9 +1131,7 @@ impl Tools {
             let text = describe_connection(line);
             y = Self::line(ctx, s, x + ctx.px(8) as i32, y, w, &text, p.ink2);
         }
-        y += ctx.px(14) as i32;
-        y = Self::heading(ctx, s, x, y, w, "Трассировка маршрута");
-        Self::caption(ctx, s, x, y, w, "Пока нет: стек не разбирает ответ ICMP «время жизни истекло» (запись в ROADMAP).")
+        y
     }
 
     fn draw_remote(&self, ctx: Ctx, s: &mut Surface, x: i32, mut y: i32, w: u32) -> i32 {
@@ -1190,7 +1188,7 @@ impl Tools {
         };
         y = Self::line(ctx, s, x, y, w, &state, if fw.on { p.ok } else { p.bad });
         let profile = if fw.public {
-            "Общественная: входящие TCP — только к включённым службам и по правилам «разрешить»."
+            "Общественная: входящие — только к включённым службам и по правилам «разрешить»."
         } else {
             "Частная: входящие — к любому слушающему порту, кроме запрещённых правилами."
         };
@@ -1249,7 +1247,7 @@ impl Tools {
         y += ctx.px(42) as i32;
         self.button(ctx, s, x, y, "Добавить правило", Weight::Primary, Act::FwAdd);
         y += ctx.px(42) as i32;
-        Self::caption(ctx, s, x, y, w, "Изменения — с подтверждением администратора; правила лежат в /etc/firewall.cfg (команда оболочки netfw).")
+        Self::caption(ctx, s, x, y, w, "Изменения — с подтверждением администратора. Ответы на то, что начал этот компьютер, проходят всегда.")
     }
 
     fn draw_proton(&self, ctx: Ctx, s: &mut Surface, x: i32, mut y: i32, w: u32) -> i32 {
@@ -1323,7 +1321,7 @@ fn done_words(done: &str) -> String {
         "profile private" => return String::from("профиль «Частная сеть»"),
         _ => {}
     }
-    let (head, rule) = done.split_once(": ").unwrap_or((done, ""));
+    let head = done.split_once(": ").map_or(done, |(head, _)| head);
     let mut words = head.split_whitespace();
     match (words.next(), words.next(), words.next()) {
         (Some("rule"), Some(n), Some(what)) => {
@@ -1334,7 +1332,7 @@ fn done_words(done: &str) -> String {
                 "disabled" => "выключено",
                 other => other,
             };
-            format!("правило №{n} {what}: {rule}")
+            format!("правило №{n} {what}")
         }
         _ => done.to_string(),
     }

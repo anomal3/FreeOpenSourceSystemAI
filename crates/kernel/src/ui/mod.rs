@@ -2970,6 +2970,19 @@ pub fn tick() {
                 kprintln!("  desktop     : notification '{title}' ({text})");
             }
         }
+        // The disk job of the last boot (23.12, `relayout`): what came of it.
+        if !desktop.locked() {
+            if let Some((title, text)) = crate::relayout::take_notice() {
+                let art = appicon::tool_art("compmgmt").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Partition, mini_ui::paint::Tone::Accent, true));
+                let (area, panel_top) = desktop.toast_place();
+                toast::remember(&title, &text);
+                if let Some(mut card) = toast::Toast::notice("Управление дисками", &title, &text, "Показать", &art, String::from("/bin/compmgmt --page disks"), fpk::Rights::ALL, area, panel_top, desktop.scale()) {
+                    card.until_ms = crate::time::uptime_ms() + 120_000;
+                    desktop.show_toast(card);
+                }
+                kprintln!("  desktop     : notification '{title}' ({text})");
+            }
+        }
         // Programs chosen in the installer being installed (30.11, `oobe`).
         if !desktop.locked() {
             if let Some((title, text)) = oobe::take_notice() {
@@ -3012,19 +3025,6 @@ pub fn tick() {
     });
     if restored && done.is_none() {
         PREFS_RESTORED.store(true, Ordering::Release);
-        // The disk job of the last boot (23.12, `relayout`): what came of it.
-        if !desktop.locked() {
-            if let Some((title, text)) = crate::relayout::take_notice() {
-                let art = appicon::tool_art("compmgmt").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Partition, mini_ui::paint::Tone::Accent, true));
-                let (area, panel_top) = desktop.toast_place();
-                toast::remember(&title, &text);
-                if let Some(mut card) = toast::Toast::notice("Управление дисками", &title, &text, "Показать", &art, String::from("/bin/compmgmt --page disks"), fpk::Rights::ALL, area, panel_top, desktop.scale()) {
-                    card.until_ms = crate::time::uptime_ms() + 120_000;
-                    desktop.show_toast(card);
-                }
-                kprintln!("  desktop     : notification '{title}' ({text})");
-            }
-        }
     }
     // Стол был занят (или ещё не поднят) — заказы не теряются, а ждут
     // следующего `tick` (23.11: второй монитор QEMU, подключённый при
@@ -6614,6 +6614,14 @@ pub fn open_command(words: &str) -> Result<String, String> {
             with_desktop(|desktop| open_desktop_icons_dialog(desktop));
             Ok(String::from(what))
         }
+        // 23.12: «Панель управления» of the pages of «Параметры».
+        "control" => {
+            with_desktop(|desktop| {
+                run_choice(desktop, panel::Choice::Program("control", ""));
+                desktop.present();
+            });
+            Ok(String::from(what))
+        }
         "terminal" | "about" => {
             let app = if what == "terminal" { App::Terminal } else { App::About };
             with_desktop(|desktop| {
@@ -8332,13 +8340,24 @@ fn watch_hung(desktop: &mut Compositor) {
 /// поверх кадров, которые выдал и которыми владеет [`crate::user`]. Окно живёт
 /// ровно столько же, сколько они, и снимает их тот же путь, что снимает окно.
 pub fn open_window(task: u32, slot: u32, title: &str, pixels: Surface) -> Result<(), WindowError> {
-    open_window_framed(task, slot, title, pixels, true)
+    open_window_with(task, slot, title, pixels, true, false)
 }
+
+/// How long a program window waits, unseen, for its first picture (23.12).
+const VEIL_MS: u64 = 2_000;
 
 /// То же, что [`open_window`], но окно может быть без рамки стола (`framed`
 /// — `false`): заголовок и кнопки рисует сама программа (фаза 71i, окна
 /// сервера Wayland).
 pub fn open_window_framed(task: u32, slot: u32, title: &str, pixels: Surface, framed: bool) -> Result<(), WindowError> {
+    open_window_with(task, slot, title, pixels, framed, true)
+}
+
+/// `painted` — the surface already holds a picture (Wayland). An empty one of
+/// a native program is not shown before its first commit (23.12): a blank
+/// frame flashed in the middle of the screen, and Win+X, dialogs over their
+/// owner and others then jumped to their place.
+fn open_window_with(task: u32, slot: u32, title: &str, pixels: Surface, framed: bool, painted: bool) -> Result<(), WindowError> {
     let app = App::Program(task, slot);
     let (w, h) = (pixels.width(), pixels.height());
     // Значок и группа на панели — по программе задачи. Считаются до стола:
@@ -8423,6 +8442,9 @@ pub fn open_window_framed(task: u32, slot: u32, title: &str, pixels: Surface, fr
         } else {
             window.redraw_content();
         }
+        if !painted && !mobile {
+            window.veiled_until = crate::time::uptime_ms() + VEIL_MS;
+        }
         desktop.push(window);
         kprintln!(
             "  desktop     : opened '{title}' for {}",
@@ -8506,6 +8528,9 @@ pub fn commit_window(task: u32, slot: u32, area: Option<Rect>) -> Result<(), Win
             return Err(WindowError::NoWindow);
         };
         window.commit(area);
+        if window.veiled_until != 0 {
+            desktop.reveal(app);
+        }
         COMMITS.fetch_add(1, Ordering::Relaxed);
         // Кадр — не чаще раза в [`COMMIT_FRAME_MS`] (05.11): NetSurf сообщает
         // о каждом нарисованном куске страницы, и пересборка экрана на каждое
@@ -9246,11 +9271,24 @@ pub fn identify_monitors(ms: u64) {
 /// Size limits of a program window (24.11, WM SDK: `user_abi::SYS_WINLIMITS`
 /// and `xdg_toplevel.set_min_size/set_max_size`). A window outside the new
 /// limits is resized into them at once (the program is asked to redraw).
-pub fn limit_window(task: u32, slot: u32, limits: window::SizeLimits) -> Result<(), WindowError> {
+pub fn limit_window(task: u32, slot: u32, mut limits: window::SizeLimits) -> Result<(), WindowError> {
     let app = App::Program(task, slot);
     with_desktop(|desktop| {
         let focused = desktop.focused_app() == Some(app);
         let name = name_of(desktop, app);
+        // 23.12: the smallest size is not larger than the monitor: 680 points
+        // at 200 % are 1360 px, and a window opened to fit 1280 was stretched
+        // over the edge of the screen.
+        if limits.logical && !limits.fixed() {
+            if let Some(rect) = desktop.rect_of(app) {
+                let scale = desktop.scale();
+                let work = desktop.work_at(Some((rect.x + rect.w as i32 / 2, rect.y + rect.h as i32 / 2)));
+                let (chrome_w, chrome_h) = window::Window::chrome_for(scale);
+                let points = |px: u32| px * 100 / scale.pct().max(1);
+                limits.min.0 = limits.min.0.min(points(work.w.saturating_sub(chrome_w)));
+                limits.min.1 = limits.min.1.min(points(work.h.saturating_sub(chrome_h)));
+            }
+        }
         let Some(window) = desktop.find(app) else {
             return Err(WindowError::NoWindow);
         };

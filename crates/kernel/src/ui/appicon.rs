@@ -85,11 +85,10 @@ pub fn tool_art(program: &str) -> Option<Art> {
         "eventlog" => "eventlog",
         "services" => "services",
         "cleanmgr" => "cleanmgr",
-        "admin" => "admin",
-        // 23.12: the tools of «Администрирование» (network, Proton).
+        "admin" | "control" => "admin",
+        // 23.12: the tools of «Панель управления» (network, Proton).
         "admtools" => "admin",
         "compmgmt" => "compmgmt",
-        "resmon" => "resmon",
         "startup" => "startup",
         "cfgedit" => "cfgedit",
         "screenrec" => "screenrec",
@@ -99,6 +98,15 @@ pub fn tool_art(program: &str) -> Option<Art> {
         "photos" => "doc-image",
         // «Сетевые подключения» (25.11): the network icon of the theme.
         "ncpa" => "network",
+        // 23.12: the programs of `/bin/rxapps`, each by its own name
+        // («Редактор реестра» wore the icon of «Программы и компоненты»).
+        "appwiz" => "packages",
+        "regedit" => "doc-config",
+        "resmon" => "task-manager",
+        "filedlg" => "folder-open",
+        "filecopy" => "folder",
+        "netlogon" => "place-network-folder",
+        "deskicon" => "folder-desktop",
         // «Подключение к удалённому рабочему столу» (03.12): a computer.
         "mstsc" => "sysinfo",
         _ => return None,
@@ -113,7 +121,7 @@ pub fn tool_art(program: &str) -> Option<Art> {
         // П3 (20.11): «Администрирование» и его инструменты.
         "admin" => (Icon::Settings, Tone::Accent),
         "compmgmt" => (Icon::Computer, Tone::Ok),
-        "resmon" => (Icon::Chart, Tone::Warn),
+
         "startup" => (Icon::Power, Tone::Ok),
         "cfgedit" => (Icon::File, Tone::Accent),
         // Запись экрана (22.11).
@@ -121,6 +129,10 @@ pub fn tool_art(program: &str) -> Option<Art> {
         "doc-archive" => (Icon::Package, Tone::Warn),
         "doc-image" => (Icon::Camera, Tone::Accent),
         "network" => (Icon::Network, Tone::Accent),
+        "packages" => (Icon::Package, Tone::Accent),
+        "doc-config" => (Icon::File, Tone::Accent),
+        "task-manager" => (Icon::Chart, Tone::Accent),
+        "folder-open" | "folder" | "folder-desktop" | "place-network-folder" => (Icon::Folder, Tone::Accent),
         _ => return None,
     };
     // Картинка темы значков (22.11), плитка — если в теме такой нет.
@@ -265,7 +277,9 @@ pub fn of_program(path: &str, title: &str) -> (Art, String) {
         "notepad" => Art::glyph(Icon::File),
         "winshow" | "cdraw" => Art::glyph(Icon::Display),
         "calc" => Art::glyph(Icon::Grid),
-        _ => Art::glyph(Icon::Package),
+        // A program without an icon of its own: a plain window (23.12) - the
+        // bag is «Программы и компоненты».
+        _ => Art::Named("generic", Icon::Package, Tone::Accent),
     };
     (art, group)
 }
@@ -275,7 +289,7 @@ pub fn of_program(path: &str, title: &str) -> (Art, String) {
 pub fn of_task(task: u32, title: &str) -> (Art, String) {
     match crate::user::path_of_task(task) {
         Some(path) => of_program(&path, title),
-        None => (Art::glyph(Icon::Package), alloc::format!("task:{task}")),
+        None => (Art::Named("generic", Icon::Package, Tone::Accent), alloc::format!("task:{task}")),
     }
 }
 

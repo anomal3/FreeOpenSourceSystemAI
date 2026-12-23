@@ -41,7 +41,7 @@ use crate::{cbuild, paths, ruststd, util};
 /// The one program file in `/bin`.
 pub const PROGRAM: &str = "rxapps";
 /// The programs: libraries `ports/rustxaml/<name>`, stubs `/bin/<name>`.
-pub const APPS: &[&str] = &["appwiz", "regedit", "taskmgr"];
+pub const APPS: &[&str] = &["appwiz", "control", "regedit", "taskmgr", "resmon"];
 /// The stubs' content.
 pub const STUB: &[u8] = b"#!/bin/rxapps\n";
 

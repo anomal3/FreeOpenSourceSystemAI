@@ -1,0 +1,21 @@
+[package]
+name = "control"
+description = "«Панель управления» FossAi на RustXaml: категории, задачи и поиск по инструментам системы"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Библиотека workspace `ports/rustxaml`: бинарник один на все программы -
+# `/bin/rxapps` (`../rxapps`), `/bin/control` - его заглушка.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+rustxaml = { path = "../../../build/rustxaml/rustforms/crates/rustxaml", default-features = false }
+# Разбор пачки значков темы (`/usr/share/icons/<тема>.pak`).
+mini-ui = { path = "../../../crates/mini-ui" }
+user-abi = { path = "../../../crates/user-abi" }
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("freeos"))'] }

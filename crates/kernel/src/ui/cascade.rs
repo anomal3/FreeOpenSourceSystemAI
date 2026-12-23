@@ -10,7 +10,7 @@
 //! «Справка», «Выполнить…», черта, «Завершение работы…». Строка со стрелкой
 //! раскрывает подменю справа от себя при наведении (или стрелкой вправо и
 //! Enter); у подменю мелкие значки, папки «Программ» — свои подменю
-//! («Программы Windows», «Системные утилиты»…). Не помещается по высоте —
+//! («Программы Windows», «Стандартные программы»…). Не помещается по высоте —
 //! столбцами, как у Windows 98.
 //!
 //! # Слои
@@ -61,11 +61,11 @@ const RECENT_MAX: usize = 15;
 
 /// Строки «Параметров ▸»: подпись, значок темы, знак набора.
 const SETTINGS: [(&str, &str, Icon); 7] = [
-    ("Панель управления", "settings", Icon::Settings),
+    ("Параметры", "settings", Icon::Settings),
     ("Панель задач и меню «Пуск»", "folder-tools", Icon::Grid),
     ("Оформление", "display", Icon::Display),
     ("Фон рабочего стола", "doc-image", Icon::Display),
-    ("Администрирование", "admin", Icon::Settings),
+    ("Панель управления", "admin", Icon::Settings),
     ("Диспетчер задач", "task-manager", Icon::Chart),
     ("Диспетчер устройств", "device-manager", Icon::Devices),
 ];
@@ -247,7 +247,7 @@ impl Menu {
                 1 => Choice::Settings(Section::Dock),
                 2 => Choice::Settings(Section::Appearance),
                 3 => Choice::Settings(Section::Wallpaper),
-                4 => Choice::Program("admin", ""),
+                4 => Choice::Program("control", ""),
                 5 => Choice::Program("taskmgr", ""),
                 _ => Choice::Program("devmgr", ""),
             },
