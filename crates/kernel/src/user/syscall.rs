@@ -610,12 +610,21 @@ fn launch(ptr: usize) -> i64 {
         let stdin = if request.stdin == LAUNCH_KEEP {
             Ok(None)
         } else {
-            program.files.read_end(request.stdin as usize).map(Some)
+            match program.files.read_end(request.stdin as usize) {
+                Err(_) if request.stdin == FD_STDIN as i64 => Ok(program.stdin.clone()),
+                end => end.map(Some),
+            }
         };
+        // 23.12: the caller's own standard streams (0 and 1) are no places of
+        // its table: a pipe it was started with goes on to the child, a
+        // terminal stays one (`find -exec ... | tee` printed past the pipe).
         let stdout = if request.stdout == LAUNCH_KEEP {
             Ok(None)
         } else {
-            program.files.write_end(request.stdout as usize).map(Some)
+            match program.files.write_end(request.stdout as usize) {
+                Err(_) if request.stdout == FD_STDOUT as i64 => Ok(program.stdout.clone()),
+                end => end.map(Some),
+            }
         };
         stdin.and_then(|stdin| stdout.map(|stdout| (stdin, stdout)))
     });

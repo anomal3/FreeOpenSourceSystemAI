@@ -147,7 +147,7 @@ pub unsafe extern "C" fn popen(command: *const c_char, mode: *const c_char) -> *
     let (ours, theirs) = if reading { (fds[0], fds[1]) } else { (fds[1], fds[0]) };
     let line = crate::spawn::shell_line(&command);
     let task = match line {
-        Ok(line) => crate::spawn::launch(&line, if reading { None } else { Some(theirs) }, if reading { Some(theirs) } else { None }),
+        Ok(line) => crate::spawn::launch(&line, if reading { None } else { Some(theirs) }, Some(if reading { theirs } else { 1 })),
         Err(err) => Err(err),
     };
     // The child holds its end now; ours of it goes, or the reader never sees
@@ -222,7 +222,7 @@ pub unsafe extern "C" fn execve(path: *const c_char, argv: *const *const c_char,
     } else {
         args[0] = program;
     }
-    match crate::spawn::run(&args) {
+    match crate::spawn::run(&args, true) {
         Ok(code) => std::process::exit(code),
         Err(err) => {
             *libc::__errno() = err.raw_os_error().unwrap_or(libc::ENOEXEC);

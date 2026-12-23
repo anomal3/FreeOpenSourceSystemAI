@@ -12,7 +12,6 @@
 
 use std::io;
 use std::io::Read;
-use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 
 use crate::sys::syscall;
@@ -23,6 +22,9 @@ const SPAWN_INHERIT: u64 = u64::MAX;
 const LAUNCH_KEEP: i64 = -1;
 /// `MAX_LINE` of `kernel/src/user/mod.rs`.
 pub const MAX_LINE: usize = 255;
+/// `MAX_ARGS` of `kernel/src/user/mod.rs`: words of a line, the program with
+/// them; the kernel drops the rest without a word.
+pub const MAX_WORDS: usize = 32;
 /// bash of the Debian root (package `debian`).
 const BASH: &str = "/opt/debian/bin/bash";
 /// Where the name stubs of this program lie.
@@ -39,6 +41,9 @@ struct Launch {
 
 /// The command line the kernel parses back into `args` (`launch_words`).
 pub fn command_line(args: &[String]) -> io::Result<String> {
+    if args.len() > MAX_WORDS {
+        return Err(io::Error::from_raw_os_error(libc::E2BIG));
+    }
     let mut line = String::new();
     for arg in args {
         if arg.contains('"') {
@@ -86,10 +91,17 @@ pub fn resolve(args: &[String]) -> io::Result<Vec<String>> {
     let Some(first) = args.first() else {
         return Err(io::Error::from_raw_os_error(libc::EINVAL));
     };
+    let mut out = program_words(first)?;
+    out.extend(args[1..].iter().cloned());
+    Ok(out)
+}
+
+/// The program `first` names, with its interpreter in front if it is a script.
+fn program_words(first: &str) -> io::Result<Vec<String>> {
     let program = find_program(first).ok_or_else(|| io::Error::from_raw_os_error(libc::ENOENT))?;
     let mut head = [0u8; 128];
     let read = std::fs::File::open(&program).and_then(|mut f| f.read(&mut head)).unwrap_or(0);
-    let mut out = Vec::with_capacity(args.len() + 2);
+    let mut out = Vec::new();
     if read > 2 && head.starts_with(b"#!") {
         let line = head[2..read].split(|b| *b == b'\n').next().unwrap_or_default();
         let line = String::from_utf8_lossy(line).trim().to_string();
@@ -109,43 +121,21 @@ pub fn resolve(args: &[String]) -> io::Result<Vec<String>> {
         }
     }
     out.push(program);
-    out.extend(args[1..].iter().cloned());
     Ok(out)
 }
 
-/// Our descriptor `fd` if it is a pipe end (the only thing `SYS_LAUNCH` can
-/// hand over), else "keep": the terminal.
-fn pipe_or_keep(fd: i32) -> i64 {
-    use std::os::fd::BorrowedFd;
-    // The standard streams of a native program are no places of its table:
-    // `SYS_LAUNCH` cannot take them (the launch failed, xargs said "Command
-    // not found"), "keep" hands them over. Their `dup` used to fail and gave
-    // "keep" below; since 22.12 (`dup(0..2)` of native CoreCLR) it works.
-    if (0..=2).contains(&fd) {
-        return LAUNCH_KEEP;
-    }
-    // SAFETY: 0 and 1 stay open for the life of the program.
-    let fd_ref = unsafe { BorrowedFd::borrow_raw(fd) };
-    match fd_ref.try_clone_to_owned().map(std::fs::File::from).and_then(|f| f.metadata()) {
-        Ok(meta) if meta.file_type().is_fifo() => i64::from(fd),
-        _ => LAUNCH_KEEP,
-    }
-}
-
-fn keep_pipe(fd: i32) -> Option<i32> {
-    let end = pipe_or_keep(fd);
-    (end != LAUNCH_KEEP).then_some(end as i32)
-}
-
-/// Run `args` (program first) and wait for it; its exit code.
-pub fn run(args: &[String]) -> io::Result<i32> {
+/// Run `args` (program first) and wait for it; its exit code. Its output goes
+/// where ours goes, a pipe included (`find -exec ... {} + | tee`). `stdin` -
+/// hand over our standard input too; else the terminal: the input of `xargs`
+/// is the list of files, not for the command.
+pub fn run(args: &[String], stdin: bool) -> io::Result<i32> {
     let line = command_line(&resolve(args)?)?;
-    let task = launch(&line, keep_pipe(0), keep_pipe(1))?;
+    let task = launch(&line, stdin.then_some(0), Some(1))?;
     wait(task)
 }
 
-/// Start the command `line` as a task with `stdin`/`stdout` (pipe ends, or
-/// the terminal for `None`); its task number.
+/// Start the command `line` as a task with `stdin`/`stdout` (pipe ends, 0 and
+/// 1 - our own streams, `None` - the terminal); its task number.
 pub fn launch(line: &str, stdin: Option<i32>, stdout: Option<i32>) -> io::Result<i64> {
     if line.len() > MAX_LINE {
         return Err(io::Error::from_raw_os_error(libc::E2BIG));
@@ -190,10 +180,43 @@ pub fn shell_line(command: &str) -> io::Result<String> {
     Err(io::Error::from_raw_os_error(libc::ENOSYS))
 }
 
+/// Hook for patched findutils: does the command `args` fit one launch? They
+/// collect files up to the first "no" (`-exec ... {} +`, `xargs`), so the
+/// program is looked up once per name. A program that is not found "fits":
+/// the launch itself says why it failed.
+#[no_mangle]
+pub fn freeos_fits(args: &[String]) -> bool {
+    use std::cell::RefCell;
+    thread_local!(static FOUND: RefCell<Option<(String, usize, usize)>> = const { RefCell::new(None) });
+    let Some(first) = args.first() else {
+        return true;
+    };
+    let (bytes, words) = FOUND.with(|found| {
+        let mut found = found.borrow_mut();
+        match found.as_ref() {
+            Some((name, bytes, words)) if name == first => (*bytes, *words),
+            _ => {
+                let program = program_words(first).unwrap_or_default();
+                let size = (program.iter().map(|w| word_len(w)).sum(), program.len());
+                *found = Some((first.clone(), size.0, size.1));
+                size
+            }
+        }
+    });
+    // A space between the words, none after the last.
+    let line = bytes + args[1..].iter().map(|w| word_len(w)).sum::<usize>();
+    line <= MAX_LINE + 1 && words + args.len() - 1 <= MAX_WORDS
+}
+
+/// Bytes of a word in [`command_line`], the space after it included.
+fn word_len(word: &str) -> usize {
+    word.len() + 1 + if word.is_empty() || word.contains(char::is_whitespace) { 2 } else { 0 }
+}
+
 /// Hook for patched findutils (`-exec`, `xargs`): `std::process::Command`
 /// is not available to native programs. Declared there as
 /// `extern "Rust" { fn freeos_run(args: &[String]) -> std::io::Result<i32>; }`.
 #[no_mangle]
 pub fn freeos_run(args: &[String]) -> io::Result<i32> {
-    run(args)
+    run(args, false)
 }

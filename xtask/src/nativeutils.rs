@@ -515,22 +515,145 @@ fn patch_findutils(dir: &Path) -> Result<()> {
     replace(&dir.join("src/lib.rs"), "pub mod find;", &format!("pub mod find;\n{FINDUTILS_RUN}"))?;
     let xargs = dir.join("src/xargs/mod.rs");
     replace(&xargs, "ExecAction::Command(_) => match command.status() {", "ExecAction::Command(_) => match crate::freeos_status(&mut command) {")?;
-    // A FreeOS command line is at most 255 bytes (`kernel/src/user/mod.rs`
-    // `MAX_LINE`): batches of that size.
+    // A FreeOS launch is at most 255 bytes and 32 words, the program's full
+    // path and its interpreter with them (`kernel/src/user/mod.rs` `MAX_LINE`,
+    // `MAX_ARGS`): `freeos_fits` of the multi-call program knows, a limiter of
+    // `xargs` asks it. The size in characters is then only the default one.
     replace(
         &xargs,
         "        Self::new(arg_max.saturating_sub(ARG_HEADROOM + env_size))",
-        "        #[cfg(target_os = \"freeos\")]\n        return {\n            let _ = (arg_max, env_size);\n            Self::new(240)\n        };\n        #[cfg(not(target_os = \"freeos\"))]\n        Self::new(arg_max.saturating_sub(ARG_HEADROOM + env_size))",
+        "        #[cfg(target_os = \"freeos\")]\n        return {\n            let _ = (arg_max, env_size);\n            Self::new(128 * 1024)\n        };\n        #[cfg(not(target_os = \"freeos\"))]\n        Self::new(arg_max.saturating_sub(ARG_HEADROOM + env_size))",
     )?;
     replace(
-        &dir.join("src/find/matchers/exec.rs"),
+        &xargs,
+        "    limiters.add(MaxCharsCommandSizeLimiter::new_system(&env));\n\n    let mut builder_options",
+        "    limiters.add(MaxCharsCommandSizeLimiter::new_system(&env));\n    #[cfg(target_os = \"freeos\")]\n    if matches!(action, ExecAction::Command(_)) {\n        limiters.add(LaunchLimiter { args: Vec::new() });\n    }\n\n    let mut builder_options",
+    )?;
+    replace(&xargs, "struct LimiterCollection {", &format!("{XARGS_LAUNCH_LIMITER}\nstruct LimiterCollection {{"))?;
+    let exec = dir.join("src/find/matchers/exec.rs");
+    replace(
+        &exec,
         "        match command.status() {\n            Ok(status) => status.success(),",
         "        match crate::freeos_status(&mut command) {\n            Ok(status) => status.success(),",
     )?;
+    // `-exec ... {} +` collects files in `argmax::Command`: it takes the room
+    // from `sysconf(ARG_MAX)` (none on FreeOS: not one file fitted) and starts
+    // the program through std (23.12).
+    edit(&exec, |text| {
+        if !text.contains("argmax::Command::new(") {
+            bail!("findutils exec.rs: нет argmax::Command");
+        }
+        Ok(text.replace("argmax::Command", "crate::batch::Command"))
+    })?;
     Ok(())
 }
 
+/// `xargs`: a batch is what one `SYS_LAUNCH` takes.
+const XARGS_LAUNCH_LIMITER: &str = r#"#[cfg(target_os = "freeos")]
+#[derive(Clone)]
+struct LaunchLimiter {
+    args: Vec<String>,
+}
+
+#[cfg(target_os = "freeos")]
+impl CommandSizeLimiter for LaunchLimiter {
+    fn try_arg(
+        &mut self,
+        arg: Argument,
+        cursor: LimiterCursor<'_>,
+    ) -> Result<Argument, ExhaustedCommandSpace> {
+        self.args.push(arg.arg.to_string_lossy().into_owned());
+        if !crate::freeos_fit(&self.args) {
+            self.args.pop();
+            return Err(ExhaustedCommandSpace {
+                arg,
+                out_of_chars: true,
+            });
+        }
+        cursor.try_next(arg).inspect_err(|_| {
+            self.args.pop();
+        })
+    }
+
+    fn dyn_clone(&self) -> Box<dyn CommandSizeLimiter> {
+        Box::new(self.clone())
+    }
+}
+"#;
+
 const FINDUTILS_RUN: &str = r#"
+/// Whether one launch takes the command `args` (FossAi, `freeos_fits` of
+/// `ports/nativeutils/src/spawn.rs`).
+#[cfg(target_os = "freeos")]
+pub fn freeos_fit(args: &[String]) -> bool {
+    extern "Rust" {
+        fn freeos_fits(args: &[String]) -> bool;
+    }
+    // SAFETY: defined (`#[no_mangle]`) by the program this library is linked into.
+    unsafe { freeos_fits(args) }
+}
+
+/// The command of `find -exec ... {} +` being collected.
+#[cfg(not(target_os = "freeos"))]
+pub mod batch {
+    pub use argmax::Command;
+}
+
+#[cfg(target_os = "freeos")]
+pub mod batch {
+    use std::ffi::{OsStr, OsString};
+    use std::io;
+    use std::path::Path;
+    use std::process::ExitStatus;
+
+    pub struct Command {
+        command: std::process::Command,
+        args: Vec<String>,
+        files: usize,
+    }
+
+    impl Command {
+        pub fn new<S: AsRef<OsStr>>(program: S) -> Self {
+            let name = program.as_ref().to_string_lossy().into_owned();
+            Self { command: std::process::Command::new(program), args: vec![name], files: 0 }
+        }
+
+        /// The words before the files: always taken, a command too long
+        /// already fails when it is started.
+        pub fn try_args(&mut self, args: &[OsString]) -> io::Result<&mut Self> {
+            self.args.extend(args.iter().map(|a| a.to_string_lossy().into_owned()));
+            self.command.args(args);
+            Ok(self)
+        }
+
+        pub fn try_arg<S: AsRef<OsStr>>(&mut self, arg: S) -> io::Result<&mut Self> {
+            self.args.push(arg.as_ref().to_string_lossy().into_owned());
+            if !crate::freeos_fit(&self.args) {
+                self.args.pop();
+                return Err(io::Error::from_raw_os_error(nix::libc::E2BIG));
+            }
+            self.command.arg(arg);
+            self.files += 1;
+            Ok(self)
+        }
+
+        pub fn current_dir<P: AsRef<Path>>(&mut self, dir: P) -> &mut Self {
+            self.command.current_dir(dir);
+            self
+        }
+
+        /// Without a single file (the only one did not fit) nothing is
+        /// started: the program would read the terminal instead.
+        pub fn status(&mut self) -> io::Result<ExitStatus> {
+            use std::os::unix::process::ExitStatusExt;
+            if self.files == 0 {
+                return Ok(ExitStatus::from_raw(0));
+            }
+            crate::freeos_status(&mut self.command)
+        }
+    }
+}
+
 /// Run `command` and wait (FossAi): on FreeOS through `freeos_run` of the
 /// multi-call program (`ports/nativeutils/src/spawn.rs`, `SYS_LAUNCH`).
 #[cfg(target_os = "freeos")]
