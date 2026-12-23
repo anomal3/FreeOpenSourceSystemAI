@@ -55,16 +55,12 @@ pub enum Action {
     Close,
 }
 
-/// «Не беспокоить» — пока только состояние на плитке (уведомлений, которые
-/// оно глушило бы, у системы ещё нет).
-static DO_NOT_DISTURB: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
-
 /// Сколько выезжает шторка.
 pub const OPEN_NS: u64 = 220_000_000;
 
 /// Плитки в том порядке, в каком они стоят в макете.
 fn tiles() -> [Tile; 4] {
-    let quiet = DO_NOT_DISTURB.load(core::sync::atomic::Ordering::Relaxed);
+    let quiet = super::toast::quiet();
     [
         Tile {
             icon: Icon::Network,
@@ -242,7 +238,7 @@ impl Shade {
         match hit {
             0 => Some(Action::Wifi),
             2 => {
-                DO_NOT_DISTURB.fetch_xor(true, core::sync::atomic::Ordering::Relaxed);
+                super::toast::set_quiet(!super::toast::quiet());
                 self.redraw();
                 None
             }

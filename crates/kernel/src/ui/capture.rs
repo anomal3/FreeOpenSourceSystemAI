@@ -904,7 +904,8 @@ fn remote_tick(desktop: &mut Compositor) {
         panel_top,
         desktop.scale(),
     ) {
-        desktop.show_toast(toast);
+        // Someone else sees the screen: said even with «Не беспокоить» on.
+        desktop.show_toast(toast.important());
     }
 }
 

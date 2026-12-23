@@ -1,9 +1,9 @@
 //! Всплывающие окна трея (фаза 72h-1, макет 05): раскладка, звук, сеть,
 //! календарь, быстрые настройки с уведомлениями (колокол, 02.11).
 //!
-//! Чего у машины нет (Wi-Fi, Bluetooth, ночной свет, «В самолёте», яркость,
-//! батарея), стоит серым: правило дома — нереализованное показывать, а не
-//! прятать. Громкость — настоящая: отсчёты масштабирует `sound::feed`.
+//! Громкость — настоящая: отсчёты масштабирует `sound::feed`. Уведомления и
+//! быстрые настройки с 23.12 — панель во всю высоту у правого края, её рисует
+//! [`super::notecenter`].
 //!
 //! Размеры из таблицы макета: скругление 8, поле 16, до панели 12; ячейка
 //! календаря 34, сегодня — круг акцента.
@@ -45,8 +45,20 @@ pub enum Action {
     Mute,
     /// «Параметры» (шестерня быстрых настроек).
     Settings,
-    /// «Очистить» историю уведомлений.
+    /// «Очистить всё» — список уведомлений.
     ClearNotes,
+    /// Раскрыть или свернуть уведомление (номер записи, 23.12).
+    NoteToggle(u32),
+    /// Убрать одно.
+    NoteDrop(u32),
+    /// Его действие («Открыть») и вторая кнопка («Подробнее»).
+    NoteOpen(u32),
+    NoteMore(u32),
+    /// Полоса прокрутки списка.
+    NoteBar,
+    /// Плитки «Не беспокоить» и «Экономия энергии».
+    Quiet,
+    PowerSaving,
     /// An icon in the chevron's popup — what a click on it on the taskbar
     /// does.
     Item(super::panel::TrayItem),
@@ -108,6 +120,11 @@ pub struct TrayPop {
     wifi: WifiPart,
     /// The main monitor's place: the Wi-Fi popup grows and shrinks inside it.
     area: Rect,
+    /// Центр уведомлений (23.12, [`Kind::Quick`]): список и его прокрутка.
+    pub center: super::notecenter::Center,
+    /// Выезд и уход панели и сдвиг вправо от своего места.
+    pub slide: Option<super::notecenter::Slide>,
+    pub offset: i32,
 }
 
 /// The Wi-Fi part of «Доступные сети» (03.12): the list as drawn, the open
@@ -290,11 +307,8 @@ impl TrayPop {
             }
             Kind::Layout => (px(180), px(PAD + 24 + 32 * 2 + 9 + 32 + 12)),
             Kind::Volume => (px(300), px(PAD + 28 + 8 + 36 + 22 + PAD)),
-            Kind::Quick => {
-                // Уведомлений — до трёх строк по 44, иначе одна «нет новых».
-                let notes = super::toast::notes().len().clamp(1, 3) as u32;
-                (px(360), px(PAD + 28 + notes * 44 + 12 + 28 + 64 * 2 + 8 + 12 + 36 * 2 + 12 + 40 + 8))
-            }
+            // Во всю высоту рабочей области: место даёт [`Self::center`].
+            Kind::Quick => return None,
             Kind::Network => (px(320), px(PAD + 28 + 8 + 52 + 16 + 32 + PAD)),
             Kind::Calendar => (px(CELL * 7 + PAD * 2), px(PAD + 28 + 18 + 12 + 24 + CELL_H * 6 + 8 + 32 + 12)),
             Kind::Overflow => {
@@ -312,9 +326,46 @@ impl TrayPop {
         let p = ctx.palette;
         let fill = p.tb1.over(p.tb2.color);
         let surface = Surface::new(w, h, fill)?;
-        let mut pop = Self { kind, rect: Rect::new(x, y, w, h), surface, rows: Vec::new(), slider: None, wifi, area };
+        let mut pop = Self {
+            kind,
+            rect: Rect::new(x, y, w, h),
+            surface,
+            rows: Vec::new(),
+            slider: None,
+            wifi,
+            area,
+            center: super::notecenter::Center::default(),
+            slide: None,
+            offset: 0,
+        };
         pop.redraw(scale);
         Some(pop)
+    }
+
+    /// Центр уведомлений (23.12): у правого края рабочей области `work`, во
+    /// всю её высоту. `show` — запись, которую показать сразу.
+    #[must_use]
+    pub fn center(work: Rect, show: Option<u32>, scale: mini_ui::Scale) -> Option<Self> {
+        use super::notecenter::{GAP, WIDTH};
+        let gap = GAP * scale;
+        let w = (WIDTH * scale).min(work.w.saturating_sub(gap * 2)).max(1);
+        let h = work.h.saturating_sub(gap * 2).max(1);
+        let rect = Rect::new(work.right() - (gap + w) as i32, work.y + gap as i32, w, h);
+        let p = Ctx::scaled(scale).palette;
+        let surface = Surface::new(w, h, p.tb1.over(p.tb2.color))?;
+        let mut center = super::notecenter::Center::default();
+        if let Some(id) = show {
+            center.show(id);
+        }
+        let mut pop = Self { kind: Kind::Quick, rect, surface, rows: Vec::new(), slider: None, wifi: WifiPart::default(), area: work, center, slide: None, offset: 0 };
+        pop.redraw(scale);
+        Some(pop)
+    }
+
+    /// Где окно нарисовано сейчас, на пути выезда.
+    #[must_use]
+    pub fn shown(&self) -> Rect {
+        self.rect.translate(self.offset, 0)
     }
 
     /// Is this «Доступные сети» with the Wi-Fi list.
@@ -358,6 +409,9 @@ impl TrayPop {
 
     /// The wheel over the popup: the network list scrolls. `true` — moved.
     pub fn wheel(&mut self, clicks: i32) -> bool {
+        if self.kind == Kind::Quick {
+            return self.center.wheel(clicks);
+        }
         if !self.wifi_list() || self.wifi.room == 0 {
             return false;
         }
@@ -461,6 +515,9 @@ impl TrayPop {
     /// The Wi-Fi spots with names (`wifi:net:<ssid>`, `wifi:connect`, …) —
     /// the bench aims at them by name, not by number.
     fn spot_name(&self, action: Action) -> Option<String> {
+        if self.kind == Kind::Quick {
+            return self.center.spot_name(action);
+        }
         let name = match action {
             Action::WifiSwitch => "switch",
             Action::WifiNet(index) => return self.wifi.nets.get(usize::from(index)).map(|n| alloc::format!("wifi:net:{}", n.ssid)),
@@ -500,8 +557,10 @@ impl TrayPop {
     /// Rows and cells as `traypop:<n> at X,Y WxH` (24.11, for the bench).
     #[must_use]
     pub fn spots(&self) -> Vec<String> {
+        // В центре уведомлений места называют себя сами: номера там меняются.
+        let numbered = if self.kind == Kind::Quick { 0 } else { self.rows.len() };
         let mut out: Vec<String> =
-            self.rows.iter().enumerate().map(|(n, (rect, _))| alloc::format!("traypop:{n} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h)).collect();
+            self.rows.iter().take(numbered).enumerate().map(|(n, (rect, _))| alloc::format!("traypop:{n} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h)).collect();
         for (rect, action) in &self.rows {
             if let Some(name) = self.spot_name(*action) {
                 out.push(alloc::format!("{name} at {},{} {}x{}", rect.x, rect.y, rect.w, rect.h));
@@ -606,117 +665,7 @@ impl TrayPop {
                 let note = if present { "Динамики (встроенные)" } else { "Звуковой карты нет" };
                 paint::text(ctx, s, Role::Caption, left + px(32) as i32, row.bottom() + px(2) as i32, note, p.ink4);
             }
-            Kind::Quick => {
-                let mut y = px(PAD) as i32;
-                // Уведомления — сверху: колокол открывает их вместе с
-                // быстрыми настройками.
-                let head = Rect::new(left, y, inner_w, px(28));
-                paint::text(ctx, s, Role::Title, left, paint::baseline(ctx, Role::Title, head), "Уведомления", p.ink);
-                y += px(28) as i32;
-                let notes = super::toast::notes();
-                if notes.is_empty() {
-                    let empty = Rect::new(left, y, inner_w, px(44));
-                    paint::text(ctx, s, Role::Body, left, paint::baseline(ctx, Role::Body, empty), "Нет новых уведомлений", p.ink4);
-                    y += px(44) as i32;
-                } else {
-                    // «Очистить» — справа от заголовка.
-                    let label = "Очистить";
-                    let cw = ctx.face(Role::Caption).width(label) + px(12);
-                    let clear = Rect::new(bounds.right() - px(PAD) as i32 - cw as i32, px(PAD) as i32, cw, px(28));
-                    paint::text_right(ctx, s, Role::Caption, clear.right(), paint::baseline(ctx, Role::Caption, clear), label, p.acc_ink);
-                    rows.push((clear.translate(ox, oy), Action::ClearNotes));
-                    for note in notes.iter().take(3) {
-                        let row = Rect::new(left, y, inner_w, px(44));
-                        iconset::draw(s, Fi::Bell, left, row.y + px(4) as i32, px(16), p.ink3, 255);
-                        let tx = left + px(26) as i32;
-                        let room = (row.right() - tx).max(0) as u32;
-                        paint::text_clipped(ctx, s, Role::Body, tx, row.y + px(2) as i32, room.saturating_sub(px(80)), &note.title, p.ink);
-                        paint::text_right(ctx, s, Role::Caption, row.right(), row.y + px(4) as i32, &super::toast::ago(note.at_ms), p.ink4);
-                        paint::text_clipped(ctx, s, Role::Caption, tx, row.y + px(22) as i32, room, &note.text, p.ink3);
-                        y += px(44) as i32;
-                    }
-                }
-                y += px(12) as i32;
-                draw::hline(s, left, y - px(6) as i32, inner_w, p.line2.color, p.line2.alpha);
-                let head = Rect::new(left, y, inner_w, px(28));
-                paint::text(ctx, s, Role::Strong, left, paint::baseline(ctx, Role::Strong, head), "Быстрые настройки", p.ink2);
-                y += px(28) as i32;
-                // Плитки 3×2 по 64: у машины нет ни одной из этих служб —
-                // все серые (правило дома).
-                let tiles = [
-                    (Fi::Wifi, "Wi-Fi"),
-                    (Fi::Bluetooth, "Bluetooth"),
-                    (Fi::DoNotDisturb, "Не беспокоить"),
-                    (Fi::NightLight, "Ночной свет"),
-                    (Fi::Airplane, "В самолёте"),
-                    (Fi::BatterySaver, "Экономия"),
-                ];
-                let gap = px(8);
-                let tile_w = (inner_w - gap * 2) / 3;
-                for (index, (icon, label)) in tiles.iter().enumerate() {
-                    let tile = Rect::new(left + ((index as u32 % 3) * (tile_w + gap)) as i32, y + ((index as u32 / 3) * (px(64) + gap)) as i32, tile_w, px(64));
-                    // Wi-Fi is real when there is an adapter (03.12): the
-                    // accent tile switches it, the network's name under it.
-                    if index == 0 && crate::wifi::has_adapter() {
-                        let on = crate::wifi::enabled();
-                        let (back, ink) = if on { (p.acc, Color::rgb(0xFF, 0xFF, 0xFF)) } else { (p.btn.over(fill), p.ink2) };
-                        draw::rounded(s, tile, px(6), back, 255);
-                        if !on {
-                            draw::rounded_stroke(s, tile, px(6), p.btnline.color, p.btnline.alpha);
-                        }
-                        let look = super::wifiart::Look::of(crate::wifi::tray());
-                        super::wifiart::draw(s, tile.x + px(8) as i32, tile.y + px(8) as i32, px(22), look, ink);
-                        let name = crate::wifi::connected().unwrap_or_else(|| String::from(*label));
-                        paint::text_clipped(ctx.on(back), s, Role::Label, tile.x + px(10) as i32, tile.bottom() - px(24) as i32, tile.w - px(14), &name, ink);
-                        rows.push((tile.translate(ox, oy), Action::WifiSwitch));
-                        continue;
-                    }
-                    draw::rounded(s, tile, px(6), p.btn.over(fill), 255);
-                    draw::rounded_stroke(s, tile, px(6), p.btnline.color, p.btnline.alpha);
-                    let g = px(18);
-                    iconset::draw(s, *icon, tile.x + px(10) as i32, tile.y + px(10) as i32, g, p.ink5, 255);
-                    paint::text_clipped(ctx, s, Role::Label, tile.x + px(10) as i32, tile.bottom() - px(24) as i32, tile.w - px(14), label, p.ink5);
-                }
-                y += (px(64) * 2 + gap + px(12)) as i32;
-                // Яркость — серой (нет драйвера подсветки), звук — настоящий.
-                let row = Rect::new(left, y, inner_w, px(36));
-                volume_row(ctx, s, row, 70, false, Fi::Brightness);
-                y += px(36) as i32;
-                let row = Rect::new(left, y, inner_w, px(36));
-                let present = crate::sound::present();
-                let track = volume_row(ctx, s, row, crate::sound::volume(), present, Fi::Volume);
-                if present {
-                    slider = Some(track.translate(ox, oy));
-                }
-                y += px(36 + 12) as i32;
-                draw::hline(s, left, y - px(6) as i32, inner_w, p.line2.color, p.line2.alpha);
-                // Нижняя строка: питание и шестерня «Параметров».
-                let bottom = Rect::new(left, y, inner_w, px(40));
-                let g = px(18);
-                iconset::draw(s, Fi::Battery, left, bottom.y + (bottom.h as i32 - g as i32) / 2, g, p.ink5, 255);
-                // Показания — от драйвера платформы (`crate::battery`, 03.11);
-                // их нет — честное «батареи нет».
-                let power = match crate::battery::get() {
-                    Some(state) => {
-                        let how = if state.charging {
-                            " · заряжается"
-                        } else if state.charger {
-                            " · от сети"
-                        } else {
-                            ""
-                        };
-                        let heat = state
-                            .tenth_celsius
-                            .map_or_else(alloc::string::String::new, |t| alloc::format!(" · {} °C", (t + 5).div_euclid(10)));
-                        alloc::format!("Батарея {} %{how}{heat}", state.percent)
-                    }
-                    None => alloc::string::String::from("Питание от сети · батареи нет"),
-                };
-                paint::text(ctx, s, Role::Caption, left + px(28) as i32, paint::baseline(ctx, Role::Caption, bottom), &power, p.ink4);
-                let gear = Rect::new(bottom.right() - px(32) as i32, bottom.y + px(4) as i32, px(32), px(32));
-                glyphicon::draw(s, Icon::Settings, gear.x + px(7) as i32, gear.y + px(7) as i32, px(18), p.ink2, 255);
-                rows.push((gear.translate(ox, oy), Action::Settings));
-            }
+            Kind::Quick => self.center.draw(ctx, s, (ox, oy), &mut rows, &mut slider),
             Kind::Layout => {
                 let mut y = px(PAD) as i32 - px(4) as i32;
                 paint::text(ctx, s, Role::Caption, left, y + px(4) as i32, "Раскладка", p.ink4);
@@ -1070,7 +1019,7 @@ fn wifi_list(ctx: Ctx, s: &mut Surface, part: &WifiPart, (ox, oy): (i32, i32), r
 }
 
 /// The switch of the flyout: a pill 40×20, accent when on (as «Параметры»).
-fn toggle(ctx: Ctx, s: &mut Surface, area: Rect, on: bool) {
+pub(super) fn toggle(ctx: Ctx, s: &mut Surface, area: Rect, on: bool) {
     let p = ctx.palette;
     let r = area.h / 2;
     let knob = area.h.saturating_sub(ctx.px(10)) / 2;
@@ -1098,7 +1047,7 @@ fn check(ctx: Ctx, s: &mut Surface, area: Rect, on: bool) {
 
 /// Строка с ползунком (макет 05): значок, дорожка 4, ручка 20, число справа.
 /// `enabled: false` — серая, без ручки. Ответ — дорожка (координаты окна).
-fn volume_row(ctx: Ctx, s: &mut Surface, row: Rect, value: u8, enabled: bool, icon: Fi) -> Rect {
+pub(super) fn volume_row(ctx: Ctx, s: &mut Surface, row: Rect, value: u8, enabled: bool, icon: Fi) -> Rect {
     let p = ctx.palette;
     let px = |v: u32| ctx.px(v);
     let g = px(18);

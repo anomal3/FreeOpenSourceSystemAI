@@ -3388,6 +3388,13 @@ fn ui_status(argument: &str) {
         }
         return;
     }
+    // Notification centre (23.12): `ui notes [add|start|step|done|close|quiet|saving|hold …]`.
+    if let Some(words) = argument.trim().strip_prefix("notes") {
+        for line in ui::notes_command(words) {
+            sprintln!("  ui notes: {line}");
+        }
+        return;
+    }
     // Network components (21.12): `ui components [status|start|add <id>|remove <id>]`.
     if let Some(words) = argument.trim().strip_prefix("components") {
         match ui::netcomp::command(words) {

@@ -3172,6 +3172,12 @@ fn reclaim_slot(slot: u32) {
     );
 }
 
+/// Программа текущей задачи и её права: их, и не больше, получит она же,
+/// запущенная с кнопки своего уведомления (23.12).
+pub fn own_program() -> Option<(alloc::string::String, Rights)> {
+    with_current(|program| (program.path.clone(), program.rights))
+}
+
 /// Корень таблиц страниц программы текущей задачи.
 #[must_use]
 pub fn current_space_root() -> Option<PhysAddr> {
@@ -4480,7 +4486,10 @@ fn finish(slot: usize, code: i64) -> i64 {
     // стек, и прочитанные страницы образа. Разница с прежним «уничтожается
     // здесь» не словесная: порядок теперь обеспечивает счётчик ссылок, а не
     // текст этой функции.
+    let root = process.as_ref().map_or(0, |process| process.lock().space.root().as_u64());
     drop(process);
+    // Её запись о ходе работы больше никто не закончит (23.12).
+    crate::ui::appnote::process_ended(root);
     // Закрылась программа, чьё обновление ждало (23.12).
     pkguse::process_ended(sched::current().as_u32());
 

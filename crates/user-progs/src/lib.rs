@@ -1923,8 +1923,49 @@ pub fn notify_post(title: &str, body: &str) -> Option<u32> {
 
 /// То же с именем программы для шапки карточки (`""` — имя задачи).
 pub fn notify_post_as(app: &str, title: &str, body: &str) -> Option<u32> {
+    notify_wire(app, title, body, None, 0)
+}
+
+/// [`notify_update`] с кнопкой (23.12): `action` — её подпись и что открыть:
+/// `settings:update`, `settings:components` (страница «Параметров») или `self`
+/// (сама программа). Другого ядро не откроет. Без действия у карточки одна
+/// кнопка — «Закрыть».
+pub fn notify_with(over: Option<u32>, quiet: bool, app: &str, title: &str, body: &str, action: Option<(&str, &str)>) -> Option<u32> {
+    let flags = if quiet { user_abi::NOTIFY_QUIET | user_abi::NOTIFY_ONGOING } else { 0 };
+    notify_wire(app, title, body, action, flags | (over.unwrap_or(0) as usize) << user_abi::NOTIFY_OVER_SHIFT)
+}
+
+/// Начало долгой работы (23.12): карточка всплывает, а запись в списке живёт,
+/// пока её не сменит итог ([`notify_update`]) или не кончится этот процесс.
+pub fn notify_start(app: &str, title: &str, body: &str) -> Option<u32> {
+    notify_wire(app, title, body, None, user_abi::NOTIFY_ONGOING)
+}
+
+/// Обновить карточку `over` и её запись в списке (`None` — новая).
+///
+/// `quiet` — ход работы: запись меняется на месте, карточка не всплывает, а
+/// запись, которую человек убрал, не возвращается. Без `quiet` — итог: он
+/// показывается карточкой, даже если запись о ходе уже убрали. Ответ — номер
+/// для следующего вызова.
+pub fn notify_update(over: Option<u32>, quiet: bool, app: &str, title: &str, body: &str) -> Option<u32> {
+    notify_with(over, quiet, app, title, body, None)
+}
+
+/// Убрать карточку `id` и её запись.
+pub fn notify_close(id: u32) {
+    let flags = user_abi::NOTIFY_CLOSE | (id as usize) << user_abi::NOTIFY_OVER_SHIFT;
+    // SAFETY: текста нет — адрес не читается.
+    let _ = unsafe { syscall(user_abi::SYS_NOTIFY, 0, 0, flags) };
+}
+
+fn notify_wire(app: &str, title: &str, body: &str, action: Option<(&str, &str)>, flags: usize) -> Option<u32> {
     let app: alloc::string::String = app.chars().filter(|c| *c != '\n').take(48).collect();
     let mut wire = app.clone();
+    let mut flags = flags;
+    if let Some((label, open)) = action {
+        flags |= user_abi::NOTIFY_ACTION;
+        wire.push_str(&alloc::format!("{}\t{}\n", label.replace(['\n', '\t'], " "), open.replace(['\n', '\t'], " ")));
+    }
     wire.push_str(&title.replace('\n', " "));
     wire.push('\n');
     wire.push_str(body);
@@ -1936,7 +1977,7 @@ pub fn notify_post_as(app: &str, title: &str, body: &str) -> Option<u32> {
         wire.truncate(end);
     }
     // SAFETY: строка живёт в памяти программы, длина — её собственная.
-    let id = unsafe { syscall(user_abi::SYS_NOTIFY, wire.as_ptr() as usize, wire.len(), app.len()) };
+    let id = unsafe { syscall(user_abi::SYS_NOTIFY, wire.as_ptr() as usize, wire.len(), app.len() | flags) };
     u32::try_from(id).ok().filter(|id| *id > 0)
 }
 

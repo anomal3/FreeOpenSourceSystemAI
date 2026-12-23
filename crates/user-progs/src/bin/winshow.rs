@@ -37,6 +37,8 @@
 #![no_std]
 #![no_main]
 
+extern crate alloc;
+
 use user_progs::{
     Line, WIN_CLOSE, WIN_KEY, WIN_POINTER, Window, exit, key_name, monotonic_ms, munmap, nanosleep,
     println,
@@ -68,7 +70,15 @@ const POLL_MS: u32 = 50;
 const QUIT: u32 = 'q' as u32;
 
 #[unsafe(no_mangle)]
-pub extern "C" fn _start(_argc: usize, _argv: *const *const u8) -> ! {
+pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
+    // SAFETY: argc и argv — от ядра, живут всю программу.
+    let args = unsafe { user_progs::Args::new(argc, argv) };
+    if args.get(1) == Some("say") {
+        say(args.get(2).unwrap_or("short"));
+    }
+    if args.get(1) == Some("notify") {
+        notify(args.get(2).and_then(|n| n.parse().ok()).unwrap_or(0));
+    }
     let mut window = match open() {
         Some(window) => window,
         None => exit(1),
@@ -108,6 +118,49 @@ pub extern "C" fn _start(_argc: usize, _argv: *const *const u8) -> ! {
     // Проверку «программа закрывает окно сама» делает `sysmon` в сценариях с
     // мышью: там крестик просит, а программа соглашается.
     println("winshow: leaving the window to the teardown");
+    exit(0)
+}
+
+/// `winshow say short|update|long|many` — уведомления с русскими текстами для
+/// снимков (23.12): серийная линия стенда передаёт только латиницу.
+fn say(what: &str) -> ! {
+    const UPDATE: &str = "Новая версия готова к установке: скачивание пройдёт в фоне, а сама установка - при следующей перезагрузке и займёт около двух минут. Открытые программы закроются, поэтому сохраните документы заранее.";
+    const MORE: &str = "Если что-то пойдёт не так, компьютер сам вернётся к прежней версии, а в этом списке появится сообщение. Прежние настройки, файлы и установленные программы остаются на месте. Отложить установку можно в «Параметрах».";
+    let system = "Обновление системы";
+    let _ = match what {
+        "update" => {
+            let action = Some(("Открыть обновление", "settings:update"));
+            user_progs::notify_with(None, false, system, "Доступно обновление: FossAi 0.11", UPDATE, action)
+        }
+        "long" => {
+            let body = alloc::format!("{UPDATE} {MORE}");
+            user_progs::notify_post_as(system, "Обновление FossAi 0.11 скачано и ждёт перезагрузки компьютера", &body)
+        }
+        "many" => (1..=12).fold(None, |_, n| {
+            let title = alloc::format!("Уведомление номер {n}");
+            user_progs::notify_post_as("Проверка", &title, "Короткий текст уведомления.")
+        }),
+        _ => user_progs::notify_post_as("Проверка", "Короткое уведомление", "Текст в одну строку."),
+    };
+    exit(0)
+}
+
+/// `winshow notify [чужой номер]` (23.12, сценарий `notify-center`): запись о
+/// ходе работы меняется на месте, чужую менять нельзя, а программа, ушедшая
+/// без итога, не оставляет свою висеть.
+fn notify(foreign: u32) -> ! {
+    let card = user_progs::notify_start("Winshow", "Работа началась", "Идёт фоном.");
+    Line::new().str("winshow: notification #").num(u64::from(card.unwrap_or(0))).end();
+    nanosleep(1, 500_000_000);
+    let same = user_progs::notify_update(card, true, "Winshow", "Работа идёт: 50 %", "Идёт фоном.");
+    println(if same == card && card.is_some() { "winshow: the same notification changed" } else { "winshow: FAILED another number" });
+    if foreign != 0 {
+        let refused = user_progs::notify_update(Some(foreign), true, "Winshow", "Чужое", "").is_none();
+        user_progs::notify_close(foreign);
+        println(if refused { "winshow: a foreign notification is refused" } else { "winshow: FAILED changed a foreign notification" });
+    }
+    nanosleep(3, 0);
+    println("winshow: leaving without a result");
     exit(0)
 }
 

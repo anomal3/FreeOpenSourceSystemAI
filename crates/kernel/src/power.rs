@@ -433,6 +433,48 @@ static SCREEN_OFF_SECONDS: AtomicU32 = AtomicU32::new(DEFAULT_SCREEN_OFF_SECONDS
 /// Экран сейчас погашен.
 static SCREEN_OFF: AtomicBool = AtomicBool::new(false);
 
+// --- «Экономия энергии» (23.12) -------------------------------------------
+//
+// Что она делает: экран гаснет не позже чем через две минуты простоя, даже
+// если выбрано «никогда»; заставка не показывается (она рисует, вместо того
+// чтобы погасить); анимаций нет. Выбор человека в «Параметрах» при этом не
+// меняется — выключил, и всё как было. Частотами процессора система не
+// управляет, подсветкой на ПК — тоже, и плитка этого не обещает.
+
+/// Через сколько гаснет экран при «Экономии энергии».
+pub const SAVING_SCREEN_OFF_SECONDS: u32 = 120;
+
+static SAVING: AtomicBool = AtomicBool::new(false);
+
+/// Включена ли «Экономия энергии».
+#[must_use]
+pub fn saving() -> bool {
+    SAVING.load(Ordering::Relaxed)
+}
+
+/// `power_saving=` настроек.
+pub fn adopt_saving(on: bool) {
+    SAVING.store(on, Ordering::Relaxed);
+}
+
+/// Включить или выключить и запомнить.
+pub fn set_saving(on: bool) {
+    adopt_saving(on);
+    kprintln!("  power       : power saving {}, screen off after {} s", if on { "on" } else { "off" }, screen_off_due());
+    if let Err(err) = crate::ui::prefs::store_line("power_saving", if on { "on" } else { "off" }) {
+        kprintln!("  power       : power saving not saved: {err}");
+    }
+}
+
+/// Срок гашения с учётом экономии; ноль — никогда.
+fn screen_off_due() -> u32 {
+    match SCREEN_OFF_SECONDS.load(Ordering::Relaxed) {
+        chosen if !saving() => chosen,
+        0 => SAVING_SCREEN_OFF_SECONDS,
+        chosen => chosen.min(SAVING_SCREEN_OFF_SECONDS),
+    }
+}
+
 /// Значение [`LAST_INPUT_MS`] на момент гашения.
 ///
 /// По нему и отличается «ввода не было» от «ввод был»: сравнивать с текущим
@@ -613,9 +655,9 @@ pub fn idle_tick() -> bool {
     if idle_ms < 1000 {
         HELD_TOLD.store(false, Ordering::Relaxed);
     }
-    let limit = SCREEN_OFF_SECONDS.load(Ordering::Relaxed);
+    let limit = screen_off_due();
     let off_due = limit != 0 && idle_ms >= u64::from(limit) * 1000;
-    let saver_after = crate::ui::saver::after();
+    let saver_after = if saving() { 0 } else { crate::ui::saver::after() };
     let saver_due = !off_due && !saver_up && saver_after != 0 && idle_ms >= u64::from(saver_after) * 1000;
     if !off_due && !saver_due {
         return false;

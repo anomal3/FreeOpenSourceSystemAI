@@ -363,6 +363,10 @@ pub struct Compositor {
     edge_push: Option<(u64, i32)>,
     /// Окно трея (72h-1).
     tray_pop: Option<super::traypop::TrayPop>,
+    /// Центр уведомлений и карточка, которые уезжают вправо (23.12): уже
+    /// закрыты, но ещё видны.
+    tray_leaving: Option<super::traypop::TrayPop>,
+    toast_leaving: Option<super::toast::Toast>,
     /// «Завершение работы» screen (24.11): over everything on every monitor.
     ending: Option<super::ending::Screen>,
     /// Экран блокировки (72h-4) и его готовая картинка во весь экран.
@@ -610,6 +614,8 @@ impl Compositor {
             snap_frost: None,
             edge_push: None,
             tray_pop: None,
+            tray_leaving: None,
+            toast_leaving: None,
             ending: None,
             toast: None,
             identify: None,
@@ -900,9 +906,11 @@ impl Compositor {
         // Всплывающее собрано в прежнем масштабе — закрыть.
         self.thumbs = None;
         self.tray_pop = None;
+        self.tray_leaving = None;
         self.peek = None;
         self.peek_back = None;
         self.toast = None;
+        self.toast_leaving = None;
         for window in &mut self.windows {
             window.set_scale(scale);
         }
@@ -2641,7 +2649,7 @@ impl Compositor {
             if let Some(launcher) = fresh {
                 let art = super::appicon::of_manifest(&launcher.icon);
                 let panel_top = self.panel.as_ref().map_or(self.primary.bottom(), |panel| panel.home().y);
-                if let Some(mut toast) = super::toast::Toast::new(
+                if let Some(toast) = super::toast::Toast::new(
                     &launcher.caption,
                     &art,
                     launcher.start.clone(),
@@ -2650,10 +2658,7 @@ impl Compositor {
                     panel_top,
                     self.scale,
                 ) {
-                    toast.rect = self.beside_panel(toast.rect, toast.rect);
-                    self.close_toast();
-                    self.mark_layer(toast.rect);
-                    self.toast = Some(toast);
+                    self.show_toast(toast);
                     crate::kprintln!("  desktop     : notification '{} установлен'", launcher.caption);
                 }
             }
@@ -3016,20 +3021,116 @@ impl Compositor {
         (self.primary, self.panel.as_ref().map_or(self.primary.bottom(), |panel| panel.home().y))
     }
 
-    /// Show a notification built outside (22.11, «Запись сохранена»).
-    pub fn show_toast(&mut self, mut toast: super::toast::Toast) {
+    /// Show a notification built outside (22.11, «Запись сохранена»). It
+    /// slides in from the right (23.12). `false` - no card: «Не беспокоить»
+    /// is on or the notification centre is open; the entry of the list stays.
+    pub fn show_toast(&mut self, mut toast: super::toast::Toast) -> bool {
+        if super::toast::quiet() && !toast.important {
+            crate::kprintln!("  desktop     : do not disturb: no card, only an entry of the list");
+            return false;
+        }
+        if self.tray_pop_kind() == Some(super::traypop::Kind::Quick) {
+            return false;
+        }
         let placed = self.beside_panel(toast.rect, toast.rect);
         toast.move_to(placed);
-        self.close_toast();
-        self.mark_layer(toast.rect);
+        // The same notification changed: its card stays where it is.
+        let same = self.toast.as_ref().is_some_and(|old| old.note.is_some() && old.note == toast.note);
+        if same {
+            if let Some(old) = self.toast.take() {
+                self.mark_layer(old.shown());
+                toast.slide = old.slide;
+                toast.offset = old.offset;
+            }
+        } else {
+            self.close_toast();
+            if self.slides() {
+                toast.offset = self.slide_way(toast.rect);
+                toast.slide = Some(super::notecenter::Slide::new(toast.offset, 0));
+                super::set_animating(true);
+            }
+        }
+        self.mark_layer(toast.shown().intersect(&self.primary));
+        for spot in toast.spots() {
+            crate::kprintln!("  desktop     : start spot {spot}");
+        }
         self.toast = Some(toast);
+        true
     }
 
     /// Убрать уведомление; вернуть, что оно запускало бы.
     pub fn close_toast(&mut self) -> Option<(alloc::string::String, fpk::Rights)> {
-        let toast = self.toast.take()?;
-        self.mark_layer(toast.rect);
-        Some((toast.start, toast.rights))
+        let mut toast = self.toast.take()?;
+        let answer = (toast.start.clone(), toast.rights);
+        if let Some(old) = self.toast_leaving.take() {
+            self.mark_layer(old.shown());
+        }
+        if self.slides() {
+            toast.slide = Some(super::notecenter::Slide::new(toast.offset, self.slide_way(toast.rect)));
+            self.toast_leaving = Some(toast);
+            super::set_animating(true);
+        } else {
+            self.mark_layer(toast.shown());
+        }
+        Some(answer)
+    }
+
+    /// Ездят ли панель и карточки (23.12): анимации включены, и машина их
+    /// успевает; на телефоне панели нет.
+    fn slides(&self) -> bool {
+        !theme::is_mobile() && super::animations_allowed() && super::look::anim(super::look::Flag::OpenClose)
+    }
+
+    /// Путь слоя `rect` за правый край монитора, вместе с тенью.
+    fn slide_way(&self, rect: Rect) -> i32 {
+        (self.primary.right() - rect.x).max(0) + self.halo() as i32
+    }
+
+    /// Шаг выезда и ухода панели и карточек. `true` — ещё едут.
+    fn advance_slides(&mut self) -> bool {
+        use super::notecenter::step;
+        let now = crate::time::uptime_ns();
+        let mut damage = [Rect::EMPTY; 4];
+        let mut moving = false;
+        let mut note = |at: usize, found: Option<(Rect, bool)>| {
+            let (rect, more) = found.unwrap_or((Rect::EMPTY, false));
+            damage[at] = rect;
+            moving |= more;
+            more
+        };
+        if let Some(pop) = self.tray_pop.as_mut() {
+            note(0, step(&mut pop.slide, &mut pop.offset, pop.rect, now));
+        }
+        if let Some(toast) = self.toast.as_mut() {
+            note(1, step(&mut toast.slide, &mut toast.offset, toast.rect, now));
+        }
+        if let Some(pop) = self.tray_leaving.as_mut() {
+            if !note(2, step(&mut pop.slide, &mut pop.offset, pop.rect, now)) {
+                self.tray_leaving = None;
+            }
+        }
+        if let Some(toast) = self.toast_leaving.as_mut() {
+            if !note(3, step(&mut toast.slide, &mut toast.offset, toast.rect, now)) {
+                self.toast_leaving = None;
+            }
+        }
+        for rect in damage {
+            // За краем своего монитора слой не рисуется — и не помечается.
+            self.mark_layer(rect.intersect(&self.primary));
+        }
+        moving
+    }
+
+    /// Слой, который ездит: виден только на основном мониторе — на соседний
+    /// справа он по дороге не заходит.
+    fn stack_sliding(&self, back: &mut Surface, surface: &Surface, placed: Rect, band: Rect, dy: i32) {
+        let r = theme::R_WINDOW * self.scale;
+        let seen = placed.intersect(&self.primary);
+        if seen.is_empty() {
+            return;
+        }
+        self.drop_shadow(back, seen, band, dy, r);
+        self.stack(back, surface, placed, band.intersect(&self.primary), dy, r);
     }
 
     /// «Определить» (24.11, like Windows): a big number plate in the lower
@@ -3140,6 +3241,12 @@ impl Compositor {
     #[must_use]
     pub fn toast_note(&self) -> Option<u32> {
         self.toast.as_ref().and_then(|toast| toast.note)
+    }
+
+    /// Запись списка, о которой карточка на экране (23.12).
+    #[must_use]
+    pub fn toast_record(&self) -> Option<u32> {
+        self.toast.as_ref().map(|toast| toast.record)
     }
 
     pub fn toast_hit(&self, x: i32, y: i32) -> Option<super::toast::Hit> {
@@ -5622,6 +5729,9 @@ impl Compositor {
 
     /// Открыть окно трея над значком `item`. `false` — не вышло.
     pub fn open_tray_pop(&mut self, kind: super::traypop::Kind, item: super::panel::TrayItem) -> bool {
+        if kind == super::traypop::Kind::Quick {
+            return self.open_center(None);
+        }
         let Some(panel) = self.panel.as_ref() else { return false };
         // An icon kept under the chevron (24.11) opens its window above the
         // chevron.
@@ -5637,9 +5747,47 @@ impl Compositor {
         true
     }
 
-    pub fn close_tray_pop(&mut self) {
-        if let Some(pop) = self.tray_pop.take() {
+    /// Выдвинуть центр уведомлений (23.12); `show` — запись, которую показать
+    /// раскрытой. Панель, которая ещё уезжает, возвращается с полпути.
+    pub fn open_center(&mut self, show: Option<u32>) -> bool {
+        let work = self.primary_work();
+        if let Some(id) = show {
+            super::toast::expand(id);
+        }
+        let Some(mut pop) = super::traypop::TrayPop::center(work, show, self.scale) else { return false };
+        // Карточка — о том же, что в списке, и лежала бы под панелью.
+        if let Some(toast) = self.toast.take() {
+            self.mark_layer(toast.shown());
+        }
+        self.close_tray_pop();
+        let back = self.tray_leaving.take().map(|old| {
+            self.mark_layer(old.shown());
+            old.offset
+        });
+        if self.slides() {
+            pop.offset = back.unwrap_or_else(|| self.slide_way(pop.rect));
+            pop.slide = Some(super::notecenter::Slide::new(pop.offset, 0));
+            super::set_animating(true);
+        } else {
             self.mark_layer(pop.rect);
+        }
+        super::toast::mark_seen();
+        self.tray_pop = Some(pop);
+        true
+    }
+
+    pub fn close_tray_pop(&mut self) {
+        if let Some(mut pop) = self.tray_pop.take() {
+            if pop.kind == super::traypop::Kind::Quick && self.slides() {
+                if let Some(old) = self.tray_leaving.take() {
+                    self.mark_layer(old.shown());
+                }
+                pop.slide = Some(super::notecenter::Slide::new(pop.offset, self.slide_way(pop.rect)));
+                self.tray_leaving = Some(pop);
+                super::set_animating(true);
+            } else {
+                self.mark_layer(pop.shown());
+            }
         }
         super::panel::set_overflow_open(false);
     }
@@ -5665,9 +5813,9 @@ impl Compositor {
         let scale = self.scale;
         let (before, rect) = match self.tray_pop.as_mut() {
             Some(pop) => {
-                let before = pop.rect;
+                let before = pop.shown();
                 pop.refresh(scale);
-                (before, pop.rect)
+                (before, pop.shown())
             }
             None => return,
         };
@@ -6253,6 +6401,13 @@ impl Compositor {
         self.outputs = outputs;
         self.union = union;
         self.primary = primary;
+        // Центр уведомлений и карточки (23.12) стоят у прежнего края.
+        if self.tray_pop.as_ref().is_some_and(|pop| pop.kind == super::traypop::Kind::Quick) {
+            self.tray_pop = None;
+        }
+        self.tray_leaving = None;
+        self.toast = None;
+        self.toast_leaving = None;
         self.out_rects = out_rects;
         // Обои мониторов, которых в новой раскладке нет, — лишние мегабайты.
         let sizes: Vec<(u32, u32)> = self.output_rects().iter().map(|r| (r.w, r.h)).collect();
@@ -6398,6 +6553,7 @@ impl Compositor {
             crate::kprintln!("  keyboard    : {}", if shown { "shown" } else { "hidden" });
         }
         self.advance_flight();
+        let sliding = self.advance_slides();
         let shade_moving = self.advance_shade();
         let taskbar_moving = self.advance_taskbar();
         // A Start popup fading in (24.11).
@@ -6434,7 +6590,7 @@ impl Compositor {
         // Палец держат на полоске жеста — задержку считает `ui::tick`, и
         // будить его надо кадрами, как и долгое нажатие на значок.
         super::set_animating(
-            self.flight.is_some() || veiled || trail || spinning || shade_moving || taskbar_moving || peek_moving || snap_waiting || splash_moving || super::icon_holding() || super::gesture_holding() || self.flip_retry,
+            self.flight.is_some() || sliding || veiled || trail || spinning || shade_moving || taskbar_moving || peek_moving || snap_waiting || splash_moving || super::icon_holding() || super::gesture_holding() || self.flip_retry,
         );
         self.collect();
         // G3: outputs fully covered by a fullscreen program window go to the
@@ -6534,6 +6690,8 @@ impl Compositor {
             || self.thumbs.is_some()
             || self.snap_assist.is_some()
             || self.tray_pop.is_some()
+            || self.tray_leaving.is_some()
+            || self.toast_leaving.is_some()
             || self.snap_pop.is_some()
             || self.identify.is_some()
             || self.menu_open()
@@ -7556,10 +7714,8 @@ impl Compositor {
                 }
             }
         }
-        if let Some(toast) = self.toast.as_ref() {
-            let r = theme::R_WINDOW * self.scale;
-            self.drop_shadow(back, toast.rect, band, dy, r);
-            self.stack(back, toast.surface(), toast.rect, band, dy, r);
+        for toast in self.toast_leaving.iter().chain(self.toast.as_ref()) {
+            self.stack_sliding(back, toast.surface(), toast.shown(), band, dy);
         }
         // «Определить» (24.11): the number plate of every monitor, over
         // windows and the panel.
@@ -7575,10 +7731,8 @@ impl Compositor {
             self.drop_shadow(back, rect, band, dy, r);
             self.stack(back, surface, rect, band, dy, r);
         }
-        if let Some(pop) = self.tray_pop.as_ref() {
-            let r = theme::R_WINDOW * self.scale;
-            self.drop_shadow(back, pop.rect, band, dy, r);
-            self.stack(back, pop.surface(), pop.rect, band, dy, r);
+        for pop in self.tray_leaving.iter().chain(self.tray_pop.as_ref()) {
+            self.stack_sliding(back, pop.surface(), pop.shown(), band, dy);
         }
         if let Some(thumbs) = self.thumbs.as_ref() {
             let halo = self.halo() as i32;

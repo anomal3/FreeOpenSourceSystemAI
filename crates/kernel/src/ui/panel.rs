@@ -1504,7 +1504,7 @@ impl Panel {
             ));
             // Колокол — крайний справа, как в макете.
             let bell_x = right + step as i32;
-            iconset::draw(&mut self.surface, Fi::Bell, bell_x, plate.y + (plate.h as i32 - glyph as i32) / 2, glyph, p.ink2, 255);
+            bell(ctx, &mut self.surface, bell_x, plate.y + (plate.h as i32 - glyph as i32) / 2, glyph);
             self.tray.push((TrayItem::Bell, Rect::new(bell_x - half, plate.y, glyph + step, plate.h)));
         }
 
@@ -1831,7 +1831,7 @@ impl Panel {
                 }
                 TrayItem::Bell => {
                     let (x, y) = center(glyph);
-                    iconset::draw(&mut self.surface, Fi::Bell, x, y, glyph, p.ink2, 255);
+                    bell(ctx, &mut self.surface, x, y, glyph);
                 }
                 TrayItem::Overflow => {
                     if OVERFLOW_OPEN.load(Ordering::Relaxed) {
@@ -3347,7 +3347,7 @@ impl Menu {
     /// Show `popup` — it fades in over [`POP_MS`] (24.11).
     fn open_popup(&mut self, popup: Popup) {
         self.popup = Some(popup);
-        self.pop_since = if super::animations_enabled() { crate::time::uptime_ms().max(1) } else { 0 };
+        self.pop_since = if super::animations_enabled() && !crate::power::saving() { crate::time::uptime_ms().max(1) } else { 0 };
     }
 
     /// How far the popup has faded in, 0..=255.
@@ -5183,4 +5183,16 @@ pub enum PanelHit {
     Pin(usize),
     /// Пустое место плашки: щелчок туда не должен доставаться окну под ней.
     Empty,
+}
+
+/// Колокол трея (23.12): при «Не беспокоить» — её значок, точка — есть
+/// непрочитанное.
+fn bell(ctx: Ctx, s: &mut Surface, x: i32, y: i32, glyph: u32) {
+    let p = ctx.palette;
+    let icon = if super::toast::quiet() { Fi::DoNotDisturb } else { Fi::Bell };
+    iconset::draw(s, icon, x, y, glyph, p.ink2, 255);
+    if super::toast::unread() > 0 {
+        let dot = ctx.px(6);
+        draw::rounded(s, Rect::new(x + (glyph - dot * 2 / 3) as i32, y - (dot / 3) as i32, dot, dot), dot / 2, p.acc, 255);
+    }
 }

@@ -34,7 +34,7 @@ const LIMIT: usize = 16 * 1024;
 
 /// То, что в `desktop.cfg` относится к машине, а не к человеку: одно на всех,
 /// всегда в `/etc/desktop.cfg`.
-const MACHINE: [&str; 4] = ["outputs", "boot_log", "volume", "screen_off"];
+const MACHINE: [&str; 5] = ["outputs", "boot_log", "volume", "screen_off", "power_saving"];
 
 /// Вид «из коробки», каким он был до первого чтения настроек: тот, кто входит
 /// после другого человека, не должен получить его тему и обои.
@@ -65,6 +65,7 @@ fn builtin() -> alloc::string::String {
         ("icons_shown", format!("{}", on(super::icons::icons_shown()))),
         ("hidden_shortcuts", format!("")),
         ("open_with", format!("")),
+        ("quiet", format!("off")),
         ("system_sounds", format!("{}", on(super::sounds::enabled()))),
         ("panel_uptime", format!("{}", on(super::panel::shows(PanelPref::Uptime)))),
         ("panel_date", format!("{}", on(super::panel::shows(PanelPref::Date)))),
@@ -183,6 +184,17 @@ fn apply(text: &str, path: alloc::string::String) {
             crate::kprintln!("  power       : screen never turns off, from {path}");
         } else {
             crate::kprintln!("  power       : screen off after {seconds} s, from {path}");
+        }
+    }
+    // «Экономия энергии» и «Не беспокоить» центра уведомлений (23.12).
+    if let Some(on) = sysconf::value(text, "power_saving").map(|value| value.trim() == "on") {
+        crate::power::adopt_saving(on);
+        crate::kprintln!("  power       : power saving {} from {path}", if on { "on" } else { "off" });
+    }
+    if let Some(on) = sysconf::value(text, "quiet").map(|value| value.trim() == "on") {
+        super::toast::adopt_quiet(on);
+        if on {
+            crate::kprintln!("  desktop     : do not disturb on from {path}");
         }
     }
     // Масштаб стола, выбранный вручную (01.11).

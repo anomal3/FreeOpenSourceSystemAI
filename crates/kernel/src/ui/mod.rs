@@ -89,6 +89,7 @@ pub mod term;
 pub mod thumbs;
 pub mod snaplay;
 pub mod snapassist;
+pub mod notecenter;
 pub mod toast;
 pub mod usbnote;
 pub mod launch;
@@ -2477,7 +2478,8 @@ pub fn animations_allowed() -> bool {
     // отключать её по цене кадра там нельзя.
     // Какая именно анимация — решает «Оформление» (`look`, 20.11): здесь
     // только «включена хоть одна и машина успевает».
-    if !animations_enabled() {
+    // «Экономия энергии» (23.12) выключает их, не трогая выбора человека.
+    if !animations_enabled() || (crate::power::saving() && !theme::is_mobile()) {
         return false;
     }
     if theme::is_mobile() {
@@ -2971,7 +2973,6 @@ pub fn tick() {
         if let Some((title, text, ms)) = SYSTEM_NOTICE.lock().take() {
             let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
             let (area, panel_top) = desktop.toast_place();
-            toast::remember(&title, &text);
             if let Some(mut toast) = toast::Toast::notice("Видеокарта", &title, &text, "Журнал событий", &art, String::from("/bin/eventlog"), fpk::Rights::ALL, area, panel_top, desktop.scale()) {
                 toast.until_ms = crate::time::uptime_ms() + ms;
                 desktop.show_toast(toast);
@@ -2996,7 +2997,7 @@ pub fn tick() {
             let art = appicon::tool_art("eventlog").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
             let (area, panel_top) = desktop.toast_place();
             if let Some(toast) = toast::Toast::notice("Диск", "Изменения не сохранены", &text, "Журнал событий", &art, String::from("/bin/eventlog"), fpk::Rights::ALL, area, panel_top, desktop.scale()) {
-                desktop.show_toast(toast);
+                desktop.show_toast(toast.important());
             }
             kprintln!("  desktop     : notification 'Изменения не сохранены' ({text})");
         }
@@ -3022,7 +3023,6 @@ pub fn tick() {
             if let Some((title, text)) = crate::slot::take_notice() {
                 let art = appicon::tool_art("settings").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Log, mini_ui::paint::Tone::Bad, true));
                 let (area, panel_top) = desktop.toast_place();
-                toast::remember(&title, &text);
                 if let Some(mut card) = toast::Toast::notice("Обновление системы", &title, &text, "Понятно", &art, String::new(), fpk::Rights::NONE, area, panel_top, desktop.scale()) {
                     card.until_ms = crate::time::uptime_ms() + 120_000;
                     desktop.show_toast(card);
@@ -3035,7 +3035,6 @@ pub fn tick() {
             if let Some((title, text)) = crate::relayout::take_notice() {
                 let art = appicon::tool_art("compmgmt").unwrap_or(appicon::Art::Glyph(mini_ui::glyphicon::Icon::Partition, mini_ui::paint::Tone::Accent, true));
                 let (area, panel_top) = desktop.toast_place();
-                toast::remember(&title, &text);
                 if let Some(mut card) = toast::Toast::notice("Управление дисками", &title, &text, "Показать", &art, String::from("/bin/compmgmt --page disks"), fpk::Rights::ALL, area, panel_top, desktop.scale()) {
                     card.until_ms = crate::time::uptime_ms() + 120_000;
                     desktop.show_toast(card);
@@ -3054,6 +3053,8 @@ pub fn tick() {
                 kprintln!("  desktop     : notification '{title}' ({text})");
             }
         }
+        // The list of notifications changed (23.12): the bell and the open centre.
+        framegap::step(&"notes", || notes_tick(desktop, &status));
         desktop.refresh_lock_clock();
         desktop.sync_uac();
         framegap::step(&"watch hung", || watch_hung(desktop));
@@ -3512,6 +3513,15 @@ fn dispatch_on(desktop: &mut Compositor, event: KeyEvent, status: &Status) -> Op
             }
         }
         handle_menu(desktop, event, status);
+        return None;
+    }
+
+    // Esc closes a tray popup and the notification centre (23.12).
+    if event.code == KeyCode::Escape && !event.mods.contains(Modifiers::SERIAL) && desktop.tray_pop_kind().is_some() {
+        desktop.close_tray_pop();
+        kprintln!("  desktop     : tray popup closed");
+        desktop.refresh_panel(status);
+        desktop.present();
         return None;
     }
 
@@ -4179,6 +4189,10 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
         if VOLUME_DRAG.load(Ordering::Relaxed) {
             drag_volume(desktop, x, status);
         }
+        // The scroll bar of the notification centre (23.12).
+        if NOTE_BAR_DRAG.load(Ordering::Relaxed) {
+            desktop.with_tray_pop(|pop| pop.center.drag_bar(x - pop.rect.x, y - pop.rect.y));
+        }
         // Палец ведут по окну ядра — прокрутить его содержимое за пальцем.
         let dragged = *CONTENT_DRAG.lock();
         if let Some((app, last)) = dragged {
@@ -4514,6 +4528,9 @@ fn pointer_on(desktop: &mut Compositor, event: PointerEvent, status: &Status) {
                 kprintln!("  desktop     : volume not saved: {err}");
             }
             sounds::play(sounds::Cue::Volume);
+        }
+        if NOTE_BAR_DRAG.swap(false, Ordering::Relaxed) && desktop.with_tray_pop(|pop| pop.center.release_bar()) {
+            log_tray_spots(desktop);
         }
         if VOLUME_DRAG.swap(false, Ordering::Relaxed) {
             let value = crate::sound::volume();
@@ -4967,6 +4984,16 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
 
     // 0-toast. Уведомление (72h-2): «Открыть» запускает программу.
     if let Some(hit) = desktop.toast_hit(x, y) {
+        let record = desktop.toast_record();
+        // The text did not fit (23.12): the whole of it in the centre.
+        if hit == toast::Hit::Expand {
+            if desktop.open_center(record) {
+                kprintln!("  desktop     : tray popup Quick opened for the card");
+                log_tray_spots(desktop);
+            }
+            desktop.refresh_panel(status);
+            return;
+        }
         // A program's notification (29.11): the card or its button activates
         // it, the cross / «Закрыть» dismisses - the program is told.
         if let Some(id) = desktop.toast_note() {
@@ -4975,8 +5002,13 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
             // 23.12: a native program does not wait for the answer - its card
             // opens the window it names itself (`appnote::opens`).
             let start = desktop.close_toast();
+            // Acted upon — off the list; closed — it stays there.
+            let done = hit == toast::Hit::Open || start.as_ref().is_some_and(|(start, _)| activated && !start.is_empty());
+            if let Some(record) = record.filter(|_| done) {
+                toast::take(record);
+            }
             if let Some((start, rights)) = start.filter(|(start, _)| activated && !start.is_empty()) {
-                run_choice(desktop, panel::Choice::Command(start, rights));
+                run_note(desktop, start, rights, false);
             }
             desktop.refresh_panel(status);
             return;
@@ -4984,29 +5016,22 @@ fn press(desktop: &mut Compositor, x: i32, y: i32, status: &Status, at_ms: u64) 
         match hit {
             toast::Hit::Open => {
                 if let Some((start, rights)) = desktop.close_toast() {
-                    if start == crate::panicdump::SEND_COMMAND {
-                        // «Отправить отчёт» (29.11): bugreport runs as root.
-                        kprintln!("  desktop     : panic report asked for");
-                        let _ = crate::panicdump::spawn_bugreport("panic");
-                    } else {
-                        run_choice(desktop, panel::Choice::Command(start, rights));
+                    if let Some(record) = record {
+                        toast::take(record);
                     }
+                    run_note(desktop, start, rights, false);
                 }
             }
             toast::Hit::More => {
-                if let Some((start, _)) = desktop.close_toast() {
-                    if start == crate::panicdump::SEND_COMMAND {
-                        kprintln!("  desktop     : panic details asked for");
-                        let line = alloc::format!("/bin/notepad {}", crate::panicdump::TEXT_PATH);
-                        run_choice(desktop, panel::Choice::Command(line, fpk::Rights::ALL));
-                    }
+                if let Some((start, rights)) = desktop.close_toast() {
+                    run_note(desktop, start, rights, true);
                 }
             }
             toast::Hit::Close => {
                 desktop.close_toast();
                 kprintln!("  desktop     : notification closed");
             }
-            toast::Hit::Inside => {}
+            toast::Hit::Inside | toast::Hit::Expand => {}
         }
         desktop.refresh_panel(status);
         return;
@@ -7633,6 +7658,8 @@ fn log_tray_spots(desktop: &Compositor) {
 
 /// Ползунок громкости тянут: левую кнопку нажали на нём и держат.
 static VOLUME_DRAG: AtomicBool = AtomicBool::new(false);
+/// Тянут полосу прокрутки центра уведомлений (23.12).
+static NOTE_BAR_DRAG: AtomicBool = AtomicBool::new(false);
 /// Тянут полосу звука в шторке телефона (нажали на неё и не отпустили).
 static SHADE_VOLUME_DRAG: AtomicBool = AtomicBool::new(false);
 /// Нажатие в «Параметры» на телефоне, ждущее отпускания пальца.
@@ -7660,6 +7687,165 @@ fn drag_volume(desktop: &mut Compositor, x: i32, status: &Status) {
 /// Громкость до «выключить звук» — к ней возвращает второй щелчок.
 static LAST_VOLUME: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(100);
 
+/// Исполнить действие уведомления — с карточки или из списка (23.12);
+/// `more` — вторая кнопка.
+fn run_note(desktop: &mut Compositor, start: String, rights: fpk::Rights, more: bool) {
+    if start == crate::panicdump::SEND_COMMAND {
+        if more {
+            kprintln!("  desktop     : panic details asked for");
+            let line = alloc::format!("/bin/notepad {}", crate::panicdump::TEXT_PATH);
+            run_choice(desktop, panel::Choice::Command(line, fpk::Rights::ALL));
+        } else {
+            // «Отправить отчёт» (29.11): bugreport runs as root.
+            kprintln!("  desktop     : panic report asked for");
+            let _ = crate::panicdump::spawn_bugreport("panic");
+        }
+    } else if let Some(section) = start.strip_prefix("settings:").filter(|_| !more).and_then(section_named) {
+        open_settings(desktop, section, &status_now());
+    } else if !start.is_empty() && !more {
+        run_choice(desktop, panel::Choice::Command(start, rights));
+    }
+}
+
+/// Есть ли такая страница «Параметров» (`settings:update`).
+#[must_use]
+pub fn is_settings_page(name: &str) -> bool {
+    section_named(name).is_some()
+}
+
+/// Список уведомлений сменился или прошла минута («5 мин назад») —
+/// перерисовать колокол и открытый центр (23.12). В простое — два сравнения.
+fn notes_tick(desktop: &mut Compositor, status: &Status) {
+    static SHOWN: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    static MINUTE: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    let open = desktop.tray_pop_kind() == Some(traypop::Kind::Quick);
+    let minute = (crate::time::uptime_ms() / 60_000) as u32;
+    let later = MINUTE.swap(minute, Ordering::Relaxed) != minute;
+    if SHOWN.swap(toast::generation(), Ordering::Relaxed) == toast::generation() && !(open && later) {
+        return;
+    }
+    if open {
+        toast::mark_seen();
+        SHOWN.store(toast::generation(), Ordering::Relaxed);
+        desktop.tray_pop_refresh();
+        log_tray_spots(desktop);
+    }
+    desktop.repaint_panel(status);
+}
+
+/// Щелчок внутри центра уведомлений (23.12). `false` — не его действие.
+fn press_center(desktop: &mut Compositor, action: traypop::Action, (x, y): (i32, i32), status: &Status) -> bool {
+    match action {
+        traypop::Action::NoteBar => {
+            NOTE_BAR_DRAG.store(true, Ordering::Relaxed);
+            desktop.with_tray_pop(|pop| {
+                pop.center.press_bar(x - pop.rect.x, y - pop.rect.y);
+                true
+            });
+        }
+        traypop::Action::NoteToggle(id) => {
+            let open = toast::toggle(id);
+            kprintln!("  desktop     : notification {}", if open { "unfolded" } else { "folded" });
+            desktop.with_tray_pop(|pop| {
+                pop.center.show(id);
+                true
+            });
+        }
+        traypop::Action::NoteDrop(id) => {
+            if let Some(note) = toast::take(id) {
+                appnote::dismissed(note.key);
+                kprintln!("  desktop     : notification '{}' removed", note.title);
+            }
+            desktop.tray_pop_refresh();
+        }
+        traypop::Action::ClearNotes => {
+            toast::clear_notes();
+            kprintln!("  desktop     : notifications cleared");
+            desktop.tray_pop_refresh();
+        }
+        traypop::Action::NoteOpen(id) | traypop::Action::NoteMore(id) => {
+            let more = matches!(action, traypop::Action::NoteMore(_));
+            // «Подробнее» оставляет запись: главное действие ещё впереди.
+            let note = if more { toast::notes().into_iter().find(|note| note.id == id) } else { toast::take(id) };
+            desktop.close_tray_pop();
+            if let Some(note) = note {
+                kprintln!("  desktop     : notification '{}' {}", note.title, if more { "details" } else { "acted upon" });
+                if !more {
+                    appnote::clicked(note.key, true);
+                }
+                if let Some(act) = note.action {
+                    run_note(desktop, act.start, act.rights, more);
+                }
+            }
+            desktop.refresh_panel(status);
+            return true;
+        }
+        traypop::Action::Quiet => {
+            toast::set_quiet(!toast::quiet());
+            desktop.tray_pop_refresh();
+        }
+        traypop::Action::PowerSaving => {
+            crate::power::set_saving(!crate::power::saving());
+            desktop.tray_pop_refresh();
+        }
+        _ => return false,
+    }
+    log_tray_spots(desktop);
+    desktop.refresh_panel(status);
+    true
+}
+
+/// `ui notes …` (23.12) — список и режимы для стенда: без слов — что в списке;
+/// `add|start APP|TITLE|TEXT`, `step|done N APP|TITLE|TEXT`, `close N` — как
+/// программа; `quiet|saving on|off`; `hold N|off` — остановить выезд на `N`
+/// тысячных времени.
+pub fn notes_command(words: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (verb, rest) = words.trim().split_once(' ').unwrap_or((words.trim(), ""));
+    let (over, card) = match verb {
+        "step" | "done" => {
+            let (n, card) = rest.split_once(' ').unwrap_or((rest, ""));
+            (n.parse::<u32>().unwrap_or(0), card)
+        }
+        _ => (0, rest),
+    };
+    match verb {
+        "add" | "start" | "step" | "done" => {
+            let mut parts = card.split('|');
+            let mut part = || parts.next().unwrap_or("").replace("\\n", "\n");
+            let (app, title, text) = (part(), part(), part());
+            // «TEXT|Подпись|settings:update» — с кнопкой.
+            let act = match (parts.next(), parts.next()) {
+                (Some(label), Some(open)) => Some(toast::Act { label: String::from(label), start: String::from(open), rights: fpk::Rights::ALL }),
+                _ => None,
+            };
+            let change = appnote::Change { over, quiet: verb == "step", ongoing: false, action: act };
+            let id = appnote::post_native(0, &app, &title, &text, change).unwrap_or(0);
+            out.push(alloc::format!("posted #{id}"));
+        }
+        "close" => {
+            appnote::close_own(0, rest.trim().parse().unwrap_or(0));
+        }
+        "quiet" => toast::set_quiet(rest.trim() == "on"),
+        "saving" => crate::power::set_saving(rest.trim() == "on"),
+        "hold" => notecenter::set_hold(rest.trim().parse().unwrap_or(0)),
+        _ => {
+            let notes = toast::notes();
+            out.push(alloc::format!(
+                "{} entries, {} unread, quiet {}, saving {}",
+                notes.len(),
+                toast::unread(),
+                if toast::quiet() { "on" } else { "off" },
+                if crate::power::saving() { "on" } else { "off" }
+            ));
+            for note in notes {
+                out.push(alloc::format!("#{} '{}'{} - '{}'", note.key, note.title, if note.open { " (unfolded)" } else { "" }, note.text));
+            }
+        }
+    }
+    out
+}
+
 /// Щелчок при открытом окне трея. `true` — щелчок забран.
 fn press_tray_pop(desktop: &mut Compositor, x: i32, y: i32, status: &Status) -> bool {
     if let Some(action) = desktop.tray_pop_hit(x, y) {
@@ -7686,6 +7872,9 @@ fn press_tray_pop(desktop: &mut Compositor, x: i32, y: i32, status: &Status) -> 
             desktop.repaint_panel(status);
             return true;
         }
+        if press_center(desktop, action, (x, y), status) {
+            return true;
+        }
         // Wi-Fi (03.12): the flyout does it and stays open, redrawn.
         if action.stays() {
             desktop.with_tray_pop(|pop| pop.act(action));
@@ -7709,11 +7898,16 @@ fn press_tray_pop(desktop: &mut Compositor, x: i32, y: i32, status: &Status) -> 
             traypop::Action::NetworkSettings => open_settings(desktop, Section::Network, status),
             traypop::Action::WifiProps => open_settings(desktop, Section::WifiProps, status),
             traypop::Action::Settings => open_settings(desktop, Section::Home, status),
-            traypop::Action::ClearNotes => {
-                toast::clear_notes();
-                kprintln!("  desktop     : notifications cleared");
-            }
-            traypop::Action::Volume(_)
+            // Done above, by `press_center`.
+            traypop::Action::ClearNotes
+            | traypop::Action::NoteToggle(_)
+            | traypop::Action::NoteDrop(_)
+            | traypop::Action::NoteOpen(_)
+            | traypop::Action::NoteMore(_)
+            | traypop::Action::NoteBar
+            | traypop::Action::Quiet
+            | traypop::Action::PowerSaving
+            | traypop::Action::Volume(_)
             | traypop::Action::Mute
             | traypop::Action::WifiSwitch
             | traypop::Action::WifiNet(_)

@@ -1707,7 +1707,13 @@ pub(crate) fn sdk_gateway(number: usize, a0: usize, a1: usize, a2: usize) -> Opt
 }
 
 /// `SYS_NOTIFY`: `title\ntext` as a card of the desktop.
-fn notify(ptr: usize, len: usize, app_len: usize) -> i64 {
+fn notify(ptr: usize, len: usize, how: usize) -> i64 {
+    let app_len = how & user_abi::NOTIFY_APP_MASK;
+    let over = (how >> user_abi::NOTIFY_OVER_SHIFT) as u32;
+    let owner = super::current_space_root().map_or(0, |root| root.as_u64());
+    if how & user_abi::NOTIFY_CLOSE != 0 {
+        return if crate::ui::appnote::close_own(owner, over) { 0 } else { ERR_PERMISSION };
+    }
     if len > user_abi::NOTIFY_MAX {
         return ERR_BAD_PATH;
     }
@@ -1726,8 +1732,32 @@ fn notify(ptr: usize, len: usize, app_len: usize) -> i64 {
     } else {
         (crate::sched::current_name(), text)
     };
+    let (action, text) = match text.split_once('\n') {
+        Some((action, text)) if how & user_abi::NOTIFY_ACTION != 0 => (action.split_once('\t'), text),
+        _ => (None, text),
+    };
     let (title, body) = text.split_once('\n').unwrap_or((text, ""));
-    i64::from(crate::ui::appnote::post_program(app, title, body))
+    let change = crate::ui::appnote::Change {
+        over,
+        quiet: how & user_abi::NOTIFY_QUIET != 0,
+        ongoing: how & user_abi::NOTIFY_ONGOING != 0,
+        action: action.and_then(|(label, open)| notify_action(label, open)),
+    };
+    crate::ui::appnote::post_native(owner, app, title, body, change).map_or(ERR_PERMISSION, i64::from)
+}
+
+/// What the button of a notification opens (23.12): a page of «Параметры» or
+/// the program that posted it, with its own rights - never a command line.
+fn notify_action(label: &str, open: &str) -> Option<crate::ui::toast::Act> {
+    let (start, rights) = if open == "self" {
+        super::own_program()?
+    } else if open.starts_with("settings:") && crate::ui::is_settings_page(open) {
+        (alloc::string::String::from(open), fpk::Rights::NONE)
+    } else {
+        crate::kprintln!("  notify      : '{open}' is not something a notification may open");
+        return None;
+    };
+    Some(crate::ui::toast::Act { label: alloc::string::String::from(label), start, rights })
 }
 
 /// `SYS_SYSTEXT`: a line about the system into the program's buffer.

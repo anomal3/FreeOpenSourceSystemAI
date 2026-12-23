@@ -12,10 +12,15 @@
 //! it as a [`Toast`] in the lower right corner (picture, title, text, the
 //! action button and «Закрыть») and answers through `FOSSAI_CAP_NOTIFY_POLL`
 //! ([`CapNoteEvent`]): activated (the button or the card - Chromium focuses
-//! the site's tab) or closed (the cross / «Закрыть» - reason 2, its time
-//! ran out or another card took its place - reason 1, `CloseNotification` -
-//! reason 3), which the portal turns into the `ActionInvoked` and
-//! `NotificationClosed` signals.
+//! the site's tab) or closed (the cross / «Закрыть» or taken off the list -
+//! reason 2, `CloseNotification` - reason 3), which the portal turns into the
+//! `ActionInvoked` and `NotificationClosed` signals. 23.12: a card whose time
+//! ran out is not closed - its entry stays in the notification centre and its
+//! button still works there.
+//!
+//! Native programs post through `SYS_NOTIFY` ([`post_native`], 23.12): a
+//! process may replace or close only its own notifications, and an entry about
+//! work in progress goes when its process ends.
 
 // The device that feeds it is in the Linux layer (x86-64 only).
 #![cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -25,6 +30,10 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
+use mini_ui::glyphicon::Icon;
+use mini_ui::paint::Tone;
+
+use super::appicon::Art;
 use super::compositor::Compositor;
 use super::toast::Toast;
 use crate::sync::SpinLock;
@@ -67,22 +76,99 @@ pub const EVENT_CLOSED: u32 = 2;
 /// they have no open of the device, so no answers are kept for them.
 pub const PROGRAM_OWNER: usize = usize::MAX;
 
-/// A native program posts a card with `title` and `body` (`SYS_NOTIFY`).
+/// The kernel posts a card with `title` and `body`.
 /// `app` is the program's name. Answers the number of the card.
 pub fn post_program(app: &str, title: &str, body: &str) -> u32 {
-    fn fill(dst: &mut [u8], src: &str) {
-        // Cut on a character edge, keep a zero at the end.
-        let mut n = src.len().min(dst.len() - 1);
-        while !src.is_char_boundary(n) {
-            n -= 1;
-        }
-        dst[..n].copy_from_slice(&src.as_bytes()[..n]);
+    post_native(0, app, title, body, Change::default()).unwrap_or(0)
+}
+
+/// Notifications a process may still change, at most.
+const OWNED_MAX: usize = 64;
+
+/// How a native program posts (23.12).
+#[derive(Default)]
+pub struct Change {
+    /// The number this one replaces, 0 - a new one.
+    pub over: u32,
+    /// Change the entry of the list without a card.
+    pub quiet: bool,
+    /// Work in progress: the entry goes when the process ends.
+    pub ongoing: bool,
+    /// The button and what it opens.
+    pub action: Option<super::toast::Act>,
+}
+
+/// A native program posts (`SYS_NOTIFY`). `owner` is its process (the root of
+/// its page tables; 0 - the kernel). `None` - a quiet change of a notification
+/// that is not its own.
+pub fn post_native(owner: u64, app: &str, title: &str, body: &str, change: Change) -> Option<u32> {
+    let Change { over, quiet, ongoing, action } = change;
+    let mut state = STATE.lock();
+    let own = over != 0 && (owner == 0 || state.owned.iter().any(|(id, who)| *id == over && *who == owner));
+    if over != 0 && !own && quiet {
+        drop(state);
+        crate::kprintln!("  notify      : '{app}' may not change #{over}");
+        return None;
     }
-    let mut note = CapNote { replaces: 0, id: 0, icon_len: 0, flags: 0, icon: 0, app: [0; 64], title: [0; 128], body: [0; 512], action: [0; 64] };
-    fill(&mut note.app, app);
-    fill(&mut note.title, title);
-    fill(&mut note.body, body);
-    post(PROGRAM_OWNER, &note, None)
+    let id = if own { over } else { NEXT.fetch_add(1, Ordering::Relaxed) };
+    if owner != 0 && !own {
+        if state.owned.len() >= OWNED_MAX {
+            state.owned.remove(0);
+        }
+        state.owned.push((id, owner));
+    }
+    let post = Post {
+        owner: PROGRAM_OWNER,
+        id,
+        replaces: if own { over } else { 0 },
+        app: String::from(app),
+        title: String::from(title),
+        body: String::from(body),
+        action: String::new(),
+        act: action,
+        icon: None,
+        quiet,
+        ongoing: if ongoing { owner } else { 0 },
+    };
+    if state.pending.try_reserve(1).is_ok() {
+        state.pending.push(post);
+    }
+    drop(state);
+    crate::kprintln!(
+        "  notify      : '{app}' posts #{id}: '{title}' - '{}'{}{}",
+        body.chars().take(80).collect::<String>(),
+        if own { " (replaces)" } else { "" },
+        if quiet { " (quiet)" } else { "" }
+    );
+    Some(id)
+}
+
+/// A process closes its own notification.
+pub fn close_own(owner: u64, id: u32) -> bool {
+    let own = id != 0 && (owner == 0 || STATE.lock().owned.iter().any(|(known, who)| *known == id && *who == owner));
+    if own {
+        close(id);
+    } else {
+        crate::kprintln!("  notify      : #{id} is not this program's to close");
+    }
+    own
+}
+
+/// The process with these page tables is gone: nobody will finish its entries
+/// about work in progress, and its numbers are nobody's.
+pub fn process_ended(owner: u64) {
+    if owner == 0 {
+        return;
+    }
+    {
+        let mut state = STATE.lock();
+        if !state.owned.iter().any(|(_, who)| *who == owner) {
+            return;
+        }
+        state.owned.retain(|(_, who)| *who != owner);
+        state.pending.retain(|post| post.ongoing != owner);
+    }
+    super::toast::owner_ended(owner);
 }
 
 /// The window a card of a system service opens (23.12): the service itself is
@@ -106,6 +192,12 @@ struct Post {
     body: String,
     action: String,
     icon: Option<mini_ui::image::Image>,
+    /// What the button of a native program opens (23.12).
+    act: Option<super::toast::Act>,
+    /// Change the entry of the list, show no card.
+    quiet: bool,
+    /// The process whose work in progress it tells about, else 0.
+    ongoing: u64,
 }
 
 struct State {
@@ -114,11 +206,13 @@ struct State {
     closing: Vec<u32>,
     /// Answers for the programs: (owner, event).
     events: Vec<(usize, CapNoteEvent)>,
-    /// The card on the screen now: its number, owner, already answered.
-    shown: Option<(u32, usize)>,
+    /// Notifications of Linux programs not answered yet: number, owner.
+    live: Vec<(u32, usize)>,
+    /// Notifications of native processes: number, process.
+    owned: Vec<(u32, u64)>,
 }
 
-static STATE: SpinLock<State> = SpinLock::new(State { pending: Vec::new(), closing: Vec::new(), events: Vec::new(), shown: None });
+static STATE: SpinLock<State> = SpinLock::new(State { pending: Vec::new(), closing: Vec::new(), events: Vec::new(), live: Vec::new(), owned: Vec::new() });
 static NEXT: AtomicU32 = AtomicU32::new(1);
 
 fn text(bytes: &[u8]) -> String {
@@ -129,9 +223,15 @@ fn text(bytes: &[u8]) -> String {
 /// A program posts a notification (`owner` - its open of the device); the
 /// picture bytes are read by the caller. Answers its number.
 pub fn post(owner: usize, note: &CapNote, icon: Option<&[u8]>) -> u32 {
-    let id = if note.replaces != 0 { note.replaces } else { NEXT.fetch_add(1, Ordering::Relaxed) };
+    // A number of somebody else's notification is not replaced (23.12).
+    let foreign = {
+        let state = STATE.lock();
+        state.live.iter().any(|(id, who)| *id == note.replaces && *who != owner) || state.owned.iter().any(|(id, _)| *id == note.replaces)
+    };
+    let replaces = if foreign { 0 } else { note.replaces };
+    let id = if replaces != 0 { replaces } else { NEXT.fetch_add(1, Ordering::Relaxed) };
     let icon = icon.and_then(mini_ui::image::Image::parse).filter(|image| image.width <= ICON_SIDE && image.height <= ICON_SIDE);
-    let post = Post { owner, id, replaces: note.replaces, app: text(&note.app), title: text(&note.title), body: text(&note.body), action: text(&note.action), icon };
+    let post = Post { owner, id, replaces, app: text(&note.app), title: text(&note.title), body: text(&note.body), action: text(&note.action), act: None, icon, quiet: false, ongoing: 0 };
     crate::kprintln!(
         "  notify      : '{}' posts #{id}: '{}' - '{}'{}{}",
         post.app,
@@ -150,7 +250,7 @@ pub fn post(owner: usize, note: &CapNote, icon: Option<&[u8]>) -> u32 {
 /// `CloseNotification`.
 pub fn close(id: u32) {
     let mut state = STATE.lock();
-    state.pending.retain(|post| post.id != id || post.replaces != 0);
+    state.pending.retain(|post| post.id != id);
     let _ = state.closing.try_reserve(1);
     state.closing.push(id);
 }
@@ -167,6 +267,23 @@ pub fn forget(owner: usize) {
     let mut state = STATE.lock();
     state.events.retain(|(who, _)| *who != owner);
     state.pending.retain(|post| post.owner != owner);
+    state.live.retain(|(_, who)| *who != owner);
+}
+
+/// Does the program of notification `id` still wait for an answer: its button
+/// in the notification centre works (23.12).
+#[must_use]
+pub fn alive(id: u32) -> bool {
+    id != 0 && STATE.lock().live.iter().any(|(known, _)| *known == id)
+}
+
+/// The entry of notification `id` left the list.
+pub fn dismissed(id: u32) {
+    let mut state = STATE.lock();
+    if let Some(at) = state.live.iter().position(|(known, _)| *known == id) {
+        let (_, owner) = state.live.remove(at);
+        answer(&mut state, owner, id, EVENT_CLOSED, 2);
+    }
 }
 
 fn answer(state: &mut State, owner: usize, id: u32, kind: u32, reason: u32) {
@@ -184,69 +301,104 @@ fn answer(state: &mut State, owner: usize, id: u32, kind: u32, reason: u32) {
 /// button or the card, else the cross / «Закрыть»). The caller closes it.
 pub fn clicked(id: u32, activated: bool) {
     let mut state = STATE.lock();
-    let Some((shown, owner)) = state.shown.filter(|(shown, _)| *shown == id) else { return };
-    state.shown = None;
+    let Some(at) = state.live.iter().position(|(known, _)| *known == id) else { return };
+    let (_, owner) = state.live.remove(at);
     if activated {
-        answer(&mut state, owner, shown, EVENT_ACTIVATED, 0);
+        answer(&mut state, owner, id, EVENT_ACTIVATED, 0);
     }
-    answer(&mut state, owner, shown, EVENT_CLOSED, 2);
+    answer(&mut state, owner, id, EVENT_CLOSED, 2);
     crate::kprintln!("  notify      : #{id} {}", if activated { "activated" } else { "dismissed" });
 }
 
-/// Desktop step: show what came, notice a card that went away by itself.
+/// Desktop step: every notification that came goes to the list, the last loud
+/// one is shown as a card.
 pub fn tick(desktop: &mut Compositor) {
     let (posts, closing) = {
         let mut state = STATE.lock();
-        // The card left the screen without a click: expired or replaced.
-        if let Some((id, owner)) = state.shown {
-            if desktop.toast_note() != Some(id) {
-                state.shown = None;
-                answer(&mut state, owner, id, EVENT_CLOSED, 1);
-                crate::kprintln!("  notify      : #{id} gone (expired or covered)");
-            }
-        }
         (core::mem::take(&mut state.pending), core::mem::take(&mut state.closing))
     };
     for id in closing {
         if desktop.toast_note() == Some(id) {
             desktop.close_toast();
-            let mut state = STATE.lock();
-            if let Some((_, owner)) = state.shown.take() {
-                answer(&mut state, owner, id, EVENT_CLOSED, 3);
-            }
-            crate::kprintln!("  notify      : #{id} closed by the program");
         }
+        super::toast::drop_key(id);
+        let mut state = STATE.lock();
+        if let Some(at) = state.live.iter().position(|(known, _)| *known == id) {
+            let (_, owner) = state.live.remove(at);
+            answer(&mut state, owner, id, EVENT_CLOSED, 3);
+        }
+        crate::kprintln!("  notify      : #{id} closed by the program");
     }
-    let Some(post) = posts.into_iter().last() else { return };
-    let art = match post.icon {
-        Some(image) => super::appicon::Art::Image(Arc::new(image)),
-        None => super::appicon::Art::glyph(mini_ui::glyphicon::Icon::Network),
-    };
-    let (area, panel_top) = desktop.toast_place();
+    let last_loud = posts.iter().rposition(|post| !post.quiet);
+    for (n, post) in posts.into_iter().enumerate() {
+        // The person took the entry away: progress does not bring it back.
+        if post.quiet && post.replaces != 0 && !super::toast::has_key(post.id) {
+            continue;
+        }
+        show(desktop, post, Some(n) == last_loud);
+    }
+}
+
+fn show(desktop: &mut Compositor, post: Post, loud: bool) {
     let head = if post.app.is_empty() { "Уведомление" } else { post.app.as_str() };
-    let start = opens(post.owner, &post.app);
-    let action = match post.action.as_str() {
-        // Nothing to open: the button must not promise it.
-        "" if post.owner == PROGRAM_OWNER && start.is_empty() => "Понятно",
-        "" => "Открыть",
-        named => named,
-    };
+    let native = post.owner == PROGRAM_OWNER;
     let title = if post.title.is_empty() { head } else { post.title.as_str() };
     // The body may have simple markup (`<b>`, `<a>`): plain text shown.
-    let body = strip_markup(&post.body);
-    let Some(toast) = Toast::notice(head, title, &body, action, &art, String::from(start), if start.is_empty() { fpk::Rights::NONE } else { fpk::Rights::ALL }, area, panel_top, desktop.scale()) else { return };
-    let replacing = {
-        let state = STATE.lock();
-        state.shown
+    let body = if native { post.body.clone() } else { strip_markup(&post.body) };
+    let act = if native {
+        post.act.or_else(|| {
+            let start = opens(post.owner, &post.app);
+            (!start.is_empty()).then(|| super::toast::Act { label: String::from("Открыть"), start: String::from(start), rights: fpk::Rights::ALL })
+        })
+    } else {
+        // The program itself is told of the click.
+        let label = if post.action.is_empty() { "Открыть" } else { post.action.as_str() };
+        Some(super::toast::Act { label: String::from(label), start: String::new(), rights: fpk::Rights::NONE })
     };
-    desktop.show_toast(toast.with_note(post.id));
-    let mut state = STATE.lock();
-    // The card it covered (another notification) counts as expired.
-    if let Some((old, owner)) = replacing.filter(|(old, _)| *old != post.id) {
-        answer(&mut state, owner, old, EVENT_CLOSED, 1);
+    let art = match post.icon {
+        Some(image) => Art::Image(Arc::new(image)),
+        None if native => native_art(&post.app, act.as_ref()),
+        None => Art::glyph(Icon::Network),
+    };
+    if !native {
+        let mut state = STATE.lock();
+        if !state.live.iter().any(|(id, _)| *id == post.id) {
+            state.live.push((post.id, post.owner));
+        }
     }
-    state.shown = Some((post.id, post.owner));
-    crate::kprintln!("  notify      : #{} shown at the tray", post.id);
+    let record = super::toast::record(super::toast::Entry {
+        key: post.id,
+        ongoing: post.ongoing,
+        head,
+        title,
+        text: &body,
+        art: art.clone(),
+        action: act.clone(),
+        silent: post.quiet,
+    });
+    // Its own card still hangs - it changes with the entry.
+    let hanging = desktop.toast_note() == Some(post.id);
+    if !loud && !hanging {
+        return;
+    }
+    let (area, panel_top) = desktop.toast_place();
+    let (label, start, rights) = act.map_or_else(|| (String::new(), String::new(), fpk::Rights::NONE), |act| (act.label, act.start, act.rights));
+    let Some(toast) = Toast::card(record, head, title, &body, &label, &art, start, rights, area, panel_top, desktop.scale()) else { return };
+    if desktop.show_toast(toast.with_note(post.id)) && loud {
+        crate::kprintln!("  notify      : #{} shown at the tray", post.id);
+    }
+}
+
+/// The picture of a native program's notification (23.12): what it is about.
+fn native_art(app: &str, act: Option<&super::toast::Act>) -> Art {
+    let named = |icon| super::appicon::tool_art(icon).unwrap_or(Art::Tile(Icon::Package, Tone::Accent));
+    match app {
+        "Загружаемые программы" | "Обновление программ" | "Программы" | "Установка пакета" => named("appwiz"),
+        "Диспетчер устройств" => Art::glyph(Icon::Devices),
+        _ if act.is_some_and(|act| act.start.starts_with("settings:")) => Art::glyph(Icon::Settings),
+        "Обновление системы" | "Система" => Art::glyph(Icon::Settings),
+        _ => Art::Tile(Icon::Info, Tone::Accent),
+    }
 }
 
 /// Text of a notification body without the tags of its markup.
@@ -257,7 +409,7 @@ fn strip_markup(body: &str) -> String {
         match ch {
             '<' => in_tag = true,
             '>' if in_tag => in_tag = false,
-            '\n' | '\r' if !in_tag => out.push(' '),
+            '\r' if !in_tag => out.push(' '),
             _ if !in_tag => out.push(ch),
             _ => {}
         }

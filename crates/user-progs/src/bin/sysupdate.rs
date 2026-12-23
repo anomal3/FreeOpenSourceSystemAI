@@ -2027,6 +2027,8 @@ struct Daemon {
     shown: u64,
     /// Ступень уведомлений: 25, 50, 75 %.
     quarter: u64,
+    /// Карточка о ходе загрузки (23.12): одна на программу, её же сменяет итог.
+    card: Option<u32>,
 }
 
 static mut DAEMON: Option<Daemon> = None;
@@ -2059,21 +2061,60 @@ fn component_progress(done: u64, total: u64) {
         comp.total = total;
     }
     save_status(&d.list);
-    if percent / 25 > d.quarter && percent < 100 {
-        d.quarter = percent / 25;
+    // Запись в списке уведомлений обновляется на месте, карточка не всплывает.
+    if percent / 5 > d.quarter && percent < 100 {
+        let logged = percent / 25 != d.quarter / 5;
+        d.quarter = percent / 5;
         if let Some(comp) = d.list.get(index) {
-            notify(&format!("Скачивается {}: {percent} %", comp.title), &format!("{} из {} МБ. Можно работать — это идёт фоном.", mib(done), mib(total)));
+            let title = format!("Скачивается {}: {percent} %", comp.title);
+            let body = format!("{} из {} МБ. Можно работать — это идёт фоном.", mib(done), mib(total));
+            if let Some(card) = d.card {
+                d.card = user_progs::notify_update(Some(card), true, COMP_APP, &title, &body).or(d.card);
+            }
+            if logged {
+                Line::new().str("sysupdate: компоненты: ").str(&title).str(" — ").str(&body).end();
+            }
         }
     }
 }
 
-fn notify(title: &str, body: &str) {
-    // `refresh` (23.12): одна карточка в начале и одна в конце на все
-    // программы, а не по пять на каждую; подробности - в журнале.
-    if !daemon().is_some_and(|d| d.update) {
-        let _ = user_progs::notify_post_as("Загружаемые программы", title, body);
+/// Имя в шапке карточек службы.
+const COMP_APP: &str = "Загружаемые программы";
+/// Кнопка карточек, после которых человеку есть что сделать на странице.
+const OPEN_LIST: Option<(&str, &str)> = Some(("Открыть список", "settings:components"));
+
+/// Начало загрузки: карточка всплывает, её запись ведёт [`component_progress`].
+fn notify_begin(title: &str, body: &str) {
+    if let Some(d) = daemon().filter(|d| !d.update) {
+        d.card = user_progs::notify_start(COMP_APP, title, body);
     }
     Line::new().str("sysupdate: компоненты: ").str(title).str(" — ").str(body).end();
+}
+
+/// Итог: на месте записи о ходе, если она была.
+fn notify(title: &str, body: &str, action: Option<(&str, &str)>) {
+    // `refresh` (23.12): одна карточка в начале и одна в конце на все
+    // программы, а не по пять на каждую; подробности - в журнале.
+    let update = daemon().is_some_and(|d| d.update);
+    if !update {
+        let over = daemon().and_then(|d| d.card.take());
+        let _ = user_progs::notify_with(over, false, COMP_APP, title, body, action);
+    }
+    Line::new().str("sysupdate: компоненты: ").str(title).str(" — ").str(body).end();
+}
+
+/// Программа встала. О той, что появилась в «Пуске», стол говорит сам и с
+/// кнопкой «Открыть»: запись о ходе просто уходит.
+fn notify_installed(package: &str, title: &str, body: &str) {
+    let launches = read_text(&format!("/var/lib/pkg/{package}.pkg"), fpk::MAX_MANIFEST).is_some_and(|text| text.lines().any(|line| line.starts_with("start=")));
+    if launches {
+        if let Some(card) = daemon().and_then(|d| d.card.take()) {
+            user_progs::notify_close(card);
+        }
+        Line::new().str("sysupdate: компоненты: ").str(title).str(" — ").str(body).end();
+    } else {
+        notify(title, body, None);
+    }
 }
 
 /// Прочитать небольшой текстовый файл целиком.
@@ -2474,7 +2515,7 @@ fn process(
     dm().list[index].state = "downloading";
     dm().list[index].note = String::new();
     save_status(&dm().list);
-    notify(&format!("Скачивается {title}"), &format!("{} МБ из интернета. Можно работать — это идёт фоном.", mib(entry.size)));
+    notify_begin(&format!("Скачивается {title}"), &format!("{} МБ из интернета. Можно работать — это идёт фоном.", mib(entry.size)));
     // 23.12: сначала постоянный выпуск программ (`tools`), потом, как раньше,
     // рядом с индексом. Недокачанное с первого продолжает второй: файл тот же
     // (хеш из подписанного каталога).
@@ -2498,7 +2539,7 @@ fn process(
             comp.state = "retry";
             comp.note = why.to_string();
             save_status(&dm().list);
-            notify(&format!("{title} не скачался"), &format!("{why}. Повторю позже сам; можно и в «Параметрах»."));
+            notify(&format!("{title} не скачался"), &format!("{why}. Повторю позже сам."), OPEN_LIST);
             return Outcome::Retry;
         }
     }
@@ -2548,7 +2589,7 @@ fn process(
         comp.note = why.clone();
         comp.given_up = true;
         save_status(&dm().list);
-        notify(&format!("{title} не установлен"), &why);
+        notify(&format!("{title} не установлен"), &why, OPEN_LIST);
         return Outcome::GiveUp;
     }
     Line::new().str("sysupdate: компоненты: pkg install ").str(&id).end();
@@ -2573,7 +2614,7 @@ fn process(
         comp.note = format!("pkg install: код {code}");
         comp.given_up = true;
         save_status(&dm().list);
-        notify(&format!("{title} не установлен"), "pkg install отказал; подробности - в журнале. «Повторить» - в «Параметрах».");
+        notify(&format!("{title} не установлен"), "Система отказалась его ставить; подробности - в журнале. Попробуйте ещё раз: кнопка «Повторить» в списке.", OPEN_LIST);
         return Outcome::GiveUp;
     }
     // 21.12: the closed part of a non-free component, from its maker.
@@ -2591,11 +2632,11 @@ fn process(
     save_status(&dm().list);
     Line::new().str("sysupdate: компонент установлен: ").str(&id).str(" ").str(entry.version).end();
     if updating {
-        notify(&format!("{title} обновлён"), &format!("Теперь версия {}.", entry.version));
+        notify(&format!("{title} обновлён"), &format!("Теперь версия {}.", entry.version), None);
     } else if entry.driver() {
-        notify(&format!("{title} установлен"), "Драйвер запустится сам; состояние — в Диспетчере устройств.");
+        notify(&format!("{title} установлен"), "Драйвер запустится сам; состояние — в Диспетчере устройств.", None);
     } else {
-        notify(&format!("{title} установлен"), "Программа в меню «Пуск».");
+        notify_installed(entry.package, &format!("{title} установлен"), "Можно пользоваться.");
     }
     Outcome::Installed
 }
@@ -2636,7 +2677,7 @@ fn install_from_medium(index: usize, least: Option<&str>, trust: &mut Option<htt
     let (id, version, title) = (comp.id.clone(), comp.version.clone(), comp.title.clone());
     save_status(&dm().list);
     Line::new().str("sysupdate: компонент установлен: ").str(&id).str(" ").str(&version).end();
-    notify(&format!("{title}: установлено"), "Поставлено с носителя, ничего скачивать не пришлось.");
+    notify_installed(&name, &format!("{title}: установлено"), "Поставлено с носителя, ничего скачивать не пришлось.");
     Some(Outcome::Installed)
 }
 
@@ -2772,7 +2813,7 @@ fn components(argument: Option<&str>) -> i64 {
     let _ = user_progs::mkdir(COMP_STATE_DIR, 0o755);
     // SAFETY: программа однопоточная, служба одна.
     unsafe {
-        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { update: false, tools: false, list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0 });
+        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { update: false, tools: false, list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0, card: None });
     }
     let mut delay = 1u64;
     let mut said_offline = false;
@@ -2831,7 +2872,7 @@ fn components(argument: Option<&str>) -> i64 {
             if !said_offline && user_progs::uptime_ms().saturating_sub(since) >= 20_000 {
                 said_offline = true;
                 let names: Vec<&str> = pending.iter().map(|&i| dm().list[i].title.as_str()).collect();
-                notify("Нет сети", &format!("{} скачается, когда появится подключение к интернету.", names.join(", ")));
+                notify("Нет сети", &format!("{} скачается, когда появится подключение к интернету.", names.join(", ")), None);
                 println("sysupdate: компоненты: нет сети — жду подключения");
             }
             if once {
@@ -3424,10 +3465,13 @@ fn refresh_installed() -> i64 {
         Line::new().str("sysupdate: refresh: сначала обновление системы до ").str(version).end();
         // Раз на версию: система ставится только по слову человека.
         if read_text(TOLD, 64).is_none_or(|told| told.trim() != version) {
-            let _ = user_progs::notify_post_as(
+            let _ = user_progs::notify_with(
+                None,
+                false,
                 "Обновление системы",
                 &format!("Доступно обновление: FossAi {version}"),
-                "Установить: «Параметры» - «Обновление системы». Новые версии программ придут после него.",
+                "Новые версии программ придут после него.",
+                Some(("Открыть обновление", "settings:update")),
             );
             let _ = user_progs::mkdir("/var/lib/osupdate", 0o755);
             let _ = write_text(TOLD, &format!("{version}\n"));
@@ -3451,7 +3495,7 @@ fn refresh_installed() -> i64 {
     // Программы: каталог components, только стоящие и только новее.
     // SAFETY: программа однопоточная, служба одна.
     unsafe {
-        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { update: true, tools: false, list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0 });
+        *core::ptr::addr_of_mut!(DAEMON) = Some(Daemon { update: true, tools: false, list: Vec::new(), current: 0, shown: u64::MAX, quarter: 0, card: None });
     }
     refresh();
     match fetch_components(&servers, &trusted, &mut trust) {
@@ -3472,10 +3516,11 @@ fn refresh_installed() -> i64 {
                     !waits
                 })
                 .collect();
+            let mut card = None;
             if !old.is_empty() {
                 let names: Vec<&str> = old.iter().map(comps::Component::name).collect();
                 let size = old.iter().map(|entry| entry.size).sum();
-                let _ = user_progs::notify_post_as(
+                card = user_progs::notify_start(
                     "Обновление программ",
                     "Программы обновляются",
                     &format!("{}: {} МБ. Можно работать - это идёт фоном.", names.join(", "), mib(size)),
@@ -3509,13 +3554,19 @@ fn refresh_installed() -> i64 {
                 }
             }
             if !left.is_empty() {
-                let _ = user_progs::notify_post_as(
+                let _ = user_progs::notify_with(
+                    card,
+                    false,
                     "Обновление программ",
                     "Обновились не все программы",
-                    &format!("Не вышло: {}. Прежние версии работают; повторю при следующем включении.", left.join(", ")),
+                    &format!("Не вышло: {}. Прежние версии работают; повторю позже.", left.join(", ")),
+                    OPEN_LIST,
                 );
             } else if !done.is_empty() {
-                let _ = user_progs::notify_post_as("Обновление программ", "Программы обновлены", &format!("{}.", done.join(", ")));
+                let _ = user_progs::notify_update(card, false, "Обновление программ", "Программы обновлены", &format!("{}.", done.join(", ")));
+            } else if let Some(card) = card {
+                // Всё скачанное ждёт, пока закроют программы: об этом говорит `pkg`.
+                user_progs::notify_close(card);
             }
         }
         None => good = false,
