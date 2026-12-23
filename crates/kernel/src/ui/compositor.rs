@@ -8230,6 +8230,51 @@ const fn lerp(a: u32, b: u32, f: u32) -> u32 {
     0xFF00_0000 | (c2 << 16) | (c1 << 8) | c0
 }
 
+/// Размыть картинку целиком (23.12, карточка входа поверх обоев, как в
+/// Windows 11): уменьшить в восемь раз, размыть дважды, растянуть обратно.
+/// Не хватило памяти — картинка остаётся как была.
+pub(super) fn blur_whole(picture: &mut Surface) {
+    const STEP: u32 = 8;
+    let (w, h) = (picture.width(), picture.height());
+    let (sw, sh) = (w.div_ceil(STEP).max(1), h.div_ceil(STEP).max(1));
+    let Some(mut small) = Surface::new(sw, sh, Color::rgb(0, 0, 0)) else {
+        return;
+    };
+    for y in 0..sh {
+        for x in 0..sw {
+            let (mut c0, mut c1, mut c2, mut n) = (0u32, 0u32, 0u32, 0u32);
+            // Каждая вторая точка: дальше картинку всё равно размывают.
+            for yy in (y * STEP..((y + 1) * STEP).min(h)).step_by(2) {
+                for &pixel in picture.row(yy)[(x * STEP) as usize..((x + 1) * STEP).min(w) as usize].iter().step_by(2) {
+                    c0 += pixel & 0xFF;
+                    c1 += (pixel >> 8) & 0xFF;
+                    c2 += (pixel >> 16) & 0xFF;
+                    n += 1;
+                }
+            }
+            let n = n.max(1);
+            small.row_mut(y)[x as usize] = 0xFF00_0000 | ((c2 / n) << 16) | ((c1 / n) << 8) | (c0 / n);
+        }
+    }
+    let r = (h / 160).max(2);
+    box_blur(&mut small, r);
+    box_blur(&mut small, r);
+    for y in 0..h {
+        let fy = ((y * 256 + 128) / STEP).saturating_sub(128);
+        let (r0, ry) = ((fy >> 8).min(sh - 1), fy & 0xFF);
+        let r1 = (r0 + 1).min(sh - 1);
+        let row = picture.row_mut(y);
+        for (x, out) in row.iter_mut().enumerate() {
+            let fx = ((x as u32 * 256 + 128) / STEP).saturating_sub(128);
+            let (c0, cx) = ((fx >> 8).min(sw - 1) as usize, fx & 0xFF);
+            let c1 = (c0 + 1).min(sw as usize - 1);
+            let top = lerp(small.row(r0)[c0], small.row(r0)[c1], cx);
+            let bottom = lerp(small.row(r1)[c0], small.row(r1)[c1], cx);
+            *out = lerp(top, bottom, ry) | 0xFF00_0000;
+        }
+    }
+}
+
 /// Размыть поверхность ящиком радиуса `r`: сначала строки, потом столбцы
 /// (скользящая сумма, края - повтором крайней точки).
 fn box_blur(surface: &mut Surface, r: u32) {

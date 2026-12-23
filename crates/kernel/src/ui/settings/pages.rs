@@ -244,10 +244,13 @@ impl SettingsView {
     fn storage(&self, pass: &mut Pass, x: i32, y: i32, w: u32) {
         let ctx = pass.ctx;
         let mut y = y;
+        // У установленной системы `/etc`, `/home`, `/var`, `/opt` — один том, у
+        // работающей с носителя — отдельные, и одно имя на всех не годится.
+        let apart = self.cache.space.iter().filter(|(point, ..)| STATE_POINTS.contains(point)).count() > 1;
         for (point, total, free) in &self.cache.space {
             let card = Rect::new(x, y, w, ctx.px(64));
             if kit::hero_card(pass, card) {
-                kit::usage_bar(pass, card.x + ctx.px(16) as i32, card.y + ctx.px(16) as i32, w.saturating_sub(ctx.px(32)), &volume_title(point), total - free, *total);
+                kit::usage_bar(pass, card.x + ctx.px(16) as i32, card.y + ctx.px(16) as i32, w.saturating_sub(ctx.px(32)), &volume_title(point, apart), total - free, *total);
             }
             y = card.bottom() + ctx.px(8) as i32;
         }
@@ -817,14 +820,18 @@ pub(super) fn space() -> Vec<(&'static str, u64, u64)> {
     list
 }
 
+/// Ветки раздела состояния: что в них лежит, меняет человек.
+const STATE_POINTS: [&str; 5] = ["/etc", "/home", "/var", "/opt", "/root"];
+
 /// Том словами (23.12): человеку важно, чьё это место, а не точка монтирования.
-fn volume_title(point: &str) -> String {
+fn volume_title(point: &str, apart: bool) -> String {
     match point {
         "/" => String::from("Система"),
-        // У живой системы это отдельные тома в памяти, у установленной — один.
-        "/opt" if fs::ramvol::live() => String::from("Программы"),
-        "/var" if fs::ramvol::live() => String::from("Данные программ"),
-        "/etc" | "/home" | "/var" | "/opt" | "/root" => String::from("Программы и ваши файлы"),
+        "/opt" if apart => String::from("Программы"),
+        "/var" if apart => String::from("Данные программ"),
+        "/etc" if apart => String::from("Настройки системы"),
+        "/home" | "/root" if apart => String::from("Ваши файлы"),
+        _ if STATE_POINTS.contains(&point) => String::from("Программы и ваши файлы"),
         "/tmp" => String::from("Временные файлы"),
         "/media" => String::from("Установочный носитель"),
         other if other.starts_with("/usb") => format!("Флешка {other}"),

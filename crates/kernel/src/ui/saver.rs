@@ -1274,6 +1274,15 @@ fn take_font() -> Option<Box<ttf::Font>> {
     }
 }
 
+/// Надпись размером `px` точек шрифтом Inter (23.12, буква на экране входа):
+/// ширина, высота, покрытие по точкам, без пустых строк. `None` — шрифта нет.
+pub(super) fn lettering(text: &str, px: u32) -> Option<(u32, u32, Vec<u8>)> {
+    let (bytes, _) = crate::fs::read(FONT_PATH, 4 << 20)?.ok()?;
+    let font = ttf::Font::parse(bytes)?;
+    let mask = Mask::ttf(&font, text, px as f32)?.trimmed();
+    Some((mask.w, mask.h, mask.alpha))
+}
+
 fn put_font(font: Option<Box<ttf::Font>>) {
     *FONT.lock() = Some(font);
 }

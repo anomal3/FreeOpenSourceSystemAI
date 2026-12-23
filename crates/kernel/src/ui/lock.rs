@@ -104,6 +104,10 @@ pub struct Lock {
     who: usize,
     /// Пароль верен, стол готовится: ввода нет (`ui::logon`).
     busy: bool,
+    /// Размытые обои под карточкой входа, пока она открыта.
+    backdrop: Option<Surface>,
+    /// Буква имени в круге: какая, размер, ширина, высота, покрытие.
+    letter: Option<(String, u32, u32, u32, Vec<u8>)>,
 }
 
 impl Lock {
@@ -135,6 +139,8 @@ impl Lock {
             users,
             who,
             busy: false,
+            letter: None,
+            backdrop: None,
             phase: Phase::Clock,
             typed: String::new(),
             wrong: false,
@@ -368,8 +374,26 @@ impl Lock {
         let ctx = Ctx::scaled(scale);
         let px = |value: u32| value * scale;
         let screen = s.bounds();
-        // Обои притушены, как у Windows.
-        draw::blend_rect(s, screen, Color::rgb(0x04, 0x08, 0x14), 110);
+        // Обои притушены, как у Windows; под карточкой входа ещё и размыты
+        // (23.12: имя и поле пароля лежали прямо на рисунке и читались плохо).
+        if self.phase == Phase::Password {
+            match &self.backdrop {
+                Some(ready) if ready.width() == screen.w && ready.height() == screen.h => s.blit_from(ready, (0, 0), screen),
+                _ => {
+                    super::compositor::blur_whole(s);
+                    draw::blend_rect(s, screen, Color::rgb(0x04, 0x08, 0x14), 150);
+                    // Готовая подложка: карточка рисуется на каждую букву
+                    // пароля. Нет памяти — размывается каждый раз.
+                    self.backdrop = Surface::new(screen.w, screen.h, Color::rgb(0, 0, 0)).map(|mut ready| {
+                        ready.blit_from(s, (0, 0), screen);
+                        ready
+                    });
+                }
+            }
+        } else {
+            self.backdrop = None;
+            draw::blend_rect(s, screen, Color::rgb(0x04, 0x08, 0x14), 110);
+        }
         let clock = crate::time::clock_text().unwrap_or_default();
         self.shown_clock.clone_from(&clock);
         let date = crate::time::now_local().map(|now| {
@@ -424,7 +448,7 @@ impl Lock {
         let avatar = Rect::new(cx - px(48) as i32, top, px(96), px(96));
         draw::rounded(s, avatar, px(48), p.acc, 255);
         let initial: String = self.user.chars().next().map(|ch| ch.to_uppercase().collect()).unwrap_or_default();
-        big_text_centered(ctx, s, avatar, &initial, scale);
+        self.big_letter(ctx, s, avatar, &initial, scale);
         let name = Rect::new(0, avatar.bottom() + px(16) as i32, screen.w, px(32));
         paint::text_centered(ctx, s, Role::Heading, name, &self.user, WHITE);
         if self.busy {
@@ -500,6 +524,28 @@ impl Lock {
                 }
                 let caption = Rect::new(0, row_y + side as i32 + px(6) as i32, screen.w, px(20));
                 paint::text_centered(ctx, s, Role::Caption, caption, if pin { "Вход по ПИН-коду" } else { "Вход по паролю" }, soft);
+            }
+        }
+    }
+
+    /// Буква имени: Inter сразу нужного размера, растеризуется один раз
+    /// (прежде — увеличенный втрое заголовок, с зубцами).
+    fn big_letter(&mut self, ctx: Ctx, s: &mut Surface, area: Rect, text: &str, scale: mini_ui::Scale) {
+        let size = area.h / 2;
+        if !self.letter.as_ref().is_some_and(|(shown, at, ..)| shown == text && *at == size) {
+            self.letter = super::saver::lettering(text, size).map(|(w, h, alpha)| (String::from(text), size, w, h, alpha));
+        }
+        let Some((_, _, w, h, alpha)) = &self.letter else {
+            big_text_centered(ctx, s, area, text, scale);
+            return;
+        };
+        let (x, y) = (area.x + (area.w as i32 - *w as i32) / 2, area.y + (area.h as i32 - *h as i32) / 2);
+        for row in 0..*h {
+            for column in 0..*w {
+                let cover = alpha[(row * w + column) as usize];
+                if cover > 0 {
+                    draw::blend_pixel(s, x + column as i32, y + row as i32, WHITE, cover);
+                }
             }
         }
     }
