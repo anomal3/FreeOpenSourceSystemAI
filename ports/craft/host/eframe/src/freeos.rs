@@ -95,6 +95,12 @@ impl Window {
     }
 
     pub fn next_event(&self) -> Option<WinEvent> {
+        // Что пришло, пока поток окна ждал диалога (`keep_alive`).
+        if self.id == main_window() {
+            if let Some(ev) = HELD.lock().ok().and_then(|mut held| (!held.is_empty()).then(|| held.remove(0))) {
+                return Some(ev);
+            }
+        }
         let mut ev = WinEvent::default();
         // SAFETY: окно наше, структура — по договору user-abi `WinEvent`.
         (unsafe { freeos_window_event(self.id, &mut ev) } == 1).then_some(ev)
@@ -216,6 +222,30 @@ pub fn main_window() -> i64 {
 
 pub(crate) fn set_main_window(id: i64) {
     MAIN_WINDOW.store(id, std::sync::atomic::Ordering::Relaxed);
+    let _ = MAIN_THREAD.set(std::thread::current().id());
+}
+
+static MAIN_THREAD: std::sync::OnceLock<std::thread::ThreadId> = std::sync::OnceLock::new();
+static HELD: std::sync::Mutex<Vec<WinEvent>> = std::sync::Mutex::new(Vec::new());
+
+/// Диалог открыт из потока самого окна (GridCraft): пока он ждёт, события окна
+/// забираются, иначе стол счёл бы программу зависшей («Не отвечает»). Размер,
+/// фокус и просьба закрыться отложены до конца диалога, ввод окну не нужен.
+fn keep_alive() {
+    let id = main_window();
+    if id == 0 || MAIN_THREAD.get() != Some(&std::thread::current().id()) {
+        return;
+    }
+    let mut ev = WinEvent::default();
+    // SAFETY: окно наше, структура — по договору user-abi `WinEvent`.
+    while unsafe { freeos_window_event(id, &mut ev) } == 1 {
+        if matches!(ev.kind, WIN_RESIZE | WIN_FOCUS | WIN_CLOSE) {
+            if let Ok(mut held) = HELD.lock() {
+                held.retain(|old| old.kind != ev.kind);
+                held.push(ev);
+            }
+        }
+    }
 }
 
 const SYS_WRITE: usize = 1;
@@ -297,6 +327,7 @@ pub fn ask_program(command: &str, request: &str, mut line: impl FnMut(&str)) -> 
                 line(String::from_utf8_lossy(&whole[..end]).trim_end_matches('\r'));
             }
         } else if got == ERR_AGAIN {
+            keep_alive();
             std::thread::sleep(std::time::Duration::from_millis(20));
         } else {
             break;

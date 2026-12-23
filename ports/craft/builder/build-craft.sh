@@ -250,6 +250,20 @@ if [ -n "$FONTS_REV" ]; then
     mkdir -p "$SHARE/fonts"
     for f in carlito caladea liberation-sans liberation-serif liberation-mono; do cp -r "$FONTS/fonts/$f" "$SHARE/fonts/"; done
 fi
+# Словарь правописания и переносы языка системы (выпуск language-packs авторов;
+# для ru - словарь LibreOffice, BSD, и переносы TeX, LPPL).
+PACK=$(field proofing)
+rm -rf "$SHARE/packs"
+if [ -n "$PACK" ]; then
+    url=${PACK%#*}; sha=${PACK#*#}; loc=$(basename "$url" .tar.zst)
+    f=/cache/src/$loc-$sha.tar.zst
+    [ -f "$f" ] || curl -sSfL -o "$f" "$url"
+    echo "$sha  $f" | sha256sum -c - >/dev/null || { rm -f "$f"; echo "build-craft: SHA-256 словаря $loc не тот"; exit 1; }
+    command -v zstd >/dev/null || { apt-get update -q && apt-get install -y -q zstd; } >/dev/null 2>&1
+    mkdir -p "$SHARE/packs/$loc"
+    zstd -dc "$f" | tar -x -C "$SHARE/packs/$loc"
+    [ -f "$SHARE/packs/$loc/pack.toml" ] || { echo "build-craft: в словаре $loc нет pack.toml"; exit 1; }
+fi
 ICON=$(field icon)
 [ -n "$ICON" ] && [ -f "$SRC/$ICON" ] && cp -f "$SRC/$ICON" "$SHARE/icon.png"
 ls -la "/work/build/linux/$APP-$ARCH"

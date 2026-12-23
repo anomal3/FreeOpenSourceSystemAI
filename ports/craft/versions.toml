@@ -25,18 +25,19 @@ bin = "gridcraft"
 cargo_package = "gridcraft"
 caption = "GridCraft — Таблицы"
 icon = "assets/app-icon/hicolor/256x256/apps/ai.storyteller.gridcraft.png"
-permissions = "windows files"
+permissions = "windows files net"
 rev = "1"
 
 [wordcraft]
 repo = "storytold/wordcraft"
+proofing = "https://github.com/storytold/craft-i18n/releases/download/language-packs-2/ru.tar.zst#862bce34075d1e61b033ba7b519e0bbe5917de8138bca0b49ac7a435442061f5"
 fonts = "0a3de2629c4138c3afc0edba320e4cd3748d5300"
 tag = "v0.21.0"
 bin = "wordcraft"
 cargo_package = "wordcraft"
 caption = "WordCraft — Документы"
 icon = "assets/app-icon/hicolor/256x256/apps/ai.storyteller.wordcraft.png"
-permissions = "windows files"
+permissions = "windows files net"
 rev = "1"
 
 [pdfcraft]
@@ -46,7 +47,7 @@ bin = "pdfcraft"
 cargo_package = "pdfcraft"
 caption = "PdfCraft — PDF"
 icon = "assets/app-icon/hicolor/256x256/apps/ai.storyteller.pdfcraft.png"
-permissions = "windows files"
+permissions = "windows files net"
 rev = "1"
 
 [mailcraft]

@@ -12,6 +12,8 @@ done
 sed -i 's/^    if renderer == eframe::Renderer::Wgpu {$/    #[cfg(not(target_os = "freeos"))]\n    if renderer == eframe::Renderer::Wgpu {/' $F
 find apps/pdfcraft -name '*.rs' -o -name Cargo.toml | xargs sed -i \
     -e 's/all(unix, not(target_os = "macos"))/all(unix, not(any(target_os = "macos", target_os = "freeos")))/g'
+# Обновления ставит система (пакеты), а не программа.
+sed -i 's/set_startup_update_check(!is_nightly())/set_startup_update_check(false)/' $F
 echo "pdfcraft/patch.sh: $(grep -c 'target_os = "freeos"' $F) правок в main.rs"
 
 # 3. thread-priority (уступить процессор потоку копирования) не знает FreeOS:

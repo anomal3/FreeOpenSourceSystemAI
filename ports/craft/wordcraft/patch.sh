@@ -14,4 +14,7 @@ find $D -name '*.rs' -o -name Cargo.toml | xargs sed -i \
     -e 's/not(any(target_os = "windows", unix))/not(any(target_os = "windows", all(unix, not(target_os = "freeos"))))/g'
 # Настройка wgpu (видеокарта, драйверы): у FreeOS рисует процессор.
 sed -i 's/^    if let eframe::egui_wgpu::WgpuSetup::CreateNew(setup)/    #[cfg(not(target_os = "freeos"))]\n&/' $D/src/main.rs
+# Обновления ставит система (пакеты), а не программа: о новых выпусках авторов
+# она не спрашивает.
+sed -i 's/set_startup_update_check(true)/set_startup_update_check(false)/' $D/src/main.rs
 echo "wordcraft/patch.sh: $(grep -rl 'target_os = "freeos"' $D | wc -l) файлов с веткой freeos"

@@ -215,16 +215,15 @@ pub fn package(app: &CraftApp, arch: Arch) -> Result<Option<(String, Vec<u8>)>> 
             pkg.file(&Entry { path: format!("share/{name}"), mode: 0o644, uid: 0, gid: 0, data: read(&path)? });
         }
     }
-    // Шрифты документов (23.12, WordCraft): замены Calibri, Cambria, Arial…
-    // той же ширины; `build-craft.sh` кладёт их в share/fonts/<семейство>/.
-    let mut families: Vec<PathBuf> = fs::read_dir(share.join("fonts")).into_iter().flatten().flatten().map(|entry| entry.path()).collect();
-    families.sort();
-    for family in families {
-        let mut files: Vec<PathBuf> = fs::read_dir(&family)?.flatten().map(|entry| entry.path()).collect();
+    // Общее для всех программ Craft лежит в пакете WordCraft (23.12): шрифты
+    // документов - замены Calibri, Cambria, Arial… той же ширины - и русский
+    // словарь; `build-craft.sh` кладёт их в share/fonts и share/packs.
+    for part in ["fonts", "packs"] {
+        let mut files = Vec::new();
+        collect(&share.join(part), part, &mut files);
         files.sort();
-        for file in files {
-            let leaf = |path: &Path| path.file_name().unwrap_or_default().to_string_lossy().into_owned();
-            pkg.file(&Entry { path: format!("fonts/{}/{}", leaf(&family), leaf(&file)), mode: 0o644, uid: 0, gid: 0, data: read(&file)? });
+        for (name, file) in files {
+            pkg.file(&Entry { path: name, mode: 0o644, uid: 0, gid: 0, data: read(&file)? });
         }
     }
     let about = about_text(app, &tag);
@@ -238,6 +237,14 @@ pub fn package(app: &CraftApp, arch: Arch) -> Result<Option<(String, Vec<u8>)>> 
     let mut bytes = pkg.finish();
     crate::keys::sign(&mut bytes, &crate::keys::release()?);
     Ok(Some((format!("{}-{version}.fpk", app.name), bytes)))
+}
+
+/// Файлы каталога со всеми вложенными: имя в пакете и путь. Нет каталога - пусто.
+fn collect(dir: &Path, name: &str, out: &mut Vec<(String, PathBuf)>) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let (path, name) = (entry.path(), format!("{name}/{}", entry.file_name().to_string_lossy()));
+        if path.is_dir() { collect(&path, &name, out) } else { out.push((name, path)) }
+    }
 }
 
 /// Записка об авторстве (просьба авторов: имена остаются, ссылки на исходники).
