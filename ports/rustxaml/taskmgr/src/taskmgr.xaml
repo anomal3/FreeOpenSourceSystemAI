@@ -54,24 +54,40 @@
                 <DataGridTemplateColumn Header="" Width="46" CanUserSort="False">
                   <DataGridTemplateColumn.CellTemplate>
                     <DataTemplate x:DataType="ProcRow">
-                      <Border Width="22" Height="22" CornerRadius="5" Background="{Binding BadgeColor}" HorizontalAlignment="Center" VerticalAlignment="Center">
-                        <TextBlock Text="{Binding Badge}" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"/>
-                      </Border>
+                      <!-- Без Visibility: строки меняются местами, а смена видимости - раскладка всего окна. -->
+                      <Grid Width="24" Height="24" HorizontalAlignment="Center" VerticalAlignment="Center">
+                        <Border Width="22" Height="22" CornerRadius="5" Background="{Binding BadgeColor}" HorizontalAlignment="Center" VerticalAlignment="Center">
+                          <TextBlock Text="{Binding Badge}" Foreground="White" HorizontalAlignment="Center" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"/>
+                        </Border>
+                        <Image Source="{Binding Icon}"/>
+                        <Path Data="{Binding Chevron}" Stroke="{DynamicResource TextFillColorSecondaryBrush}" StrokeThickness="1.4" Width="10" Height="10" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+                      </Grid>
                     </DataTemplate>
                   </DataGridTemplateColumn.CellTemplate>
                 </DataGridTemplateColumn>
                 <DataGridTextColumn Header="Имя" Binding="{Binding Name}" Width="210"/>
                 <DataGridTextColumn Header="PID" Binding="{Binding Pid}" Width="56" SortMemberPath="PidV"/>
                 <DataGridTextColumn Header="Состояние" Binding="{Binding Status}" Width="96"/>
-                <DataGridTextColumn Header="Тип" Binding="{Binding Kind}" Width="170"/>
+                <DataGridTextColumn Header="Тип" Binding="{Binding Kind}" Width="146"/>
                 <DataGridTextColumn Header="ЦП" Binding="{Binding Cpu}" Width="66" SortMemberPath="CpuV" TextAlignment="Right"/>
                 <DataGridTextColumn Header="Память" Binding="{Binding Mem}" Width="80" SortMemberPath="MemV" TextAlignment="Right"/>
-                <DataGridTextColumn Header="Диск" Binding="{Binding Disk}" Width="72" SortMemberPath="DiskV" TextAlignment="Right"/>
-                <DataGridTextColumn Header="Сеть" Binding="{Binding Net}" Width="72" SortMemberPath="NetV" TextAlignment="Right"/>
+                <DataGridTextColumn Header="Диск" Binding="{Binding Disk}" Width="84" SortMemberPath="DiskV" TextAlignment="Right"/>
+                <DataGridTextColumn Header="Сеть" Binding="{Binding Net}" Width="84" SortMemberPath="NetV" TextAlignment="Right"/>
                 <DataGridTextColumn Header="Потоки" Binding="{Binding Threads}" Width="60" SortMemberPath="ThreadsV" TextAlignment="Right"/>
                 <DataGridTextColumn Header="Приоритет" Binding="{Binding Prio}" Width="104"/>
                 <DataGridTextColumn Header="Пользователь" Binding="{Binding User}" Width="*"/>
               </DataGrid.Columns>
+              <!-- Строка-заголовок группы: полужирная, на своём фоне. -->
+              <DataGrid.ItemContainerStyle>
+                <Style TargetType="DataGridRow">
+                  <Style.Triggers>
+                    <DataTrigger Binding="{Binding Head}" Value="True">
+                      <Setter Property="FontWeight" Value="SemiBold"/>
+                      <Setter Property="Background" Value="{DynamicResource SubtleFillColorSecondaryBrush}"/>
+                    </DataTrigger>
+                  </Style.Triggers>
+                </Style>
+              </DataGrid.ItemContainerStyle>
               <DataGrid.ContextMenu>
                 <ContextMenu>
                   <MenuItem Header="Снять задачу" Click="end_task"/>
@@ -122,7 +138,8 @@
               <DataTemplate x:DataType="MeterRow">
                 <Grid ColumnDefinitions="72,*" ColumnSpacing="10" Margin="0,6">
                   <Border Width="68" Height="40" BorderThickness="1" BorderBrush="{Binding Color}">
-                    <Path Data="{Binding Spark}" Fill="{Binding Color}" Stretch="Fill" Opacity="0.55"/>
+                    <Chart Values="{Binding Spark}" Count="{Binding Count}" Top="{Binding Top}" Points="40" Period="1" Fill="{Binding Fill}" Stroke="{Binding Color}"
+                           Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"/>
                   </Border>
                   <StackPanel Grid.Column="1" VerticalAlignment="Center">
                     <TextBlock Text="{Binding Title}" Style="{StaticResource BodyStrongTextBlockStyle}"/>
@@ -141,12 +158,10 @@
               </Grid>
               <TextBlock Text="{Binding MeterAxis}" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{DynamicResource TextFillColorSecondaryBrush}"/>
               <Border Height="220" BorderThickness="1" BorderBrush="{Binding MeterColor}">
-                <Grid>
-                  <Path Data="M20,0 V100 M40,0 V100 M60,0 V100 M80,0 V100 M0,0 L0.01,0 M100,100 L100,100.01" Stroke="{DynamicResource DividerStrokeColorDefaultBrush}" StrokeThickness="0.12" Stretch="Fill"/>
-                  <Path Data="M0,25 H100 M0,50 H100 M0,75 H100 M0,0 L0.01,0 M100,100 L100,100.01" Stroke="{DynamicResource DividerStrokeColorDefaultBrush}" StrokeThickness="0.45" Stretch="Fill"/>
-                  <Path Data="{Binding MeterGraph}" Fill="{Binding MeterColor}" Stretch="Fill" Opacity="0.35"/>
-                  <Path Data="{Binding MeterLine}" Stroke="{Binding MeterColor}" StrokeThickness="0.4" Stretch="Fill"/>
-                </Grid>
+                <Chart Values="{Binding MeterValues}" Count="{Binding MeterCount}" Top="{Binding MeterTop}" Points="120" Period="1"
+                       Fill="{Binding MeterFill}" Stroke="{Binding MeterColor}" StrokeThickness="1.6"
+                       GridBrush="{DynamicResource DividerStrokeColorDefaultBrush}" GridRows="4" GridEvery="20"
+                       Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"/>
               </Border>
               <ItemsControl ItemsSource="{Binding Stats}">
                 <ItemsControl.ItemTemplate>
@@ -177,7 +192,8 @@
                     <Grid ColumnDefinitions="64,*,56" ColumnSpacing="8" Margin="0,2">
                       <TextBlock Text="{Binding Name}" VerticalAlignment="Center" Style="{StaticResource CaptionTextBlockStyle}"/>
                       <Border Grid.Column="1" Height="28" BorderThickness="1" BorderBrush="#4C9AE6">
-                        <Path Data="{Binding Graph}" Fill="#4C9AE6" Stretch="Fill" Opacity="0.5"/>
+                        <Chart Values="{Binding Graph}" Count="{Binding Count}" Points="60" Period="1" Fill="#664C9AE6" Stroke="#4C9AE6"
+                               Background="{DynamicResource SolidBackgroundFillColorBaseBrush}"/>
                       </Border>
                       <TextBlock Grid.Column="2" Text="{Binding Value}" VerticalAlignment="Center" HorizontalAlignment="Right" Style="{StaticResource CaptionTextBlockStyle}"/>
                     </Grid>

@@ -210,3 +210,19 @@ pub fn cpu_model() -> (String, u32) {
         (String::new(), 0)
     }
 }
+
+/// Значок программы `path` от стола: `size * size` точек R,G,B,A (`OPENWITH_PROGRAM_ICON`).
+/// `None` - своего значка у программы нет или ядро старше 23.12.
+pub fn program_icon(path: &str, size: u32) -> Option<Vec<u8>> {
+    let input = format!("{size}\t{path}");
+    let mut buffer = vec![0u8; input.len().max((size * size * 4) as usize)];
+    buffer[..input.len()].copy_from_slice(input.as_bytes());
+    let action = user_abi::OPENWITH_PROGRAM_ICON | (input.len() << 32);
+    // SAFETY: буфер свой, длина - его; ответ не длиннее буфера.
+    let got = unsafe { syscall(user_abi::SYS_OPEN_WITH, action, buffer.as_mut_ptr() as usize, buffer.len()) };
+    if got != i64::from(size * size * 4) {
+        return None;
+    }
+    buffer.truncate(got as usize);
+    Some(buffer)
+}

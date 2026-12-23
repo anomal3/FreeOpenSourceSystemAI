@@ -129,6 +129,12 @@ fn prepare() -> Result<()> {
 
 /// Build `/bin/rxapps` (every program of [`APPS`]) for `arch`.
 pub fn build(arch: Arch) -> Result<PathBuf> {
+    // A ready binary instead of the build: measuring an old and a new program
+    // on the same kernel and image (`taskmgr-idle`).
+    if let Some(ready) = std::env::var_os("FOSSAI_RXAPPS_BIN").filter(|v| !v.is_empty()) {
+        say!("/bin/{PROGRAM}: готовый файл {}", Path::new(&ready).display());
+        return Ok(PathBuf::from(ready));
+    }
     let program = PROGRAM;
     let lib = cbuild::sysroot(arch).join("lib");
     for need in ["libc.a", "libfreeos.a", "libunwind.a", "crt0.o", "freeos-cxx.ld"] {

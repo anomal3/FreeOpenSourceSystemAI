@@ -2102,6 +2102,15 @@ pub fn open_with_icon(key: &str) -> Option<alloc::vec::Vec<u8>> {
     open_with_call(user_abi::OPENWITH_ICON, key.as_bytes())
 }
 
+/// Значок программы (23.12, `OPENWITH_PROGRAM_ICON`): `path` - исполняемый файл
+/// (`/bin/…`, `/opt/…`, `.exe`) или имя из `/bin`, `size` - сторона в точках
+/// (8…256). Ответ - `size * size * 4` байт R,G,B,A; `None` - своего значка нет.
+#[must_use]
+pub fn program_icon(path: &str, size: u32) -> Option<alloc::vec::Vec<u8>> {
+    open_with_call(user_abi::OPENWITH_PROGRAM_ICON, alloc::format!("{size}\t{path}").as_bytes())
+        .filter(|pixels| pixels.len() == (size * size * 4) as usize)
+}
+
 /// Запомнить программу для расширения («всегда открывать этой программой»).
 pub fn open_with_remember(ext: &str, command: &str) -> bool {
     open_with_call(user_abi::OPENWITH_REMEMBER, alloc::format!("{ext}\t{command}").as_bytes()).is_some()

@@ -2075,6 +2075,18 @@ fn open_with(action: usize, ptr: usize, len: usize) -> i64 {
             Some(bytes) => bytes,
             None => return ERR_NOT_FOUND,
         },
+        user_abi::OPENWITH_PROGRAM_ICON => {
+            let Some((size, path)) = input.split_once('\t') else {
+                return ERR_BAD_PATH;
+            };
+            let Some(size) = size.parse::<u32>().ok().filter(|size| (8..=256).contains(size)) else {
+                return ERR_UNSUPPORTED;
+            };
+            match crate::ui::appicon::program_pixels(path, size) {
+                Some(pixels) => pixels,
+                None => return ERR_NOT_FOUND,
+            }
+        }
         user_abi::OPENWITH_REMEMBER => {
             let Some((ext, command)) = input.split_once('\t') else {
                 return ERR_BAD_PATH;

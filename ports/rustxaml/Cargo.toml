@@ -15,3 +15,11 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = "symbols"
+
+# Раскладка и отрисовка окна - по скорости, остальное по размеру: сборка «z»
+# делала живые окна (Диспетчер задач) вдвое дороже (23.12).
+[profile.release.package.rustxaml]
+opt-level = 3
+
+[profile.release.package.rustxaml-render]
+opt-level = 3

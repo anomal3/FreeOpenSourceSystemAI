@@ -4066,6 +4066,11 @@ impl Compositor {
         true
     }
 
+    /// Все окна, снизу вверх (`ui::report_shown`).
+    pub fn windows_mut(&mut self) -> impl Iterator<Item = &mut Window> {
+        self.windows.iter_mut()
+    }
+
     /// Свёрнуто ли окно этой программы.
     #[must_use]
     pub fn is_minimized(&self, app: App) -> bool {

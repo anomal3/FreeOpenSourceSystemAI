@@ -284,6 +284,46 @@ pub fn of_program(path: &str, title: &str) -> (Art, String) {
     (art, group)
 }
 
+/// Значок программы для другой программы (23.12, `OPENWITH_PROGRAM_ICON`):
+/// `size * size` точек R,G,B,A. `path` — исполняемый файл или имя из `/bin`.
+/// `None` — значка нет (`.exe` без картинки, пакет без значка) или не хватило
+/// памяти.
+///
+/// Поверхность стола прозрачности не хранит, поэтому значок рисуется дважды,
+/// на чёрном и на белом: по разнице точек видно, сколько фона сквозь них.
+#[must_use]
+pub fn program_pixels(path: &str, size: u32) -> Option<Vec<u8>> {
+    let art = if path.to_ascii_lowercase().ends_with(".exe") {
+        Art::Image(super::winapps::icon_by_name(&super::winapps::remember_icon(path, 0))?)
+    } else if path.contains('/') {
+        of_program(path, "").0
+    } else {
+        of_program(&alloc::format!("/bin/{path}"), "").0
+    };
+    // Общая коробка - это «не знаю», а не значок.
+    if matches!(art, Art::Glyph(Icon::Package, ..)) {
+        return None;
+    }
+    let rect = Rect::new(0, 0, size, size);
+    let draw = |shade: u8| -> Option<Surface> {
+        let back = mini_ui::Color::rgb(shade, shade, shade);
+        let mut surface = Surface::new(size, size, back)?;
+        art.draw(Ctx::scaled(mini_ui::Scale::ONE).on(back), &mut surface, rect);
+        Some(surface)
+    };
+    let (dark, light) = (draw(0)?, draw(255)?);
+    let mut out = Vec::new();
+    out.try_reserve_exact(dark.pixels().len() * 4).ok()?;
+    for (&on_black, &on_white) in dark.pixels().iter().zip(light.pixels()) {
+        let (b, w) = (mini_ui::Color::from_pixel(on_black), mini_ui::Color::from_pixel(on_white));
+        let through = u32::from(w.g.saturating_sub(b.g));
+        let alpha = 255 - through;
+        let own = |c: u8| (u32::from(c) * 255).checked_div(alpha).map_or(0, |c| c.min(255) as u8);
+        out.extend_from_slice(&[own(b.r), own(b.g), own(b.b), alpha as u8]);
+    }
+    Some(out)
+}
+
 /// Значок и ключ группы окна задачи `task` — по пути её программы.
 #[must_use]
 pub fn of_task(task: u32, title: &str) -> (Art, String) {

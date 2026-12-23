@@ -87,6 +87,12 @@ struct ProcRow {
     /// Значок строки: буква и цвет по роду процесса.
     badge: String,
     badge_color: String,
+    /// Настоящий значок программы (`Window::add_image`), если он у неё есть: тогда буквы нет.
+    icon: String,
+    /// Строка-заголовок группы: полужирная, со своим фоном (стиль строки в разметке).
+    head: bool,
+    /// Стрелка заголовка группы.
+    chevron: String,
     name: String,
     pid: String,
     pid_v: f64,
@@ -117,8 +123,12 @@ struct FileLine {
 struct MeterRow {
     title: String,
     value: String,
+    /// Последние значения для `Chart`, сколько их было всего и верх шкалы.
     spark: String,
+    count: f64,
+    top: f64,
     color: String,
+    fill: String,
 }
 
 #[derive(Default, PartialEq, Clone, ViewModel)]
@@ -139,6 +149,7 @@ struct CoreRow {
     name: String,
     value: String,
     graph: String,
+    count: f64,
 }
 
 #[derive(Default, PartialEq, Clone, ViewModel)]
@@ -226,9 +237,11 @@ struct TaskModel {
     meter_title: String,
     meter_model: String,
     meter_axis: String,
-    meter_graph: String,
-    meter_line: String,
+    meter_values: String,
+    meter_count: f64,
+    meter_top: f64,
     meter_color: String,
+    meter_fill: String,
     stats: Vec<StatRow>,
     volumes: Vec<VolumeRow>,
     volumes_shown: bool,
@@ -301,7 +314,11 @@ struct TaskmgrWindow {
     net: Option<user_abi::NetInfo>,
     gpus: Vec<String>,
     graphs: [Vec<f64>; 4],
+    /// Значки программ: путь и имя картинки окна (пусто - значка нет).
+    icons: std::cell::RefCell<Vec<(String, String)>>,
     cores: Vec<Vec<f64>>,
+    /// Сколько значений получили графики с открытия окна.
+    samples: u64,
     hours: u64,
     ask: Ask,
     /// Строка помощника, которую ядро ещё держит в окне UAC.
@@ -312,6 +329,7 @@ struct TaskmgrWindow {
     shown_page: i32,
     timer: Option<TimerId>,
     ticks: u64,
+    was_minimized: bool,
     /// Снимок идёт от таймера (а не от действия человека).
     timed: bool,
     /// Мс за последние десять снимков: сбор данных, сборка модели.
@@ -341,25 +359,26 @@ fn area(values: &[f64], max: f64, points: usize) -> String {
     out
 }
 
-/// Линия графика (без заливки) для `Path` с `Stretch="Fill"`: две крошечные
-/// точки в углах держат границы 0..n-1 по ширине и 0..100 по высоте.
-fn line(values: &[f64], max: f64, points: usize) -> String {
-    let n = points.max(2);
-    let pad = n.saturating_sub(values.len());
-    let tail = &values[values.len().saturating_sub(n)..];
-    let max = if max > 0.0 { max } else { 1.0 };
-    let mut out = format!("M0,0 L0.01,0 M{},100 L{},100.01 M0,100", n - 1, n - 1);
-    for i in 0..n {
-        let v = if i < pad { 0.0 } else { tail[i - pad] };
-        let y = 100.0 - (v / max * 100.0).clamp(0.0, 100.0);
-        out.push_str(&format!(" L{i},{y:.1}"));
+/// Последние `points` значений для живого графика (`Chart`): через пробел, новое в конце.
+fn series(values: &[f64], points: usize) -> String {
+    use std::fmt::Write;
+    // Одно значение про запас: левый край графика - между двумя.
+    let tail = &values[values.len().saturating_sub(points + 2)..];
+    let mut out = String::with_capacity(tail.len() * 5);
+    for v in tail {
+        let _ = if v.fract() == 0.0 { write!(out, "{v} ") } else { write!(out, "{v:.1} ") };
     }
     out
 }
 
+/// Цвет заливки под линией: тот же оттенок, прозрачнее.
+fn faint(color: &str, alpha: u8) -> String {
+    format!("#{alpha:02X}{}", color.trim_start_matches('#'))
+}
+
 fn push(history: &mut Vec<f64>, value: f64) {
     history.push(value);
-    if history.len() > POINTS {
+    if history.len() > POINTS + 2 {
         history.remove(0);
     }
 }
@@ -427,10 +446,12 @@ impl TaskmgrWindow {
         self.mon.refresh();
         self.spent[0] += sys::uptime_ms() - began;
         // Датчики и сеть — только пока открыта «Производительность» (ноль в простое).
-        if self.page_name() == "performance" {
+        let minimized = self.window.is_minimized();
+        if self.page_name() == "performance" && !minimized {
             self.sensors = sys::sensors();
             self.net = sys::netinfo();
         }
+        self.samples += 1;
         push(&mut self.graphs[0], self.mon.cpu_total);
         let total = self.mon.info.frames_total.max(1) as f64;
         push(&mut self.graphs[1], self.mon.mem_used() as f64 * 100.0 / total);
@@ -447,6 +468,14 @@ impl TaskmgrWindow {
                 minute.cpu,
                 minute.top_cpu.first().map_or("-", |(n, _)| n.as_str())
             ));
+        }
+        if minimized != self.was_minimized {
+            self.was_minimized = minimized;
+            println(if minimized { "taskmgr: minimized, only the history goes on" } else { "taskmgr: shown again" });
+        }
+        // Свёрнутому окну нужны только история и ряды графиков: ни строк, ни надписей.
+        if self.timed && minimized {
+            return;
         }
         if self.page_name() == "ports" {
             self.sockets = model::sockets();
@@ -541,6 +570,30 @@ impl TaskmgrWindow {
             || p.window.as_ref().is_some_and(|(t, _)| t.to_lowercase().contains(&q))
     }
 
+    /// Имя картинки со значком программы `path`; пусто - своего значка у неё нет.
+    /// Ядро спрашивается раз на программу, картинки держит окно.
+    fn icon_of(&self, path: &str) -> String {
+        if path.is_empty() {
+            return String::new();
+        }
+        let mut icons = self.icons.borrow_mut();
+        if let Some((_, name)) = icons.iter().find(|(known, _)| known == path) {
+            return name.clone();
+        }
+        // 48 точек: при 100 % идёт уменьшенная вдвое копия, при 200 % - сама.
+        let name = match sys::program_icon(path, 48) {
+            Some(rgba) => {
+                let name = format!("program:{path}");
+                self.window.add_image(&name, rustxaml::ImageData::from_rgba(48, 48, rgba));
+                name
+            }
+            None => String::new(),
+        };
+        println(&format!("taskmgr: icon of {path}: {}", if name.is_empty() { "none" } else { "ok" }));
+        icons.push((path.to_string(), name.clone()));
+        name
+    }
+
     fn row_of(&self, p: &Process, name: String) -> ProcRow {
         let status = if p.hung() {
             String::from("Не отвечает")
@@ -562,9 +615,13 @@ impl TaskmgrWindow {
             (Flavor::Native, false) => "#4C9AE6",
         };
         let badge = p.label().chars().next().map_or_else(String::new, |c| c.to_uppercase().collect());
+        let icon = self.icon_of(&p.path);
         ProcRow {
-            badge,
-            badge_color: badge_color.to_string(),
+            badge: if icon.is_empty() { badge } else { String::new() },
+            badge_color: String::from(if icon.is_empty() { badge_color } else { "Transparent" }),
+            icon,
+            head: false,
+            chevron: String::new(),
             name,
             pid: p.pid.to_string(),
             pid_v: f64::from(p.pid),
@@ -716,7 +773,7 @@ impl TaskmgrWindow {
         // (PID 0) перед каждой непустой группой; свёрнутая группа - только заголовок.
         let mut headers: Vec<Option<usize>> = vec![None; rows.len()];
         if self.view == View::Apps && self.vm.query.trim().is_empty() {
-            const TITLES: [&str; 3] = ["Приложения", "Фоновые", "Система"];
+            const TITLES: [&str; 3] = ["Приложения", "Фоновые процессы", "Система"];
             let rank = |row: &ProcRow| -> usize {
                 if row.kind.starts_with("Приложение") {
                     0
@@ -734,7 +791,10 @@ impl TaskmgrWindow {
                 }
                 let closed = self.collapsed.contains(&group);
                 let mut head = ProcRow::default();
-                head.name = format!("{} {} ({})", if closed { "▶" } else { "▼" }, TITLES[group].to_uppercase(), members.len());
+                head.head = true;
+                head.badge_color = String::from("Transparent");
+                head.chevron = String::from(if closed { "M3,1 L7,5 L3,9" } else { "M1,3 L5,7 L9,3" });
+                head.name = format!("{} ({})", TITLES[group], members.len());
                 head.cpu = pct(members.iter().map(|&i| rows[i].cpu_v).sum());
                 head.mem = size_text(members.iter().map(|&i| rows[i].mem_v as u64).sum());
                 out_rows.push(head);
@@ -870,16 +930,24 @@ impl TaskmgrWindow {
         let total = m.info.frames_total.max(1);
         let max_disk = self.graphs[2].iter().copied().fold(1.0, f64::max);
         let max_net = self.graphs[3].iter().copied().fold(1.0, f64::max);
+        let count = self.samples as f64;
+        const COLORS: [&str; 4] = ["#4C9AE6", "#9B6BDF", "#3FB37F", "#E59A3C"];
+        let tops = [100.0, 100.0, max_disk, max_net];
+        let row = |i: usize, title: &str, value: String| MeterRow {
+            title: String::from(title),
+            value,
+            spark: series(&self.graphs[i], 40),
+            count,
+            top: tops[i],
+            color: String::from(COLORS[i]),
+            fill: faint(COLORS[i], 0x73),
+        };
+        let used = m.mem_used();
         let meters = vec![
-            MeterRow { title: String::from("ЦП"), value: format!("{} · {}", pct(m.cpu_total), self.cpu_now_text()), spark: area(&self.graphs[0], 100.0, 40), color: String::from("#4C9AE6") },
-            MeterRow {
-                title: String::from("Память"),
-                value: format!("{} из {} ({:.0} %)", size_text(m.mem_used()), size_text(total), m.mem_used() as f64 * 100.0 / total as f64),
-                spark: area(&self.graphs[1], 100.0, 40),
-                color: String::from("#9B6BDF"),
-            },
-            MeterRow { title: String::from("Диск"), value: rate_text(m.disk_rate), spark: area(&self.graphs[2], max_disk, 40), color: String::from("#3FB37F") },
-            MeterRow { title: String::from("Сеть"), value: rate_text(m.net_rate), spark: area(&self.graphs[3], max_net, 40), color: String::from("#E59A3C") },
+            row(0, "ЦП", format!("{} · {}", pct(m.cpu_total), self.cpu_now_text())),
+            row(1, "Память", format!("{} из {} ({:.0} %)", size_text(used), size_text(total), used as f64 * 100.0 / total as f64)),
+            row(2, "Диск", rate_text(m.disk_rate)),
+            row(3, "Сеть", rate_text(m.net_rate)),
         ];
         let meter = self.vm.meter.clamp(0, 3) as usize;
         let mut stats: Vec<StatRow> = Vec::new();
@@ -897,8 +965,6 @@ impl TaskmgrWindow {
                 let (name, mhz) = &self.cpu_model;
                 vm.meter_model = if name.is_empty() { String::from("Процессор") } else { name.clone() };
                 vm.meter_axis = format!("Загрузка всех ядер, % — последние {POINTS} с");
-                vm.meter_graph = area(&self.graphs[0], 100.0, POINTS);
-                vm.meter_color = String::from("#4C9AE6");
                 stat(&mut stats, "Загрузка", pct(m.cpu_total));
                 // Датчики — только те, что процессор сам отдал; нет данных — нет строки.
                 for (key, value) in &self.sensors {
@@ -923,7 +989,7 @@ impl TaskmgrWindow {
                     .cores
                     .iter()
                     .enumerate()
-                    .map(|(i, h)| CoreRow { name: format!("Ядро {i}"), value: pct(h.last().copied().unwrap_or(0.0)), graph: area(h, 100.0, 60) })
+                    .map(|(i, h)| CoreRow { name: format!("Ядро {i}"), value: pct(h.last().copied().unwrap_or(0.0)), graph: series(h, 60), count })
                     .collect();
                 if vm.cores != cores {
                     vm.cores = cores;
@@ -933,8 +999,6 @@ impl TaskmgrWindow {
                 vm.meter_title = String::from("Память");
                 vm.meter_model = size_text(total);
                 vm.meter_axis = format!("Занято, % — последние {POINTS} с");
-                vm.meter_graph = area(&self.graphs[1], 100.0, POINTS);
-                vm.meter_color = String::from("#9B6BDF");
                 let heap = m.info.heap_size.saturating_sub(m.info.heap_free);
                 stat(&mut stats, "Занято", size_text(m.mem_used()));
                 stat(&mut stats, "Свободно", size_text(m.info.frames_free));
@@ -952,8 +1016,6 @@ impl TaskmgrWindow {
                 vm.meter_title = String::from("Диск");
                 vm.meter_model = String::from("все носители");
                 vm.meter_axis = format!("Чтение и запись программ, шкала до {}", rate_text(max_disk as u64));
-                vm.meter_graph = area(&self.graphs[2], max_disk, POINTS);
-                vm.meter_color = String::from("#3FB37F");
                 stat(&mut stats, "Сейчас", rate_text(m.disk_rate));
                 let mut top: Vec<&Process> = m.processes.iter().filter(|p| p.disk_rate > 0).collect();
                 top.sort_by(|a, b| b.disk_rate.cmp(&a.disk_rate));
@@ -979,8 +1041,6 @@ impl TaskmgrWindow {
                 vm.meter_title = String::from("Сеть");
                 vm.meter_model = String::from("TCP и UDP программ");
                 vm.meter_axis = format!("Отправлено и получено, шкала до {}", rate_text(max_net as u64));
-                vm.meter_graph = area(&self.graphs[3], max_net, POINTS);
-                vm.meter_color = String::from("#E59A3C");
                 stat(&mut stats, "Сейчас", rate_text(m.net_rate));
                 if let Some(net) = &self.net {
                     let ip = |v: u32| if v == 0 { String::from("—") } else { std::net::Ipv4Addr::from(v).to_string() };
@@ -1000,12 +1060,11 @@ impl TaskmgrWindow {
                 }
             }
         }
-        let (series, scale) = match meter {
-            2 => (&self.graphs[2], max_disk),
-            3 => (&self.graphs[3], max_net),
-            n => (&self.graphs[n], 100.0),
-        };
-        vm.meter_line = line(series, scale, POINTS);
+        vm.meter_values = series(&self.graphs[meter], POINTS);
+        vm.meter_count = count;
+        vm.meter_top = tops[meter];
+        vm.meter_color = String::from(COLORS[meter]);
+        vm.meter_fill = faint(COLORS[meter], 0x4D);
         if !self.gpus.is_empty() && meter == 0 {
             stat(&mut stats, "Видеокарты", self.gpus.join("; "));
         }

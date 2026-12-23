@@ -1052,6 +1052,7 @@ fn with_desktop<R>(action: impl FnOnce(&mut Compositor) -> R) -> Option<R> {
     remember_shell_size(&mut desktop);
     // И фокус меняет только то, что проходит здесь.
     report_focus(&mut desktop);
+    report_shown(&mut desktop);
     // Whose program is in the foreground - the scheduler lifts it (25.11).
     crate::sched::prio::note_focus(match desktop.focused_app() {
         Some(App::Program(task, _)) => task,
@@ -1400,6 +1401,18 @@ fn report_focus(desktop: &mut Compositor) {
                     kprintln!("  desktop     : '{name}' closed: focus went away");
                 }
             }
+        }
+    }
+}
+
+/// Сказать программам, что их окно свернули или вернули (23.12,
+/// `user_abi::WIN_SHOWN`): свёрнутому рисовать не для кого.
+fn report_shown(desktop: &mut Compositor) {
+    for window in desktop.windows_mut() {
+        if window.minimized != window.told_minimized && window.is_program() {
+            window.told_minimized = window.minimized;
+            let code = u32::from(!window.minimized);
+            window.push_event(WinEvent { kind: user_abi::WIN_SHOWN, code, x: 0, y: 0 });
         }
     }
 }
