@@ -285,10 +285,16 @@ pub fn drop_key(key: u32) {
     }
 }
 
-/// Процесс кончился: записи о ходе его работы больше никто не закончит.
-pub fn owner_ended(owner: u64) {
+/// Процесс кончился: записи о ходе его работы больше никто не закончит —
+/// кроме тех, чей итог (`results`) уже ждёт стола.
+pub fn owner_ended(owner: u64, results: &[u32]) {
     let gone: Vec<Note> = {
         let mut list = NOTES.lock();
+        for note in &mut list.notes {
+            if results.contains(&note.key) {
+                note.ongoing = 0;
+            }
+        }
         let mut gone = Vec::new();
         while let Some(at) = list.notes.iter().position(|note| owner != 0 && note.ongoing == owner) {
             gone.push(list.notes.remove(at));

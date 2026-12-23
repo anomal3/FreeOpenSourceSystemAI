@@ -160,15 +160,18 @@ pub fn process_ended(owner: u64) {
     if owner == 0 {
         return;
     }
-    {
+    let results: Vec<u32> = {
         let mut state = STATE.lock();
         if !state.owned.iter().any(|(_, who)| *who == owner) {
             return;
         }
         state.owned.retain(|(_, who)| *who != owner);
         state.pending.retain(|post| post.ongoing != owner);
-    }
-    super::toast::owner_ended(owner);
+        // A result posted just before the end waits for the desktop: it takes
+        // the place of the entry, which stays till then.
+        state.pending.iter().map(|post| post.id).chain(state.closing.iter().copied()).collect()
+    };
+    super::toast::owner_ended(owner, &results);
 }
 
 /// The window a card of a system service opens (23.12): the service itself is
