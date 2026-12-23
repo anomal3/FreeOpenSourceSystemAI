@@ -1,0 +1,17 @@
+[package]
+name = "filecopy"
+description = "Окно «Копирование» FossAi на RustXaml: ход, скорость, осталось, пауза, отмена, вопрос о замене (23.12)"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+# Библиотека workspace `ports/rustxaml`: бинарник один на все программы -
+# `/bin/rxapps` (`../rxapps`), `/bin/filecopy` - его заглушка.
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+# RustXaml из снимка RustForms (см. `../taskmgr`).
+rustxaml = { path = "../../../build/rustxaml/rustforms/crates/rustxaml", default-features = false }
+mini-ui = { path = "../../../crates/mini-ui" }

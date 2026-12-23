@@ -189,7 +189,7 @@ pub fn probe() -> Result<Payload, Error> {
     // загрузится и будет работать, просто запускать ей будет нечего. Прервать
     // из-за них установку значило бы оценить программы дороже учётной записи и
     // настроек, ради которых всё и затевалось.
-    for (source, target) in PROGRAMS {
+    for &(source, target) in PROGRAMS {
         match stat(&mut src, source, What::Program) {
             Ok(size) => {
                 logln!("[payload] program {source}: {size} bytes");
@@ -332,7 +332,7 @@ pub fn probe() -> Result<Payload, Error> {
 /// третьего раза не было, `xtask` теперь **читает этот файл** и сверяет список с
 /// `USER_PROGRAMS` по именам, а не по длине: см. `installer_ships_every_program`
 /// в `xtask/src/build.rs`.
-const PROGRAMS: [(&CStr16, &str); 98] = [
+const PROGRAMS: &[(&CStr16, &str)] = &[
     // vDSO программ Linux (01.11.2026): время без входа в ядро. Не программа,
     // но едет тем же путём — так он есть и на установленной системе.
     (cstr16!("\\FREEOS\\BIN\\VDSO"), "vdso"),
@@ -431,6 +431,7 @@ const PROGRAMS: [(&CStr16, &str); 98] = [
     (cstr16!("\\FREEOS\\BIN\\REGEDIT"), "regedit"),
     // «Панель управления» на RustXaml (23.12).
     (cstr16!("\\FREEOS\\BIN\\CONTROL"), "control"),
+    (cstr16!("\\FREEOS\\BIN\\FILECOPY"), "filecopy"),
     // Программы на RustXaml одним файлом (22.12): APPWIZ, REGEDIT, TASKMGR -
     // заглушки `#!/bin/rxapps`.
     (cstr16!("\\FREEOS\\BIN\\RXAPPS"), "rxapps"),

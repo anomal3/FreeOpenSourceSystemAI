@@ -558,6 +558,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "filecopy"
+version = "0.1.0"
+dependencies = [
+ "mini-ui",
+ "rustxaml",
+]
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1727,6 +1735,7 @@ version = "0.1.0"
 dependencies = [
  "appwiz",
  "control",
+ "filecopy",
  "regedit",
  "taskmgr",
 ]

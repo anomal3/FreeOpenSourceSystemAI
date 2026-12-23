@@ -56,10 +56,6 @@ mod props;
 /// «Сеть» (24.11): `/net`, shared folders over SMB — `files/net.rs`.
 #[path = "files/net.rs"]
 mod net;
-/// «Копирование» (14.12, `files --copy`): копирование своей задачей и своим
-/// окном — `files/copy.rs`.
-#[path = "files/copy.rs"]
-mod copy;
 use net::{is_net, net_level, net_title, volume_art};
 
 use alloc::collections::BTreeSet;
@@ -2283,22 +2279,9 @@ impl Files {
         // общей папки SMB отвечает медленно, и шаги копирования здесь держали
         // «Файлы» («Не отвечает»). Перенос на том же томе — переименование,
         // мгновенно, — остаётся здесь.
-        if !self.headless {
-            return self.hand_copy(paths, dir, cut);
-        }
-        let (job, moved) = CopyJob::plan(&paths, &dir, cut, &self.home);
-        match job {
-            None => {
-                println(&format!("files: pasted {moved} item(s) into {dir}"));
-                self.note = Some(format!("Перенесено объектов: {moved}"));
-                self.reload();
-            }
-            Some(job) => {
-                println(&format!("files: copying {} item(s), {} byte(s) into {dir}", paths.len(), job.total));
-                self.job = Some(job);
-            }
-        }
-        true
+        // 23.12: и стол (`files --paste`, Ctrl+V на столе) отдаёт копирование
+        // окну `/bin/filecopy`; запасной путь без окна - в `hand_copy`.
+        self.hand_copy(paths, dir, cut)
     }
 
     /// Копирование окна (14.12): переименования на том же томе — здесь, всё
@@ -2329,10 +2312,14 @@ impl Files {
         if moved > 0 {
             self.reload();
         }
-        let list = format!("{}\n{dir}\n{}\n", if cut { 'm' } else { 'c' }, rest.join("\n"));
+        // Список для `/bin/filecopy` (23.12): `c`/`m`, папка назначения,
+        // подписи «откуда» и «куда», пути.
+        let from_label = rest.first().map(|first| place_title(&parent_of(first), &self.home).rsplit('/').next().unwrap_or("").to_string()).unwrap_or_default();
+        let to_label = place_title(&dir, &self.home).rsplit('/').next().unwrap_or(&dir).to_string();
+        let list = format!("{}\n{dir}\n{from_label}\n{to_label}\n{}\n", if cut { 'm' } else { 'c' }, rest.join("\n"));
         let stamp = monotonic_ms();
         let written = ["/tmp", self.home.as_str()].iter().map(|place| format!("{}/.files-copy-{stamp}", place.trim_end_matches('/'))).find(|file| write_file(file, list.as_bytes()).is_ok());
-        let started = written.as_ref().map(|file| (file.clone(), spawn(&format!("/bin/files --copy {file}"))));
+        let started = written.as_ref().map(|file| (file.clone(), spawn(&format!("/bin/filecopy {file}"))));
         match started {
             Some((file, id)) if id >= 0 => {
                 println(&format!("files: copying {} item(s) into {dir} in its own window as #{id} ({file})", rest.len()));
@@ -7316,12 +7303,7 @@ pub extern "C" fn _start(argc: usize, argv: *const *const u8) -> ! {
         net::netlist_main(&args);
     }
 
-    // `files --copy СПИСОК` (14.12): копирование в своём окне.
-    if args.get(1) == Some("--copy") {
-        user_progs::heap_size(FILES_HEAP);
-        copy::run(args.get(2));
-    }
-
+    // Окно «Копирование» с 23.12 - `/bin/filecopy` на RustXaml (`ports/rustxaml/filecopy`).
     // `files --paste DIR` (24.11): файлы из буфера обмена — в DIR без окна.
     // Так вставляет стол (Ctrl+V, «Вставить»): копирование идёт отдельной
     // задачей и стол не держит.
