@@ -841,9 +841,8 @@ char *realpath(const char *path, char *resolved) {
  *
  * Время и жёсткие ссылки ядро менять не умеет: у него нет таких вызовов.
  * Отказ `ENOSYS`, а не успех, — программа, поставившая время, обязана узнать,
- * что оно осталось прежним. По дескриптору прав тоже нет (пути у
- * дескриптора libc не знает) — `fchmod` отвечает `ENOSYS`, и программы
- * (7-Zip) повторяют `chmod` по пути. */
+ * что оно осталось прежним. По дескриптору (23.12: `std::fs::copy` и
+ * запись настроек WordCraft) — тот же вызов с длиной 0. */
 int chmod(const char *path, mode_t mode) {
     char buf[FREEOS_PATH_LIMIT + 1];
     const char *full = freeos_path(path, buf);
@@ -858,10 +857,11 @@ int chmod(const char *path, mode_t mode) {
 }
 
 int fchmod(int fd, mode_t mode) {
-    (void)fd;
-    (void)mode;
-    errno = ENOSYS;
-    return -1;
+    long code = freeos_syscall(SYS_CHMOD, (long)fd, 0, (long)(mode & 07777));
+    if (code == FREEOS_ERR_UNSUPPORTED) {
+        return 0;
+    }
+    return code < 0 ? freeos_set_errno(code) : 0;
 }
 
 /* Владельца тоже (N4: SQLite зовёт `fchown` для журнала, если запущен от

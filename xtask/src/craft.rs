@@ -320,6 +320,16 @@ pub struct Options {
     pub out: Option<PathBuf>,
 }
 
+/// Правка `libc/freeos` ещё не в наборе (`libfreeos.a` старше исходника) или
+/// набора нет: программы собрались бы со старой libc (23.12).
+fn libc_newer_than_kit(arch: Arch) -> bool {
+    let time = |path: PathBuf| fs::metadata(path).and_then(|m| m.modified()).ok();
+    let kit = time(crate::cbuild::sysroot(arch).join("lib/libfreeos.a"));
+    let sources = fs::read_dir(paths::workspace_root().join("libc/freeos"));
+    let newest = sources.into_iter().flatten().flatten().filter_map(|e| time(e.path())).max();
+    kit < newest
+}
+
 /// `cargo xtask craft`: собрать (по тегу из versions.toml, `--tag` или
 /// `--latest`), упаковать, написать индекс.
 pub fn run(opts: &Options) -> Result<()> {
@@ -332,6 +342,10 @@ pub fn run(opts: &Options) -> Result<()> {
     }
     let out = opts.out.clone().unwrap_or_else(|| paths::build_dir().join("craft").join(opts.arch.name()));
     fs::create_dir_all(&out).with_context(|| format!("не создать {}", out.display()))?;
+    if !opts.no_build && libc_newer_than_kit(opts.arch) {
+        say!("libc/freeos новее набора C: cargo xtask sdk");
+        crate::sdk::install()?;
+    }
     let mut failed = Vec::new();
     for app in &chosen {
         let tag = match (&opts.tag, opts.latest) {

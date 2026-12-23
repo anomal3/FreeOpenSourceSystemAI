@@ -220,6 +220,13 @@ if [ "$MODE" = check ]; then
         --target "$FREEOS_TARGET_SPEC" --config /tmp/patches.toml -p "$PKG" --bin "$BIN" 2>&1 | tee /cache/craft-check-$APP-$ARCH.txt
     exit 0
 fi
+# Набор libc (libfreeos.a) cargo не отслеживает: новее программы - программа
+# компонуется заново (23.12: fchmod из libc не доехал до готовых пакетов).
+OUT="$CARGO_TARGET_DIR/$TRIPLE/release/$BIN"
+if [ -f "$OUT" ] && [ /work/build/toolchain/sysroot/$ARCH/lib/libfreeos.a -nt "$OUT" ]; then
+    rm -f "$OUT" "$OUT.d" "$CARGO_TARGET_DIR/$TRIPLE/release/deps/$BIN-"*
+    echo "build-craft: libfreeos.a новее, $BIN компонуется заново"
+fi
 # Код выхода cargo — мимо tee (у dash нет pipefail).
 { freeos_build "$SRC" -p "$PKG" --bin "$BIN"; echo $? > /tmp/craft-rc; } 2>&1 | tee /cache/craft-build-$APP-$ARCH.txt
 [ "$(cat /tmp/craft-rc)" = 0 ] || { echo "build-craft: $APP не собрался"; exit 1; }

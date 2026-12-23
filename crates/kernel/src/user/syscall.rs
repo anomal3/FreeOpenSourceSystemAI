@@ -1948,8 +1948,18 @@ fn registry(action: usize, ptr: usize, len: usize) -> i64 {
     bytes.len() as i64
 }
 
-/// `SYS_CHMOD` (24.11): права файла по пути — владельцу и root.
+/// `SYS_CHMOD` (24.11): права файла по пути — владельцу и root; длина 0 —
+/// по дескриптору (23.12, `fchmod`).
 fn chmod(ptr: usize, len: usize, mode: usize) -> i64 {
+    if len == 0 {
+        return match node_of(ptr, 0) {
+            Ok(node) => match crate::fs::chmod_node(super::credentials(), &*node, (mode & 0o7777) as u16) {
+                Ok(()) => 0,
+                Err(err) => vfs_errno(err),
+            },
+            Err(err) => err,
+        };
+    }
     let mut buffer = [0u8; MAX_PATH];
     let path = match copy_fs_path(ptr, len, &mut buffer) {
         Ok(path) => path,

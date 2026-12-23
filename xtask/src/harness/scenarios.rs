@@ -34155,6 +34155,8 @@ pub const ALL: &[Scenario] = &[
             Step::AwaitAny(PROMPT, 90_000),
             Step::AwaitAny("sshd: listening on port 22", 90_000),
             Step::AwaitAny("init: 'drvd' finished", 60_000),
+            // An earlier scenario of the chain leaves its own files there.
+            Step::Line("rm -r /home/roman/Desktop"),
             Step::Line("mkdir /home/roman/Desktop"),
             Step::Await(PROMPT, 15_000),
             Step::Sftp(SftpRun {
@@ -37165,6 +37167,8 @@ pub const ALL: &[Scenario] = &[
             Step::Shot("04-scp-over"),
             Step::Key("alt-f4"),
             Step::Await("/opt/wordcraft/bin/wordcraft: exited", 60_000),
+            // 23.12: libc had no fchmod, settings were lost at every exit.
+            Step::Absent("settings could not be saved"),
             // Файл, который не открылся, - окно с ошибкой, а не молча пустой
             // документ (каталог вместо файла: WordCraft отвечает "not a file").
             Step::Line("mkdir /home/roman/bad.docx"),
@@ -37806,6 +37810,9 @@ pub const ALL: &[Scenario] = &[
             Step::Await("/bin/pkg: exited with code", 180_000),
             Step::Line("pkg install chromium"),
             Step::Await("pkg: installed chromium 150, ", 1_800_000),
+            // Only this scenario's file: the first icon is dragged below.
+            Step::Line("rm -r /home/roman/Desktop"),
+            Step::Line("mkdir /home/roman/Desktop"),
             Step::Line("run /bin/fetch http://10.0.2.2:{site}/up.sh /home/roman/up.sh"),
             Step::Await("exited with code 0", 30_000),
             Step::Line("run /opt/debian/bin/bash /home/roman/up.sh {site}"),
@@ -37955,10 +37962,16 @@ pub const ALL: &[Scenario] = &[
             // An ordinary person, not root: /opt is not writable for him.
             Step::Line("whoami"),
             Step::Await("roman (uid 1000 gid 1000)", 15_000),
-            Step::Line("run /bin/pkg remove obsos"),
-            Step::Wait(3_000),
+            // From root: `refresh` of an earlier scenario may have put it there.
+            Step::Line("ui components remove obsos"),
+            Step::Wait(1_500),
+            Step::Line("run /bin/pkg verify obsos"),
+            Step::Await("pkg: obsos is not installed", 120_000),
             Step::Line("run /bin/pkg install obsos"),
             Step::Await("pkg: installed obsos ", 180_000),
+            // Only this scenario's file: the first icon is dragged below.
+            Step::Line("rm -r /home/roman/Desktop"),
+            Step::Line("mkdir /home/roman/Desktop"),
             Step::Line("run /bin/fetch http://10.0.2.2:{site}/up.sh /home/roman/up.sh"),
             Step::Await("exited with code 0", 30_000),
             Step::Line("run /opt/debian/bin/bash /home/roman/up.sh {site}"),

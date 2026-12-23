@@ -2023,7 +2023,8 @@ pub const REG_SEQ: usize = 4;
 pub const REG_GET_IN: usize = 5;
 
 /// Change the rights of a file (24.11, «Свойства → Только чтение»):
-/// `(путь, длина, права) -> 0`. Owner or root, as `chmod`.
+/// `(путь, длина, права) -> 0`. Owner or root, as `chmod`. `длина == 0` —
+/// `путь` is a descriptor (23.12, `fchmod`), as in [`SYS_UTIMES`].
 pub const SYS_CHMOD: usize = 98;
 
 /// Everything about a file, times included (24.11: `stat` of the C library
