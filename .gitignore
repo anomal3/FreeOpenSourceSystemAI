@@ -18,3 +18,12 @@
 /firmware/stock/
 /photos
 crates/rdp-client/src/testdata/winlogon/ 
+
+# Своё у каждой машины: мост агента и карта проекта (Bluegent).
+/bridge-access.json
+/PROJECT_MAP.md
+__pycache__/
+/tools/dotnet-*/**/bin/
+/tools/dotnet-*/**/obj/
+/tools/fossai-templates/bin/
+/tools/fossai-templates/obj/
