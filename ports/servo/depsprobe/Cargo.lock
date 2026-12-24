@@ -706,8 +706,16 @@ dependencies = [
 ]
 
 [[patch.unused]]
+name = "inventory"
+version = "0.3.25"
+
+[[patch.unused]]
 name = "mio"
 version = "1.2.4"
+
+[[patch.unused]]
+name = "rustix"
+version = "1.1.6"
 
 [[patch.unused]]
 name = "socket2"
